@@ -11,6 +11,8 @@ from typing import Annotated
 import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
+from engineering_ci.selection import pytest_file_candidate
+
 from . import link_check, repository, tooling
 from . import python_static as static
 from . import script_analysis as script
@@ -1441,9 +1443,14 @@ class EngineeringCi:
     ) -> _PytestExecution:
         """Execute once and collect JUnit evidence even when tests fail."""
         repository_source = _repository_suite
-        if _targets is not None and not repository_source:
-            delivered = _bound_source if _bound_source is not None else source
-            repository_source = bool(await delivered.glob("tests/_eci_pytest_scope.py"))
+        delivered = _bound_source
+        if _targets is not None:
+            if delivered is None:
+                delivered = self._bound_public_source(source)
+            if not repository_source:
+                repository_source = bool(
+                    await delivered.glob("tests/_eci_pytest_scope.py")
+                )
         report_path = (
             f"{_REPOSITORY_PYTEST_INVOCATION}/junit.xml"
             if repository_source
@@ -1460,27 +1467,44 @@ class EngineeringCi:
                 python_version,
                 git_token=git_token,
                 dependency_packages=dependency_packages,
-                _bound_source=_bound_source,
+                _bound_source=delivered,
             )
         )
         arguments = pytest_arguments(policy, report_path)
+        selected = []
         if _targets is not None:
             if not _targets:
                 raise ValueError("selected pytest targets must not be empty")
-            selected = []
-            for target in _targets:
+
+            async def native_target(target: str) -> tuple[str, bool]:
                 test_policy(target)
+                candidate = pytest_file_candidate(target)
+                if candidate is not None and await delivered.exists(
+                    candidate.partition("::")[0],
+                    expected_type=dagger.ExistsType.REGULAR_TYPE,
+                    do_not_follow_symlinks=True,
+                ):
+                    return candidate, False
+                if target.startswith("@"):
+                    return "./" + target, False
                 if target.endswith(".py") or "/" in target or "::" in target:
-                    selected.append(target)
-                else:
-                    selected.extend(["--pyargs", target])
-            # Running pytest as a module keeps the actual workspace on sys.path
-            # for --pyargs targets in projects that do not install their tests.
-            arguments = (
-                ["uv", "run", "--no-sync", "python", "-m", "pytest"]
-                + arguments[4:-1]
-                + selected
+                    return target, False
+                return target, True
+
+            resolved = await asyncio.gather(
+                *(native_target(target) for target in _targets)
             )
+            selected = [target for target, _module_name in resolved]
+            arguments = [
+                "uv",
+                "run",
+                "--no-sync",
+                "python",
+                "-m",
+                "pytest",
+            ] + arguments[4:-1]
+            if any(module_name for _target, module_name in resolved):
+                arguments.append("--pyargs")
         if _matrix_runtime:
             prepared = prepared.with_new_file(
                 "/tmp/engineering-ci-matrix-runtime.py",
@@ -1503,6 +1527,8 @@ class EngineeringCi:
             )
             if _repository_suite or _plan_full_suite:
                 arguments.append("--full-suite")
+        if selected:
+            arguments.extend(["--", *selected])
         container = prepared.with_exec(
             arguments,
             expect=dagger.ReturnType.ANY,

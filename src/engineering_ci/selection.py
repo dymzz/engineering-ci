@@ -33,6 +33,7 @@ from engineering_ci._paths import (
     read_internal_linked_source,
     read_source_entry,
     read_source_file,
+    stat_source_file,
 )
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
@@ -2352,7 +2353,6 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                 for test in rule.tests:
                     selected.add(test)
                     reasons.setdefault(test, []).append(rule.reason)
-            continue
         if (
             path.startswith(config.tests_dir.rstrip("/") + "/")
             and path.endswith(".py")
@@ -2381,6 +2381,8 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             reasons.setdefault(module, []).append(
                 f"Direct test file modification: {path}"
             )
+            continue
+        if rules:
             continue
         module = _module_for(path, modules, config.src_root)
         if module:
@@ -4498,6 +4500,21 @@ def validate_post_completion_binding(plan, root):
     return result
 
 
+def pytest_file_candidate(target: str) -> str | None:
+    """Translate a Selection module identity to a possible Source-relative path."""
+    path, separator, node = target.partition("::")
+    parts = path.split(".")
+    if (
+        len(parts) < 2
+        or not all(parts)
+        or path.endswith(".py")
+        or path.startswith(("-", "@"))
+        or any(char in path for char in "/\\:\0\r\n")
+    ):
+        return None
+    return "/".join(parts) + ".py" + separator + node
+
+
 def run_tests(
     modules,
     *,
@@ -4544,7 +4561,20 @@ def run_tests(
             command.append("--full-suite")
         if junit_path is not None:
             command.append(f"--junitxml={Path(junit_path).resolve()}")
-        command.extend(modules)
+        command.append("--")
+        for target in modules:
+            candidate = pytest_file_candidate(target)
+            if (
+                candidate is not None
+                and not (root / target.partition("::")[0]).exists()
+            ):
+                try:
+                    stat_source_file(root, candidate.partition("::")[0])
+                except OSError:
+                    pass
+                else:
+                    target = candidate
+            command.append("./" + target if target.startswith("@") else target)
     elif framework == "unittest":
         command = [executable, "-X", "utf8", "-m", "unittest", *modules, "-v"]
     else:
@@ -4621,7 +4651,7 @@ def main(argv=None):
     parser.add_argument(
         "--validate-tach",
         action="store_true",
-        help="Run native tach check and bind its result to the plan",
+        help="Run native tach check and bind its result to a --json plan",
     )
     parser.add_argument(
         "--junit",
@@ -4633,6 +4663,8 @@ def main(argv=None):
     mode.add_argument("--list", action="store_true")
     mode.add_argument("--run", action="store_true")
     args = parser.parse_args(argv)
+    if args.validate_tach and not args.json:
+        parser.error("--validate-tach requires --json")
     root = args.root.resolve()
     config_path = args.config if args.config.is_absolute() else root / args.config
     preloaded_config = None

@@ -80,6 +80,11 @@ tests = [
 ]
 reason = "Weaver registry and case policies consumed by validation and terminal evidence tests"
 
+[[non_code_rules]]
+exact = "tests/test_dependency_security.py"
+tests = ["tests.test_dependency_security_git"]
+reason = "Git security tests import the shared runner and project helpers from this file"
+
 [check_scope]
 # Independent ShellCheck covers repository scripts only. Workflow inline shell
 # stays with Actionlint via workflow_shellcheck (no duplicate scan scope).

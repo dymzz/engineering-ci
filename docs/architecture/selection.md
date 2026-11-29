@@ -51,8 +51,9 @@ argv = ["python", "-m", "your_wheel_smoke"]
 
 - `module_tests` is the only module → test mapping. A shared module without a
   mapping escalates to the full suite (`strict_modules = false` opts out).
-- `non_code_rules` are ordered; `exact` or `prefix` selects one. Unknown paths
-  never silently select zero tests.
+- `non_code_rules` select explicit consumers. Exact matches take precedence
+  over prefixes. A matching test file also selects itself, and deletion keeps
+  the existing escalation to the discovered suite. Unknown paths escalate.
 - `ignored_*` removes documentation/meta changes; those produce `no_tests`, not
   a pass.
 - `prerequisites` names type signals (for example an approved identity commit or
@@ -219,10 +220,14 @@ ECI version they run and whose `git` identity is not the object they execute.
 Dagger receives the plan and the consumer source; it executes the selected
 checks/tests in containers and records native results. It must not recompute
 selection from a container without `.git`.
+Host and Dagger pass a dotted pytest target as a file when the execution Source
+contains its corresponding Python file. Plan target identities and explicit
+pytest file or node arguments are preserved.
 
 ### Tach graph validation
 
-The TOML graph is never trusted on its own. `plan.selection` carries
+Use `--json --validate-tach` to record native graph validation. Direct
+`select --run` is diagnostic. `plan.selection` carries
 `requires_tach_check` and a bound `tach_graph_validation`:
 
 - without `--validate-tach`: `{"status": "not_executed"}`;

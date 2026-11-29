@@ -13,6 +13,16 @@ from engineering_ci import execution, plan_contract, selection, weaver_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
+SELECTION_APP_CONSUMERS = {
+    "tests.test_execution",
+    "tests.test_expected_checks",
+    "tests.test_hygiene",
+    "tests.test_issue52_githubreceiver_e2e",
+    "tests.test_plan_result",
+    "tests.test_reconciliation",
+    "tests.test_selection",
+    "tests.test_terminal_expected",
+}
 
 
 def run(repo, *args):
@@ -70,6 +80,7 @@ def select(repo, base, *, full=False, include_worktree=True):
                 "tests.test_script_analysis",
                 "tests.test_unified_cli",
                 "tests.test_manual_release",
+                "tests.test_workflow_security_checks",
             },
             None,
         ),
@@ -80,11 +91,12 @@ def select(repo, base, *, full=False, include_worktree=True):
         ),
         (
             "tests/fixtures/selection-app/tach.toml",
-            {
-                "tests.test_selection",
-                "tests.test_plan_result",
-                "tests.test_terminal_expected",
-            },
+            SELECTION_APP_CONSUMERS,
+            None,
+        ),
+        (
+            "tests/fixtures/selection-app/tests/test_pkg.py",
+            SELECTION_APP_CONSUMERS | {"tests.fixtures.selection-app.tests.test_pkg"},
             None,
         ),
         (
@@ -92,11 +104,18 @@ def select(repo, base, *, full=False, include_worktree=True):
             {
                 "tests.test_weaver",
                 "tests.test_github_receiver",
+                "tests.test_issue52_githubreceiver_e2e",
+                "tests.test_selection",
                 "tests.test_terminal_expected",
             },
             None,
         ),
         ("tests/test_selection.py", {"tests.test_selection"}, None),
+        (
+            "tests/test_dependency_security.py",
+            {"tests.test_dependency_security", "tests.test_dependency_security_git"},
+            None,
+        ),
         ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
         ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
         ("config/unclassified.toml", set(), "Unknown or unmapped path"),
@@ -127,7 +146,7 @@ def test_repository_selection_adoption_uses_audited_edges(path, expected, escala
     else:
         assert result.status == "targeted"
         assert not result.full_tests
-        assert expected <= set(result.tests)
+        assert expected == set(result.tests)
         assert all(
             (ROOT / Path(*target.split("."))).with_suffix(".py").is_file()
             for target in result.tests
@@ -255,8 +274,15 @@ def test_unknown_path_escalates_instead_of_zero_tests(repo):
     assert result.tests
 
 
-def test_deleted_test_file_escalates(repo):
+@pytest.mark.parametrize("mapped", [False, True])
+def test_deleted_test_file_escalates(repo, mapped):
     path, base = repo
+    if mapped:
+        with (path / "ci-selection.toml").open("a", encoding="utf-8") as stream:
+            stream.write(
+                '\n[[non_code_rules]]\nprefix = "tests/"\n'
+                'tests = ["tests.test_other"]\nreason = "shared test fixture"\n'
+            )
     (path / "tests/test_pkg.py").unlink()
     result = select(path, base)
     assert result.escalated is True
@@ -563,12 +589,19 @@ def test_unittest_runner_propagates_failure(repo):
 
 def test_pytest_runner_accepts_multiple_targets_in_one_execution(repo):
     path, _ = repo
+    capture = {}
     result = selection.run_tests(
-        ("tests/test_pkg.py", "tests/test_sub.py"),
+        ("tests.test_pkg::PackageTests::test_ok", "tests/test_sub.py"),
         root=path,
         framework="pytest",
+        capture=capture,
     )
     assert result == 0
+    assert capture["argv"][-3:] == [
+        "--",
+        "tests/test_pkg.py::PackageTests::test_ok",
+        "tests/test_sub.py",
+    ]
 
 
 def test_pytest_runner_propagates_failure_from_one_target(repo):
@@ -579,11 +612,18 @@ def test_pytest_runner_propagates_failure_from_one_target(repo):
         encoding="utf-8",
     )
     result = selection.run_tests(
-        ("tests/test_pkg.py", "tests/test_sub.py"),
+        ("tests/test_pkg.py", "tests.test_sub"),
         root=path,
         framework="pytest",
     )
-    assert result != 0
+    assert result == 1
+
+
+def test_select_rejects_tach_validation_without_json(capsys):
+    with pytest.raises(SystemExit) as raised:
+        selection.main(["--run", "--validate-tach"])
+    assert raised.value.code == 2
+    assert "--validate-tach requires --json" in capsys.readouterr().err
 
 
 def test_pytest_runner_writes_junit_and_preserves_exit(repo, tmp_path):

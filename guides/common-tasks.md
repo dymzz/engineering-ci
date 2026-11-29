@@ -72,7 +72,8 @@ uv run --locked --no-sync engineering-ci select --mode commit \
 
 检查 `selection` 的目标或升级原因，以及同一 Source 的 `tach_graph_validation`。
 已登记的模块与 fixture 消费者可生成定向目标。缺少登记、未知路径和全局配置变化会升级到发现的测试清单。
-`select --run` 可用于直接诊断。需要同一 Source 的图验证记录时，使用上面的 Plan 入口并核对结果。
+`select --run` 可用于直接诊断。图验证使用上面的 `--json --validate-tach`，核对结果后通过
+`engineering-ci execute --plan <file>` 执行适用的 Plan。
 本仓采用范围与维护方式见 [Selection 的项目配置](../docs/architecture/selection.md#engineering-ci-project-adoption)。
 
 ## 开发、审查与合并
