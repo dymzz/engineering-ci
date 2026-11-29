@@ -89,6 +89,9 @@ printf 'lefthook-argv=%s\\n' "$*"
 UV_STUB = """\
 #!/bin/sh
 if [ "$1" = "cache" ] && [ "$2" = "dir" ]; then
+  if [ -n "${UV_STUB_CACHE_LOG:-}" ]; then
+    printf 'cache %s\n' "$*" >> "$UV_STUB_CACHE_LOG"
+  fi
   if [ "${UV_STUB_CACHE_UNSTABLE:-}" = "1" ]; then
     count=$(cat "${UV_STUB_CACHE_COUNTER:?}" 2>/dev/null || printf '0')
     count=$((count + 1))
@@ -274,17 +277,41 @@ def _fixture(tmp_path: Path, env: dict[str, str]):
     uv_stub = stub_bin / "uv"
     uv_stub.write_text(UV_STUB, encoding="utf-8")
     uv_stub.chmod(0o755)
+    dagger_stub = stub_bin / "dagger"
+    dagger_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dagger_stub.chmod(0o755)
     log = tmp_path / "uv.log"
+    cache_log = tmp_path / "uv-cache.log"
     call_env = {
         **env,
         "PATH": os.pathsep.join([str(stub_bin), env.get("PATH", "")]),
         "UV_STUB_LOG": str(log),
+        "UV_STUB_CACHE_LOG": str(cache_log),
     }
     return primary, linked, call_env, log
 
 
 def _sync_lines(log: Path) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines()
+
+
+def _cache_log(env: dict[str, str]) -> Path:
+    return Path(env["UV_STUB_CACHE_LOG"])
+
+
+def _remove_stub_tool(env: dict[str, str], name: str) -> None:
+    stub_bin = Path(env["PATH"].split(os.pathsep)[0])
+    (stub_bin / name).unlink(missing_ok=True)
+
+
+def _hide_tool(env: dict[str, str], name: str) -> None:
+    kept: list[str] = []
+    for entry in env["PATH"].split(os.pathsep):
+        root = Path(entry)
+        if (root / name).exists() or (root / f"{name}.exe").exists():
+            continue
+        kept.append(entry)
+    env["PATH"] = os.pathsep.join(kept)
 
 
 def _assert_sync_binding(lines: list[str], environment: Path, scope: str) -> None:
@@ -313,6 +340,7 @@ def test_entry_binds_shared_environment_and_candidate_source(tmp_path, entry_env
     assert not (linked / ".venv").exists()
     lines = _sync_lines(log)
     _assert_sync_binding(lines, primary / ".venv", "--no-dev")
+    assert _cache_log(env).exists()
 
 
 def test_entry_default_ignores_linked_leftover_venv(tmp_path, entry_env):
@@ -463,6 +491,7 @@ def test_entry_runtime_cli_does_not_require_dev_tools(tmp_path, entry_env):
     assert output["marker"] == "linked"
     assert output["argv"] == ["version", "show"]
     assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_pytest_scope_does_not_require_ruff(tmp_path, entry_env):
@@ -507,6 +536,7 @@ def test_entry_read_only_verify_report_does_not_require_dev_tools(tmp_path, entr
     assert result.returncode == 0, result.stdout + result.stderr
     assert _json_output(result)["tool"] == "cli"
     assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_verify_report_scope_matches_cli_report(tmp_path, entry_env):
@@ -517,6 +547,7 @@ def test_entry_verify_report_scope_matches_cli_report(tmp_path, entry_env):
     assert result.returncode == 0, result.stdout + result.stderr
     assert _json_output(result)["tool"] == "cli"
     assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_version_scope_skips_lock_check(tmp_path, entry_env):
@@ -526,6 +557,7 @@ def test_entry_version_scope_skips_lock_check(tmp_path, entry_env):
     assert result.returncode == 0, result.stdout + result.stderr
     assert _json_output(result)["argv"] == ["version", "show"]
     assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_report_scope_skips_lock_check(tmp_path, entry_env):
@@ -535,6 +567,7 @@ def test_entry_report_scope_skips_lock_check(tmp_path, entry_env):
     assert result.returncode == 0, result.stdout + result.stderr
     assert _json_output(result)["tool"] == "cli"
     assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_pytest_requires_reportlog(tmp_path, entry_env):
@@ -578,7 +611,8 @@ def test_entry_full_verify_requires_bound_lefthook(tmp_path, entry_env):
     assert ready.returncode == 0, ready.stdout + ready.stderr
     assert _json_output(ready)["tool"] == "cli"
     lines = _sync_lines(log)
-    assert "--group dev" in lines[0]
+    assert "--no-dev" in lines[0]
+    assert "--group dev" not in lines[0]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell wrapper is Windows-only")
@@ -729,3 +763,55 @@ def test_real_pytest_probe_uses_dispatch_import_environment(tmp_path, entry_env)
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_entry_version_and_report_diagnostics_do_not_require_uv(tmp_path, entry_env):
+    _primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _remove_stub_tool(env, "uv")
+    _hide_tool(env, "uv")
+    version = _entry(linked, env, "cli", "version", "show")
+    assert version.returncode == 0, version.stdout + version.stderr
+    assert _json_output(version)["argv"] == ["version", "show"]
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+    report = _entry(linked, env, "verify", "report", "--verify-dir", "x")
+    assert report.returncode == 0, report.stdout + report.stderr
+    assert _json_output(report)["tool"] == "cli"
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+
+def test_entry_uv_dependent_operation_still_requires_uv(tmp_path, entry_env):
+    _primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _remove_stub_tool(env, "uv")
+    _hide_tool(env, "uv")
+    result = _entry(linked, env, "pytest", "-q")
+    assert result.returncode != 0
+    assert not log.exists()
+
+
+def test_entry_full_verify_does_not_require_host_pytest_or_ruff(tmp_path, entry_env):
+    primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _remove_tool(primary / ".venv", "pytest")
+    _remove_tool(primary / ".venv", "ruff")
+    _remove_tool(primary / ".venv", "pytest-reportlog")
+    _write_tools(primary / ".venv", lefthook=True)
+    result = _entry(linked, env, "verify", "--out", ".artifacts/verify")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _json_output(result)["tool"] == "cli"
+    lines = _sync_lines(log)
+    assert "--no-dev" in lines[0]
+    assert "--group dev" not in lines[0]
+    assert _cache_log(env).exists()
+
+
+def test_entry_full_verify_requires_dagger(tmp_path, entry_env):
+    primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _write_tools(primary / ".venv", lefthook=True)
+    _remove_stub_tool(env, "dagger")
+    _hide_tool(env, "dagger")
+    result = _entry(linked, env, "verify", "--out", ".artifacts/verify")
+    assert result.returncode != 0
+    assert "dagger is not available" in result.stderr
+    assert not log.exists()

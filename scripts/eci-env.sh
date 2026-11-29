@@ -339,6 +339,14 @@ _eci_require_lefthook() {
   _eci_require_distribution_tool lefthook lefthook lefthook version
 }
 
+_eci_require_dagger() {
+  if ! command -v dagger >/dev/null 2>&1; then
+    _eci_error "dagger is not available on PATH; full verify requires the native Dagger engine entry"
+    return 1
+  fi
+  return 0
+}
+
 _eci_validate_environment() {
   if [ -z "$ECI_ENV_DIR" ]; then
     _eci_error "no environment selected for $ECI_WORKTREE_ROOT"
@@ -453,10 +461,7 @@ _eci_sync_check() {
     _eci_error "uv is not available on PATH"
     return 1
   fi
-  case "$_eci_scope" in
-    verify) _eci_group_args="--group dev" ;;
-    *) _eci_group_args="--no-dev" ;;
-  esac
+  _eci_group_args="--no-dev"
   _eci_native_env=$(_eci_native_path "$ECI_ENV_DIR")
   _eci_native_project=$(_eci_native_path "$ECI_PROJECT_ROOT")
   _eci_native_python=$(_eci_native_path "$ECI_PYTHON")
@@ -494,11 +499,13 @@ _eci_maintenance_hint() {
 eci_entry_validate() {
   _eci_scope=$1
   _eci_validate_environment || return 1
-  _eci_require_persistent_cache || return 1
   case "$_eci_scope" in
     report|version)
       return 0
       ;;
+  esac
+  _eci_require_persistent_cache || return 1
+  case "$_eci_scope" in
     pytest)
       _eci_require_pytest report || return 1
       ;;
@@ -509,9 +516,8 @@ eci_entry_validate() {
       _eci_require_ruff || return 1
       ;;
     verify)
-      _eci_require_pytest report || return 1
-      _eci_require_ruff || return 1
       _eci_require_lefthook || return 1
+      _eci_require_dagger || return 1
       ;;
   esac
   _eci_sync_check "$_eci_scope" || return $?
