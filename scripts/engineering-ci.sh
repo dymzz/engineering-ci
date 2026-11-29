@@ -79,7 +79,7 @@ if [ "${ECI_PYTEST_NO_AUTO_REPORT:-}" = "1" ]; then
 fi
 for argument in "$@"; do
   case "$argument" in
-    --eci-no-auto-report|--eci-no-auto-report=*)
+    --eci-no-auto-report|--eci-no-auto-report=*|--version|-h|--help)
       report_disabled=1
       ;;
   esac

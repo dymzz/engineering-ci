@@ -347,7 +347,7 @@ _eci_require_dagger() {
   return 0
 }
 
-_eci_validate_environment() {
+_eci_validate_interpreter() {
   if [ -z "$ECI_ENV_DIR" ]; then
     _eci_error "no environment selected for $ECI_WORKTREE_ROOT"
     return 1
@@ -397,6 +397,11 @@ _eci_validate_environment() {
     fi
   fi
 
+  return 0
+}
+
+_eci_validate_environment() {
+  _eci_validate_interpreter || return 1
   _eci_native_src=$(_eci_native_path "$ECI_SRC_DIR")
   _eci_native_pkg=$(_eci_native_path "$ECI_SRC_DIR/engineering_ci")
   _eci_import_result=$(PYTHONPATH="$_eci_native_src" "$ECI_PYTHON" -P -c '
@@ -498,6 +503,13 @@ _eci_maintenance_hint() {
 
 eci_entry_validate() {
   _eci_scope=$1
+  case "$_eci_scope" in
+    ruff)
+      _eci_validate_interpreter || return 1
+      _eci_require_ruff || return 1
+      return 0
+      ;;
+  esac
   _eci_validate_environment || return 1
   case "$_eci_scope" in
     report|version)
@@ -511,9 +523,6 @@ eci_entry_validate() {
       ;;
     pytest-noreport)
       _eci_require_pytest no-report || return 1
-      ;;
-    ruff)
-      _eci_require_ruff || return 1
       ;;
     verify)
       _eci_require_lefthook || return 1

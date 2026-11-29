@@ -363,7 +363,8 @@ def test_entry_explicit_environment_selection(tmp_path, entry_env):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "ruff 0.16.10" in result.stdout
-    _assert_sync_binding(_sync_lines(log), linked / ".venv", "--no-dev")
+    assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entry_env):
@@ -511,9 +512,35 @@ def test_entry_ruff_scope_does_not_require_pytest(tmp_path, entry_env):
     result = _entry(linked, env, "ruff", "check", "src")
     assert result.returncode == 0, result.stdout + result.stderr
     assert _json_output(result)["tool"] == "ruff"
-    lines = _sync_lines(log)
-    assert "--no-dev" in lines[0]
-    assert "--group dev" not in lines[0]
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+
+def test_entry_direct_ruff_ignores_runtime_cache_and_candidate_import(
+    tmp_path, entry_env
+):
+    primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _remove_stub_tool(env, "uv")
+    _hide_tool(env, "uv")
+    (primary / "src" / "engineering_ci" / "__init__.py").write_text(
+        'raise RuntimeError("runtime package unavailable")\n',
+        encoding="utf-8",
+    )
+    result = _entry(linked, env, "ruff", "--version")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ruff 0.16.10" in result.stdout
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+
+def test_entry_direct_ruff_still_requires_installed_tool(tmp_path, entry_env):
+    primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _remove_tool(primary / ".venv", "ruff")
+    result = _entry(linked, env, "ruff", "--version")
+    assert result.returncode != 0
+    assert "ruff is not available" in result.stderr
+    assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_verify_help_does_not_require_dev_tools(tmp_path, entry_env):
@@ -577,6 +604,17 @@ def test_entry_pytest_requires_reportlog(tmp_path, entry_env):
     assert result.returncode != 0
     assert "pytest-reportlog is not installed" in result.stderr
     assert not log.exists()
+
+
+def test_entry_pytest_help_and_version_skip_reportlog(tmp_path, entry_env):
+    primary, linked, env, _log = _fixture(tmp_path, entry_env)
+    _remove_tool(primary / ".venv", "pytest-reportlog")
+    version = _entry(linked, env, "pytest", "--version")
+    assert version.returncode == 0, version.stdout + version.stderr
+    assert "pytest 9.0.3" in version.stdout
+    help_result = _entry(linked, env, "pytest", "--help")
+    assert help_result.returncode == 0, help_result.stdout + help_result.stderr
+    assert _json_output(help_result)["tool"] == "pytest"
 
 
 def test_entry_pytest_no_auto_report_skips_reportlog(tmp_path, entry_env):

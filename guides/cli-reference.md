@@ -5,15 +5,15 @@
 ## 本地薄入口
 
 `scripts/engineering-ci.sh`（Windows 可直接 `pwsh -NoProfile -File scripts/engineering-ci.ps1 ...`）
-在操作前解析宿主环境与候选 `src/`，执行只读锁定就绪检查，失败即停止；它不创建或同步环境。
+在操作前解析宿主环境与候选 `src/`，按实际操作执行相应就绪检查，失败即停止；它不创建或同步环境。
 `--environment <path>` 可选择已准备的显式隔离环境。
 
 | 操作 | 用途 |
 | --- | --- |
-| `verify ...` | 分派 `engineering-ci verify`，要求 dev 工具及 Lefthook 就绪 |
-| `cli ...` | 分派现有 `engineering-ci` CLI（如 `version show`、`verify report`） |
-| `pytest ...` | 分派绑定解释器的 `pytest` |
-| `ruff ...` | 分派绑定解释器的 `ruff` |
+| `verify ...` | 分派 `engineering-ci verify`，要求 runtime 依赖、绑定的 Lefthook 与 Dagger；容器内 pytest/Ruff 不由宿主前置 |
+| `cli ...` | 分派现有 `engineering-ci` CLI；`version`/`verify report` 为诊断/只读范围，不要求当前锁、uv 或 cache |
+| `pytest ...` | 分派绑定解释器的 `pytest`；默认报告要求 `pytest-reportlog`，`--version`/`--help` 与显式关闭报告不要求 |
+| `ruff ...` | 分派绑定解释器实际安装的 Ruff（版本与 `uv.lock` 一致）；不要求 ECI runtime、cache 或候选导入 |
 
 ## 用户入口
 
