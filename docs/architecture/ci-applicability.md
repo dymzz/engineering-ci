@@ -1,9 +1,9 @@
 # CI 检查适用性（#167 P0b / AC13）
 
-Status: **P0b 实施切片，Revise 后修订中**。只决定既有 CI Check 的计划范围，
-不接纳证据、不产生 Required 判定，也不是已观察的执行事实。测试目标选择仍由
-[#66](https://github.com/dymzz/engineering-ci/issues/66) Selection 负责；候选中
-Tach/非代码映射由 [#165](https://github.com/dymzz/engineering-ci/pull/165) 合并后消费。
+已合并的 [#171](https://github.com/dymzz/engineering-ci/pull/171) 决定既有 CI Check 的计划范围。
+真实执行和 Required 证据分别由对应入口提供。测试目标选择由
+[#66](https://github.com/dymzz/engineering-ci/issues/66) Selection 负责，
+Tach 图和非代码映射由 [#162 A2](https://github.com/dymzz/engineering-ci/issues/162) 负责项目采用。
 
 ## 职责与边界
 
@@ -150,8 +150,8 @@ Schema、根 Markdown、Notebook、嵌套 Ruff 配置与 `.gitignore`、Python/v
 
 ## 后续边界
 
-1. #165 合并后，`tests` 义务改为消费实际 Selection Plan 的
-   `selection.status`/`check_scope`，替换当前保守的 Source 级判断；不新增第二个测试选择器。
+1. #162 A2 的项目映射和 #66 的 Plan 交接具备适用证据后，`tests` 义务消费实际
+   Selection Plan 的 `selection.status` 和 `check_scope`，替换当前保守的 Source 级判断。
 2. 相对既有有效证据的实际增量复用仍依赖 #63 接纳；在此之前不跳过当前 Required 义务。
 3. Required Check/Ruleset 配置缺失状态由具有权限的维护者核实；真实失败/跳过 Workflow
    反例与正式 Release 适用合同需在获授权后以定向 Run 验证。

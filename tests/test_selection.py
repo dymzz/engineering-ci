@@ -61,6 +61,79 @@ def select(repo, base, *, full=False, include_worktree=True):
     )
 
 
+@pytest.mark.parametrize(
+    ("path", "expected", "escalation"),
+    [
+        (
+            "src/engineering_ci/powershell_analysis.py",
+            {
+                "tests.test_script_analysis",
+                "tests.test_unified_cli",
+                "tests.test_manual_release",
+            },
+            None,
+        ),
+        (
+            "src/engineering_ci/local_actions_handoff.py",
+            {"tests.test_local_actions_handoff", "tests.test_d_f02_interop"},
+            None,
+        ),
+        (
+            "tests/fixtures/selection-app/tach.toml",
+            {
+                "tests.test_selection",
+                "tests.test_plan_result",
+                "tests.test_terminal_expected",
+            },
+            None,
+        ),
+        (
+            "tests/fixtures/weaver-cicd/.weaver.toml",
+            {
+                "tests.test_weaver",
+                "tests.test_github_receiver",
+                "tests.test_terminal_expected",
+            },
+            None,
+        ),
+        ("tests/test_selection.py", {"tests.test_selection"}, None),
+        ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
+        ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
+        ("config/unclassified.toml", set(), "Unknown or unmapped path"),
+        ("tach.toml", set(), "Global configuration modified"),
+        ("tests/conftest.py", set(), "Global configuration modified"),
+    ],
+)
+def test_repository_selection_adoption_uses_audited_edges(path, expected, escalation):
+    changeset = selection.ChangeSet(
+        root=ROOT,
+        base_ref="base",
+        head_ref="target",
+        base_commit=None,
+        head_commit=None,
+        tree=None,
+        paths=(path,),
+        worktree_dirty=True,
+        complete=True,
+    )
+    policy = config(ROOT)
+    result = selection.select(changeset, policy, root=ROOT)
+
+    if escalation is not None:
+        assert result.status == "escalated"
+        assert "tests.test_selection" in result.tests
+        assert "tests.test_execution" in result.tests
+        assert escalation in result.escalation_reason
+    else:
+        assert result.status == "targeted"
+        assert not result.full_tests
+        assert expected <= set(result.tests)
+        assert all(
+            (ROOT / Path(*target.split("."))).with_suffix(".py").is_file()
+            for target in result.tests
+        )
+
+
 def test_plan_validator_accepts_all_actual_selector_scope_states(repo):
     path, base = repo
     original = changes(path, base)

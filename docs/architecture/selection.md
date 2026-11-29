@@ -66,6 +66,30 @@ argv = ["python", "-m", "your_wheel_smoke"]
 - No Knowledge path (`data/catalog/**`, `content/**`) is built into ECI. Its
   domain rules belong in its own config.
 
+## Engineering CI project adoption
+
+The root `tach.toml` describes imports in the shipped `src/engineering_ci`
+package. Tach 0.35.3 generates the dependency lists with `tach sync` and
+validates them with `tach check --exact`. Register new Python module paths in
+the graph when they are added. Existing cycles are part of the observed graph.
+Cycle removal and dependency bans are tracked by #162 B1.
+
+`ci-selection.toml` records test consumers for the audited module groups and
+shared fixtures. Strict reverse-closure selection escalates when any impacted
+module lacks a mapping. Review non-import consumers alongside the graph when
+extending mappings. String-based entry points, Dagger sources, configuration
+and fixtures can affect tests through paths that Tach cannot observe. Global
+inputs, shared pytest setup and unknown paths retain conservative escalation.
+
+This project adoption is the first #162 A2 slice after #165 was closed. It uses
+the existing explicit Host Selection and Dagger Tach entry points. Default
+Lefthook Profiles, the Actions classifier and Required evidence keep their
+respective policies. Vulture and Lychee stage adoption and AC-06 require
+separate evidence for their effective scope and actual executions.
+
+See [the repository operations guide](../../guides/common-tasks.md#本仓-tach-与受影响测试)
+for the native commands and the bound Plan query.
+
 ## Git identity
 
 `changeset(root, base, head)` records the actual commits and tree:

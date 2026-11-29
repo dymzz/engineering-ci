@@ -1,6 +1,26 @@
 schema_version = 1
 framework = "pytest"
-# Hygiene plus Workflow/script security (#162 A3). docs/vulture/tach remain later.
+tach = "tach.toml"
+strict_modules = true
+escalation_files = [
+    ".gitattributes",
+    ".python-version",
+    ".dagger/pyproject.toml",
+    ".dagger/uv.lock",
+    "ci-hygiene.toml",
+    "ci-selection.toml",
+    "dagger-module.toml",
+    "dagger.toml",
+    "lefthook.yml",
+    "pyproject.toml",
+    "tach.toml",
+    "tests/_eci_pytest_report.py",
+    "tests/_eci_pytest_scope.py",
+    "tests/conftest.py",
+    "uv.lock",
+]
+escalation_prefixes = [".github/workflows/"]
+# Default checks are Hygiene plus A3 Workflow/script security. A2 Tach is explicit.
 # workflow_shellcheck remains in the engine contract/tests but is not enabled in
 # this repo's checks/Profiles until Actionlint inline ShellCheck is safe on the
 # pinned 1.7.12 wrapper (or #63 wires a PR Source stage that selects it).
@@ -10,6 +30,55 @@ checks = [
     "shellcheck",
     "zizmor",
 ]
+
+[module_tests]
+# Register audited test consumers. A missing mapping in the reverse closure
+# keeps the existing escalation to the discovered suite for other modules.
+"engineering_ci.dependency_security" = [
+    "tests.test_dependency_security",
+    "tests.test_dependency_security_git",
+    "tests.test_manual_release",
+]
+"engineering_ci.local_actions_handoff" = [
+    "tests.test_d_f02_interop",
+    "tests.test_local_actions_handoff",
+]
+"engineering_ci.powershell_analysis" = ["tests.test_script_analysis"]
+"engineering_ci.tools.security" = [
+    "tests.test_dependency_security",
+    "tests.test_dependency_security_git",
+]
+"engineering_ci.workflow_actions" = [
+    "tests.test_manual_release",
+    "tests.test_script_analysis",
+    "tests.test_unified_cli",
+    "tests.test_workflow_security_checks",
+]
+
+[[non_code_rules]]
+prefix = "tests/fixtures/selection-app/"
+tests = [
+    "tests.test_execution",
+    "tests.test_expected_checks",
+    "tests.test_hygiene",
+    "tests.test_issue52_githubreceiver_e2e",
+    "tests.test_plan_result",
+    "tests.test_reconciliation",
+    "tests.test_selection",
+    "tests.test_terminal_expected",
+]
+reason = "Shared Selection and Plan fixture consumed by Host, Dagger and terminal evidence tests"
+
+[[non_code_rules]]
+prefix = "tests/fixtures/weaver-cicd/"
+tests = [
+    "tests.test_github_receiver",
+    "tests.test_issue52_githubreceiver_e2e",
+    "tests.test_selection",
+    "tests.test_terminal_expected",
+    "tests.test_weaver",
+]
+reason = "Weaver registry and case policies consumed by validation and terminal evidence tests"
 
 [check_scope]
 # Independent ShellCheck covers repository scripts only. Workflow inline shell

@@ -51,7 +51,29 @@ uv run --locked --no-sync python -m engineering_ci.cli ci-applicability \
 ```
 
 相对既有有效证据的增量复用仍属 #63 接纳，未实现前不因此跳过 Required 义务；
-测试目标选择仍用 #66/#165 的 Selection 入口，不把本决策当作受影响测试清单。
+测试目标由 [#66 的 Selection 入口](../docs/architecture/selection.md)生成。
+
+### 本仓 Tach 与受影响测试
+
+根 `tach.toml` 记录 `src/engineering_ci` 的静态 import 关系。使用已装的 Tach
+`0.35.3` 在仓库根运行 `tach check --exact`，或使用已有 Dagger 容器入口：
+
+```sh
+dagger call tach-check --source .
+```
+
+Dagger 返回 JSON，实际状态和原生退出码见 `status` 和 `exit_code`。
+在干净 checkout 上可从明确的 Git 基线生成并校验 Selection Plan：
+
+```sh
+uv run --locked --no-sync engineering-ci select --mode commit \
+  --base origin/main --head HEAD --validate-tach --json
+```
+
+检查 `selection` 的目标或升级原因，以及同一 Source 的 `tach_graph_validation`。
+已登记的模块与 fixture 消费者可生成定向目标。缺少登记、未知路径和全局配置变化会升级到发现的测试清单。
+`select --run` 可用于直接诊断。需要同一 Source 的图验证记录时，使用上面的 Plan 入口并核对结果。
+本仓采用范围与维护方式见 [Selection 的项目配置](../docs/architecture/selection.md#engineering-ci-project-adoption)。
 
 ## 开发、审查与合并
 
