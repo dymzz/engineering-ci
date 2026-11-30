@@ -7013,6 +7013,16 @@ def _execute_with_dependencies(
                     "source_refusal": native["source_refusal"],
                 }
                 return report
+            if native.get("tool_refusal"):
+                report["status"] = "not_executed"
+                report["exit_code"] = 4
+                report["reason"] = native["tool_refusal"]
+                report["tests"] = {
+                    "status": "not_executed",
+                    "exit_code": 4,
+                    "tool_refusal": native["tool_refusal"],
+                }
+                return report
             report["native_stdout"] = native.get("stdout", "")
             report["native_stderr"] = native.get("stderr", "")
             tests_status = "passed" if exit_code == 0 else "failed"
@@ -7164,11 +7174,14 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
     tests = report.get("tests") or {}
     if tests.get("observation") and not tests.get("check_contract"):
         origin, _, parent = _result_origin_and_runner(report["execution_context"])
+        from engineering_ci import pytest_tool
+
         impl, hashes = native_producer.implementation(
             "engineering-ci/host/tests",
             {
                 "engineering_ci/execution.py": Path(__file__),
                 "engineering_ci/selection.py": Path(selection.__file__),
+                "engineering_ci/pytest_tool.py": Path(pytest_tool.__file__),
             },
         )
         native_producer.test_check(
@@ -7610,6 +7623,16 @@ def execute(
                 "status": "not_executed",
                 "exit_code": 4,
                 "source_refusal": native["source_refusal"],
+            }
+            return report
+        if native.get("tool_refusal"):
+            report["status"] = "not_executed"
+            report["exit_code"] = 4
+            report["reason"] = native["tool_refusal"]
+            report["tests"] = {
+                "status": "not_executed",
+                "exit_code": 4,
+                "tool_refusal": native["tool_refusal"],
             }
             return report
         report["exit_code"] = exit_code

@@ -522,8 +522,68 @@ def test_pytest_runner_uses_installed_console_script_not_candidate_module(repo):
     assert result == 0, capture
     assert marker.is_file()
     assert capture["argv"] is not None
-    assert Path(capture["argv"][0]).name in {"pytest", "pytest.exe"}
+    assert "-c" in capture["argv"]
+    assert "import pytest" in capture["argv"][capture["argv"].index("-c") + 1]
     assert "-m" not in capture["argv"]
+    assert Path(capture["tool"]).name in {"pytest", "pytest.exe"}
+
+
+def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):
+    path, _ = repo
+    support = path / "support"
+    support.mkdir()
+    (support / "support_lib.py").write_text("VALUE = 7\n", encoding="utf-8")
+    external = tmp_path / "consumer_lib"
+    external.mkdir()
+    (external / "consumer_lib.py").write_text("VALUE = 11\n", encoding="utf-8")
+    (path / "pyproject.toml").write_text(
+        (path / "pyproject.toml").read_text(encoding="utf-8")
+        + "\n[tool.pytest.ini_options]\n"
+        'pythonpath = ["src", "support"]\n',
+        encoding="utf-8",
+    )
+    (path / "tests" / "test_pkg.py").write_text(
+        "import consumer_lib\nimport support_lib\n\n"
+        "def test_ok():\n"
+        "    assert support_lib.VALUE == 7\n"
+        "    assert consumer_lib.VALUE == 11\n",
+        encoding="utf-8",
+    )
+    env_pythonpath = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = str(external)
+    try:
+        result = selection.run_tests(
+            ("tests/test_pkg.py",),
+            root=path,
+            framework="pytest",
+        )
+    finally:
+        if env_pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = env_pythonpath
+    assert result == 0
+
+
+def test_pytest_runner_accepts_source_path_with_spaces(tmp_path):
+    root = tmp_path / "repo with spaces"
+    shutil.copytree(FIXTURE, root)
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "selection@example.invalid")
+    run(root, "config", "user.name", "Selection Test")
+    (root / "tests" / "test_pkg.py").write_text(
+        "def test_ok():\n    assert True\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=root,
+        framework="pytest",
+        capture=capture,
+    )
+    assert result == 0, capture
+    assert " " in capture["argv"][capture["argv"].index("-c") + 2]
 
 
 def test_pytest_runner_propagates_failure_from_one_target(repo):

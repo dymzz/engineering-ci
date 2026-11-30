@@ -523,10 +523,10 @@ eci_entry_validate() {
   esac
   _eci_require_persistent_cache || return 1
   case "$_eci_scope" in
-    pytest)
-      _eci_require_pytest report || return 1
-      ;;
-    pytest-noreport)
+    pytest|pytest-noreport)
+      # Tool identity only here. Default-report applicability (including
+      # PYTEST_ADDOPTS-native --eci-no-auto-report) is owned by pytest_configure;
+      # Shell must not pre-require reportlog ahead of native opt-out.
       _eci_require_pytest no-report || return 1
       ;;
     verify)

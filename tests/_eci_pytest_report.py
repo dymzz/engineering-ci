@@ -77,6 +77,36 @@ def _auto_report_disabled(config) -> bool:
     return bool(getattr(config.option, "eci_no_auto_report", False))
 
 
+def _reportlog_activation_error(config) -> str | None:
+    """Return an error when auto-report applies but reportlog is not active."""
+    version = _package_version("pytest-reportlog")
+    if version is None:
+        return (
+            "pytest-reportlog is required for ECI auto invocation reports; "
+            "install the locked plugin or pass --eci-no-auto-report / "
+            "ECI_PYTEST_NO_AUTO_REPORT=1"
+        )
+    plugin_names = ("pytest_reportlog", "reportlog")
+    if any(config.pluginmanager.has_plugin(name) for name in plugin_names):
+        return None
+    # Distribution metadata alone is not delivery proof; the plugin must be
+    # loaded for the running session (disabled via -p no:... still fails).
+    try:
+        import pytest_reportlog  # noqa: F401
+    except ImportError:
+        return (
+            "pytest-reportlog plugin is not active for ECI auto invocation "
+            f"reports (distribution {version} present but not loaded); pass "
+            "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out"
+        )
+    # Importable but not registered on this session.
+    return (
+        "pytest-reportlog plugin is not active for ECI auto invocation "
+        f"reports (distribution {version} present but not registered); pass "
+        "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out"
+    )
+
+
 def _eci_repo_root(config) -> Path | None:
     root = Path(config.rootpath).resolve()
     if not (root / "src" / "engineering_ci").is_dir():
@@ -457,16 +487,11 @@ def pytest_configure(config):
     root = _eci_repo_root(config)
     if root is None:
         return
-    # Native configure owns default-report applicability. Require the locked
-    # reportlog distribution before any test runs when auto-report applies;
-    # do not invent a second Shell argv parser for PYTEST_ADDOPTS quoting.
-    if _package_version("pytest-reportlog") is None:
-        pytest.exit(
-            "pytest-reportlog is required for ECI auto invocation reports; "
-            "install the locked plugin or pass --eci-no-auto-report / "
-            "ECI_PYTEST_NO_AUTO_REPORT=1",
-            returncode=1,
-        )
+    # Native configure owns default-report applicability. Require an active
+    # reportlog plugin (not merely distribution metadata) before tests run.
+    reportlog_error = _reportlog_activation_error(config)
+    if reportlog_error is not None:
+        pytest.exit(reportlog_error, returncode=1)
 
     existing_log = getattr(config.option, "report_log", None)
     existing_junit = getattr(config.option, "xmlpath", None)

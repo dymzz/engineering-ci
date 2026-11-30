@@ -34,7 +34,11 @@ from engineering_ci._paths import (
     read_source_entry,
     read_source_file,
 )
-from engineering_ci.pytest_tool import PytestToolError, require_pytest_console_script
+from engineering_ci.pytest_tool import (
+    PytestToolError,
+    pytest_command,
+    sanitize_pythonpath_for_pytest,
+)
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
 SCHEMA_VERSION = 1
@@ -4538,8 +4542,18 @@ def run_tests(
     source = str((root / src_root).resolve())
     executable = python or sys.executable
     if framework == "pytest":
+        arguments = ["-q"]
+        if full_suite and (root / "tests" / "_eci_pytest_scope.py").is_file():
+            arguments.append("--full-suite")
+        if junit_path is not None:
+            arguments.append(f"--junitxml={Path(junit_path).resolve()}")
+        arguments.extend(modules)
         try:
-            tool = require_pytest_console_script(executable)
+            command, tool, tool_version = pytest_command(
+                python=executable,
+                candidate_source=source,
+                arguments=arguments,
+            )
         except PytestToolError as exc:
             message = str(exc)
             print(message, file=sys.stderr)
@@ -4547,22 +4561,17 @@ def run_tests(
                 capture["stdout"] = ""
                 capture["stderr"] = message + "\n"
                 capture["argv"] = None
-                capture["executable"] = str(Path(executable).resolve())
+                capture["executable"] = str(Path(executable))
                 capture["execution_source"] = str(root.resolve())
                 capture["tool_refusal"] = message
-            return 1
-        # Do not prepend candidate src onto PYTHONPATH before launch: that lets
-        # src/pytest.py shadow the installed tool. Bind source after pytest
-        # loads via the native pythonpath option instead.
-        environment.pop("PYTHONPATH", None)
-        pythonpath = Path(source).resolve().as_posix()
-        arguments = ["-q", "-o", f"pythonpath={pythonpath}"]
-        if full_suite and (root / "tests" / "_eci_pytest_scope.py").is_file():
-            arguments.append("--full-suite")
-        if junit_path is not None:
-            arguments.append(f"--junitxml={Path(junit_path).resolve()}")
-        arguments.extend(modules)
-        command = [str(tool), *arguments]
+            # Distinct from native pytest failures (exit 1) and usage (exit 2/4).
+            return 4
+        environment = sanitize_pythonpath_for_pytest(
+            environment, candidate_source=source
+        )
+        if capture is not None:
+            capture["tool"] = str(tool)
+            capture["tool_version"] = tool_version
     elif framework == "unittest":
         existing = environment.get("PYTHONPATH")
         environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
