@@ -4788,8 +4788,6 @@ def run_tests(
     tree = index_tree or expected_tree
     if framework == "pytest":
         arguments = ["-q"]
-        if full_suite and (root / "tests" / "_eci_pytest_scope.py").is_file():
-            arguments.append("--full-suite")
         if junit_path is not None:
             arguments.append(f"--junitxml={Path(junit_path).resolve()}")
         try:
@@ -4806,7 +4804,6 @@ def run_tests(
     else:
         raise SelectionError("framework_unsupported")
     executable = python or sys.executable
-    command = [executable, "-X", "utf8", "-m", framework, *arguments]
     with ExitStack() as cleanup:
         checkout, environment = root, dict(os.environ)
         materialized = bool(tree and framework == "pytest")
@@ -4837,6 +4834,13 @@ def run_tests(
         source = str((checkout / src_root).resolve())
         existing = environment.get("PYTHONPATH")
         environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
+        if (
+            framework == "pytest"
+            and full_suite
+            and (checkout / "tests" / "_eci_pytest_scope.py").is_file()
+        ):
+            arguments.insert(1, "--full-suite")
+        command = [executable, "-X", "utf8", "-m", framework, *arguments]
         result = subprocess.run(
             command,
             cwd=checkout,

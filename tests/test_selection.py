@@ -710,7 +710,8 @@ def test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_pa
 ):
     path, _ = repo
     (path / ".gitignore").write_text(
-        "/tests.test_pkg/\n/tests/test_wrong.py\n", encoding="utf-8"
+        "/tests.test_pkg/\n/tests/test_wrong.py\n/tests/_eci_pytest_scope.py\n",
+        encoding="utf-8",
     )
     (path / "tests/test_pkg.py").write_text(
         "def test_bound_failure():\n    assert False, 'expected bound failure'\n",
@@ -729,6 +730,7 @@ def test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_pa
     (path / "tests/test_wrong.py").write_text(
         "def test_ignored_child(): assert False\n", encoding="utf-8"
     )
+    (path / "tests/_eci_pytest_scope.py").touch()
     assert not run(path, "status", "--porcelain")
     after = {}
     assert selection.run_tests(("tests.test_pkg",), capture=after, **kwargs) == 1
@@ -737,8 +739,12 @@ def test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_pa
     assert "test_bound_failure" in after["stdout"]
     assert after["execution_source_kind"] == "materialized_git_tree"
     directory = {}
-    assert selection.run_tests(("./tests",), capture=directory, **kwargs) == 1
+    assert (
+        selection.run_tests(("./tests",), capture=directory, full_suite=True, **kwargs)
+        == 1
+    )
     assert "test_ignored_child" not in directory["stdout"]
+    assert "--full-suite" not in directory["argv"]
     refused = {}
     assert selection.run_tests(("./tests.test_pkg",), capture=refused, **kwargs) == 4
     assert refused == {"source_refusal": "pytest_target_source_mismatch"}
