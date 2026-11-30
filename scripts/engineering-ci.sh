@@ -88,16 +88,9 @@ for argument in "$@"; do
       ;;
   esac
 done
-# PYTEST_ADDOPTS is the native opt-out channel; recognize the exact switch
-# without introducing a second general pytest argument parser.
-# shellcheck disable=SC2086
-for native_option in ${PYTEST_ADDOPTS:-}; do
-  case "$native_option" in
-    --eci-no-auto-report|--eci-no-auto-report=*)
-      report_disabled=1
-      ;;
-  esac
-done
+# Do not Shell-tokenize PYTEST_ADDOPTS: quoting and -k expressions are not
+# equivalent to pytest's native parser. Env/argv opt-out above remains a host
+# readiness hint; native report applicability is owned by pytest_configure.
 
 case "$operation" in
   verify)

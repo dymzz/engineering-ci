@@ -34,6 +34,7 @@ from engineering_ci._paths import (
     read_source_entry,
     read_source_file,
 )
+from engineering_ci.pytest_tool import PytestToolError, require_pytest_console_script
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
 SCHEMA_VERSION = 1
@@ -4535,17 +4536,36 @@ def run_tests(
     if expected_tree is not None or index_tree is not None:
         environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     source = str((root / src_root).resolve())
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
     executable = python or sys.executable
     if framework == "pytest":
-        command = [executable, "-X", "utf8", "-m", "pytest", "-q"]
+        try:
+            tool = require_pytest_console_script(executable)
+        except PytestToolError as exc:
+            message = str(exc)
+            print(message, file=sys.stderr)
+            if capture is not None:
+                capture["stdout"] = ""
+                capture["stderr"] = message + "\n"
+                capture["argv"] = None
+                capture["executable"] = str(Path(executable).resolve())
+                capture["execution_source"] = str(root.resolve())
+                capture["tool_refusal"] = message
+            return 1
+        # Do not prepend candidate src onto PYTHONPATH before launch: that lets
+        # src/pytest.py shadow the installed tool. Bind source after pytest
+        # loads via the native pythonpath option instead.
+        environment.pop("PYTHONPATH", None)
+        pythonpath = Path(source).resolve().as_posix()
+        arguments = ["-q", "-o", f"pythonpath={pythonpath}"]
         if full_suite and (root / "tests" / "_eci_pytest_scope.py").is_file():
-            command.append("--full-suite")
+            arguments.append("--full-suite")
         if junit_path is not None:
-            command.append(f"--junitxml={Path(junit_path).resolve()}")
-        command.extend(modules)
+            arguments.append(f"--junitxml={Path(junit_path).resolve()}")
+        arguments.extend(modules)
+        command = [str(tool), *arguments]
     elif framework == "unittest":
+        existing = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
         command = [executable, "-X", "utf8", "-m", "unittest", *modules, "-v"]
     else:
         raise SelectionError("framework_unsupported")
@@ -4563,7 +4583,7 @@ def run_tests(
         capture["stdout"] = result.stdout or ""
         capture["stderr"] = result.stderr or ""
         capture["argv"] = command
-        capture["executable"] = executable
+        capture["executable"] = command[0]
         capture["execution_source"] = str(root.resolve())
     return result.returncode
 

@@ -626,14 +626,17 @@ def test_entry_pytest_help_and_version_skip_reportlog(tmp_path, entry_env):
     assert not _cache_log(env).exists()
 
 
-def test_entry_pytest_addopts_optout_skips_reportlog(tmp_path, entry_env):
+def test_entry_pytest_addopts_is_not_shell_tokenized_for_reportlog(tmp_path, entry_env):
+    # Shell must not treat PYTEST_ADDOPTS as a readiness parser: quoted tokens and
+    # -k expressions are pytest-native. Without argv/env opt-out, missing reportlog
+    # still blocks before launch; native configure owns the rest.
     primary, linked, env, log = _fixture(tmp_path, entry_env)
     _remove_tool(primary / ".venv", "pytest-reportlog")
     env["PYTEST_ADDOPTS"] = "-q --eci-no-auto-report"
     result = _entry(linked, env, "pytest")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert _json_output(result)["tool"] == "pytest"
-    assert "--no-dev" in _sync_lines(log)[0]
+    assert result.returncode != 0
+    assert "pytest-reportlog is not installed" in result.stderr
+    assert not log.exists()
 
 
 def test_entry_pytest_no_auto_report_skips_reportlog(tmp_path, entry_env):

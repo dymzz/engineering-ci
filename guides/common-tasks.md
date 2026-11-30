@@ -132,14 +132,15 @@ scripts/engineering-ci.sh cli version set v0.7.0
 
 ### 本仓 pytest 调用报告
 
-普通开发明确指定测试文件、节点或 `tests/` 下的子目录。
+普通开发明确指定测试文件、节点或 `tests/` 下的子目录；经薄入口绑定共享环境与已安装工具：
 
 ```powershell
-uv run --locked --no-sync pytest tests/test_selection.py -q
-uv run --locked --no-sync pytest tests/test_selection.py -k explicit
-uv run --locked --no-sync engineering-ci select --base origin/main --mode worktree --list
+scripts/engineering-ci.sh pytest tests/test_selection.py -q
+scripts/engineering-ci.sh pytest tests/test_selection.py -k explicit
+scripts/engineering-ci.sh cli select --base origin/main --mode worktree --list
 ```
 
+维护或原生调试仍可直接使用锁定解释器上的 `pytest` / `engineering-ci`，但普通开发路径以薄入口为准。
 裸 `pytest`、仓库根、`tests/` 及等价路径在执行用例前核验范围。`-k`、`-m`、`--lf`
 必须实际缩小范围，`--ff` 只调顺序。没有匹配项时保留 pytest 原生退出。合法 `--collect-only`
 可查看清册，显式完整运行用 `pytest --full-suite`。`select --run` 使用既有 Selection，必要时报告

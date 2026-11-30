@@ -482,6 +482,53 @@ def test_auto_report_can_be_disabled(tmp_path):
     assert not _artifacts_root(root).exists()
 
 
+def test_configure_requires_reportlog_when_auto_report_applies(tmp_path, monkeypatch):
+    from _pytest.outcomes import Exit
+
+    root = _probe_root(tmp_path)
+    monkeypatch.setattr(report_plugin, "_package_version", lambda _name: None)
+    config = SimpleNamespace(
+        option=SimpleNamespace(
+            help=False,
+            version=False,
+            eci_no_auto_report=False,
+            report_log=None,
+            xmlpath=None,
+            numprocesses=None,
+        ),
+        rootpath=root,
+        pluginmanager=SimpleNamespace(
+            has_plugin=lambda _name: False,
+            register=lambda *_args, **_kwargs: None,
+        ),
+    )
+    with pytest.raises(Exit) as exited:
+        report_plugin.pytest_configure(config)
+    assert exited.value.returncode == 1
+    assert "pytest-reportlog is required" in str(exited.value)
+
+
+def test_configure_skips_reportlog_requirement_when_opted_out(tmp_path, monkeypatch):
+    root = _probe_root(tmp_path)
+    monkeypatch.setattr(report_plugin, "_package_version", lambda _name: None)
+    config = SimpleNamespace(
+        option=SimpleNamespace(
+            help=False,
+            version=False,
+            eci_no_auto_report=True,
+            report_log=None,
+            xmlpath=None,
+            numprocesses=None,
+        ),
+        rootpath=root,
+        pluginmanager=SimpleNamespace(
+            has_plugin=lambda _name: False,
+            register=lambda *_args, **_kwargs: None,
+        ),
+    )
+    report_plugin.pytest_configure(config)
+
+
 def test_explicit_native_report_paths_are_not_overwritten(tmp_path):
     root = _probe_root(tmp_path)
     explicit_log = tmp_path / "explicit" / "custom-report.jsonl"

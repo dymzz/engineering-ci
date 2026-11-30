@@ -457,6 +457,16 @@ def pytest_configure(config):
     root = _eci_repo_root(config)
     if root is None:
         return
+    # Native configure owns default-report applicability. Require the locked
+    # reportlog distribution before any test runs when auto-report applies;
+    # do not invent a second Shell argv parser for PYTEST_ADDOPTS quoting.
+    if _package_version("pytest-reportlog") is None:
+        pytest.exit(
+            "pytest-reportlog is required for ECI auto invocation reports; "
+            "install the locked plugin or pass --eci-no-auto-report / "
+            "ECI_PYTEST_NO_AUTO_REPORT=1",
+            returncode=1,
+        )
 
     existing_log = getattr(config.option, "report_log", None)
     existing_junit = getattr(config.option, "xmlpath", None)

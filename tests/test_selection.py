@@ -498,6 +498,34 @@ def test_pytest_runner_accepts_multiple_targets_in_one_execution(repo):
     assert result == 0
 
 
+def test_pytest_runner_uses_installed_console_script_not_candidate_module(repo):
+    path, _ = repo
+    marker = path / "real-pytest-ran"
+    (path / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_ok():\n"
+        "    Path('real-pytest-ran').write_text('ok', encoding='utf-8')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    (path / "src" / "pytest.py").write_text(
+        "raise SystemExit('candidate pytest module must not run')\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=path,
+        framework="pytest",
+        capture=capture,
+    )
+    assert result == 0, capture
+    assert marker.is_file()
+    assert capture["argv"] is not None
+    assert Path(capture["argv"][0]).name in {"pytest", "pytest.exe"}
+    assert "-m" not in capture["argv"]
+
+
 def test_pytest_runner_propagates_failure_from_one_target(repo):
     path, _ = repo
     (path / "tests/test_sub.py").write_text(
