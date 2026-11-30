@@ -1,0 +1,1701 @@
+{
+  "check_scope": [
+    {
+      "inputs": [
+        "tests/test_pkg.py::PackageTests::test_ok"
+      ],
+      "name": "pytest",
+      "reason": null,
+      "status": "targeted"
+    },
+    {
+      "inputs": [
+        "data/trigger.txt"
+      ],
+      "name": "whitespace",
+      "reason": "changed files",
+      "status": "selected"
+    },
+    {
+      "inputs": [],
+      "name": "forwarding",
+      "reason": "no_python_changes",
+      "status": "not_applicable"
+    },
+    {
+      "inputs": [],
+      "name": "docs",
+      "reason": "no document changes",
+      "recheck_all": false,
+      "status": "not_applicable"
+    },
+    {
+      "inputs": [],
+      "name": "vulture",
+      "reason": "no code changes",
+      "status": "not_applicable"
+    },
+    {
+      "inputs": [],
+      "name": "tach",
+      "reason": "no code changes",
+      "status": "not_applicable"
+    },
+    {
+      "inputs": [
+        "data/trigger.txt"
+      ],
+      "name": "source",
+      "reason": "source inputs changed",
+      "status": "selected"
+    }
+  ],
+  "dependency_contract": {
+    "edges": [],
+    "required_semantics": [
+      "prerequisite_policy_aggregation"
+    ],
+    "schema_version": 1
+  },
+  "expected_checks": {
+    "applicability_status": "requested_scope",
+    "checks": [
+      {
+        "applicability": {
+          "reason": null,
+          "status": "targeted"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/tests/pytest",
+        "definition_status": "resolved",
+        "definition_version": 1,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:8cf50554327f9abe5682d962e213eae6e490e07e5240e6991f137746007f4738",
+        "input_refs": [
+          {
+            "kind": "test_target",
+            "path": "tests/test_pkg.py::PackageTests::test_ok"
+          }
+        ],
+        "name": "pytest",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "changed files",
+          "status": "selected"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/hygiene/whitespace",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:3efbbe837386b50d915f19995caeec21eb4c94c83993fb044937c2bb15461c99",
+        "input_refs": [
+          {
+            "kind": "changed_path",
+            "path": "data/trigger.txt"
+          }
+        ],
+        "name": "whitespace",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no_python_changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/hygiene/forwarding",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:83a3d4889e02ee4195209e2cf9c8b0ee8fce60c1fc3437a52214b37ff66c022c",
+        "input_refs": [],
+        "name": "forwarding",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no document changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/hygiene/docs",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:da8125d4c900cf6f9808281dc8eef008ce214d83a7fd9bfb4bd8c2fbbf821008",
+        "input_refs": [],
+        "name": "docs",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no code changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/hygiene/vulture",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:1def793bc591e1101d29a7ea76819743d4ec0ef66ae2646321c2b4f93d73ca28",
+        "input_refs": [],
+        "name": "vulture",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no code changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/hygiene/tach",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:2ea474efa3f23f5f72840e954969e21b91daa74209c312b9cc2ef78cf5fb2725",
+        "input_refs": [],
+        "name": "tach",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "source inputs changed",
+          "status": "selected"
+        },
+        "baseline_ref": null,
+        "check_id": "eci/sources/reconcile",
+        "definition_status": "resolved",
+        "definition_version": 1,
+        "event_ref": {
+          "base_commit": null,
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "head_commit": null,
+          "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ]
+        },
+        "expected_check_ref": "sha256:71ca1a632fbaef7f6a3550252e07b304a5b1f9d1910e6e059ec22678f9dddd71",
+        "input_refs": [
+          {
+            "kind": "changed_path",
+            "path": "data/trigger.txt"
+          }
+        ],
+        "name": "source",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "unknown",
+          "declared_target_tree": null,
+          "scope_kind": "changed_paths",
+          "snapshot": "multi",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        }
+      }
+    ],
+    "conflicts": [],
+    "consumer": null,
+    "consumer_completeness": "not_claimed",
+    "definitions_status": "requested_names_complete",
+    "event_ref": {
+      "base_commit": null,
+      "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+      "head_commit": null,
+      "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+      "references": [
+        {
+          "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+          "baseline_status": "resolved",
+          "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "complete": true,
+          "deleted_paths": [],
+          "error": null,
+          "force_push": false,
+          "local_ref": "refs/heads/main",
+          "non_check_obligations": [],
+          "object_type": "commit",
+          "paths": [
+            "data/trigger.txt"
+          ],
+          "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "ref_action": "update",
+          "remote_ref": "refs/heads/main",
+          "source_ref": "refs/heads/main",
+          "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+        }
+      ]
+    },
+    "expected_set_ref": "sha256:027c30d8afa0e36c8e052d6018aa35c50639f0b967fc035efdb93a20714a1018",
+    "kind": "engineering-ci-expected-checks",
+    "missing": [],
+    "per_ref": [
+      {
+        "baseline_ref": {
+          "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+          "baseline_status": "resolved",
+          "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+        },
+        "baseline_status": "resolved",
+        "checks": [
+          {
+            "applicability": {
+              "reason": null,
+              "status": "targeted"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/tests/pytest",
+            "definition_status": "resolved",
+            "definition_version": 1,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:78a3f839b4461ebbfc760a53b8893b48a7052e1c398c7b0e6a452428630f1c67",
+            "input_refs": [
+              {
+                "kind": "test_target",
+                "path": "tests/test_pkg.py::PackageTests::test_ok"
+              }
+            ],
+            "name": "pytest",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          },
+          {
+            "applicability": {
+              "reason": "changed files",
+              "status": "selected"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/hygiene/whitespace",
+            "definition_status": "resolved",
+            "definition_version": 2,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:b3aeb525430e20db7827eec3658b99ad31da119fa5aa50c051abd9980f0cf86b",
+            "input_refs": [
+              {
+                "kind": "changed_path",
+                "path": "data/trigger.txt"
+              }
+            ],
+            "name": "whitespace",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          },
+          {
+            "applicability": {
+              "reason": "no_python_changes",
+              "status": "not_applicable"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/hygiene/forwarding",
+            "definition_status": "resolved",
+            "definition_version": 2,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:6a922ddf157cd45f5469ff75010f98edfe00ff795bed1dfcd8591346b864b6b9",
+            "input_refs": [],
+            "name": "forwarding",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          },
+          {
+            "applicability": {
+              "reason": "no document changes",
+              "status": "not_applicable"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/hygiene/docs",
+            "definition_status": "resolved",
+            "definition_version": 2,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:59d312cb7ba7219764235572571dcc7d7aa33eff8f90db17d7770ae8067e583c",
+            "input_refs": [],
+            "name": "docs",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          },
+          {
+            "applicability": {
+              "reason": "no code changes",
+              "status": "not_applicable"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/hygiene/vulture",
+            "definition_status": "resolved",
+            "definition_version": 2,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:f8cf093821a121e08a80cf76ab04331a743dac41afa2a016b04bc61e20227656",
+            "input_refs": [],
+            "name": "vulture",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          },
+          {
+            "applicability": {
+              "reason": "no code changes",
+              "status": "not_applicable"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/hygiene/tach",
+            "definition_status": "resolved",
+            "definition_version": 2,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:a76c393c295edf0a86986500d8a2cc88ed82114441c0a6f65f1438ea165ca0be",
+            "input_refs": [],
+            "name": "tach",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          },
+          {
+            "applicability": {
+              "reason": "source inputs changed",
+              "status": "selected"
+            },
+            "baseline_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9"
+            },
+            "check_id": "eci/sources/reconcile",
+            "definition_status": "resolved",
+            "definition_version": 1,
+            "event_ref": {
+              "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "baseline_status": "resolved",
+              "force_push": false,
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "head_ref": "refs/heads/main",
+              "local_ref": "refs/heads/main",
+              "object_type": "commit",
+              "ref_action": "update",
+              "references": [
+                {
+                  "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "baseline_status": "resolved",
+                  "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "complete": true,
+                  "deleted_paths": [],
+                  "error": null,
+                  "force_push": false,
+                  "local_ref": "refs/heads/main",
+                  "non_check_obligations": [],
+                  "object_type": "commit",
+                  "paths": [
+                    "data/trigger.txt"
+                  ],
+                  "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+                  "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+                  "ref_action": "update",
+                  "remote_ref": "refs/heads/main",
+                  "source_ref": "refs/heads/main",
+                  "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+                }
+              ],
+              "remote_ref": "refs/heads/main"
+            },
+            "expected_check_ref": "sha256:680bef14a31eda0db53c19255d0ee6b26c835f5d1c18aba84e6f9480da09e023",
+            "input_refs": [
+              {
+                "kind": "changed_path",
+                "path": "data/trigger.txt"
+              }
+            ],
+            "name": "source",
+            "policy_status": "unknown",
+            "profile_ref": null,
+            "rule_ref": null,
+            "rule_status": "unknown",
+            "selection_rule_ref": {
+              "name": "engineering-ci.selection",
+              "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "version": "1"
+            },
+            "source_ref": {
+              "actual_execution_source": "unknown",
+              "binding_status": "identity_only",
+              "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+              "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "scope_kind": "changed_paths",
+              "snapshot": "push",
+              "source_ref": "refs/heads/main",
+              "verified_input_scope": [
+                "data/trigger.txt"
+              ]
+            }
+          }
+        ],
+        "config_source_binding": {
+          "mismatched": [],
+          "policies": {
+            "ci-hygiene.toml": {
+              "scope": "repo_target_tree",
+              "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086",
+              "slot": "ci-hygiene.toml"
+            },
+            "ci-selection.toml": {
+              "scope": "repo_target_tree",
+              "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "slot": "ci-selection.toml"
+            }
+          },
+          "policy_scope": "repo_target_tree",
+          "status": "verified",
+          "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+        },
+        "conflicts": [],
+        "event_ref": {
+          "base_commit": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+          "baseline_status": "resolved",
+          "force_push": false,
+          "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "head_ref": "refs/heads/main",
+          "local_ref": "refs/heads/main",
+          "object_type": "commit",
+          "ref_action": "update",
+          "references": [
+            {
+              "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+              "baseline_status": "resolved",
+              "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "complete": true,
+              "deleted_paths": [],
+              "error": null,
+              "force_push": false,
+              "local_ref": "refs/heads/main",
+              "non_check_obligations": [],
+              "object_type": "commit",
+              "paths": [
+                "data/trigger.txt"
+              ],
+              "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+              "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+              "ref_action": "update",
+              "remote_ref": "refs/heads/main",
+              "source_ref": "refs/heads/main",
+              "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+            }
+          ],
+          "remote_ref": "refs/heads/main"
+        },
+        "expected_set_ref": "sha256:a5bbcca0e1c2d547a6d341b86d040568e2b7534fc4027c7de81a3a7f11c4999a",
+        "force_push": false,
+        "local_ref": "refs/heads/main",
+        "non_check_obligations": [],
+        "object_type": "commit",
+        "ref_action": "update",
+        "remote_ref": "refs/heads/main",
+        "scope_id": "sha256:97f6948fb2ec0cde2f7c27345ca702a2982c0010e1d5faf48921551cfaaa55bb",
+        "source": {
+          "actual_execution_source": "unknown",
+          "binding_status": "identity_only",
+          "declared_target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+          "head_commit": "a771a0d20a8f0662486406e708d908b3f41de66e",
+          "scope_kind": "changed_paths",
+          "snapshot": "push",
+          "source_ref": "refs/heads/main",
+          "verified_input_scope": [
+            "data/trigger.txt"
+          ]
+        },
+        "source_ref": "refs/heads/main",
+        "source_snapshot_ref": {
+          "config_binding": {
+            "mismatched": [],
+            "policies": {
+              "ci-hygiene.toml": {
+                "scope": "repo_target_tree",
+                "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086",
+                "slot": "ci-hygiene.toml"
+              },
+              "ci-selection.toml": {
+                "scope": "repo_target_tree",
+                "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+                "slot": "ci-selection.toml"
+              }
+            },
+            "policy_scope": "repo_target_tree",
+            "status": "verified",
+            "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+          },
+          "kind": "engineering-ci-per-ref-source-snapshot",
+          "ref_action": "update",
+          "schema_version": 1,
+          "selection_digest": "sha256:80aaa5e467f87754e7dc725ca2943627bdce46f77b9be2478c3947e6080f411e",
+          "snapshot_digest": "sha256:726941af511cb39b18ad5596e925bfbc3a4852f3cfdeb754bab87fe1eba2b8cc",
+          "source_origin": "git_target_tree",
+          "source_tree_id": "294debf174e13ce1e08c88201ef430fcfc8b73c5263890172fe51c0b0d199f9e",
+          "tach_graph_digest": "sha256:423b0c6cfb7d2929d5d508963ff3bd880f7db6e26f7d4749d21d6332c60314ed",
+          "tach_path": "tach.toml",
+          "tach_sha256": "8af365bdfc7b2ecb6cc10674098c184f496ba1843d0c85d7ac01318918d89fa3",
+          "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+          "tests_digest": "sha256:37c2d30fc8876f76c5031c49bb8ad45beb63cf5a8dacbcbd0aae63b4515796cb",
+          "tests_dir": "tests",
+          "tests_modules": [
+            "tests.test_other",
+            "tests.test_sub",
+            "tests/test_pkg.py"
+          ]
+        },
+        "status": "partial"
+      }
+    ],
+    "profile_ref": null,
+    "profile_source": null,
+    "projection_source": "check_scope",
+    "reason": "consumer_profile_not_resolved",
+    "schema_version": 1,
+    "scope_id": "sha256:f69a4943963a6f819738ca3848723f15a9b4c5a522e6330f690566116c11d742",
+    "selection_rule_ref": {
+      "name": "engineering-ci.selection",
+      "sha256": "sha256:6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+      "version": "1"
+    },
+    "source_ref": {
+      "actual_execution_source": "unknown",
+      "binding_status": "unknown",
+      "declared_target_tree": null,
+      "scope_kind": "changed_paths",
+      "snapshot": "multi",
+      "verified_input_scope": [
+        "data/trigger.txt"
+      ]
+    },
+    "status": "partial"
+  },
+  "generator": {
+    "config_sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+    "name": "engineering-ci",
+    "tach_sha256": "6a15279728e3460feb6448c8a5ea9bc3e1a391785a60a6824cd5dc7912b582ab",
+    "version": "0.7.0"
+  },
+  "git": {
+    "base_commit": null,
+    "base_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+    "base_tip": null,
+    "baseline_status": null,
+    "changed_paths": [
+      "data/trigger.txt"
+    ],
+    "content_binding": null,
+    "deleted_paths": [],
+    "execution_tree": null,
+    "force_push": false,
+    "head_commit": null,
+    "head_ref": "a771a0d20a8f0662486406e708d908b3f41de66e",
+    "index_file": null,
+    "index_tree": null,
+    "merge_tree": null,
+    "non_check_obligations": [],
+    "object_type": null,
+    "ref_action": null,
+    "references": [
+      {
+        "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+        "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+        "baseline_status": "resolved",
+        "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+        "complete": true,
+        "deleted_paths": [],
+        "error": null,
+        "force_push": false,
+        "local_ref": "refs/heads/main",
+        "non_check_obligations": [],
+        "object_type": "commit",
+        "paths": [
+          "data/trigger.txt"
+        ],
+        "raw_after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+        "raw_before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+        "ref_action": "update",
+        "remote_ref": "refs/heads/main",
+        "source_ref": "refs/heads/main",
+        "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+      }
+    ],
+    "repo_root": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\expected-source",
+    "snapshot": "multi",
+    "source_tree_id": null,
+    "tree": null,
+    "worktree_dirty": false
+  },
+  "inputs": {
+    "config": {
+      "effective_check_config_ref": {
+        "name": "engineering-ci.selection",
+        "path": "ci-selection.toml",
+        "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+        "version": "1"
+      },
+      "effective_config_ref": {
+        "name": "engineering-ci.selection",
+        "sha256": "sha256:0eca2bc7bbc652fafb7cfc2550b4fc432b432e59bb86ffa4fc3b9ac1621ae9b9",
+        "version": "1"
+      },
+      "normalized": {
+        "check_scope": {
+          "code_prefixes": [
+            "src/",
+            "scripts/",
+            "tests/"
+          ],
+          "docs_suffixes": [
+            ".md",
+            ".html"
+          ],
+          "shell_prefixes": [],
+          "source_prefixes": [
+            "data/",
+            "sources/"
+          ],
+          "weaver_prefixes": [
+            "telemetry/",
+            "ci-weaver.toml",
+            ".weaver.toml"
+          ],
+          "workflow_prefixes": [
+            ".github/workflows/"
+          ]
+        },
+        "checks": [
+          "hygiene",
+          "tach",
+          "vulture"
+        ],
+        "coverage_required": false,
+        "dependency_edges": [],
+        "effective_profile": null,
+        "escalation_files": [
+          ".gitattributes",
+          "pyproject.toml",
+          "tach.toml",
+          "uv.lock"
+        ],
+        "escalation_prefixes": [
+          ".github/workflows/"
+        ],
+        "framework": "pytest",
+        "ignored_files": [
+          ".gitignore",
+          "README.md"
+        ],
+        "ignored_prefixes": [
+          "docs/"
+        ],
+        "module_tests": {
+          "pkg": [
+            "tests.test_pkg"
+          ],
+          "pkg.other": [
+            "tests.test_other"
+          ],
+          "pkg.sub": [
+            "tests.test_sub"
+          ]
+        },
+        "non_code_rules": [
+          {
+            "exact": null,
+            "prefix": "data/",
+            "reason": "data input",
+            "tests": [
+              "tests.test_pkg"
+            ]
+          },
+          {
+            "exact": "data/trigger.txt",
+            "prefix": null,
+            "reason": "bound dependency",
+            "tests": [
+              "tests.test_pkg::PackageTests::test_ok"
+            ]
+          }
+        ],
+        "prerequisite_actions": {},
+        "prerequisites": {
+          "identity_commit": [
+            "tests.test_sub"
+          ],
+          "wheel_smoke": [
+            "tests.test_other"
+          ]
+        },
+        "push": {
+          "new_ref_baseline": null,
+          "target_baselines": {}
+        },
+        "schema_version": 1,
+        "src_root": "src",
+        "strict_modules": true,
+        "tach": "tach.toml",
+        "tests_dir": "tests",
+        "workflow_checks": {
+          "actionlint_config": "",
+          "shellcheck_config": "",
+          "shellcheck_inline": true,
+          "zizmor_config": "",
+          "zizmor_offline": true,
+          "zizmor_persona": ""
+        }
+      },
+      "path": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\expected-source\\ci-selection.toml",
+      "policy_scope": "repo_target_tree",
+      "schema_version": 1,
+      "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3"
+    },
+    "hygiene": {
+      "effective_check_config_ref": {
+        "name": "engineering-ci.hygiene",
+        "sha256": "sha256:34e74088569524e554dc5a4102a524d534c8967e6e060e1ef5b12968e0d3481c",
+        "version": "1"
+      },
+      "normalized": {
+        "checks": [
+          "whitespace",
+          "forwarding",
+          "docs",
+          "vulture",
+          "tach"
+        ],
+        "docs": {
+          "excluded_prefixes": [
+            "docs/archive/"
+          ],
+          "suffixes": [
+            ".md",
+            ".html"
+          ]
+        },
+        "forwarding": {
+          "source_prefix": "src/"
+        },
+        "lychee": {
+          "arguments": [
+            "--offline",
+            "--no-progress"
+          ],
+          "executable": "lychee"
+        },
+        "schema_version": 1,
+        "tach": {
+          "executable": "tach",
+          "external": false,
+          "path": "tach.toml"
+        },
+        "vulture": {
+          "advisory_exit_codes": [
+            3
+          ],
+          "executable": "vulture",
+          "min_confidence": 60,
+          "paths": [
+            "src"
+          ]
+        }
+      },
+      "path": "ci-hygiene.toml",
+      "policy_scope": "repo_target_tree",
+      "schema_version": 1,
+      "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086"
+    },
+    "tach": {
+      "all_tests": [
+        "tests.test_other",
+        "tests.test_sub",
+        "tests/test_pkg.py"
+      ],
+      "modules": [
+        "pkg",
+        "pkg.other",
+        "pkg.sub"
+      ],
+      "path": "tach.toml",
+      "reverse": {
+        "pkg": [
+          "pkg.other"
+        ],
+        "pkg.other": [],
+        "pkg.sub": [
+          "pkg"
+        ]
+      },
+      "sha256": "6a15279728e3460feb6448c8a5ea9bc3e1a391785a60a6824cd5dc7912b582ab"
+    }
+  },
+  "kind": "engineering-ci-selection-plan",
+  "prerequisite_actions": {},
+  "schema_version": 2,
+  "selection": {
+    "checks": [
+      "hygiene",
+      "tach",
+      "vulture"
+    ],
+    "code_prefixes": [
+      "src/",
+      "scripts/",
+      "tests/"
+    ],
+    "coverage_required": false,
+    "escalated": false,
+    "escalation_reason": null,
+    "framework": "pytest",
+    "full_tests": false,
+    "per_ref": [
+      {
+        "after": "a771a0d20a8f0662486406e708d908b3f41de66e",
+        "baseline_ref": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9 -> a771a0d20a8f0662486406e708d908b3f41de66e",
+        "before": "9dbb3072bd5b83eeac0f0e7ffefb9d0b428fbfa9",
+        "check_scope": [
+          {
+            "inputs": [
+              "tests/test_pkg.py::PackageTests::test_ok"
+            ],
+            "name": "pytest",
+            "reason": null,
+            "status": "targeted"
+          },
+          {
+            "inputs": [
+              "data/trigger.txt"
+            ],
+            "name": "whitespace",
+            "reason": "changed files",
+            "status": "selected"
+          },
+          {
+            "inputs": [],
+            "name": "forwarding",
+            "reason": "no_python_changes",
+            "status": "not_applicable"
+          },
+          {
+            "inputs": [],
+            "name": "docs",
+            "reason": "no document changes",
+            "recheck_all": false,
+            "status": "not_applicable"
+          },
+          {
+            "inputs": [],
+            "name": "vulture",
+            "reason": "no code changes",
+            "status": "not_applicable"
+          },
+          {
+            "inputs": [],
+            "name": "tach",
+            "reason": "no code changes",
+            "status": "not_applicable"
+          },
+          {
+            "inputs": [
+              "data/trigger.txt"
+            ],
+            "name": "source",
+            "reason": "source inputs changed",
+            "status": "selected"
+          }
+        ],
+        "checks": [
+          "hygiene",
+          "tach",
+          "vulture"
+        ],
+        "config_source_binding": {
+          "mismatched": [],
+          "policies": {
+            "ci-hygiene.toml": {
+              "scope": "repo_target_tree",
+              "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086",
+              "slot": "ci-hygiene.toml"
+            },
+            "ci-selection.toml": {
+              "scope": "repo_target_tree",
+              "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+              "slot": "ci-selection.toml"
+            }
+          },
+          "policy_scope": "repo_target_tree",
+          "status": "verified",
+          "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+        },
+        "escalated": false,
+        "escalation_reason": null,
+        "full_tests": false,
+        "index": 0,
+        "local_ref": "refs/heads/main",
+        "prerequisites": [],
+        "reasons": {
+          "tests/test_pkg.py::PackageTests::test_ok": [
+            "bound dependency"
+          ]
+        },
+        "ref_action": "update",
+        "remote_ref": "refs/heads/main",
+        "source_ref": "refs/heads/main",
+        "source_snapshot_ref": {
+          "config_binding": {
+            "mismatched": [],
+            "policies": {
+              "ci-hygiene.toml": {
+                "scope": "repo_target_tree",
+                "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086",
+                "slot": "ci-hygiene.toml"
+              },
+              "ci-selection.toml": {
+                "scope": "repo_target_tree",
+                "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+                "slot": "ci-selection.toml"
+              }
+            },
+            "policy_scope": "repo_target_tree",
+            "status": "verified",
+            "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+          },
+          "kind": "engineering-ci-per-ref-source-snapshot",
+          "ref_action": "update",
+          "schema_version": 1,
+          "selection_digest": "sha256:80aaa5e467f87754e7dc725ca2943627bdce46f77b9be2478c3947e6080f411e",
+          "snapshot_digest": "sha256:726941af511cb39b18ad5596e925bfbc3a4852f3cfdeb754bab87fe1eba2b8cc",
+          "source_origin": "git_target_tree",
+          "source_tree_id": "294debf174e13ce1e08c88201ef430fcfc8b73c5263890172fe51c0b0d199f9e",
+          "tach_graph_digest": "sha256:423b0c6cfb7d2929d5d508963ff3bd880f7db6e26f7d4749d21d6332c60314ed",
+          "tach_path": "tach.toml",
+          "tach_sha256": "8af365bdfc7b2ecb6cc10674098c184f496ba1843d0c85d7ac01318918d89fa3",
+          "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+          "tests_digest": "sha256:37c2d30fc8876f76c5031c49bb8ad45beb63cf5a8dacbcbd0aae63b4515796cb",
+          "tests_dir": "tests",
+          "tests_modules": [
+            "tests.test_other",
+            "tests.test_sub",
+            "tests/test_pkg.py"
+          ]
+        },
+        "status": "targeted",
+        "tests": [
+          "tests/test_pkg.py::PackageTests::test_ok"
+        ],
+        "tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+      }
+    ],
+    "prerequisites": [],
+    "reasons": {
+      "tests/test_pkg.py::PackageTests::test_ok": [
+        "bound dependency"
+      ]
+    },
+    "requires_tach_check": true,
+    "source_prefixes": [
+      "data/",
+      "sources/"
+    ],
+    "src_root": "src",
+    "status": "targeted",
+    "tach_graph_validation": {
+      "status": "not_executed"
+    },
+    "tests": [
+      "tests/test_pkg.py::PackageTests::test_ok"
+    ],
+    "tests_dir": "tests",
+    "weaver_prefixes": {
+      "weaver_semantic_conventions": [
+        "telemetry/",
+        "ci-weaver.toml",
+        ".weaver.toml"
+      ]
+    }
+  }
+}

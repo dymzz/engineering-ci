@@ -1,0 +1,62 @@
+{
+  "materialized": {
+    "internal_snapshot_status": "consistent",
+    "missing_refs": [],
+    "origin": "materialized_source_tree",
+    "status": "verified",
+    "verified_refs": [
+      0
+    ]
+  },
+  "odb": {
+    "internal_snapshot_status": "consistent",
+    "missing_refs": [],
+    "origin": "git_odb",
+    "status": "verified",
+    "verified_refs": [
+      0
+    ]
+  },
+  "selected_targets": [
+    "tests/test_pkg.py::PackageTests::test_ok"
+  ],
+  "source_snapshot": {
+    "config_binding": {
+      "mismatched": [],
+      "policies": {
+        "ci-hygiene.toml": {
+          "scope": "repo_target_tree",
+          "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086",
+          "slot": "ci-hygiene.toml"
+        },
+        "ci-selection.toml": {
+          "scope": "repo_target_tree",
+          "sha256": "6af82b009799f76f2b9850742f9db84518d0362561564c0e025bb6820feae2f3",
+          "slot": "ci-selection.toml"
+        }
+      },
+      "policy_scope": "repo_target_tree",
+      "status": "verified",
+      "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+    },
+    "kind": "engineering-ci-per-ref-source-snapshot",
+    "ref_action": "update",
+    "schema_version": 1,
+    "selection_digest": "sha256:80aaa5e467f87754e7dc725ca2943627bdce46f77b9be2478c3947e6080f411e",
+    "snapshot_digest": "sha256:726941af511cb39b18ad5596e925bfbc3a4852f3cfdeb754bab87fe1eba2b8cc",
+    "source_origin": "git_target_tree",
+    "source_tree_id": "294debf174e13ce1e08c88201ef430fcfc8b73c5263890172fe51c0b0d199f9e",
+    "tach_graph_digest": "sha256:423b0c6cfb7d2929d5d508963ff3bd880f7db6e26f7d4749d21d6332c60314ed",
+    "tach_path": "tach.toml",
+    "tach_sha256": "8af365bdfc7b2ecb6cc10674098c184f496ba1843d0c85d7ac01318918d89fa3",
+    "target_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03",
+    "tests_digest": "sha256:37c2d30fc8876f76c5031c49bb8ad45beb63cf5a8dacbcbd0aae63b4515796cb",
+    "tests_dir": "tests",
+    "tests_modules": [
+      "tests.test_other",
+      "tests.test_sub",
+      "tests/test_pkg.py"
+    ]
+  },
+  "source_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+}

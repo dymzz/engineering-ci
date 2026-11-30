@@ -1,0 +1,162 @@
+{
+  "delivery_head": "69519ddd95ce193aeeb62eec149fb080ba705974",
+  "focused": {
+    "dagger_command": "uv run --no-sync python -m pytest -q --tb=short --junitxml=/tmp/engineering-ci-pytest-invocation/junit.xml -- ./tests.foo tests/test_bound.py::test_bound_file_failure tests/foo.py::test_mapped_failure",
+    "dagger_execution": "execution:a9b7e5f5603a453583005e4a1e6508ac",
+    "dagger_extra": {
+      "exit_code": 4,
+      "reason": "source_tree_mismatch",
+      "status": "not_executed"
+    },
+    "dagger_prerequisites": {},
+    "host_prerequisites": {},
+    "native_pytest_exit": 1,
+    "node_phases": [
+      [
+        "tests.foo/test_explicit.py::test_explicit_literal",
+        "call",
+        "passed"
+      ],
+      [
+        "tests.foo/test_explicit.py::test_explicit_literal",
+        "setup",
+        "passed"
+      ],
+      [
+        "tests.foo/test_explicit.py::test_explicit_literal",
+        "teardown",
+        "passed"
+      ],
+      [
+        "tests/foo.py::test_mapped_failure",
+        "call",
+        "failed"
+      ],
+      [
+        "tests/foo.py::test_mapped_failure",
+        "setup",
+        "passed"
+      ],
+      [
+        "tests/foo.py::test_mapped_failure",
+        "teardown",
+        "passed"
+      ],
+      [
+        "tests/test_bound.py::test_bound_file_failure",
+        "call",
+        "failed"
+      ],
+      [
+        "tests/test_bound.py::test_bound_file_failure",
+        "setup",
+        "passed"
+      ],
+      [
+        "tests/test_bound.py::test_bound_file_failure",
+        "teardown",
+        "passed"
+      ]
+    ],
+    "target_argv": [
+      "./tests.foo",
+      "tests/test_bound.py::test_bound_file_failure",
+      "tests/foo.py::test_mapped_failure"
+    ],
+    "tree": "5e4f4c0b8e8b03af69b937013334e54e61d47dd9"
+  },
+  "integrated": {
+    "dagger_command": "uv run --no-sync python -m pytest -q --tb=short --junitxml=/tmp/engineering-ci-pytest-invocation/junit.xml -- ./tests.foo tests/test_bound.py::test_bound_file_failure tests/foo.py::test_mapped_failure",
+    "dagger_execution": "execution:34f2406e9cdf40099854c16fae638f54",
+    "dagger_prerequisites": {
+      "alias_gate": {
+        "reason": "git_odb_unavailable_or_unbound",
+        "status": "not_executed"
+      },
+      "path_gate": {
+        "reason": "git_odb_unavailable_or_unbound",
+        "status": "not_executed"
+      }
+    },
+    "host_prerequisites": {
+      "alias_gate": "passed",
+      "path_gate": "passed"
+    },
+    "native_pytest_exit": 1,
+    "node_phases": [
+      [
+        "tests.foo/test_explicit.py::test_explicit_literal",
+        "call",
+        "passed"
+      ],
+      [
+        "tests.foo/test_explicit.py::test_explicit_literal",
+        "setup",
+        "passed"
+      ],
+      [
+        "tests.foo/test_explicit.py::test_explicit_literal",
+        "teardown",
+        "passed"
+      ],
+      [
+        "tests/foo.py::test_mapped_failure",
+        "call",
+        "failed"
+      ],
+      [
+        "tests/foo.py::test_mapped_failure",
+        "setup",
+        "passed"
+      ],
+      [
+        "tests/foo.py::test_mapped_failure",
+        "teardown",
+        "passed"
+      ],
+      [
+        "tests/test_bound.py::test_bound_file_failure",
+        "call",
+        "failed"
+      ],
+      [
+        "tests/test_bound.py::test_bound_file_failure",
+        "setup",
+        "passed"
+      ],
+      [
+        "tests/test_bound.py::test_bound_file_failure",
+        "teardown",
+        "passed"
+      ]
+    ],
+    "target_argv": [
+      "./tests.foo",
+      "tests/test_bound.py::test_bound_file_failure",
+      "tests/foo.py::test_mapped_failure"
+    ],
+    "tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7"
+  },
+  "native_target_candidate": "54cdfd7e9d5a1bf458e60beef6e5c4189c77ed84",
+  "per_ref": {
+    "materialized": {
+      "internal_snapshot_status": "consistent",
+      "missing_refs": [],
+      "origin": "materialized_source_tree",
+      "status": "verified",
+      "verified_refs": [
+        0
+      ]
+    },
+    "odb": {
+      "internal_snapshot_status": "consistent",
+      "missing_refs": [],
+      "origin": "git_odb",
+      "status": "verified",
+      "verified_refs": [
+        0
+      ]
+    },
+    "source_tree": "6d1d5e5ac7c5010c896d7c172f10a0d99e0a5b03"
+  }
+}

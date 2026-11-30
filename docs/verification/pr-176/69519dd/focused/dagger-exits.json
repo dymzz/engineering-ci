@@ -1,0 +1,13 @@
+{
+  "candidate": "54cdfd7e9d5a1bf458e60beef6e5c4189c77ed84",
+  "engine": "2b6dab109e71e3ab2c4dac24ca26f2663a223facec926dcf6e03ddc084036049",
+  "tree": "5e4f4c0b8e8b03af69b937013334e54e61d47dd9",
+  "clean_cli_exit": 0,
+  "clean_pytest_exit": 1,
+  "clean_execution": "execution:a9b7e5f5603a453583005e4a1e6508ac",
+  "extra_cli_exit": 0,
+  "extra_status": "not_executed",
+  "extra_reason": "source_tree_mismatch",
+  "extra_tree_verified": false,
+  "extra_test_status": "not_executed"
+}

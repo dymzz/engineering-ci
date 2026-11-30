@@ -1,0 +1,73 @@
+diff --git a/.gitignore b/.gitignore
+index 2060070..776209c 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -54,3 +54,5 @@ Thumbs.db
+ /core-junit.xml
+ /core-coverage.xml
+ /core-coverage.json
++
++/tests.test_bound/
+diff --git a/ci-selection.toml b/ci-selection.toml
+index ff7fe63..8a12511 100644
+--- a/ci-selection.toml
++++ b/ci-selection.toml
+@@ -194,3 +194,23 @@ declared_checks = [
+ exact = "r176-r2-scope.txt"
+ tests = ["tests.foo", "tests/foo.py::test_mapped_file"]
+ reason = "Verify a literal collision and an explicit file on the same Source"
++
++
++[[non_code_rules]]
++exact = "f06-input.txt"
++tests = ["tests.foo::test_mapped_failure", "tests.test_bound::test_bound_file_failure", "./tests.foo"]
++reason = "F06 bound alias, explicit literal and native node"
++
++[prerequisites]
++alias_gate = ["tests.foo"]
++path_gate = ["tests/foo.py::test_mapped_failure"]
++wrong_node = ["tests/foo.py::test_other_node"]
++wrong_literal = ["./tests.test_bound"]
++
++[prerequisite_actions.alias_gate]
++type = "git_commit_present"
++commit = "0a4e2724fe231aae8fce9f173018b0a720bd00e4"
++
++[prerequisite_actions.path_gate]
++type = "git_commit_present"
++commit = "0a4e2724fe231aae8fce9f173018b0a720bd00e4"
+diff --git a/f06-input.txt b/f06-input.txt
+new file mode 100644
+index 0000000..294186e
+--- /dev/null
++++ b/f06-input.txt
+@@ -0,0 +1 @@
++after
+diff --git a/tests.foo/test_explicit.py b/tests.foo/test_explicit.py
+index c2f7eed..b99d92b 100644
+--- a/tests.foo/test_explicit.py
++++ b/tests.foo/test_explicit.py
+@@ -1,2 +1,2 @@
+-def test_explicit_failure():
+-    assert False, 'expected literal-path failure'
++def test_explicit_literal():
++    assert True
+diff --git a/tests/foo.py b/tests/foo.py
+index 2beced5..73e8fdc 100644
+--- a/tests/foo.py
++++ b/tests/foo.py
+@@ -1,2 +1,5 @@
+-def test_mapped_file():
++def test_mapped_failure():
++    assert False, 'expected configured file failure'
++
++def test_other_node():
+     assert True
+diff --git a/tests/test_bound.py b/tests/test_bound.py
+new file mode 100644
+index 0000000..dc72a1f
+--- /dev/null
++++ b/tests/test_bound.py
+@@ -0,0 +1,2 @@
++def test_bound_file_failure():
++    assert False, 'expected bound source failure'

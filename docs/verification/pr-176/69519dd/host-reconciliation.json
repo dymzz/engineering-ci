@@ -1,0 +1,73 @@
+{
+  "git_membership_seconds": 0.07746820012107491,
+  "node_phases": [
+    [
+      "tests.foo/test_explicit.py::test_explicit_literal",
+      "call",
+      "passed"
+    ],
+    [
+      "tests.foo/test_explicit.py::test_explicit_literal",
+      "setup",
+      "passed"
+    ],
+    [
+      "tests.foo/test_explicit.py::test_explicit_literal",
+      "teardown",
+      "passed"
+    ],
+    [
+      "tests/foo.py::test_mapped_failure",
+      "call",
+      "failed"
+    ],
+    [
+      "tests/foo.py::test_mapped_failure",
+      "setup",
+      "passed"
+    ],
+    [
+      "tests/foo.py::test_mapped_failure",
+      "teardown",
+      "passed"
+    ],
+    [
+      "tests/test_bound.py::test_bound_file_failure",
+      "call",
+      "failed"
+    ],
+    [
+      "tests/test_bound.py::test_bound_file_failure",
+      "setup",
+      "passed"
+    ],
+    [
+      "tests/test_bound.py::test_bound_file_failure",
+      "teardown",
+      "passed"
+    ]
+  ],
+  "resolved_target_argv": [
+    "./tests.foo",
+    "tests/test_bound.py::test_bound_file_failure",
+    "tests/foo.py::test_mapped_failure"
+  ],
+  "results": {
+    "after": {
+      "cli_exit": 1,
+      "elapsed_seconds": 13.0959743,
+      "execution_ref": "execution:227e50971ea844fdbbdf7730536c472f",
+      "pytest_exit": 1
+    },
+    "before": {
+      "cli_exit": 1,
+      "elapsed_seconds": 18.7261718,
+      "execution_ref": "execution:7d0e08f2b66c4ec4943b6e698f9944c7",
+      "pytest_exit": 1
+    }
+  },
+  "sessionfinish_exit": 1,
+  "source": "a0d12f8849535470514e2cbddb98371f84232e19",
+  "tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+  "verified_checkout_and_cleanup_seconds": 11.376935200067237
+}

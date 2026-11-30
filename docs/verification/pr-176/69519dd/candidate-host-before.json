@@ -1,0 +1,737 @@
+{
+  "check_contract": {
+    "kind": "engineering-ci-check-contract",
+    "schema_version": 2
+  },
+  "checks": [
+    {
+      "check_contract": {
+        "kind": "engineering-ci-check-contract",
+        "schema_version": 2,
+        "status": "not_started"
+      },
+      "check_id": "eci/hygiene/whitespace",
+      "check_version": 2,
+      "execution_context": "host",
+      "execution_kind": "not_started",
+      "execution_started": false,
+      "name": "whitespace",
+      "plan_authorized": true,
+      "reason": "selection_config_outside_root",
+      "selected": "selected",
+      "status": "failed"
+    },
+    {
+      "check_contract": {
+        "kind": "engineering-ci-check-contract",
+        "schema_version": 2,
+        "status": "valid"
+      },
+      "check_id": "eci/tests/pytest",
+      "check_version": 1,
+      "definition_version": 1,
+      "execution_started": true,
+      "exit_code": 1,
+      "implementation_sources": {
+        "engineering_ci/check_contract.py": "66d85944d4b637d7cc4eb54ab68977428eb80e42db779c699eb97c15328b0e25",
+        "engineering_ci/execution.py": "10173bffeb2c3f3aab64352e4989e12d991cd364190ff9dfbd05d0555c2a2759",
+        "engineering_ci/git_source.py": "6a6da87b2887ba2a41a59729c71da73e03d2111c650569b16979b78e1021e4b7",
+        "engineering_ci/native_producer.py": "34f9650b2af317ba2f7d41e5e286bde788a4bf65598702d16805148d17c32add",
+        "engineering_ci/selection.py": "e9a90dabbc36703626239a19f6d63c5641ea90d945c6c5c07fe0e3f5d61e7a2c",
+        "engineering_ci/weaver_tool.py": "2d776ddebe2713c31623ef75d83f9c49263aad0b378c43a7c991475fae85e865"
+      },
+      "name": "pytest",
+      "native_result": {
+        "artifact_refs": [],
+        "baseline_ref": null,
+        "check": {
+          "access_id": null,
+          "check_id": "eci/tests/pytest",
+          "definition_version": 1,
+          "profile_ref": null,
+          "rule_ref": {
+            "name": "selected-pytest",
+            "sha256": "ec6d7b6fdd202dc99c5ba59e992501a978a93d5e8aaedbd43af6aa69ab96a14c",
+            "version": "1"
+          },
+          "tool_id": null
+        },
+        "content_id": "sha256:4c03b41b896761fabd02bbdfdb4cedfd7c59a5a7a54e1541dd4427509718bdc8",
+        "coverage": null,
+        "evidence": {
+          "execution": {
+            "attempt_ref": null,
+            "execution_ref": "execution:7d0e08f2b66c4ec4943b6e698f9944c7",
+            "origin_execution_attributed": false,
+            "run_attempt_verification": "not_supplied",
+            "run_ref": null
+          },
+          "observation": {
+            "argv": [
+              "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+              "-X",
+              "utf8",
+              "-m",
+              "pytest",
+              "-q",
+              "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+              "--",
+              "./tests.foo",
+              "tests/test_bound.py::test_bound_file_failure",
+              "tests/foo.py::test_mapped_failure"
+            ],
+            "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "execution_source": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\temp\\eci-tree-l_ml1m2p\\source",
+            "execution_source_kind": "materialized_git_tree",
+            "parent_execution_context": null,
+            "stderr": "",
+            "stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n"
+          },
+          "source_limit": "input_closure_not_proven",
+          "verification_implementation": {
+            "implementation_id": "engineering-ci/host/tests",
+            "implementation_sha256": "ea86c98facd2a1cf3f1228c96a63f6a978e993d7fb194e78622a1c6cf829682c",
+            "implementation_version": "1"
+          }
+        },
+        "input_refs": [
+          {
+            "kind": "test_target",
+            "path": "./tests.foo"
+          },
+          {
+            "kind": "test_target",
+            "path": "tests.test_bound::test_bound_file_failure"
+          },
+          {
+            "kind": "test_target",
+            "path": "tests/foo.py::test_mapped_failure"
+          }
+        ],
+        "kind": "engineering-ci-native-check-result",
+        "native_exit_code": 1,
+        "reason": null,
+        "result_id": "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad",
+        "result_instance": "execution:7d0e08f2b66c4ec4943b6e698f9944c7:python/pytest",
+        "result_origin": "host",
+        "runner_ref": "execution:host",
+        "schema_version": 2,
+        "source_ref": {
+          "actual_execution_source": "materialized_git_tree",
+          "binding_status": "identity_only",
+          "declared_target_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+          "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+          "scope_kind": "changed_paths",
+          "snapshot": "commit",
+          "verified_input_scope": []
+        },
+        "status": "failed",
+        "tool": {
+          "access_id": "python/pytest",
+          "artifact_sha256": null,
+          "authority": "eci_local_entry",
+          "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "tool_id": null,
+          "tool_id_source": null,
+          "version": null
+        }
+      },
+      "native_results": [
+        {
+          "artifact_refs": [],
+          "baseline_ref": null,
+          "check": {
+            "access_id": null,
+            "check_id": "eci/tests/pytest",
+            "definition_version": 1,
+            "profile_ref": null,
+            "rule_ref": {
+              "name": "selected-pytest",
+              "sha256": "ec6d7b6fdd202dc99c5ba59e992501a978a93d5e8aaedbd43af6aa69ab96a14c",
+              "version": "1"
+            },
+            "tool_id": null
+          },
+          "content_id": "sha256:4c03b41b896761fabd02bbdfdb4cedfd7c59a5a7a54e1541dd4427509718bdc8",
+          "coverage": null,
+          "evidence": {
+            "execution": {
+              "attempt_ref": null,
+              "execution_ref": "execution:7d0e08f2b66c4ec4943b6e698f9944c7",
+              "origin_execution_attributed": false,
+              "run_attempt_verification": "not_supplied",
+              "run_ref": null
+            },
+            "observation": {
+              "argv": [
+                "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+                "-X",
+                "utf8",
+                "-m",
+                "pytest",
+                "-q",
+                "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+                "--",
+                "./tests.foo",
+                "tests/test_bound.py::test_bound_file_failure",
+                "tests/foo.py::test_mapped_failure"
+              ],
+              "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+              "execution_source": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\temp\\eci-tree-l_ml1m2p\\source",
+              "execution_source_kind": "materialized_git_tree",
+              "parent_execution_context": null,
+              "stderr": "",
+              "stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n"
+            },
+            "source_limit": "input_closure_not_proven",
+            "verification_implementation": {
+              "implementation_id": "engineering-ci/host/tests",
+              "implementation_sha256": "ea86c98facd2a1cf3f1228c96a63f6a978e993d7fb194e78622a1c6cf829682c",
+              "implementation_version": "1"
+            }
+          },
+          "input_refs": [
+            {
+              "kind": "test_target",
+              "path": "./tests.foo"
+            },
+            {
+              "kind": "test_target",
+              "path": "tests.test_bound::test_bound_file_failure"
+            },
+            {
+              "kind": "test_target",
+              "path": "tests/foo.py::test_mapped_failure"
+            }
+          ],
+          "kind": "engineering-ci-native-check-result",
+          "native_exit_code": 1,
+          "reason": null,
+          "result_id": "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad",
+          "result_instance": "execution:7d0e08f2b66c4ec4943b6e698f9944c7:python/pytest",
+          "result_origin": "host",
+          "runner_ref": "execution:host",
+          "schema_version": 2,
+          "source_ref": {
+            "actual_execution_source": "materialized_git_tree",
+            "binding_status": "identity_only",
+            "declared_target_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+            "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+            "scope_kind": "changed_paths",
+            "snapshot": "commit",
+            "verified_input_scope": []
+          },
+          "status": "failed",
+          "tool": {
+            "access_id": "python/pytest",
+            "artifact_sha256": null,
+            "authority": "eci_local_entry",
+            "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "tool_id": null,
+            "tool_id_source": null,
+            "version": null
+          }
+        }
+      ],
+      "native_satisfaction": {
+        "check_id": "eci/tests/pytest",
+        "consumer_scope": "supplied_results_only",
+        "definition_version": 1,
+        "kind": "engineering-ci-check-satisfaction",
+        "reason": "result_not_passed",
+        "required": false,
+        "requirements": [
+          {
+            "after": [],
+            "alternatives": [
+              "python/pytest"
+            ],
+            "observed": [
+              "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad"
+            ],
+            "reason": "result_not_passed",
+            "requirement_id": "test-runner",
+            "satisfied_by": null,
+            "status": "unsatisfied"
+          }
+        ],
+        "result_ids": [
+          "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad"
+        ],
+        "schema_version": 2,
+        "selected_result_ids": [],
+        "status": "unsatisfied",
+        "trusted": false
+      },
+      "observation": {
+        "argv": [
+          "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "-q",
+          "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+          "--",
+          "./tests.foo",
+          "tests/test_bound.py::test_bound_file_failure",
+          "tests/foo.py::test_mapped_failure"
+        ],
+        "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+        "execution_source": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\temp\\eci-tree-l_ml1m2p\\source",
+        "execution_source_kind": "materialized_git_tree",
+        "stderr": "",
+        "stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n"
+      },
+      "plan_authorized": true,
+      "result_id": "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad",
+      "result_origin": "host",
+      "source_ref": {
+        "actual_execution_source": "materialized_git_tree",
+        "binding_status": "identity_only",
+        "declared_target_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+        "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+        "scope_kind": "changed_paths",
+        "snapshot": "commit",
+        "verified_input_scope": []
+      },
+      "status": "failed",
+      "verification_implementation": {
+        "implementation_id": "engineering-ci/host/tests",
+        "implementation_sha256": "ea86c98facd2a1cf3f1228c96a63f6a978e993d7fb194e78622a1c6cf829682c",
+        "implementation_version": "1"
+      }
+    }
+  ],
+  "coverage": {
+    "required": false,
+    "satisfied": false,
+    "scope": "unverified"
+  },
+  "dependency_contract": {
+    "edges": [
+      {
+        "consumer_ref": {
+          "kind": "execution_report",
+          "name": "prerequisites"
+        },
+        "declaration_ref": {
+          "path": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\f06-source\\ci-selection.toml",
+          "section": "prerequisite_actions.alias_gate",
+          "sha256": "7fa1145acc7e0952b99e291ec391ff83594f44bd1a58886d00dd1917e4636979"
+        },
+        "dependency_kind": "policy_only",
+        "execution_phase": "post_check",
+        "output_ref": null,
+        "producer_ref": {
+          "kind": "prerequisite_action",
+          "name": "alias_gate"
+        },
+        "requires_pass": false,
+        "resolution": "resolved",
+        "selection": {
+          "escalation_reason": null,
+          "selected_by": "targeted"
+        },
+        "source_binding_ref": "git",
+        "unresolved_reason": null
+      },
+      {
+        "consumer_ref": {
+          "kind": "execution_report",
+          "name": "prerequisites"
+        },
+        "declaration_ref": {
+          "path": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\f06-source\\ci-selection.toml",
+          "section": "prerequisite_actions.path_gate",
+          "sha256": "7fa1145acc7e0952b99e291ec391ff83594f44bd1a58886d00dd1917e4636979"
+        },
+        "dependency_kind": "policy_only",
+        "execution_phase": "post_check",
+        "output_ref": null,
+        "producer_ref": {
+          "kind": "prerequisite_action",
+          "name": "path_gate"
+        },
+        "requires_pass": false,
+        "resolution": "resolved",
+        "selection": {
+          "escalation_reason": null,
+          "selected_by": "targeted"
+        },
+        "source_binding_ref": "git",
+        "unresolved_reason": null
+      }
+    ],
+    "required_semantics": [
+      "prerequisite_policy_aggregation"
+    ],
+    "schema_version": 1
+  },
+  "execution_context": "host",
+  "execution_identity": {
+    "attempt_ref": null,
+    "execution_ref": "execution:7d0e08f2b66c4ec4943b6e698f9944c7",
+    "origin_execution_attributed": false,
+    "run_attempt_verification": "not_supplied",
+    "run_ref": null
+  },
+  "exit_code": 1,
+  "framework": "pytest",
+  "junit": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+  "kind": "engineering-ci-execution-report",
+  "native_stderr": "",
+  "native_stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n",
+  "plan": {
+    "generator": {
+      "config_sha256": "7fa1145acc7e0952b99e291ec391ff83594f44bd1a58886d00dd1917e4636979",
+      "name": "engineering-ci",
+      "tach_sha256": "129ce9a1b81f5215701896face48017f6b5ee9ce61ab6adffecc713e54aacb64",
+      "version": "0.7.0"
+    },
+    "git": {
+      "base_commit": "9f68d197459bd65786ed9a6aeca625581224f278",
+      "base_ref": "9f68d197459bd65786ed9a6aeca625581224f278",
+      "base_tip": null,
+      "baseline_status": null,
+      "changed_paths": [
+        "f06-input.txt"
+      ],
+      "content_binding": null,
+      "deleted_paths": [],
+      "execution_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+      "force_push": false,
+      "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+      "head_ref": "HEAD",
+      "index_file": null,
+      "index_tree": null,
+      "merge_tree": null,
+      "non_check_obligations": [],
+      "object_type": null,
+      "ref_action": null,
+      "references": [],
+      "repo_root": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\f06-source",
+      "snapshot": "commit",
+      "source_tree_id": "5802fdb7bec839d0651d1bec12cb072f329c8347f7e00e2747f0a4633a72d965",
+      "tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+      "worktree_dirty": false
+    }
+  },
+  "plan_declaration_consistent": true,
+  "prerequisites": [
+    {
+      "commit": "0a4e2724fe231aae8fce9f173018b0a720bd00e4",
+      "execution_context": "host",
+      "exit_code": 0,
+      "git_odb_root": "D:/workspace/engineering-ci/.work/eci-162-a2-adoption/.artifacts/r176-f06-eb4f541e/candidate-source-bundle",
+      "name": "alias_gate",
+      "result_origin": "git_cat_file",
+      "status": "passed",
+      "stderr": "",
+      "stdout": "",
+      "type": "git_commit_present"
+    },
+    {
+      "commit": "0a4e2724fe231aae8fce9f173018b0a720bd00e4",
+      "execution_context": "host",
+      "exit_code": 0,
+      "git_odb_root": "D:/workspace/engineering-ci/.work/eci-162-a2-adoption/.artifacts/r176-f06-eb4f541e/candidate-source-bundle",
+      "name": "path_gate",
+      "result_origin": "git_cat_file",
+      "status": "passed",
+      "stderr": "",
+      "stdout": "",
+      "type": "git_commit_present"
+    }
+  ],
+  "reason": "tests_failed",
+  "requested_check_names": null,
+  "schema_version": 1,
+  "source_binding_verified": "unknown",
+  "status": "failed",
+  "targets": [
+    "./tests.foo",
+    "tests.test_bound::test_bound_file_failure",
+    "tests/foo.py::test_mapped_failure"
+  ],
+  "tests": {
+    "check_contract": {
+      "kind": "engineering-ci-check-contract",
+      "schema_version": 2,
+      "status": "valid"
+    },
+    "check_id": "eci/tests/pytest",
+    "check_version": 1,
+    "definition_version": 1,
+    "execution_started": true,
+    "exit_code": 1,
+    "implementation_sources": {
+      "engineering_ci/check_contract.py": "66d85944d4b637d7cc4eb54ab68977428eb80e42db779c699eb97c15328b0e25",
+      "engineering_ci/execution.py": "10173bffeb2c3f3aab64352e4989e12d991cd364190ff9dfbd05d0555c2a2759",
+      "engineering_ci/git_source.py": "6a6da87b2887ba2a41a59729c71da73e03d2111c650569b16979b78e1021e4b7",
+      "engineering_ci/native_producer.py": "34f9650b2af317ba2f7d41e5e286bde788a4bf65598702d16805148d17c32add",
+      "engineering_ci/selection.py": "e9a90dabbc36703626239a19f6d63c5641ea90d945c6c5c07fe0e3f5d61e7a2c",
+      "engineering_ci/weaver_tool.py": "2d776ddebe2713c31623ef75d83f9c49263aad0b378c43a7c991475fae85e865"
+    },
+    "native_result": {
+      "artifact_refs": [],
+      "baseline_ref": null,
+      "check": {
+        "access_id": null,
+        "check_id": "eci/tests/pytest",
+        "definition_version": 1,
+        "profile_ref": null,
+        "rule_ref": {
+          "name": "selected-pytest",
+          "sha256": "ec6d7b6fdd202dc99c5ba59e992501a978a93d5e8aaedbd43af6aa69ab96a14c",
+          "version": "1"
+        },
+        "tool_id": null
+      },
+      "content_id": "sha256:4c03b41b896761fabd02bbdfdb4cedfd7c59a5a7a54e1541dd4427509718bdc8",
+      "coverage": null,
+      "evidence": {
+        "execution": {
+          "attempt_ref": null,
+          "execution_ref": "execution:7d0e08f2b66c4ec4943b6e698f9944c7",
+          "origin_execution_attributed": false,
+          "run_attempt_verification": "not_supplied",
+          "run_ref": null
+        },
+        "observation": {
+          "argv": [
+            "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "-X",
+            "utf8",
+            "-m",
+            "pytest",
+            "-q",
+            "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+            "--",
+            "./tests.foo",
+            "tests/test_bound.py::test_bound_file_failure",
+            "tests/foo.py::test_mapped_failure"
+          ],
+          "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "execution_source": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\temp\\eci-tree-l_ml1m2p\\source",
+          "execution_source_kind": "materialized_git_tree",
+          "parent_execution_context": null,
+          "stderr": "",
+          "stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n"
+        },
+        "source_limit": "input_closure_not_proven",
+        "verification_implementation": {
+          "implementation_id": "engineering-ci/host/tests",
+          "implementation_sha256": "ea86c98facd2a1cf3f1228c96a63f6a978e993d7fb194e78622a1c6cf829682c",
+          "implementation_version": "1"
+        }
+      },
+      "input_refs": [
+        {
+          "kind": "test_target",
+          "path": "./tests.foo"
+        },
+        {
+          "kind": "test_target",
+          "path": "tests.test_bound::test_bound_file_failure"
+        },
+        {
+          "kind": "test_target",
+          "path": "tests/foo.py::test_mapped_failure"
+        }
+      ],
+      "kind": "engineering-ci-native-check-result",
+      "native_exit_code": 1,
+      "reason": null,
+      "result_id": "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad",
+      "result_instance": "execution:7d0e08f2b66c4ec4943b6e698f9944c7:python/pytest",
+      "result_origin": "host",
+      "runner_ref": "execution:host",
+      "schema_version": 2,
+      "source_ref": {
+        "actual_execution_source": "materialized_git_tree",
+        "binding_status": "identity_only",
+        "declared_target_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+        "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+        "scope_kind": "changed_paths",
+        "snapshot": "commit",
+        "verified_input_scope": []
+      },
+      "status": "failed",
+      "tool": {
+        "access_id": "python/pytest",
+        "artifact_sha256": null,
+        "authority": "eci_local_entry",
+        "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+        "tool_id": null,
+        "tool_id_source": null,
+        "version": null
+      }
+    },
+    "native_results": [
+      {
+        "artifact_refs": [],
+        "baseline_ref": null,
+        "check": {
+          "access_id": null,
+          "check_id": "eci/tests/pytest",
+          "definition_version": 1,
+          "profile_ref": null,
+          "rule_ref": {
+            "name": "selected-pytest",
+            "sha256": "ec6d7b6fdd202dc99c5ba59e992501a978a93d5e8aaedbd43af6aa69ab96a14c",
+            "version": "1"
+          },
+          "tool_id": null
+        },
+        "content_id": "sha256:4c03b41b896761fabd02bbdfdb4cedfd7c59a5a7a54e1541dd4427509718bdc8",
+        "coverage": null,
+        "evidence": {
+          "execution": {
+            "attempt_ref": null,
+            "execution_ref": "execution:7d0e08f2b66c4ec4943b6e698f9944c7",
+            "origin_execution_attributed": false,
+            "run_attempt_verification": "not_supplied",
+            "run_ref": null
+          },
+          "observation": {
+            "argv": [
+              "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+              "-X",
+              "utf8",
+              "-m",
+              "pytest",
+              "-q",
+              "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+              "--",
+              "./tests.foo",
+              "tests/test_bound.py::test_bound_file_failure",
+              "tests/foo.py::test_mapped_failure"
+            ],
+            "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "execution_source": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\temp\\eci-tree-l_ml1m2p\\source",
+            "execution_source_kind": "materialized_git_tree",
+            "parent_execution_context": null,
+            "stderr": "",
+            "stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n"
+          },
+          "source_limit": "input_closure_not_proven",
+          "verification_implementation": {
+            "implementation_id": "engineering-ci/host/tests",
+            "implementation_sha256": "ea86c98facd2a1cf3f1228c96a63f6a978e993d7fb194e78622a1c6cf829682c",
+            "implementation_version": "1"
+          }
+        },
+        "input_refs": [
+          {
+            "kind": "test_target",
+            "path": "./tests.foo"
+          },
+          {
+            "kind": "test_target",
+            "path": "tests.test_bound::test_bound_file_failure"
+          },
+          {
+            "kind": "test_target",
+            "path": "tests/foo.py::test_mapped_failure"
+          }
+        ],
+        "kind": "engineering-ci-native-check-result",
+        "native_exit_code": 1,
+        "reason": null,
+        "result_id": "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad",
+        "result_instance": "execution:7d0e08f2b66c4ec4943b6e698f9944c7:python/pytest",
+        "result_origin": "host",
+        "runner_ref": "execution:host",
+        "schema_version": 2,
+        "source_ref": {
+          "actual_execution_source": "materialized_git_tree",
+          "binding_status": "identity_only",
+          "declared_target_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+          "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+          "scope_kind": "changed_paths",
+          "snapshot": "commit",
+          "verified_input_scope": []
+        },
+        "status": "failed",
+        "tool": {
+          "access_id": "python/pytest",
+          "artifact_sha256": null,
+          "authority": "eci_local_entry",
+          "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "tool_id": null,
+          "tool_id_source": null,
+          "version": null
+        }
+      }
+    ],
+    "native_satisfaction": {
+      "check_id": "eci/tests/pytest",
+      "consumer_scope": "supplied_results_only",
+      "definition_version": 1,
+      "kind": "engineering-ci-check-satisfaction",
+      "reason": "result_not_passed",
+      "required": false,
+      "requirements": [
+        {
+          "after": [],
+          "alternatives": [
+            "python/pytest"
+          ],
+          "observed": [
+            "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad"
+          ],
+          "reason": "result_not_passed",
+          "requirement_id": "test-runner",
+          "satisfied_by": null,
+          "status": "unsatisfied"
+        }
+      ],
+      "result_ids": [
+        "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad"
+      ],
+      "schema_version": 2,
+      "selected_result_ids": [],
+      "status": "unsatisfied",
+      "trusted": false
+    },
+    "observation": {
+      "argv": [
+        "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "-q",
+        "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml",
+        "--",
+        "./tests.foo",
+        "tests/test_bound.py::test_bound_file_failure",
+        "tests/foo.py::test_mapped_failure"
+      ],
+      "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+      "execution_source": "D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\temp\\eci-tree-l_ml1m2p\\source",
+      "execution_source_kind": "materialized_git_tree",
+      "stderr": "",
+      "stdout": ".FF                                                                      [100%]= ECI pytest report  wall=0.29s  selected=3 deselected=0  dir=D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation =\nreportlog: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl\njunit:     D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before.junit.xml\nreport delivery unknown: unverified junit_xml (outer process exit is not observed in-process)\n\n================================== FAILURES ===================================\n___________________________ test_bound_file_failure ___________________________\n\n    def test_bound_file_failure():\n>       assert False, 'expected bound source failure'\nE       AssertionError: expected bound source failure\nE       assert False\n\ntests\\test_bound.py:2: AssertionError\n_____________________________ test_mapped_failure _____________________________\n\n    def test_mapped_failure():\n>       assert False, 'expected configured file failure'\nE       AssertionError: expected configured file failure\nE       assert False\n\ntests\\foo.py:2: AssertionError\n- generated report log file: D:\\workspace\\engineering-ci\\.work\\eci-162-a2-adoption\\.artifacts\\r176-f06-eb4f541e\\candidate-host-before-invocation\\pytest-reportlog.jsonl -\n============================ slowest 10 durations =============================\n\n(9 durations < 0.05s hidden.)\n=========================== short test summary info ===========================\nFAILED tests/test_bound.py::test_bound_file_failure - AssertionError: expecte...\nFAILED tests/foo.py::test_mapped_failure - AssertionError: expected configure...\n2 failed, 1 passed in 0.20s\n"
+    },
+    "plan_authorized": true,
+    "result_id": "sha256:d2c4765c9f005822a09740f5507c14dcb9ffffa9dd8ca000f9ba445b03c3e6ad",
+    "result_origin": "host",
+    "source_ref": {
+      "actual_execution_source": "materialized_git_tree",
+      "binding_status": "identity_only",
+      "declared_target_tree": "d21c75b6d90ae76b6953877438f7ca8f940649b7",
+      "head_commit": "a0d12f8849535470514e2cbddb98371f84232e19",
+      "scope_kind": "changed_paths",
+      "snapshot": "commit",
+      "verified_input_scope": []
+    },
+    "status": "failed",
+    "verification_implementation": {
+      "implementation_id": "engineering-ci/host/tests",
+      "implementation_sha256": "ea86c98facd2a1cf3f1228c96a63f6a978e993d7fb194e78622a1c6cf829682c",
+      "implementation_version": "1"
+    }
+  }
+}

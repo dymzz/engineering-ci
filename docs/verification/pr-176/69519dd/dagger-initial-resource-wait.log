@@ -1,0 +1,99 @@
+1   : connect
+1   : [0.0s] | cloud url=https://dagger.cloud/traces/setup
+2   : ┆ starting engine
+2   : ┆ starting engine DONE [0.0s]
+3   : ┆ connecting to engine
+3   : ┆ [0.1s] | 13:33:31 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+3   : ┆ connecting to engine DONE [0.1s]
+4   : ┆ starting session
+4   : ┆ starting session DONE [0.1s]
+1   : connect DONE [0.3s]
+
+5   : load workspace: .
+6   : ┆ loading type definitions
+6   : ┆ loading type definitions DONE [7m20s]
+5   : load workspace: . DONE [7m20s]
+
+7   : parsing command line arguments
+7   : parsing command line arguments DONE [0.8s]
+
+8   : engineeringCi: EngineeringCi!
+8   : engineeringCi DONE [1.9s]
+
+9   : EngineeringCi.executePlan(
+9   : ┆ plan: Address.file: File!
+9   : ┆ source: Address.directory: Directory!
+9   : ┆ pythonVersion: "3.14"
+9   : ┆ weaverConfig: "ci-weaver.toml"
+9   : ┆ runRef: ""
+9   : ┆ attemptRef: ""
+9   : ): String!
+10  : ┆ File.contents: String!
+10  : ┆ File.contents DONE [0.0s]
+11  : ┆ Directory.export(path: "/tmp/tmp55u3it1b"): String!
+12  : ┆ ┆ export directory / to host /tmp/tmp55u3it1b
+13  : ┆ ┆ downloading /tmp/tmp55u3it1b
+13  : ┆ ┆ downloading /tmp/tmp55u3it1b DONE [0.4s]
+12  : ┆ ┆ export directory / to host /tmp/tmp55u3it1b DONE [0.4s]
+11  : ┆ Directory.export DONE [0.4s]
+14  : ┆ Directory.digest: String!
+14  : ┆ Directory.digest DONE [0.0s]
+15  : ┆ directory: Directory!
+15  : ┆ directory CACHED [0.0s]
+16  : ┆ Directory.withDirectory(
+16  : ┆ ┆ path: "/"
+16  : ┆ ┆ source: Address.directory: Directory!
+16  : ┆ ┆ exclude: [".git"]
+16  : ┆ ): Directory!
+17  : ┆ Directory.digest: String!
+16  : ┆ Directory.withDirectory DONE [0.2s]
+17  : ┆ Directory.digest DONE [0.2s]
+18  : ┆ Directory.export(path: "/tmp/tmpymh0k_7z"): String!
+19  : ┆ ┆ export directory / to host /tmp/tmpymh0k_7z
+20  : ┆ ┆ downloading /tmp/tmpymh0k_7z
+20  : ┆ ┆ downloading /tmp/tmpymh0k_7z DONE [0.2s]
+19  : ┆ ┆ export directory / to host /tmp/tmpymh0k_7z DONE [0.2s]
+18  : ┆ Directory.export DONE [0.2s]
+21  : ┆ Directory.glob(pattern: "tests/_eci_pytest_scope.py"): [String!]!
+21  : ┆ Directory.glob DONE [0.0s]
+22  : ┆ Directory.exists(path: "tests.test_bound", doNotFollowSymlinks: true): Boolean!
+22  : ┆ Directory.exists DONE [0.0s]
+23  : ┆ Directory.exists(path: "tests/test_bound.py", expectedType: REGULAR_TYPE, doNotFollowSymlinks: true): Boolean!
+23  : ┆ Directory.exists DONE [0.0s]
+24  : ┆ Container.from(address: "ghcr.io/astral-sh/uv:python3.14-trixie-slim"): Container!
+25  : ┆ withEnvVariable UV_NO_MANAGED_PYTHON=1
+26  : ┆ withEnvVariable UV_PYTHON_DOWNLOADS=0
+27  : ┆ Container.withMountedCache(
+27  : ┆ ┆ path: "/root/.cache/uv"
+27  : ┆ ┆ cache: cacheVolume(key: "engineering-ci-uv-python3.14", namespace: "mod(engineering-ci.)"): CacheVolume!
+27  : ┆ ): Container!
+28  : ┆ withEnvVariable UV_LINK_MODE=copy
+29  : ┆ Container.withDirectory(
+29  : ┆ ┆ path: "/workspace"
+29  : ┆ ┆ source: Directory.withDirectory(
+29  : ┆ ┆ ┆ path: "/"
+29  : ┆ ┆ ┆ source: Address.directory: Directory!
+29  : ┆ ┆ ┆ exclude: [".git"]
+29  : ┆ ┆ ): Directory!
+29  : ┆ ): Container!
+30  : ┆ withWorkdir /workspace
+31  : ┆ withExec uv sync --locked --refresh --python 3.14
+32  : ┆ withEnvVariable ECI_PYTEST_REPORT_DIRECTORY=/tmp/engineering-ci-pytest-invocation
+33  : ┆ withExec uv run --no-sync python -m pytest -q --tb=short --junitxml=/tmp/engineering-ci-pytest-invocation/junit.xml -- ./tests.foo tests/test_bound.py::test_bound_file_failure tests/foo.py::test_mapped_failure (expect: ANY)
+34  : ┆ Container.exitCode: Int!
+24  : ┆ Container.from DONE [4m16s]
+25  : ┆ Container.withEnvVariable DONE [0.0s, waited on Container.from]
+26  : ┆ Container.withEnvVariable DONE [0.0s, waited on Container.from]
+27  : ┆ Container.withMountedCache DONE [0.1s, waited on Container.from]
+28  : ┆ Container.withEnvVariable DONE [0.0s, waited on Container.from]
+29  : ┆ Container.withDirectory DONE [0.0s, waited on Container.from]
+30  : ┆ Container.withWorkdir DONE [0.0s, waited on Container.from]
+31  : ┆ Container.withExec DONE [0.0s, waited on Container.from]
+32  : ┆ Container.withEnvVariable DONE [0.0s, waited on Container.from]
+33  : ┆ Container.withExec DONE [0.0s, waited on Container.from]
+34  : ┆ Container.exitCode ERROR [0.0s, waited on Container.withEnvVariable]
+34  : ┆ ! session is closing
+9   : EngineeringCi.executePlan ERROR [4m20s]
+9   : ! context canceled
+
+Canceled.

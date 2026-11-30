@@ -1,0 +1,42 @@
+diff --git a/ci-selection.toml b/ci-selection.toml
+index 8a12511..f5453c1 100644
+--- a/ci-selection.toml
++++ b/ci-selection.toml
+@@ -24,12 +24,7 @@ escalation_prefixes = [".github/workflows/"]
+ # workflow_shellcheck remains in the engine contract/tests but is not enabled in
+ # this repo's checks/Profiles until Actionlint inline ShellCheck is safe on the
+ # pinned 1.7.12 wrapper (or #63 wires a PR Source stage that selects it).
+-checks = [
+-    "hygiene",
+-    "actionlint",
+-    "shellcheck",
+-    "zizmor",
+-]
++checks = []
+ 
+ [module_tests]
+ # Register audited test consumers. A missing mapping in the reverse closure
+@@ -201,16 +196,3 @@ exact = "f06-input.txt"
+ tests = ["tests.foo::test_mapped_failure", "tests.test_bound::test_bound_file_failure", "./tests.foo"]
+ reason = "F06 bound alias, explicit literal and native node"
+ 
+-[prerequisites]
+-alias_gate = ["tests.foo"]
+-path_gate = ["tests/foo.py::test_mapped_failure"]
+-wrong_node = ["tests/foo.py::test_other_node"]
+-wrong_literal = ["./tests.test_bound"]
+-
+-[prerequisite_actions.alias_gate]
+-type = "git_commit_present"
+-commit = "0a4e2724fe231aae8fce9f173018b0a720bd00e4"
+-
+-[prerequisite_actions.path_gate]
+-type = "git_commit_present"
+-commit = "0a4e2724fe231aae8fce9f173018b0a720bd00e4"
+diff --git a/f06-input.txt b/f06-input.txt
+index 294186e..053bf92 100644
+--- a/f06-input.txt
++++ b/f06-input.txt
+@@ -1 +1 @@
+-after
++test-only target
