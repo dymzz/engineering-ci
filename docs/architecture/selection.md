@@ -75,9 +75,9 @@ validates them with `tach check --exact`. Register new Python module paths in
 the graph when they are added. Existing cycles are part of the observed graph.
 Cycle removal and dependency bans are tracked by #162 B1.
 
-`ci-selection.toml` records test consumers for the audited module groups and
-shared fixtures. Strict reverse-closure selection escalates when any impacted
-module lacks a mapping. Review non-import consumers alongside the graph when
+`ci-selection.toml` records test consumers for the audited module groups,
+shared fixtures and test helpers. Strict reverse-closure selection escalates
+when any impacted module lacks a mapping. Review non-import consumers alongside the graph when
 extending mappings. String-based entry points, Dagger sources, configuration
 and fixtures can affect tests through paths that Tach cannot observe. Global
 inputs, shared pytest setup and unknown paths retain conservative escalation.
@@ -220,9 +220,13 @@ ECI version they run and whose `git` identity is not the object they execute.
 Dagger receives the plan and the consumer source; it executes the selected
 checks/tests in containers and records native results. It must not recompute
 selection from a container without `.git`.
-Host and Dagger pass a dotted pytest target as a file when the execution Source
-contains its corresponding Python file. Plan target identities and explicit
-pytest file or node arguments are preserved.
+Host and Dagger resolve pytest targets against the execution Source. An existing
+literal path takes precedence over a dotted alias. Use `./tests.foo` to make a
+literal path explicit, or `tests/foo.py` to select the mapped file directly.
+Selection emits the file path when a discovered test cannot round-trip through
+a dotted alias or when that alias is already a literal Source path. Both
+consumers keep `::` node selectors and the original Plan target identities in
+the result. Native pytest module lookup handles the remaining module targets.
 
 ### Tach graph validation
 

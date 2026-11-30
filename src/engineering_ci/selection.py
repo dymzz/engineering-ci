@@ -1922,25 +1922,48 @@ def _normalized(path):
     return path.replace("\\", "/")
 
 
-def _test_modules(tests_dir, prefix):
+def _pytest_literal_targets(root, config, tree=None):
+    if config.framework != "pytest":
+        return None
+    if tree is not None:
+        listing = _git(root, "ls-tree", "--name-only", "-z", tree)
+        if listing.returncode == 0:
+            return frozenset(listing.stdout.split("\0"))
+    return frozenset(path.name for path in root.iterdir())
+
+
+def _discovered_test_target(path, literal_targets):
+    parts = path.with_suffix("").parts
+    dotted = ".".join(parts)
+    if literal_targets is not None and (
+        dotted in literal_targets or any("." in part for part in parts)
+    ):
+        return path.as_posix()
+    return dotted
+
+
+def _test_modules(root, tests_dir_rel, literal_targets):
+    relative = Path(tests_dir_rel)
+    tests_dir = root / relative
     if not tests_dir.is_dir():
         return ()
     return tuple(
         sorted(
-            f"{prefix}.{'.'.join(path.relative_to(tests_dir).with_suffix('').parts)}"
+            _discovered_test_target(
+                relative / path.relative_to(tests_dir), literal_targets
+            )
             for path in tests_dir.rglob("test_*.py")
             if path.is_file()
         )
     )
 
 
-def _tree_test_modules(root, tree, tests_dir_rel, prefix):
+def _tree_test_modules(root, tree, tests_dir_rel, literal_targets):
     rel_dir = _normalized(tests_dir_rel).strip("/")
     ls = _git(root, "ls-tree", "-r", "--name-only", "-z", tree, "--", rel_dir)
     if ls.returncode != 0:
         return None
     modules = []
-    base_parts = Path(rel_dir).parts
     for item in ls.stdout.split("\0"):
         norm = _normalized(item).strip("/")
         if not norm.endswith(".py"):
@@ -1948,11 +1971,9 @@ def _tree_test_modules(root, tree, tests_dir_rel, prefix):
         p = Path(norm)
         if not p.name.startswith("test_"):
             continue
-        try:
-            rel_parts = p.relative_to(Path(*base_parts)).with_suffix("").parts
-        except ValueError:
+        if not p.is_relative_to(Path(rel_dir)):
             continue
-        modules.append(f"{prefix}.{'.'.join(rel_parts)}")
+        modules.append(_discovered_test_target(p, literal_targets))
     return tuple(sorted(modules))
 
 
@@ -2266,28 +2287,31 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             reasons={"skipped": ["Test selection is disabled by the push policy"]},
             base_prerequisites=frozenset(),
         )
-    tests_dir = root / config.tests_dir
-    test_prefix = ".".join(Path(config.tests_dir).parts)
     exec_tree = getattr(changes, "execution_tree", None)
     tree_in_odb = (
         bool(exec_tree)
         and _git(root, "cat-file", "-e", f"{exec_tree}^{{tree}}").returncode == 0
     )
+    literal_targets = _pytest_literal_targets(
+        root, config, exec_tree if tree_in_odb else None
+    )
     if tree_in_odb:
-        tree_tests = _tree_test_modules(root, exec_tree, config.tests_dir, test_prefix)
+        tree_tests = _tree_test_modules(
+            root, exec_tree, config.tests_dir, literal_targets
+        )
         resolved_all_tests = (
             tree_tests
             if tree_tests is not None
             else (
                 tuple(all_tests)
                 if all_tests is not None
-                else _test_modules(tests_dir, test_prefix)
+                else _test_modules(root, config.tests_dir, literal_targets)
             )
         )
     elif all_tests is not None:
         resolved_all_tests = tuple(all_tests)
     else:
-        resolved_all_tests = _test_modules(tests_dir, test_prefix)
+        resolved_all_tests = _test_modules(root, config.tests_dir, literal_targets)
     if full:
         return _escalated(
             changes,
@@ -2344,6 +2368,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
     deleted_set = {_normalized(item) for item in getattr(changes, "deleted_paths", ())}
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
+    direct_aliases = set()
     for path in paths:
         if _is_ignored(path, config):
             continue
@@ -2376,9 +2401,11 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     f"Test file deleted or renamed: {path}",
                     root=root,
                 )
-            module = ".".join(Path(path).with_suffix("").parts)
-            selected.add(module)
-            reasons.setdefault(module, []).append(
+            test_path = Path(path)
+            target = _discovered_test_target(test_path, literal_targets)
+            direct_aliases.add(_discovered_test_target(test_path, None))
+            selected.add(target)
+            reasons.setdefault(target, []).append(
                 f"Direct test file modification: {path}"
             )
             continue
@@ -2419,8 +2446,11 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     f"Impacted by Python module: {module}"
                 )
     ordered = tuple(sorted(selected))
+    prerequisite_targets = selected | direct_aliases
     base_prereqs = frozenset(
-        name for name, tests in config.prerequisites.items() if selected & set(tests)
+        name
+        for name, tests in config.prerequisites.items()
+        if prerequisite_targets.intersection(tests)
     )
     prerequisites = set(base_prereqs)
     if config.dependency_edges:
@@ -3246,8 +3276,8 @@ def _ref_source_snapshot(
                 tach_graph_digest = f"sha256:{_json_sha256({'modules': list(tg[0]), 'reverse': {k: list(v) for k, v in sorted(tg[1].items())}})}"
             except SelectionError:
                 tach_graph_digest = None
-        test_prefix = ".".join(Path(config.tests_dir).parts)
-        tree_tests = _tree_test_modules(root, tree, config.tests_dir, test_prefix)
+        literals = _pytest_literal_targets(root, config, tree)
+        tree_tests = _tree_test_modules(root, tree, config.tests_dir, literals)
         tests_modules = list(tree_tests) if tree_tests is not None else []
         tests_digest = f"sha256:{_json_sha256(tests_modules)}"
     else:
@@ -3472,8 +3502,8 @@ def verify_materialized_source_snapshot(
         snap.get("tach_sha256") is not None or snap.get("tach_graph_digest") is not None
     ):
         raise SelectionError("expected_per_ref_source_unverifiable")
-    test_prefix = ".".join(Path(sel_cfg.tests_dir).parts)
-    mat_tests = list(_test_modules(mat_path / sel_cfg.tests_dir, test_prefix))
+    literals = _pytest_literal_targets(mat_path, sel_cfg)
+    mat_tests = list(_test_modules(mat_path, sel_cfg.tests_dir, literals))
     if mat_tests != list(snap.get("tests_modules") or ()):
         raise SelectionError("expected_per_ref_source_unverifiable")
     if plan_ref is not None:
@@ -3873,8 +3903,8 @@ def plan(
         tach_graph = _tach_graph(tach_path)
     except SelectionError:
         tach_graph = None
-    test_prefix = ".".join(Path(config.tests_dir).parts)
-    all_tests = _test_modules(root / config.tests_dir, test_prefix)
+    literals = _pytest_literal_targets(root, config)
+    all_tests = _test_modules(root, config.tests_dir, literals)
     graph = _graph_validation(selection, config, root, tach_validation)
     profile_changed = False
     if resolved_profile_path is not None:
@@ -4500,19 +4530,52 @@ def validate_post_completion_binding(plan, root):
     return result
 
 
-def pytest_file_candidate(target: str) -> str | None:
-    """Translate a Selection module identity to a possible Source-relative path."""
-    path, separator, node = target.partition("::")
-    parts = path.split(".")
+def pytest_target_candidates(target: str) -> tuple[str | None, str | None]:
+    """Return the literal and mapped paths to check for an unqualified target."""
+    path = target.partition("::")[0]
     if (
-        len(parts) < 2
-        or not all(parts)
+        not path
         or path.endswith(".py")
-        or path.startswith(("-", "@"))
+        or path.startswith((".", "-", "@"))
         or any(char in path for char in "/\\:\0\r\n")
     ):
-        return None
-    return "/".join(parts) + ".py" + separator + node
+        return None, None
+    parts = path.split(".")
+    mapped = "/".join(parts) + ".py" if len(parts) > 1 and all(parts) else None
+    return path, mapped
+
+
+def pytest_native_target(
+    target: str, *, literal: bool, mapped_file: str | None
+) -> tuple[str, bool]:
+    """Resolve verified Source paths before asking pytest to import a module."""
+    if literal or target.startswith("@"):
+        return "./" + target, False
+    if mapped_file is not None:
+        _, separator, node = target.partition("::")
+        return mapped_file + separator + node, False
+    module, _ = pytest_target_candidates(target)
+    return target, module is not None
+
+
+def pytest_target_arguments(resolved: list[tuple[str, bool]]) -> list[str]:
+    if not resolved:
+        return []
+    if not any(is_module for _, is_module in resolved):
+        return ["--", *(target for target, _ in resolved)]
+    # --pyargs applies to every argument. Mark bare explicit files as paths.
+    return [
+        "--pyargs",
+        "--",
+        *(
+            "./" + target
+            if not is_module
+            and target.partition("::")[0].endswith(".py")
+            and not any(sep in target.partition("::")[0] for sep in ("/", "\\"))
+            else target
+            for target, is_module in resolved
+        ),
+    ]
 
 
 def run_tests(
@@ -4561,20 +4624,20 @@ def run_tests(
             command.append("--full-suite")
         if junit_path is not None:
             command.append(f"--junitxml={Path(junit_path).resolve()}")
-        command.append("--")
+        resolved = []
+        source_entries = {path.name for path in root.iterdir()}
         for target in modules:
-            candidate = pytest_file_candidate(target)
-            if (
-                candidate is not None
-                and not (root / target.partition("::")[0]).exists()
-            ):
+            literal_path, candidate = pytest_target_candidates(target)
+            literal = literal_path in source_entries
+            if candidate is not None and not literal:
                 try:
-                    stat_source_file(root, candidate.partition("::")[0])
+                    stat_source_file(root, candidate)
                 except OSError:
-                    pass
-                else:
-                    target = candidate
-            command.append("./" + target if target.startswith("@") else target)
+                    candidate = None
+            resolved.append(
+                pytest_native_target(target, literal=literal, mapped_file=candidate)
+            )
+        command.extend(pytest_target_arguments(resolved))
     elif framework == "unittest":
         command = [executable, "-X", "utf8", "-m", "unittest", *modules, "-v"]
     else:

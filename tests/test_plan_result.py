@@ -2319,6 +2319,27 @@ def _plan_git_identity(snapshot):
     }
 
 
+def test_dagger_pytest_implementation_digest_tracks_shared_target_resolver(
+    modules, monkeypatch, tmp_path
+):
+    _, collector = modules
+    adapter = _ContractNativeDouble(collector).adapter
+    source = Path(adapter.selection.__file__)
+    original, original_sources = adapter.implementation("tests")
+    name = "engineering_ci/selection.py"
+    assert original_sources[name] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+    altered = tmp_path / "selection.py"
+    altered.write_bytes(source.read_bytes() + b"\n# resolver change\n")
+    monkeypatch.setattr(adapter.selection, "__file__", str(altered))
+    changed, changed_sources = adapter.implementation("tests")
+    assert changed["implementation_sha256"] != original["implementation_sha256"]
+    assert changed_sources[name] == hashlib.sha256(altered.read_bytes()).hexdigest()
+    assert {
+        key for key in original_sources if original_sources[key] != changed_sources[key]
+    } == {name}
+
+
 def _assert_native_source_identity(report, git):
     for check in report["checks"]:
         for result in check.get("native_results") or ():

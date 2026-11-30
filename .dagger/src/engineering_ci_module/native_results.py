@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from engineering_ci import check_contract, native_producer, pytest_contracts
+from engineering_ci import check_contract, native_producer, pytest_contracts, selection
 
 
 def implementation(kind):
@@ -28,6 +28,7 @@ def implementation(kind):
     files = {"dagger/" + name: root / name for name in names}
     if kind != "weaver":
         files["engineering_ci/pytest_contracts.py"] = Path(pytest_contracts.__file__)
+        files["engineering_ci/selection.py"] = Path(selection.__file__)
     return native_producer.implementation("engineering-ci/dagger/" + kind, files)
 
 

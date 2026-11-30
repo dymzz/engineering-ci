@@ -116,6 +116,21 @@ def select(repo, base, *, full=False, include_worktree=True):
             {"tests.test_dependency_security", "tests.test_dependency_security_git"},
             None,
         ),
+        (
+            "tests/test_release_manifest.py",
+            {"tests.test_release_manifest", "tests.test_manual_release"},
+            None,
+        ),
+        (
+            "tests/test_reconciliation.py",
+            {"tests.test_reconciliation", "tests.test_workflow_security_checks"},
+            None,
+        ),
+        (
+            "tests/test_security_policy.py",
+            {"tests.test_security_policy", "tests.test_workflow_security_checks"},
+            None,
+        ),
         ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
         ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
         ("config/unclassified.toml", set(), "Unknown or unmapped path"),
@@ -617,6 +632,73 @@ def test_pytest_runner_propagates_failure_from_one_target(repo):
         framework="pytest",
     )
     assert result == 1
+
+
+def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(repo):
+    path, _ = repo
+    literal = path / "tests.test_pkg"
+    literal.mkdir()
+    (literal / "test_literal.py").write_text(
+        "def test_literal_failure():\n    assert False\n", encoding="utf-8"
+    )
+    (path / "src" / "native_target_module.py").write_text(
+        "def test_imported_module():\n    assert True\n", encoding="utf-8"
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ("tests.test_pkg", "native_target_module::test_imported_module"),
+            root=path,
+            framework="pytest",
+            capture=capture,
+        )
+        == 1
+    )
+    assert capture["argv"][-4:] == [
+        "--pyargs",
+        "--",
+        "./tests.test_pkg",
+        "native_target_module::test_imported_module",
+    ]
+    assert "tests.test_pkg/test_literal.py::test_literal_failure" in capture[
+        "stdout"
+    ].replace("\\", "/")
+    assert "1 failed, 1 passed" in capture["stdout"]
+
+
+@pytest.mark.parametrize("mode", ["worktree", "commit"])
+def test_pytest_discovery_preserves_paths_that_cannot_use_dotted_names(repo, mode):
+    path, _ = repo
+    collision = path / "tests.test_pkg"
+    collision.mkdir()
+    (collision / "test_literal.py").write_text("# collision\n", encoding="utf-8")
+    extended = path / "tests" / "fixture.v1" / "test_extra.py"
+    extended.parent.mkdir()
+    extended.write_text("# fixture\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "track both forms")
+    base = run(path, "rev-parse", "HEAD").strip()
+    extended.write_text("# changed fixture\n", encoding="utf-8")
+    with (path / "tests/test_pkg.py").open("a", encoding="utf-8") as stream:
+        stream.write("\n# changed module\n")
+    if mode == "commit":
+        run(path, "add", "-A")
+        run(path, "commit", "-qm", "modify discovered files")
+    policy = dataclasses.replace(
+        config(path),
+        framework="pytest",
+        prerequisites={"legacy": ("tests.test_pkg",)},
+    )
+    scope = changes(path, base, mode=mode)
+    targeted = selection.select(scope, policy, root=path)
+    assert set(targeted.tests) == {
+        "tests/test_pkg.py",
+        "tests/fixture.v1/test_extra.py",
+    }
+    assert targeted.base_prerequisites == {"legacy"}
+    full = selection.select(scope, policy, root=path, full=True)
+    assert set(targeted.tests) <= set(full.tests)
+    assert "tests.test_pkg" not in full.tests
 
 
 def test_select_rejects_tach_validation_without_json(capsys):
