@@ -611,7 +611,7 @@ def test_entry_pytest_does_not_preflight_reportlog_ahead_of_native_opt_out(
     assert _json_output(result)["tool"] == "pytest"
     assert "--no-dev" in _sync_lines(log)[0]
 
-    env["PYTEST_ADDOPTS"] = '-q --eci-no-auto-report'
+    env["PYTEST_ADDOPTS"] = "-q --eci-no-auto-report"
     opted = _entry(linked, env, "pytest")
     assert opted.returncode == 0, opted.stdout + opted.stderr
     assert _json_output(opted)["tool"] == "pytest"
