@@ -89,19 +89,21 @@ def require_pytest_tool(python: str | Path | None = None) -> tuple[Path, Path, s
             os.fspath(executable),
             "-P",
             "-c",
-            "import importlib.metadata as metadata, pathlib, sys\n"
-            "dist = next(\n"
-            "    (item for item in metadata.distributions()\n"
-            "     if item.metadata.get('Name') == 'pytest'),\n"
-            "    None,\n"
-            ")\n"
-            "if dist is None:\n"
-            "    raise SystemExit('pytest distribution metadata missing')\n"
-            "root = pathlib.Path(sys.argv[1]).resolve()\n"
-            "location = pathlib.Path(dist.locate_file('')).resolve()\n"
-            "if location != root and not location.is_relative_to(root):\n"
-            "    raise SystemExit(f'pytest installed outside {root}: {location}')\n"
-            "print(dist.version)\n",
+            (
+                "import importlib.metadata as metadata, pathlib, sys\n"
+                "dist = next(\n"
+                "    (item for item in metadata.distributions()\n"
+                "     if item.metadata.get('Name') == 'pytest'),\n"
+                "    None,\n"
+                ")\n"
+                "if dist is None:\n"
+                "    raise SystemExit('pytest distribution metadata missing')\n"
+                "root = pathlib.Path(sys.argv[1]).resolve()\n"
+                "location = pathlib.Path(dist.locate_file('')).resolve()\n"
+                "if location != root and not location.is_relative_to(root):\n"
+                "    raise SystemExit(f'pytest installed outside {root}: {location}')\n"
+                "print(dist.version)\n"
+            ),
             os.fspath(prefix),
         ],
         check=False,
@@ -109,11 +111,7 @@ def require_pytest_tool(python: str | Path | None = None) -> tuple[Path, Path, s
         text=True,
         encoding="utf-8",
         errors="replace",
-        env={
-            key: value
-            for key, value in os.environ.items()
-            if key != "PYTHONPATH"
-        },
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
     if probe.returncode != 0:
         detail = (probe.stderr or probe.stdout or "").strip()
@@ -131,11 +129,7 @@ def require_pytest_tool(python: str | Path | None = None) -> tuple[Path, Path, s
         text=True,
         encoding="utf-8",
         errors="replace",
-        env={
-            key: value
-            for key, value in os.environ.items()
-            if key != "PYTHONPATH"
-        },
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
     if version_probe.returncode != 0:
         raise PytestToolError(f"pytest version check failed for {tool}")
