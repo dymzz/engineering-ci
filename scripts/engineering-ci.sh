@@ -74,12 +74,26 @@ operation=$1
 shift
 
 report_disabled=0
+pytest_diagnostic=0
 if [ "${ECI_PYTEST_NO_AUTO_REPORT:-}" = "1" ]; then
   report_disabled=1
 fi
 for argument in "$@"; do
   case "$argument" in
-    --eci-no-auto-report|--eci-no-auto-report=*|--version|-h|--help)
+    --eci-no-auto-report|--eci-no-auto-report=*)
+      report_disabled=1
+      ;;
+    --version|-h|--help)
+      pytest_diagnostic=1
+      ;;
+  esac
+done
+# PYTEST_ADDOPTS is the native opt-out channel; recognize the exact switch
+# without introducing a second general pytest argument parser.
+# shellcheck disable=SC2086
+for native_option in ${PYTEST_ADDOPTS:-}; do
+  case "$native_option" in
+    --eci-no-auto-report|--eci-no-auto-report=*)
       report_disabled=1
       ;;
   esac
@@ -107,7 +121,9 @@ case "$operation" in
     fi
     ;;
   pytest)
-    if [ "$report_disabled" -eq 1 ]; then
+    if [ "$pytest_diagnostic" -eq 1 ]; then
+      scope=pytest-diagnostic
+    elif [ "$report_disabled" -eq 1 ]; then
       scope=pytest-noreport
     else
       scope=pytest

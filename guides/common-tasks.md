@@ -188,7 +188,7 @@ Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 也可将下载后已知报告目录显式传入查询。公开产物的参数别名用于本次产物内的查询与统计，
 跨次节点比较使用适用的原始 Invocation。Live Collector 专项沿用其 opt-in 入口。
 
-已保存的本地 pytest Invocation 可用 `engineering-ci verify report --pytest-invocation <dir>` 查询。
+已保存的本地 pytest Invocation 可用 `scripts/engineering-ci.sh cli verify report --pytest-invocation <dir>` 查询。
 该入口读取最终生产合同并进行独立对账。节点、阶段及历史查询参数见[显式本地综合验证](#显式本地综合验证)。
 
 ### 本地 pytest 试验
@@ -412,8 +412,8 @@ pwsh -NoProfile -File scripts/engineering-ci.ps1 verify --out .artifacts/verify
 scripts/engineering-ci.sh verify --out .artifacts/verify
 ```
 
-入口自动解析共享 `.venv`、候选 `src/`、解释器与 `lefthook`/`pytest`/`ruff`，在实际启动
-Verify 前完成一次只读锁定就绪检查；失败会先停止并给出维护命令。复用共享 `.venv` 的
+入口自动解析共享 `.venv`、候选 `src/`、解释器、绑定的 Lefthook 与 Dagger，在实际启动
+Verify 前完成一次只读 runtime 锁定检查；宿主 pytest/Ruff 不是必要前置，失败会先停止并给出维护命令。复用共享 `.venv` 的
 linked worktree 不需要手工设置 `UV_PROJECT_ENVIRONMENT` / `PYTHONPATH`。维护或直接调试时
 仍可等价运行
 `UV_PROJECT_ENVIRONMENT=<共享环境路径> uv run --locked --no-sync python -P -m engineering_ci.cli verify --out .artifacts/verify`
@@ -540,7 +540,7 @@ main 已包含相应版本且完成 Release Readiness 后，由获授权的操�
 下面命令会触发真正的 Release Workflow；它不提交、不 Push、不创建或合并 PR（`scripts/release.py` 会自动加载所在 checkout 的 `src/`；若在复用共享 `.venv` 的 linked worktree 调用，先设置 `UV_PROJECT_ENVIRONMENT=<共享环境路径>` 并始终携带 `--no-sync`）：
 
 ```powershell
-uv run --locked --no-sync python scripts/release.py publish --repo dymzz/engineering-ci --version v0.7.0 --wait
+scripts/engineering-ci.sh cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
 ```
 
 GitHub 在同一 Run 完成完整验收、生成 Manifest、准备 Draft、读回验证 Asset，再正式发布。
@@ -557,7 +557,7 @@ GitHub 在同一 Run 完成完整验收、生成 Manifest、准备 Draft、读�
 只有需要单独验证候选分支时使用；BRANCH 必须替换为确实包含该版本的远端分支：
 
 ```sh
-uv run --locked --no-sync python scripts/release.py validate --repo dymzz/engineering-ci --version v0.7.0 --ref BRANCH --wait
+scripts/engineering-ci.sh cli release validate --repo dymzz/engineering-ci --version v0.7.0 --ref BRANCH --wait
 ```
 
 它只运行非发布模式；`validated` 与 `published` 分别表示验证通过和正式发布通过。
@@ -608,9 +608,9 @@ fine-grained PAT 不支持 `gh run watch` 时，status 仍只查同一 Run API�
 将输出中的真实 Run ID 传入 `--run`（`scripts/download.py` 会自动加载所在 checkout 的 `src/`；若在复用共享 `.venv` 的 linked worktree 调用，先设置 `UV_PROJECT_ENVIRONMENT=<共享环境路径>` 并始终携带 `--no-sync`）。下例 RUN_ID 表示该明确 ID：
 
 ```sh
-uv run --locked --no-sync python scripts/download.py --repo dymzz/engineering-ci --run RUN_ID --save-log
-uv run --locked --no-sync python scripts/download.py --repo dymzz/engineering-ci --run RUN_ID --artifact core-tests --out .test-tools/run-evidence
-uv run --locked --no-sync python scripts/download.py --repo dymzz/engineering-ci --interactive
+scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --run RUN_ID --save-log
+scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --run RUN_ID --artifact core-tests --out .test-tools/run-evidence
+scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --interactive
 ```
 
 下载不会 Dispatch。日志为选定 attempt 的 `run.log`，Artifact 由 gh 按 Run 下载；

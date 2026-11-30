@@ -509,6 +509,11 @@ eci_entry_validate() {
       _eci_require_ruff || return 1
       return 0
       ;;
+    pytest-diagnostic)
+      _eci_validate_interpreter || return 1
+      _eci_require_pytest no-report || return 1
+      return 0
+      ;;
   esac
   _eci_validate_environment || return 1
   case "$_eci_scope" in
@@ -542,7 +547,7 @@ eci_entry_export() {
   # shellcheck disable=SC2031
   export UV_PROJECT="$_eci_native_project"
   case "$_eci_scope" in
-    pytest|pytest-noreport|ruff)
+    pytest|pytest-noreport|pytest-diagnostic|ruff)
       unset PYTHONPATH
       ;;
     *)
