@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import shutil
@@ -797,11 +798,23 @@ def test_real_pytest_probe_uses_dispatch_import_environment(tmp_path, entry_env)
     )
     sh_bin = shutil.which("sh", path=entry_env.get("PATH"))
     assert sh_bin, "POSIX sh executable not found"
+    project = tmp_path / "locked project"
+    project.mkdir()
+    lock = (
+        "version = 1\n\n"
+        "[[package]]\n"
+        'name = "pytest"\n'
+        f'version = "{importlib.metadata.version("pytest")}"\n\n'
+        "[[package]]\n"
+        'name = "pytest-reportlog"\n'
+        f'version = "{importlib.metadata.version("pytest-reportlog")}"\n'
+    )
+    (project / "uv.lock").write_text(lock, encoding="utf-8")
     env = {
         **entry_env,
         "ECI_ENV_DIR": sys.prefix,
         "ECI_PYTHON": sys.executable,
-        "ECI_PROJECT_ROOT": str(ROOT),
+        "ECI_PROJECT_ROOT": str(project),
         "PYTHONPATH": str(shadow),
     }
     result = subprocess.run(
