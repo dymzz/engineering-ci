@@ -15,7 +15,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-V01 — Obligation coverage
 
 - **Discover:** Start with existing and new goals, contracts, invariants and risks; derive verification obligations independently. Trace property ↔ tests/Checks/acceptance criteria ↔ actual verification, including unique positive, negative, failure and boundary cases.
-- **Challenge:** Challenge unproved properties despite green CI, irrelevant or duplicate proof and mismatched risk. Which necessary property lacks a test or appropriate evidence, and which existing evidence already proves it? Test count/format success is not coverage.
+- **Challenge:** Challenge unproved properties despite green CI, irrelevant or duplicate proof and mismatched risk. Which necessary property lacks a test or appropriate evidence, and which existing evidence already proves it? Test count/format success is not coverage. Separate proof needed to establish the present defect or current candidate behavior from proof of a proposed repair. For the latter, specify the property, actual entry/input, expected observation, evidence and responsible role for the next implementation submission. Reuse relevant original positive and negative evidence without repeating it absent an applicability reason.
 - **Record:** Record obligation, property and actual proof/contradiction or missing proof, evidence applicability and unexamined properties.
 
 <a name="eci-v02"></a>
@@ -32,7 +32,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 
 - **Discover:** Start with actual entry, inputs, configuration, version, environment and scope → native exit/result, including new verification systems and methods. Trace the claimed proof back to these facts.
 - **Challenge:** Challenge substitutes: doubles, source reasoning and isolated probes cannot establish real locked candidate execution or a different entry. Select native verification according to actual changes and risk; reuse applicable observations, rather than re-run for form.
-- **Record:** Record native invocation/result reference or explicit proof type, binding and scope, exceptions and unverified behavior.
+- **Record:** Record native invocation/result reference or explicit proof type, binding and scope, exceptions and unverified behavior. Review-record checks establish only their actual data-consistency properties; they are not tests of reviewed engineering behavior. Assess additional verification by the unique property it proves and actual effort.
 
 <a name="eci-v04"></a>
 

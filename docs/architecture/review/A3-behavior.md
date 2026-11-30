@@ -15,7 +15,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-B01 — Entries
 
 - **Discover:** Start from actual execution/event entries, APIs, services, automation and external consumers, including added, replaced and removed entries. Trace each to actual behavior and reverse from shared implementation to other entry paths.
-- **Challenge:** Challenge assumptions that one successful entry proves another, that a registered entry is used, or that removal has no caller. Examine distinct inputs, dispatch and behavior along affected entries.
+- **Challenge:** Challenge assumptions that one successful entry proves another, that a registered entry is used, or that removal has no caller. Examine distinct inputs, dispatch and behavior along affected entries. For multiple consumers of the same public input, compare interpretation, scope, failure behavior and reported identity on the same applicable input or Source. Determine whether the observable contract differs, including meaningful boundary cases.
 - **Record:** Record entry, trigger/caller, actual path, behavior/evidence type and unexamined entries; share observations for common behavior without conflating distinct paths.
 
 <a name="eci-b02"></a>

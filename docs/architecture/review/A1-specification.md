@@ -31,7 +31,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-S03 — Responsibility and reuse
 
 - **Discover:** Start from each changed responsibility, independently locate its existing owner, public implementation, mature native capability and actual consumers. Compare baseline and candidate responsibility → component → interface → consumer, including moved and overlapping duties.
-- **Challenge:** If the new mechanism were removed, which obligation could not be met by reuse, an extension of the existing authority, native tools, or a replacement? Compare viable alternatives for cohesion, boundaries, value and migration; substantiate parallel implementation, forwarding or native reimplementation, not just similar names. Repeated same-root failures warrant reassessing the mechanism, not just its next patch.
+- **Challenge:** Compare the actual obligation and the candidate with viable new implementation, reuse, extension, restructuring and replacement. Evaluate functionality, cohesion, boundaries, integration, cost, benefits and migration by the same criteria. Establish concrete duplication, missing capability or other consequences with evidence rather than presupposing an architectural preference. Repeated same-root failures warrant reassessing the mechanism, not just its next patch.
 - **Record:** Record the concrete public entry, its limitations, affected consumers, chosen alternative and evidence of necessity or duplication. Leave unlocated authority explicit.
 
 <a name="eci-s04"></a>
@@ -55,7 +55,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-S06 — Tools and selection
 
 - **Discover:** Start with the actual problem, constraints and pinned native tools; locate their documented or observed capabilities, version, limitations and existing integrations. Compare native reuse, justified extension and suitable alternatives against the same obligations.
-- **Challenge:** Challenge each new abstraction, dependency, configuration or compatibility layer: what native limitation or engineering benefit justifies it? Reconsider the mechanism when repeated fixes or cost growth undermine its value. Do not defer reasonable design in the name of defense or equate minimal code with optimal design.
+- **Challenge:** Compare the candidate and feasible alternatives against actual native capabilities, constraints, functionality, cost and engineering benefit. Identify demonstrated needs and limitations, including existing mechanisms that no longer meet the goal. Reconsider the mechanism when repeated fixes or cost growth undermine its value. Do not defer reasonable design in the name of defense or equate minimal code with optimal design.
 - **Record:** Record native capability and version evidence, unmet requirements, feasible options, trade-offs and applicable measured benefit or unmeasured cost.
 
 <a name="eci-s07"></a>

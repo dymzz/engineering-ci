@@ -15,7 +15,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-T01 — Changes and references
 
 - **Discover:** Start from actual net and revision diffs (including deletions and replacements); discover all applicable object types, definitions, configurations and resources. Follow definitions to calls, reads, references and external consumers; independently search consumers back to changed providers in both revisions.
-- **Challenge:** Challenge the candidate's impact list: find unchanged readers, indirect/dynamic references and broken relations from removed objects. Distinguish actual dependencies from concurrent PR file overlap.
+- **Challenge:** Challenge the candidate's impact list: find unchanged readers, indirect/dynamic references and broken relations from removed objects. Distinguish actual dependencies from concurrent PR file overlap. When a finding exposes a shared dependency mechanism, enumerate relevant providers and independently search actual consumers, including unchanged instances. Extend along observed effects; record the search universe, direction, results and unexamined relationship classes rather than stopping at the first example.
 - **Record:** Record changed objects, forward/reverse search universe, observed added/removed edges, exclusions, breaks and unresolved relation classes; no static-only claim of dynamic completeness.
 
 <a name="eci-t02"></a>
@@ -55,7 +55,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-T06 — Contract handoff
 
 - **Discover:** Start with actual new/existing producer outputs and consumer inputs, including interfaces, data and artifacts. Trace each relevant handoff in both directions, including original references and derived consumption, replaced interfaces and migration paths.
-- **Challenge:** Challenge field/path/name/version mismatches, identity changes, missing or failed output, incompatible assumptions and parallel contracts. Determine whether existing consumers actually migrate and whether producers fulfill their expectations.
+- **Challenge:** Challenge field/path/name/version mismatches, identity changes, missing or failed output, incompatible assumptions and parallel contracts. Determine whether existing consumers actually migrate and whether producers fulfill their expectations. Trace public contracts in both directions across actual entries and consumers; include input interpretation, identity, materialization, implementation dependencies, version propagation, native results and downstream evidence where applicable. Check dependencies introduced by a repair as well as the original defect.
 - **Record:** Record producer, consumer, specific contract/field and revision, compatibility, failure behavior, migration evidence and remaining edges.
 
 <a name="eci-t07"></a>
