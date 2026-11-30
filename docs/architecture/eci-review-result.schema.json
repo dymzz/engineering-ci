@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:eci:review:result:draft:2.0",
+  "$id": "urn:eci:review:result:draft:2.1",
   "title": "ECI review result — experimental output contract",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "2.0"
+      "const": "2.1"
     },
     "baseline": {
       "type": "object",
@@ -66,7 +66,7 @@
     },
     "result_kind": {
       "enum": [
-        "complete_request",
+        "aggregate",
         "partial_batch"
       ]
     },
@@ -279,12 +279,20 @@
           },
           "reason": {
             "$ref": "#/$defs/text"
+          },
+          "check_refs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/fact_ref"
+            },
+            "uniqueItems": true
           }
         },
         "required": [
           "rule_id",
           "subject_refs",
-          "reason"
+          "reason",
+          "check_refs"
         ],
         "additionalProperties": false
       },
@@ -311,6 +319,64 @@
         "rationale"
       ],
       "additionalProperties": false
+    },
+    "reconciliation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "source_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "fact_ref": {
+            "$ref": "#/$defs/fact_ref"
+          },
+          "action": {
+            "enum": [
+              "updated",
+              "resolved",
+              "transferred",
+              "not_applicable",
+              "deduplicated"
+            ]
+          },
+          "target_ref": {
+            "$ref": "#/$defs/fact_ref"
+          },
+          "reason": {
+            "$ref": "#/$defs/text"
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/text"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "owner_ref": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/text"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "source_sha256",
+          "fact_ref",
+          "action",
+          "target_ref",
+          "reason",
+          "evidence_refs",
+          "owner_ref"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
@@ -323,7 +389,8 @@
     "evidence",
     "findings",
     "unresolved",
-    "disposition"
+    "disposition",
+    "reconciliation"
   ],
   "additionalProperties": false,
   "allOf": [
@@ -342,7 +409,7 @@
       "then": {
         "properties": {
           "result_kind": {
-            "const": "complete_request"
+            "const": "aggregate"
           },
           "unresolved": {
             "maxItems": 0
@@ -398,7 +465,7 @@
       "if": {
         "properties": {
           "result_kind": {
-            "const": "complete_request"
+            "const": "aggregate"
           }
         },
         "required": [
@@ -941,6 +1008,10 @@
           }
         }
       ]
+    },
+    "fact_ref": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
     }
   }
 }
