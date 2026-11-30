@@ -15,13 +15,15 @@ import os
 import subprocess
 import sys
 import tomllib
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from engineering_ci import (
     check_contract,
     expected_checks,
+    git_source,
     hygiene,
     plan_contract,
     semconv_registry,
@@ -1284,8 +1286,6 @@ def _diff_deleted_paths(root, *diff_args, env=None):
 
 def tree_content_id(root, tree):
     """Content id for a Git tree, matching directory_content_id on a raw checkout."""
-    from . import git_source
-
     root = Path(root).resolve()
     if _resolve_git_dir(root) is None:
         return None
@@ -1922,27 +1922,57 @@ def _normalized(path):
     return path.replace("\\", "/")
 
 
-def _pytest_literal_targets(root, config, tree=None):
-    if config.framework != "pytest":
+def _pytest_source_path(path):
+    value = PurePosixPath(_normalized(path))
+    if value.is_absolute() or ".." in value.parts or ":" in value.as_posix():
         return None
+    return value.as_posix()
+
+
+def _pytest_source_lookup(root, tree=None):
+    """Observe target membership in the requested Source, using Git for a Tree."""
     if tree is not None:
-        listing = _git(root, "ls-tree", "--name-only", "-z", tree)
-        if listing.returncode == 0:
-            return frozenset(listing.stdout.split("\0"))
-    return frozenset(path.name for path in root.iterdir())
+        listing = _git(root, "ls-tree", "-rt", "-z", tree)
+        if listing.returncode != 0:
+            raise SelectionError("pytest_target_tree_unavailable")
+        members = {".": "directory"}
+        for row in listing.stdout.split("\0"):
+            if row:
+                metadata, path = row.split("\t", 1)
+                mode = metadata.split(" ", 1)[0]
+                members[path] = (
+                    "directory"
+                    if mode == "040000"
+                    else "file"
+                    if mode.startswith("100")
+                    else "other"
+                )
+        return members.get
+
+    def lookup(path):
+        try:
+            stat_source_file(root, path)
+        except OSError:
+            member = root / path
+            if member.is_symlink():
+                return "other"
+            return "directory" if member.is_dir() else None
+        return "file"
+
+    return lookup
 
 
-def _discovered_test_target(path, literal_targets):
+def _discovered_test_target(path, source_lookup):
     parts = path.with_suffix("").parts
     dotted = ".".join(parts)
-    if literal_targets is not None and (
-        dotted in literal_targets or any("." in part for part in parts)
+    if source_lookup is not None and (
+        source_lookup(dotted) is not None or any("." in part for part in parts)
     ):
         return path.as_posix()
     return dotted
 
 
-def _test_modules(root, tests_dir_rel, literal_targets):
+def _test_modules(root, tests_dir_rel, source_lookup):
     relative = Path(tests_dir_rel)
     tests_dir = root / relative
     if not tests_dir.is_dir():
@@ -1950,7 +1980,7 @@ def _test_modules(root, tests_dir_rel, literal_targets):
     return tuple(
         sorted(
             _discovered_test_target(
-                relative / path.relative_to(tests_dir), literal_targets
+                relative / path.relative_to(tests_dir), source_lookup
             )
             for path in tests_dir.rglob("test_*.py")
             if path.is_file()
@@ -1958,7 +1988,7 @@ def _test_modules(root, tests_dir_rel, literal_targets):
     )
 
 
-def _tree_test_modules(root, tree, tests_dir_rel, literal_targets):
+def _tree_test_modules(root, tree, tests_dir_rel, source_lookup):
     rel_dir = _normalized(tests_dir_rel).strip("/")
     ls = _git(root, "ls-tree", "-r", "--name-only", "-z", tree, "--", rel_dir)
     if ls.returncode != 0:
@@ -1973,8 +2003,52 @@ def _tree_test_modules(root, tree, tests_dir_rel, literal_targets):
             continue
         if not p.is_relative_to(Path(rel_dir)):
             continue
-        modules.append(_discovered_test_target(p, literal_targets))
+        modules.append(_discovered_test_target(p, source_lookup))
     return tuple(sorted(modules))
+
+
+def _configured_pytest_target(target, lookup):
+    """Keep configured module aliases bound to their corresponding files."""
+    literal, mapped = pytest_target_candidates(target)
+    if literal is None or lookup(literal) is None:
+        return target
+    if mapped is not None:
+        if lookup(mapped) == "file":
+            return _with_pytest_node(mapped, target)
+        raise SelectionError(f"pytest_config_target_ambiguous: {literal}")
+    return "./" + target
+
+
+def _pytest_target_key(target, lookup):
+    literal, mapped = pytest_target_candidates(target)
+    if mapped is not None and lookup(mapped) == "file":
+        return "file", mapped, target.partition("::")[2]
+    if literal is not None:
+        return "module", literal, target.partition("::")[2]
+    path, _, node = target.partition("::")
+    normalized = _pytest_source_path(path) or path
+    return lookup(normalized) or "path", normalized, node
+
+
+def _pytest_targets_overlap(left, right):
+    left_kind, left_path, left_node = left
+    right_kind, right_path, right_node = right
+    if left_kind != "module" and right_kind != "module":
+        if left_kind == "directory" and PurePosixPath(right_path).is_relative_to(
+            left_path
+        ):
+            return True
+        if right_kind == "directory" and PurePosixPath(left_path).is_relative_to(
+            right_path
+        ):
+            return True
+    return (left_kind, left_path) == (right_kind, right_path) and (
+        not left_node
+        or not right_node
+        or left_node == right_node
+        or left_node.startswith((right_node + "::", right_node + "["))
+        or right_node.startswith((left_node + "::", left_node + "["))
+    )
 
 
 def _tach_graph_text(text):
@@ -2292,12 +2366,14 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
         bool(exec_tree)
         and _git(root, "cat-file", "-e", f"{exec_tree}^{{tree}}").returncode == 0
     )
-    literal_targets = _pytest_literal_targets(
-        root, config, exec_tree if tree_in_odb else None
+    source_lookup = (
+        _pytest_source_lookup(root, exec_tree if tree_in_odb else None)
+        if config.framework == "pytest"
+        else None
     )
     if tree_in_odb:
         tree_tests = _tree_test_modules(
-            root, exec_tree, config.tests_dir, literal_targets
+            root, exec_tree, config.tests_dir, source_lookup
         )
         resolved_all_tests = (
             tree_tests
@@ -2305,13 +2381,13 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             else (
                 tuple(all_tests)
                 if all_tests is not None
-                else _test_modules(root, config.tests_dir, literal_targets)
+                else _test_modules(root, config.tests_dir, source_lookup)
             )
         )
     elif all_tests is not None:
         resolved_all_tests = tuple(all_tests)
     else:
-        resolved_all_tests = _test_modules(root, config.tests_dir, literal_targets)
+        resolved_all_tests = _test_modules(root, config.tests_dir, source_lookup)
     if full:
         return _escalated(
             changes,
@@ -2368,7 +2444,13 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
     deleted_set = {_normalized(item) for item in getattr(changes, "deleted_paths", ())}
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
-    direct_aliases = set()
+
+    def add_configured_target(target, reason):
+        if source_lookup is not None:
+            target = _configured_pytest_target(target, source_lookup)
+        selected.add(target)
+        reasons.setdefault(target, []).append(reason)
+
     for path in paths:
         if _is_ignored(path, config):
             continue
@@ -2376,8 +2458,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
         if rules:
             for rule in rules:
                 for test in rule.tests:
-                    selected.add(test)
-                    reasons.setdefault(test, []).append(rule.reason)
+                    add_configured_target(test, rule.reason)
         if (
             path.startswith(config.tests_dir.rstrip("/") + "/")
             and path.endswith(".py")
@@ -2402,8 +2483,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     root=root,
                 )
             test_path = Path(path)
-            target = _discovered_test_target(test_path, literal_targets)
-            direct_aliases.add(_discovered_test_target(test_path, None))
+            target = _discovered_test_target(test_path, source_lookup)
             selected.add(target)
             reasons.setdefault(target, []).append(
                 f"Direct test file modification: {path}"
@@ -2441,17 +2521,30 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                 )
         for module in sorted(impacted):
             for test in config.module_tests.get(module, ()):
-                selected.add(test)
-                reasons.setdefault(test, []).append(
-                    f"Impacted by Python module: {module}"
-                )
+                add_configured_target(test, f"Impacted by Python module: {module}")
     ordered = tuple(sorted(selected))
-    prerequisite_targets = selected | direct_aliases
-    base_prereqs = frozenset(
-        name
-        for name, tests in config.prerequisites.items()
-        if prerequisite_targets.intersection(tests)
-    )
+    if source_lookup is None:
+        base_prereqs = frozenset(
+            name
+            for name, tests in config.prerequisites.items()
+            if selected.intersection(tests)
+        )
+    else:
+        identities = {_pytest_target_key(test, source_lookup) for test in selected}
+        base_prereqs = frozenset(
+            name
+            for name, tests in config.prerequisites.items()
+            if any(
+                _pytest_targets_overlap(
+                    chosen,
+                    _pytest_target_key(
+                        _configured_pytest_target(test, source_lookup), source_lookup
+                    ),
+                )
+                for test in tests
+                for chosen in identities
+            )
+        )
     prerequisites = set(base_prereqs)
     if config.dependency_edges:
         active_checks = _active_check_names(changes, config, root)
@@ -3276,8 +3369,10 @@ def _ref_source_snapshot(
                 tach_graph_digest = f"sha256:{_json_sha256({'modules': list(tg[0]), 'reverse': {k: list(v) for k, v in sorted(tg[1].items())}})}"
             except SelectionError:
                 tach_graph_digest = None
-        literals = _pytest_literal_targets(root, config, tree)
-        tree_tests = _tree_test_modules(root, tree, config.tests_dir, literals)
+        lookup = (
+            _pytest_source_lookup(root, tree) if config.framework == "pytest" else None
+        )
+        tree_tests = _tree_test_modules(root, tree, config.tests_dir, lookup)
         tests_modules = list(tree_tests) if tree_tests is not None else []
         tests_digest = f"sha256:{_json_sha256(tests_modules)}"
     else:
@@ -3302,6 +3397,39 @@ def _ref_source_snapshot(
         "selection_digest": selection_digest,
     }
     return {**body, "snapshot_digest": f"sha256:{_json_sha256(body)}"}
+
+
+def _pytest_inventory_path(target):
+    literal, mapped = pytest_target_candidates(target)
+    if literal is not None:
+        return mapped
+    return _pytest_source_path(target.partition("::")[0])
+
+
+def _test_inventory_contains(selected, inventory, *, pytest):
+    if not pytest:
+        return set(selected).issubset(inventory)
+    labels = set(inventory)
+    paths = {
+        PurePosixPath(path)
+        for target in labels
+        if (path := _pytest_inventory_path(target)) is not None
+    }
+    for target in selected:
+        path = _pytest_inventory_path(target)
+        if path is None:
+            return False
+        literal, mapped = pytest_target_candidates(target)
+        # Discovery retains a plain file path on a literal/alias collision.
+        # An unqualified legacy label cannot prove membership in that case.
+        if mapped in labels and literal not in labels:
+            return False
+        member = PurePosixPath(path)
+        if member in paths:
+            continue
+        if "::" in target or not any(file.is_relative_to(member) for file in paths):
+            return False
+    return True
 
 
 def verify_per_ref_source_snapshot(
@@ -3357,7 +3485,13 @@ def verify_per_ref_source_snapshot(
         if sel_entry.get("status") not in {"blocked", "not_applicable"}:
             if config_binding.get("status") not in {"verified", "event_shared"}:
                 raise SelectionError("expected_per_ref_source_unverifiable")
-            if not set(sel_entry.get("tests") or ()).issubset(set(tests_modules)):
+            config = (inputs or {}).get("config") or {}
+            policy = config.get("normalized") or {}
+            if not _test_inventory_contains(
+                sel_entry.get("tests") or (),
+                tests_modules,
+                pytest=policy.get("framework") == "pytest",
+            ):
                 raise SelectionError("expected_per_ref_source_unverifiable")
     if plan_ref is not None:
         for key in (
@@ -3502,8 +3636,8 @@ def verify_materialized_source_snapshot(
         snap.get("tach_sha256") is not None or snap.get("tach_graph_digest") is not None
     ):
         raise SelectionError("expected_per_ref_source_unverifiable")
-    literals = _pytest_literal_targets(mat_path, sel_cfg)
-    mat_tests = list(_test_modules(mat_path, sel_cfg.tests_dir, literals))
+    lookup = _pytest_source_lookup(mat_path) if sel_cfg.framework == "pytest" else None
+    mat_tests = list(_test_modules(mat_path, sel_cfg.tests_dir, lookup))
     if mat_tests != list(snap.get("tests_modules") or ()):
         raise SelectionError("expected_per_ref_source_unverifiable")
     if plan_ref is not None:
@@ -3903,8 +4037,8 @@ def plan(
         tach_graph = _tach_graph(tach_path)
     except SelectionError:
         tach_graph = None
-    literals = _pytest_literal_targets(root, config)
-    all_tests = _test_modules(root, config.tests_dir, literals)
+    lookup = _pytest_source_lookup(root) if config.framework == "pytest" else None
+    all_tests = _test_modules(root, config.tests_dir, lookup)
     graph = _graph_validation(selection, config, root, tach_validation)
     profile_changed = False
     if resolved_profile_path is not None:
@@ -4545,6 +4679,11 @@ def pytest_target_candidates(target: str) -> tuple[str | None, str | None]:
     return path, mapped
 
 
+def _with_pytest_node(path, target):
+    _, separator, node = target.partition("::")
+    return path + separator + node
+
+
 def pytest_native_target(
     target: str, *, literal: bool, mapped_file: str | None
 ) -> tuple[str, bool]:
@@ -4552,8 +4691,7 @@ def pytest_native_target(
     if literal or target.startswith("@"):
         return "./" + target, False
     if mapped_file is not None:
-        _, separator, node = target.partition("::")
-        return mapped_file + separator + node, False
+        return _with_pytest_node(mapped_file, target), False
     module, _ = pytest_target_candidates(target)
     return target, module is not None
 
@@ -4578,6 +4716,41 @@ def pytest_target_arguments(resolved: list[tuple[str, bool]]) -> list[str]:
     ]
 
 
+def _host_pytest_targets(targets, root, tree):
+    live = _pytest_source_lookup(root)
+    bound = _pytest_source_lookup(root, tree) if tree else live
+    resolved = []
+    for target in targets:
+        literal, mapped = pytest_target_candidates(target)
+        argument, module = pytest_native_target(
+            target,
+            literal=literal is not None and bound(literal) is not None,
+            mapped_file=mapped
+            if mapped is not None and bound(mapped) == "file"
+            else None,
+        )
+        if tree and not module:
+            relative = _pytest_source_path(argument.partition("::")[0])
+            if relative is None or (
+                bound(relative) is None and live(relative) is not None
+            ):
+                raise SelectionError("pytest_target_source_mismatch")
+        resolved.append((argument, module))
+    return pytest_target_arguments(resolved)
+
+
+def _pytest_bound_pythonpath(pythonpath, checkout, source):
+    paths = []
+    for path in pythonpath.split(os.pathsep) if pythonpath else ():
+        member = (checkout / path).resolve()
+        paths.append(
+            str(source / member.relative_to(checkout))
+            if member.is_relative_to(checkout)
+            else str(member)
+        )
+    return os.pathsep.join(paths)
+
+
 def run_tests(
     modules,
     *,
@@ -4591,6 +4764,7 @@ def run_tests(
     junit_path=None,
     capture=None,
     full_suite=False,
+    source_overlay=None,
 ):
     """Run selected targets with their native framework; return the native exit."""
     modules = tuple(modules)
@@ -4611,53 +4785,79 @@ def run_tests(
                 capture["source_refusal"] = refusal
             print(f"execution refused: {refusal}", file=sys.stderr)
             return 4
-    environment = dict(os.environ)
-    if expected_tree is not None or index_tree is not None:
-        environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-    source = str((root / src_root).resolve())
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
-    executable = python or sys.executable
+    tree = index_tree or expected_tree
     if framework == "pytest":
-        command = [executable, "-X", "utf8", "-m", "pytest", "-q"]
+        arguments = ["-q"]
         if full_suite and (root / "tests" / "_eci_pytest_scope.py").is_file():
-            command.append("--full-suite")
+            arguments.append("--full-suite")
         if junit_path is not None:
-            command.append(f"--junitxml={Path(junit_path).resolve()}")
-        resolved = []
-        source_entries = {path.name for path in root.iterdir()}
-        for target in modules:
-            literal_path, candidate = pytest_target_candidates(target)
-            literal = literal_path in source_entries
-            if candidate is not None and not literal:
-                try:
-                    stat_source_file(root, candidate)
-                except OSError:
-                    candidate = None
-            resolved.append(
-                pytest_native_target(target, literal=literal, mapped_file=candidate)
-            )
-        command.extend(pytest_target_arguments(resolved))
+            arguments.append(f"--junitxml={Path(junit_path).resolve()}")
+        try:
+            if tree and _pytest_source_path(src_root) is None:
+                raise SelectionError("pytest_target_source_mismatch")
+            arguments.extend(_host_pytest_targets(modules, root, tree))
+        except SelectionError as error:
+            if capture is not None:
+                capture["source_refusal"] = error.code
+            print(f"execution refused: {error.code}", file=sys.stderr)
+            return 4
     elif framework == "unittest":
-        command = [executable, "-X", "utf8", "-m", "unittest", *modules, "-v"]
+        arguments = [*modules, "-v"]
     else:
         raise SelectionError("framework_unsupported")
-    result = subprocess.run(
-        command,
-        cwd=root,
-        env=environment,
-        check=False,
-        capture_output=capture is not None,
-        text=capture is not None,
-        encoding="utf-8" if capture is not None else None,
-        errors="replace" if capture is not None else None,
-    )
+    executable = python or sys.executable
+    command = [executable, "-X", "utf8", "-m", framework, *arguments]
+    with ExitStack() as cleanup:
+        checkout, environment = root, dict(os.environ)
+        materialized = bool(tree and framework == "pytest")
+        if materialized:
+            try:
+                checkout, environment = cleanup.enter_context(
+                    git_source.materialized_tree(
+                        root, tree, head=_resolve(root, "HEAD")
+                    )
+                )
+            except (git_source.GitSourceError, OSError) as error:
+                if capture is not None:
+                    capture["source_refusal"] = "pytest_target_materialization_failed"
+                print(
+                    f"execution refused: pytest_target_materialization_failed: {error}",
+                    file=sys.stderr,
+                )
+                return 4
+        if source_overlay is not None:
+            checkout = cleanup.enter_context(source_overlay(checkout))
+            environment["ENGINEERING_CI_ARTIFACT_DIR"] = str(checkout)
+        if materialized:
+            environment["PYTHONPATH"] = _pytest_bound_pythonpath(
+                environment.get("PYTHONPATH"), root.resolve(), checkout
+            )
+        if tree:
+            environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        source = str((checkout / src_root).resolve())
+        existing = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
+        result = subprocess.run(
+            command,
+            cwd=checkout,
+            env=environment,
+            check=False,
+            capture_output=capture is not None,
+            text=capture is not None,
+            encoding="utf-8" if capture is not None else None,
+            errors="replace" if capture is not None else None,
+        )
     if capture is not None:
         capture["stdout"] = result.stdout or ""
         capture["stderr"] = result.stderr or ""
         capture["argv"] = command
         capture["executable"] = executable
-        capture["execution_source"] = str(root.resolve())
+        capture["execution_source"] = str(checkout.resolve())
+        if materialized or source_overlay is not None:
+            kind = "materialized_git_tree" if materialized else "worktree"
+            if source_overlay is not None:
+                kind += "_with_generated"
+            capture["execution_source_kind"] = kind
     return result.returncode
 
 

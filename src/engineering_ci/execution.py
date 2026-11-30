@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import (
@@ -6608,6 +6609,13 @@ def run_host_check(
     return decorated[0]
 
 
+@contextmanager
+def _pytest_consumer_view(source, *, artifacts):
+    temporary, checkout = build_consumer_view(source, artifacts)
+    with temporary:
+        yield checkout
+
+
 def _blocked_consumer_entry(name, selected_status, reason, blocked_by):
     return {
         "name": name,
@@ -6968,7 +6976,12 @@ def _execute_with_dependencies(
             temporary = None
             test_root = root
             artifact_env = artifact_root
-            if test_files:
+            test_options = {}
+            if test_files and framework == "pytest":
+                test_options["source_overlay"] = functools.partial(
+                    _pytest_consumer_view, artifacts=test_files
+                )
+            elif test_files:
                 temporary, test_root = build_consumer_view(root, test_files)
                 artifact_env = test_root
             previous_env = os.environ.get("ENGINEERING_CI_ARTIFACT_DIR")
@@ -6995,6 +7008,7 @@ def _execute_with_dependencies(
                     junit_path=junit_path,
                     capture=native,
                     full_suite=bool(chosen.get("full_tests")),
+                    **test_options,
                 )
             finally:
                 if previous_env is None:
@@ -7164,21 +7178,25 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
     tests = report.get("tests") or {}
     if tests.get("observation") and not tests.get("check_contract"):
         origin, _, parent = _result_origin_and_runner(report["execution_context"])
+        observation = tests["observation"]
+        actual = observation.get("execution_source_kind", "worktree")
+        implementation_sources = {
+            "engineering_ci/execution.py": Path(__file__),
+            "engineering_ci/selection.py": Path(selection.__file__),
+        }
+        if actual.startswith("materialized_git_tree"):
+            implementation_sources["engineering_ci/git_source.py"] = Path(
+                git_source.__file__
+            )
         impl, hashes = native_producer.implementation(
-            "engineering-ci/host/tests",
-            {
-                "engineering_ci/execution.py": Path(__file__),
-                "engineering_ci/selection.py": Path(selection.__file__),
-            },
+            "engineering-ci/host/tests", implementation_sources
         )
         native_producer.test_check(
             tests,
             framework=report["framework"],
             targets=report["targets"],
-            observation={**tests["observation"], "parent_execution_context": parent},
-            source=native_producer.source_reference(
-                report.get("plan"), actual="worktree"
-            ),
+            observation={**observation, "parent_execution_context": parent},
+            source=native_producer.source_reference(report.get("plan"), actual=actual),
             context=report["execution_identity"],
             impl=impl,
             origin=origin,

@@ -2080,6 +2080,63 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
     assert raised_tampered_export.value.code == "expected_per_ref_source_unverifiable"
 
 
+def test_pytest_collision_plan_verifies_with_odb_and_materialized_source(
+    repo, tmp_path
+):
+    path, _ = repo
+    policy = path / "ci-selection.toml"
+    policy.write_text(
+        policy.read_text(encoding="utf-8").replace(
+            'framework = "unittest"', 'framework = "pytest"'
+        )
+        + "\n[push]\nselect_tests = true\n"
+        + '\n[[non_code_rules]]\nexact = "data/trigger.txt"\n'
+        + 'tests = ["tests.test_pkg::PackageTests::test_ok"]\nreason = "bound dependency"\n',
+        encoding="utf-8",
+    )
+    collision = path / "tests.test_pkg"
+    collision.mkdir()
+    (collision / "test_wrong.py").write_text(
+        "def test_wrong(): pass\n", encoding="utf-8"
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "bind configuration and alternate literal")
+    base = run(path, "rev-parse", "HEAD").strip()
+    data = path / "data/trigger.txt"
+    data.parent.mkdir(exist_ok=True)
+    data.write_text("changed\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "change the mapped input")
+    head = run(path, "rev-parse", "HEAD").strip()
+
+    cfg = selection.load_config(policy)
+    changes = selection.changeset_multi(
+        path, [("refs/heads/main", head, "refs/heads/main", base)], config=cfg
+    )
+    chosen = selection.select(changes, cfg, root=path)
+    plan = selection.plan(chosen, config=cfg, config_path=policy, root=path)
+    ref = plan["selection"]["per_ref"][0]
+    assert ref["tests"] == ["tests/test_pkg.py::PackageTests::test_ok"]
+    assert "tests/test_pkg.py" in ref["source_snapshot_ref"]["tests_modules"]
+    assert (
+        expected_checks.verify_per_ref_source_handoff(plan, root=path)["origin"]
+        == "git_odb"
+    )
+    assert plan_contract.validate(plan, root=path) is plan
+
+    tree = ref["tree"]
+    exported = _export_tree(path, tree, tmp_path / "export_collision", tmp_path)
+    _rmtree(path / ".git")
+    sources = {tree: exported}
+    assert (
+        expected_checks.verify_per_ref_source_handoff(
+            plan, materialized_sources=sources
+        )["origin"]
+        == "materialized_source_tree"
+    )
+    assert plan_contract.validate(plan, materialized_sources=sources) is plan
+
+
 def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
     repo, tmp_path
 ):

@@ -666,6 +666,115 @@ def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(rep
     assert "1 failed, 1 passed" in capture["stdout"]
 
 
+@pytest.mark.parametrize("origin", ["module", "non_code"])
+def test_configured_pytest_target_and_prerequisite_keep_file_identity(repo, origin):
+    path, _ = repo
+    literal = path / "tests.test_pkg"
+    literal.mkdir()
+    (literal / "test_wrong.py").write_text("def test_wrong(): pass\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "track a literal collision")
+    base = run(path, "rev-parse", "HEAD").strip()
+    alias = "tests.test_pkg::PackageTests::test_ok"
+    if origin == "module":
+        changed = path / "src/pkg/sub.py"
+    else:
+        changed = path / "data/input.txt"
+        changed.parent.mkdir(exist_ok=True)
+    changed.write_text("# changed\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "change a configured input")
+    policy = dataclasses.replace(
+        config(path),
+        framework="pytest",
+        strict_modules=False,
+        module_tests={"pkg.sub": (alias,)},
+        non_code_rules=(
+            selection.NonCodeRule(None, "data/input.txt", (alias,), "fixture"),
+        ),
+        prerequisites={
+            "alias": ("tests.test_pkg",),
+            "file": ("tests/test_pkg.py",),
+            "node": ("./tests/test_pkg.py::PackageTests",),
+            "different_node": ("tests/test_pkg.py::PackageTests::other",),
+            "literal": ("./tests.test_pkg",),
+        },
+    )
+    chosen = selection.select(changes(path, base, mode="commit"), policy, root=path)
+    assert chosen.tests == ("tests/test_pkg.py::PackageTests::test_ok",)
+    assert chosen.base_prerequisites == {"alias", "file", "node"}
+
+
+def test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_path(
+    repo,
+):
+    path, _ = repo
+    (path / ".gitignore").write_text(
+        "/tests.test_pkg/\n/tests/test_wrong.py\n", encoding="utf-8"
+    )
+    (path / "tests/test_pkg.py").write_text(
+        "def test_bound_failure():\n    assert False, 'expected bound failure'\n",
+        encoding="utf-8",
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "bind the test Source")
+    tree = run(path, "rev-parse", "HEAD^{tree}").strip()
+    kwargs = {"root": path, "framework": "pytest", "expected_tree": tree}
+    before = {}
+    assert selection.run_tests(("tests.test_pkg",), capture=before, **kwargs) == 1
+
+    literal = path / "tests.test_pkg"
+    literal.mkdir()
+    (literal / "test_wrong.py").write_text("def test_wrong(): pass\n", encoding="utf-8")
+    (path / "tests/test_wrong.py").write_text(
+        "def test_ignored_child(): assert False\n", encoding="utf-8"
+    )
+    assert not run(path, "status", "--porcelain")
+    after = {}
+    assert selection.run_tests(("tests.test_pkg",), capture=after, **kwargs) == 1
+    assert before["argv"] == after["argv"]
+    assert after["argv"][-1] == "tests/test_pkg.py"
+    assert "test_bound_failure" in after["stdout"]
+    assert after["execution_source_kind"] == "materialized_git_tree"
+    directory = {}
+    assert selection.run_tests(("./tests",), capture=directory, **kwargs) == 1
+    assert "test_ignored_child" not in directory["stdout"]
+    refused = {}
+    assert selection.run_tests(("./tests.test_pkg",), capture=refused, **kwargs) == 4
+    assert refused == {"source_refusal": "pytest_target_source_mismatch"}
+
+
+def test_immutable_pytest_consumer_keeps_verified_generated_output(repo, tmp_path):
+    path, _ = repo
+    (path / "tests/test_pkg.py").write_text(
+        "import os\nfrom pathlib import Path\n\n"
+        "def test_generated():\n"
+        "    file = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']) / 'generated.txt'\n"
+        "    assert file.read_text() == 'producer output'\n",
+        encoding="utf-8",
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "bind the generated-output consumer")
+    tree = run(path, "rev-parse", "HEAD^{tree}").strip()
+    producer = tmp_path / "generated-producer"
+    producer.mkdir()
+    (producer / "generated.txt").write_text("producer output", encoding="utf-8")
+    capture = {}
+    result = selection.run_tests(
+        ("tests.test_pkg::test_generated",),
+        root=path,
+        framework="pytest",
+        expected_tree=tree,
+        capture=capture,
+        source_overlay=lambda source: execution._pytest_consumer_view(
+            source, artifacts=[(producer, "generated.txt", "file")]
+        ),
+    )
+    assert result == 0
+    assert capture["execution_source_kind"] == "materialized_git_tree_with_generated"
+    assert not (path / "generated.txt").exists()
+
+
 @pytest.mark.parametrize("mode", ["worktree", "commit"])
 def test_pytest_discovery_preserves_paths_that_cannot_use_dotted_names(repo, mode):
     path, _ = repo

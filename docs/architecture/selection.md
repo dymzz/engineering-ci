@@ -220,13 +220,27 @@ ECI version they run and whose `git` identity is not the object they execute.
 Dagger receives the plan and the consumer source; it executes the selected
 checks/tests in containers and records native results. It must not recompute
 selection from a container without `.git`.
-Host and Dagger resolve pytest targets against the execution Source. An existing
-literal path takes precedence over a dotted alias. Use `./tests.foo` to make a
-literal path explicit, or `tests/foo.py` to select the mapped file directly.
-Selection emits the file path when a discovered test cannot round-trip through
-a dotted alias or when that alias is already a literal Source path. Both
-consumers keep `::` node selectors and the original Plan target identities in
-the result. Native pytest module lookup handles the remaining module targets.
+Selection interprets configured pytest aliases against the selected Source. A
+configured `tests.foo` binds to `tests/foo.py` when that file exists. If a
+literal `tests.foo` also exists, Selection writes the file path into the Plan.
+Spell a literal path `./tests.foo` to select it explicitly. When a configured
+dotted target has only a conflicting literal, Selection reports the ambiguity.
+Discovered files keep their path when a dotted alias would lose information.
+
+Prerequisites compare Source identities. A file covers its node selections,
+and distinct nodes, modules and literal paths keep separate identities. Per-ref
+inventory validation recognizes equivalent file, module and node labels within
+the discovered Source inventory. A bare legacy label does not prove membership
+when that inventory records the conflicting file by its explicit path.
+
+Host and Dagger keep the Plan labels and node selectors in their results.
+Existing unqualified Plan targets retain literal-path precedence within the
+execution Source. Host uses Git Tree membership and a byte-verified temporary
+checkout for immutable pytest Plans. It excludes ignored local inputs from that
+checkout and refuses an explicit local target outside the Git Tree. Dagger uses
+the delivered Source. Verified prerequisite outputs are mounted over the Host
+checkout after it is materialized. Native pytest imports the remaining module
+targets from the execution environment.
 
 ### Tach graph validation
 
