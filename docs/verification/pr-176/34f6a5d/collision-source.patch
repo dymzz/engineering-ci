@@ -1,0 +1,37 @@
+diff --git a/ci-selection.toml b/ci-selection.toml
+index 0e1f040..ff7fe63 100644
+--- a/ci-selection.toml
++++ b/ci-selection.toml
+@@ -188,3 +188,9 @@ declared_checks = [
+     "shellcheck",
+     "zizmor",
+ ]
++
++
++[[non_code_rules]]
++exact = "r176-r2-scope.txt"
++tests = ["tests.foo", "tests/foo.py::test_mapped_file"]
++reason = "Verify a literal collision and an explicit file on the same Source"
+diff --git a/r176-r2-scope.txt b/r176-r2-scope.txt
+new file mode 100644
+index 0000000..294186e
+--- /dev/null
++++ b/r176-r2-scope.txt
+@@ -0,0 +1 @@
++after
+diff --git a/tests.foo/test_explicit.py b/tests.foo/test_explicit.py
+new file mode 100644
+index 0000000..c2f7eed
+--- /dev/null
++++ b/tests.foo/test_explicit.py
+@@ -0,0 +1,2 @@
++def test_explicit_failure():
++    assert False, 'expected literal-path failure'
+diff --git a/tests/foo.py b/tests/foo.py
+new file mode 100644
+index 0000000..2beced5
+--- /dev/null
++++ b/tests/foo.py
+@@ -0,0 +1,2 @@
++def test_mapped_file():
++    assert True

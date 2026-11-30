@@ -1,0 +1,56 @@
+{
+  "candidate": "34f6a5d2286f214e28694416c63256ca6fccc86a",
+  "collection_nodes": [
+    "tests.foo/test_explicit.py::test_explicit_failure",
+    "tests/foo.py::test_mapped_file"
+  ],
+  "dagger_artifacts_digest": "sha256:a627f5554211c9a62edb1b1f3c11a3981672487cca7a024aa34ea48d2282855a",
+  "dagger_cli_exit": 0,
+  "dagger_execution": "execution:4b9ef6268dad44a0ad7185f3a4dc271b",
+  "dagger_plan_exit": 1,
+  "dagger_pytest_exit": 1,
+  "dagger_session_exit": 1,
+  "engine": "2b6dab109e71e3ab2c4dac24ca26f2663a223facec926dcf6e03ddc084036049",
+  "host_cli_exit": 1,
+  "host_execution": "execution:fb734fb786804305b4da641bd2682e58",
+  "host_session_exit": 1,
+  "implementation_sha256": "558c4a21f6e16fbf2fad25a215a014fefb7ae2a904929a774b509a3ae22df6e2",
+  "matched_native_nodes": [
+    "tests.foo::test_mapped_file passed",
+    "tests.foo.test_explicit::test_explicit_failure failed"
+  ],
+  "plan_tree": "1bf4441cbfff3b120a6e8296a824941183c87b4a",
+  "reportlog_phases": [
+    [
+      "tests.foo/test_explicit.py::test_explicit_failure",
+      "call",
+      "failed"
+    ],
+    [
+      "tests.foo/test_explicit.py::test_explicit_failure",
+      "setup",
+      "passed"
+    ],
+    [
+      "tests.foo/test_explicit.py::test_explicit_failure",
+      "teardown",
+      "passed"
+    ],
+    [
+      "tests/foo.py::test_mapped_file",
+      "call",
+      "passed"
+    ],
+    [
+      "tests/foo.py::test_mapped_file",
+      "setup",
+      "passed"
+    ],
+    [
+      "tests/foo.py::test_mapped_file",
+      "teardown",
+      "passed"
+    ]
+  ],
+  "selection_sha256": "ea426db5c8d7720a94002925ef6a7caee118bc46dea94a898fb16b475d59ea5b"
+}
