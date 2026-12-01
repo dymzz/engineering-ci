@@ -523,9 +523,55 @@ def test_pytest_runner_uses_installed_console_script_not_candidate_module(repo):
     assert marker.is_file()
     assert capture["argv"] is not None
     assert "-c" in capture["argv"]
+    assert "-X" in capture["argv"] and "utf8" in capture["argv"]
     assert "import pytest" in capture["argv"][capture["argv"].index("-c") + 1]
     assert "-m" not in capture["argv"]
     assert Path(capture["tool"]).name in {"pytest", "pytest.exe"}
+
+
+def test_pytest_runner_ignores_shadowing_pythonpath_for_tool_identity(repo, tmp_path):
+    path, _ = repo
+    marker = path / "real-pytest-ran"
+    (path / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_ok():\n"
+        "    Path('real-pytest-ran').write_text('ok', encoding='utf-8')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    (shadow / "pytest.py").write_text(
+        "raise SystemExit('external pytest module must not run')\n",
+        encoding="utf-8",
+    )
+    relative = path / "relative-src"
+    relative.mkdir()
+    (relative / "pytest.py").write_text(
+        "raise SystemExit('relative pytest module must not run')\n",
+        encoding="utf-8",
+    )
+    env_pythonpath = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        [str(shadow), "relative-src", str(path / "src")]
+    )
+    try:
+        # Different process cwd than pytest cwd so relative PYTHONPATH would
+        # otherwise resolve against the wrong tree for tool import.
+        capture = {}
+        result = selection.run_tests(
+            ("tests/test_pkg.py",),
+            root=path,
+            framework="pytest",
+            capture=capture,
+        )
+    finally:
+        if env_pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = env_pythonpath
+    assert result == 0, capture
+    assert marker.is_file()
 
 
 def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):
@@ -543,10 +589,17 @@ def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_
         encoding="utf-8",
     )
     (path / "tests" / "test_pkg.py").write_text(
-        "import consumer_lib\nimport support_lib\n\n"
+        "import consumer_lib\nimport support_lib\nimport subprocess\n"
+        "import sys\n\n"
         "def test_ok():\n"
         "    assert support_lib.VALUE == 7\n"
-        "    assert consumer_lib.VALUE == 11\n",
+        "    assert consumer_lib.VALUE == 11\n"
+        "    child = subprocess.run(\n"
+        "        [sys.executable, '-c', 'import pkg; print(pkg.__file__)'],\n"
+        "        capture_output=True, text=True, check=False,\n"
+        "    )\n"
+        "    assert child.returncode == 0, child.stderr\n"
+        "    assert 'pkg' in child.stdout\n",
         encoding="utf-8",
     )
     env_pythonpath = os.environ.get("PYTHONPATH")
@@ -584,6 +637,26 @@ def test_pytest_runner_accepts_source_path_with_spaces(tmp_path):
     )
     assert result == 0, capture
     assert " " in capture["argv"][capture["argv"].index("-c") + 2]
+
+
+def test_pytest_runner_tool_refusal_for_missing_tool(repo, monkeypatch):
+    path, _ = repo
+    from engineering_ci import pytest_tool
+
+    def _boom(*_args, **_kwargs):
+        raise pytest_tool.PytestToolError("pytest is not available in test bindir")
+
+    monkeypatch.setattr(pytest_tool, "require_pytest_tool", _boom)
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=path,
+        framework="pytest",
+        capture=capture,
+    )
+    assert result == 4
+    assert capture["tool_refusal"]
+    assert capture["argv"] is None
 
 
 def test_pytest_runner_propagates_failure_from_one_target(repo):

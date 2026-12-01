@@ -77,6 +77,27 @@ def _auto_report_disabled(config) -> bool:
     return bool(getattr(config.option, "eci_no_auto_report", False))
 
 
+def _locked_reportlog_version(root: Path | None) -> str | None:
+    """Read pytest-reportlog from the checkout uv.lock without importing ECI."""
+    if root is None:
+        return None
+    lock_file = root / "uv.lock"
+    if not lock_file.is_file():
+        return None
+    name = ""
+    for raw in lock_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line == "[[package]]":
+            name = ""
+            continue
+        if line.startswith("name = "):
+            name = line.split("=", 1)[1].strip().strip('"')
+            continue
+        if line.startswith("version = ") and name == "pytest-reportlog":
+            return line.split("=", 1)[1].strip().strip('"')
+    return None
+
+
 def _reportlog_activation_error(config) -> str | None:
     """Return an error when auto-report applies but reportlog is not active."""
     version = _package_version("pytest-reportlog")
@@ -85,6 +106,14 @@ def _reportlog_activation_error(config) -> str | None:
             "pytest-reportlog is required for ECI auto invocation reports; "
             "install the locked plugin or pass --eci-no-auto-report / "
             "ECI_PYTEST_NO_AUTO_REPORT=1"
+        )
+    root = _eci_repo_root(config)
+    expected = _locked_reportlog_version(root)
+    if expected is not None and version != expected:
+        return (
+            "pytest-reportlog version mismatch for ECI auto invocation reports: "
+            f"environment has {version}, uv.lock requires {expected}; pass "
+            "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out"
         )
     plugin_names = ("pytest_reportlog", "reportlog")
     if any(config.pluginmanager.has_plugin(name) for name in plugin_names):

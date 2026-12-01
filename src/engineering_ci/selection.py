@@ -36,8 +36,8 @@ from engineering_ci._paths import (
 )
 from engineering_ci.pytest_tool import (
     PytestToolError,
+    eci_locked_pytest_version,
     pytest_command,
-    sanitize_pythonpath_for_pytest,
 )
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
@@ -4553,8 +4553,10 @@ def run_tests(
                 python=executable,
                 candidate_source=source,
                 arguments=arguments,
+                expected_version=eci_locked_pytest_version(root),
+                session_env=environment,
             )
-        except PytestToolError as exc:
+        except (PytestToolError, OSError) as exc:
             message = str(exc)
             print(message, file=sys.stderr)
             if capture is not None:
@@ -4566,9 +4568,10 @@ def run_tests(
                 capture["tool_refusal"] = message
             # Distinct from native pytest failures (exit 1) and usage (exit 2/4).
             return 4
-        environment = sanitize_pythonpath_for_pytest(
-            environment, candidate_source=source
-        )
+        # Restored PYTHONPATH is already baked into the launcher argv by
+        # pytest_command(session_env=...). Strip it from the subprocess env so
+        # Python startup cannot poison sys.path before the identity import.
+        environment.pop("PYTHONPATH", None)
         if capture is not None:
             capture["tool"] = str(tool)
             capture["tool_version"] = tool_version
