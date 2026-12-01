@@ -1,6 +1,6 @@
 # 开始使用 Engineering CI
 
-环境准备见本页；实际操作见[常用操作](common-tasks.md)，命令与输出见[CLI 参考](cli-reference.md)。
+首次或变更环境的准备与维护见本页；任务实际执行初始化见 [AGENTS.md](../AGENTS.md#environment-initialization)。实际操作见[常用操作](common-tasks.md)，命令与输出见[CLI 参考](cli-reference.md)。
 
 如果是在另一个新 Python 仓库使用共享 CI，直接从[新仓库接入](new-repository.md)
 开始；本页面向 engineering-ci 自身的开发。
@@ -60,18 +60,7 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   运行时环境就绪，不在每次 Hook 调度前强加不适用的全开发依赖（如 `ruff`/`pytest`）门禁，
   也不在 Hook 内自动 `uv sync`。在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到
   `PYTHONPATH`。
-- **Hook 之外的直接命令**：开发会话或命令作用域中显式设置
-  `UV_PROJECT_ENVIRONMENT=<共享环境路径>`；执行 ECI 自身 CLI / `verify` 时同时设置
-  `PYTHONPATH=<当前检出>/src`（避免命中共享环境里主管理 checkout 的 editable `.pth`；
-  新版本 `engineering_ci.cli` 含辅助诊断守卫，在从另一检出的 editable `src/` 加载时
-  返回退出码 `2`，但旧版本或非 editable 安装不具备该守卫，因此显式 `PYTHONPATH` 仍是
-  实际源码绑定机制）。同一 Shell 切换目录不会重置环境变量：切到其他 ECI checkout
-  需重绑（或切回主 checkout 时移除）`PYTHONPATH`，进入独立消费者项目前须清除 ECI
-  特定 `UV_PROJECT_ENVIRONMENT` / `UV_PROJECT` / `VIRTUAL_ENV` / `PYTHONPATH`
-  或在同一命令作用域重设为消费者自己的环境（`tools.consumer` 跨仓调用时剥离 ECI 检出绑定，
-  并把等于当前解释器前缀的共享环境视为宿主环境；另一路径的
-  `UV_PROJECT_ENVIRONMENT` 仍作为消费者目标保留）。本仓不新建总 Runner，也不强迫原生 `git` / `ruff` / `pytest` /
-  `dagger` 经过 Python CLI。
+- **Hook 之外的直接命令**：按 [AGENTS.md 初始化](../AGENTS.md#environment-initialization)绑定共享环境和当前候选源码。新版 CLI 的 editable 源码错配诊断不替代该绑定；旧版或非 editable 安装可能没有守卫。跨仓操作按[消费者环境处理](common-tasks.md#consumer-environment)，不把 ECI 的宿主环境传给独立消费者。
 
 Git Hook 安装及运行见[常用操作](common-tasks.md#lefthook-本地入口)。
 Run 等待、日志和 Artifact 下载使用原生 gh，无额外下载器。
@@ -79,10 +68,7 @@ Run 等待、日志和 Artifact 下载使用原生 gh，无额外下载器。
 
 ## 工程验证入口
 
-本仓日常综合验证使用[显式本地综合验证](common-tasks.md#显式本地综合验证)
-的默认入口，由 ECI CLI 保留同次原生 Lefthook 调用结果与计时。
-Git commit/push 仍走原生 Git Hook；单项或定向检查使用适用的原生入口，
-不为局部修改默认扩大为完整验证。
+按[工程验证入口与选择](common-tasks.md#engineering-verification-entry-and-selection)及 [AGENTS.md 标准命令](../AGENTS.md#3-engineering-commands)选择适用入口。
 
 Windows 的完整本地 PR 检查默认在 Dagger Linux 容器内执行，需要 Docker Linux
 Engine 和固定版本的 Dagger，安装见[Dagger 配置](../docs/configuration/dagger.md)。
