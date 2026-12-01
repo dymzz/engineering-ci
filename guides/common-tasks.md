@@ -3,34 +3,29 @@
 在实际任务对应的 engineering-ci checkout 或 linked worktree 操作。宿主工具环境准备及共享边界见[开始使用](getting-started.md)，参数见[CLI 参考](cli-reference.md)。
 新消费者使用[新仓库接入](new-repository.md)，不把消费者当成本仓库的发布目标。
 
+<a name="engineering-verification-entry-and-selection"></a>
+
 ## 工程验证入口与选择
 
-先按实际变更、受影响工程性质及验收要求确定验证义务，再选适用入口。下列按验证目的分工，不是每次必须执行的命令清单。
+先按实际变更、受影响工程性质及验收要求确定验证义务，再选择 [AGENTS.md 的标准工程命令](../AGENTS.md#3-engineering-commands)。详细入口按目的区分：
 
-| 验证目的 | 标准入口 |
-| --- | --- |
-| 开发诊断、局部反例、专项测试 | 适用的原生工具和实际测试目标；本仓 pytest 见[本仓 pytest 调用报告](#本仓-pytest-调用报告) |
-| 已定义的单项工程检查 | `dagger check --engineering-ci --check=...`；见[本地检查](../docs/architecture/local-checks.md) |
-| 完整本地综合验证 | [显式本地综合验证](#显式本地综合验证)：`scripts/engineering-ci.sh verify --out .artifacts/verify`（PowerShell 用 `pwsh -NoProfile -File scripts/engineering-ci.ps1 ...`） |
-| Index / Ref 检查 | 原生 Git commit/push 触发 [Lefthook](#lefthook-本地入口) |
-| 远端候选检查 | 现有 GitHub Actions，按实际候选和要求查询 |
-| 发布验证与证据接纳 | [发布准备](../docs/delivery/release-readiness.md)及既有发布、证据合同 |
+- 单项 Dagger Check：见[本地检查](../docs/architecture/local-checks.md)；定向 pytest 见[本仓 pytest 调用报告](#本仓-pytest-调用报告)。
+- 综合验证：见[显式本地综合验证](#显式本地综合验证)；Index / Ref 检查见 [Lefthook](#lefthook-本地入口)。
+- 远端候选检查：按实际候选与要求查询现有 GitHub Actions；发布验证及证据接纳见[发布准备](../docs/delivery/release-readiness.md)及既有证据合同。
 
-同一任务可使用多个入口；直接调用原生工具合法，不要求经过 ECI Python CLI。开发诊断不能自动替代具有不同输入、环境、范围或结果合同的工程检查；单项检查不等于完整综合验证。已有证据足以证明实际义务时直接复用，不为回执或形式扩大范围、重复执行。按实际变化和风险选择定向或综合验证，现有 Actions 保留自己的执行路径。
+同一任务可使用多个入口。开发诊断不能替代输入、环境、范围或结果合同不同的工程检查；单项检查不等于综合验证。按实际变化和风险选择，保留各原生执行路径。
 
 ### 执行前的环境与对象绑定
 
-执行前按[环境准备](getting-started.md)确认实际工作目录、受检对象、适用配置、工具环境及候选实现。普通本地操作直接用 [`scripts/engineering-ci.sh`](../scripts/engineering-ci.sh)（Windows 可用 `scripts/engineering-ci.ps1`），由入口完成主管理 checkout、共享环境、候选源码及工具绑定；只在维护、直接调试或未受管原生命令时才手工设置会话变量。切换 checkout、worktree、消费者或执行宿主时重新确认受影响的绑定，不能假定切换目录自动更新继承变量。实际采用共享环境时，调用前完成适用的宿主环境及候选源码绑定；不得先运行可能创建错误环境、导入其他检出源码或隐式修改共享环境的命令再清理。共享环境的具体准备和调用按实际采用版本的技术合同执行，不将未合并候选能力当作现行能力。
-
-同一有效绑定直接复用；仅相关目录、解释器、依赖、配置等变化时重新确认，不要求每条命令重复检查。验证错误行为的定向探针可以使用不同入口，但须明确目的和隔离范围。
+按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization)使用薄入口或手工绑定原生命令。环境准备和特殊绑定见[开始使用](getting-started.md)。实际受检对象、适用配置和候选实现必须一致；不把未合并的环境能力当作现行能力。验证错误行为的定向探针可以使用不同入口，但须明确目的和隔离范围。
 
 ### 原生结果与验证义务对账
 
-执行后保留实际入口、受检对象、验证范围、原生退出状态、结果及可追溯引用。输出截断、Shell 管道或后续命令的成功不得覆盖原生失败。实际产生结构化报告时，按本次执行的显式引用读取相关原生结果及交付状态，并用于适用义务对账；本仓 pytest 按[调用报告](#本仓-pytest-调用报告)执行，不只引用终端通过数量。
+保留实际入口、受检对象、验证范围、原生退出状态、结果及引用。输出截断、Shell 管道或后续命令成功不得覆盖原生失败。结构化报告按本次执行的显式引用读取，并对账适用义务；pytest 不只引用终端通过数量。
 
-按义务区分本次证据已证明、已有适用证据已证明、失败、未验证和有依据的不适用。Hook 对账只证明实际 Invocation 的适用范围；CI 结果只证明相应候选及实际 Job 的范围，不自动证明其他性质或受信接纳。先履行当前提交或推送前的适用本地义务，再按实际 Hook/远端结果补充后续对账；后置证据未取得前不能提前宣称全部通过。
+区分本次证明、已有适用证据证明、失败、未验证及有依据的不适用。证据适用性比较 Source、Rule、Tool/Implementation、Environment、Scope 和证明层次；组件合同、交接合同、来源认证与生产接线不能相互替代。实际变化、矛盾、未知或明确请求才触发补充验证。Hook 只证明该 Invocation 的范围；CI 只证明对应候选和实际 Job，不自动证明其他性质或受信接纳。先履行提交前适用本地义务，随后补实际 Hook/远端对账。
 
-同一远端执行复用实际 Run/Attempt/Job 身份和原生等待结果；已有有效等待时，仅因独立事实需求、矛盾或等待失败另行查询。将义务、证据、剩余缺口及下一动作关联到原任务、PR 或 Review，按[提交关系维护](../docs/architecture/agent-instructions.md#graph-maintenance-on-every-submission)交接，不建第二份证据台账。
+复用同一 Run/Attempt/Job 与原生等待结果，仅因独立事实需求、矛盾或等待失败另行查询。义务、证据、缺口及下一动作按[图谱与交接维护](../docs/architecture/agent-instructions.md#graph-maintenance-on-every-submission)返回原权威。
 
 ### CI 候选适用性
 
@@ -51,43 +46,19 @@ scripts/engineering-ci.sh cli ci-applicability \
 ```
 
 相对既有有效证据的增量复用仍属 #63 接纳，未实现前不因此跳过 Required 义务；
-测试目标选择仍用 #66/#165 的 Selection 入口，不把本决策当作受影响测试清单。
+测试目标由 [#66 的 Selection 入口](../docs/architecture/selection.md)生成，不把本决策当作受影响测试清单。
 
 ## 开发、审查与合并
 
-先确认当前分支、未提交内容与版本；版本必须与功能代码进入同一 PR。
-普通本地验证、ECI CLI 与定向测试使用仓库薄入口，入口自动解析共享环境、候选 `src/`、
-解释器及所需工具，失败在实际操作前阻断且不创建/同步环境：
+先按 [AGENTS.md 启动流程](../AGENTS.md#1-start-or-resume-work)确定实际 checkout 和环境；版本必须与功能代码进入同一 PR。
 
-```powershell
-# PowerShell：直接经 Git Bash 包装器调用
-pwsh -NoProfile -File scripts/engineering-ci.ps1 verify --out .artifacts/verify
-pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest -q tests/test_engineering_entry.py
-```
+<a name="consumer-environment"></a>
 
-```sh
-# sh / bash：在同一检出内直接调用
-scripts/engineering-ci.sh verify --out .artifacts/verify
-scripts/engineering-ci.sh cli version show
-scripts/engineering-ci.sh pytest -q tests/test_engineering_entry.py
-scripts/engineering-ci.sh ruff check src tests
-```
+### 跨仓消费者环境
 
-linked worktree 默认复用主管理 checkout 的 `.venv`，候选源码固定为当前检出 `src/`；
-独立环境用 `--environment <已准备路径>` 显式选择。普通入口会忽略继承的
-`UV_PROJECT_ENVIRONMENT` / `UV_CACHE_DIR` 等任意会话覆盖，维护或直接调试原生命令时仍可
-手工绑定环境变量。切换目录不会自动重绑手工变量：
-- 在同一 Shell 切换 ECI 检出时，手工会话需要重设 `PYTHONPATH` 为目标检出的 `src/`。
-  普通入口按当前 cwd/Git common dir 自动绑定，包括切回主管理 checkout。
-- 进入独立消费者项目（如 `cd ../consumer`）执行消费者 `git` / `uv` / `dagger` 时，必须
-  先清除手工的 `UV_PROJECT_ENVIRONMENT`、`UV_PROJECT`、`VIRTUAL_ENV`、`PYTHONPATH`
-  （PowerShell：`Remove-Item Env:UV_PROJECT_ENVIRONMENT, Env:UV_PROJECT, Env:VIRTUAL_ENV, Env:PYTHONPATH -ErrorAction SilentlyContinue`；sh：`unset UV_PROJECT_ENVIRONMENT UV_PROJECT VIRTUAL_ENV PYTHONPATH`）
-  或显式指向消费者自身环境，避免继续继承 ECI 的共享 `.venv` 与 `src/`。若曾激活 ECI
-  虚拟环境，须先使用原生 `deactivate`（若可用）或从未激活 ECI 环境的 Shell 恢复原
-  `PATH`；仅删除 `VIRTUAL_ENV` 不会移除宿主 `Scripts`/`bin` 路径。随后按消费者自己的
-  环境准备并执行。本条针对本人在消费者目录直接运行的原生命令；由 `tools.consumer` 从
-  ECI 检出代跑时按其宿主/目标环境区分处理，见下条。
-- 从 ECI 会话调用 `python -P -m engineering_ci.tools.consumer --consumer <目录>` 时注意工具会向 `cwd=consumer` 拉起 `dagger` 与 `git`：只 `cd` 到消费者目录不会改变本进程已继承的变量，也盖不住这些子进程。`tools.consumer` 以当前解释器前缀（`sys.prefix`）区分**ECI 工具的宿主环境**与**消费者目标环境**：等于宿主前缀且不在消费者内的外置共享环境按宿主剥离；指向其他路径的 `UV_PROJECT_ENVIRONMENT` 仍作为消费者目标保留。
+进入独立消费者目录直接调用 Git / uv / Dagger 时，清除 ECI 的 `UV_PROJECT_ENVIRONMENT`、`UV_PROJECT`、`VIRTUAL_ENV`、`PYTHONPATH`（PowerShell：`Remove-Item Env:UV_PROJECT_ENVIRONMENT, Env:UV_PROJECT, Env:VIRTUAL_ENV, Env:PYTHONPATH -ErrorAction SilentlyContinue`；sh：`unset UV_PROJECT_ENVIRONMENT UV_PROJECT VIRTUAL_ENV PYTHONPATH`）或重设为消费者自身环境。先退出旧虚拟环境或恢复未激活的 PATH；仅清除变量不能移除旧 Scripts/bin。遵循消费者自己的准备方式。以下是从 ECI checkout 代跑消费者的不同情况：
+
+从 ECI 会话调用 `python -P -m engineering_ci.tools.consumer --consumer <目录>` 时注意工具会向 `cwd=consumer` 拉起 `dagger` 与 `git`：只 `cd` 到消费者目录不会改变本进程已继承的变量，也盖不住这些子进程。`tools.consumer` 以当前解释器前缀（`sys.prefix`）区分**ECI 工具的宿主环境**与**消费者目标环境**：等于宿主前缀且不在消费者内的外置共享环境按宿主剥离；指向其他路径的 `UV_PROJECT_ENVIRONMENT` 仍作为消费者目标保留。
 
 外置共享环境下的可执行方式——以该宿主解释器直接启动工具，`UV_PROJECT_ENVIRONMENT` 等宿主变量无需手工清除：
 
@@ -122,9 +93,9 @@ env -u UV_PROJECT_ENVIRONMENT -u UV_PROJECT -u VIRTUAL_ENV \
 ```powershell
 git status --short --branch
 git diff
-scripts/engineering-ci.sh cli version show
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version show
 # 仅在本轮需要准备该版本时执行。
-scripts/engineering-ci.sh cli version set v0.7.0
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version set v0.7.0
 ```
 
 开发中的检查按上方[工程验证入口与选择](#工程验证入口与选择)执行。
@@ -134,12 +105,12 @@ scripts/engineering-ci.sh cli version set v0.7.0
 普通开发明确指定测试文件、节点或 `tests/` 下的子目录；经薄入口绑定共享环境与已安装工具：
 
 ```powershell
-scripts/engineering-ci.sh pytest tests/test_selection.py -q
-scripts/engineering-ci.sh pytest tests/test_selection.py -k explicit
-scripts/engineering-ci.sh cli select --base origin/main --mode worktree --list
+pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest tests/test_selection.py -q
+pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest tests/test_selection.py -k explicit
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli select --base origin/main --mode worktree --list
 ```
 
-维护或原生调试仍可直接使用锁定解释器上的 `pytest` / `engineering-ci`，但普通开发路径以薄入口为准。
+维护或原生调试时可按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization) 手工绑定，再调用锁定解释器上的 `pytest` 或 `python -P -m engineering_ci.cli`。
 裸 `pytest`、仓库根、`tests/` 及等价路径在执行用例前核验范围。`-k`、`-m`、`--lf`
 必须实际缩小范围，`--ff` 只调顺序。没有匹配项时保留 pytest 原生退出。合法 `--collect-only`
 可查看清册，显式完整运行用 `pytest --full-suite`。`select --run` 使用既有 Selection，必要时报告
@@ -194,7 +165,7 @@ Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 ### 本地 pytest 试验
 
 `pytest-experiments` 是显式依赖组。使用 `uv run --locked --group pytest-experiments` 启动时，
-按[共享环境规则](#开发审查与合并)选择独立环境。xdist 从隔离的明确文件开始，例如
+按[共享环境规则](getting-started.md#统一环境的管理与更新边界)选择独立环境。xdist 从隔离的明确文件开始，例如
 `pytest tests/test_eci_pytest_scope.py -n 2`。使用 testmon 时将 `TESTMON_DATAFILE` 指向本工作区
 `.artifacts/` 下的数据库，先通过 `pytest tests/<file>.py --testmon-noselect` 在已知范围内采集。
 空库或过期库不能让隐式全套执行生效。CI、Verify 和发布验证继续由原适用义务决定范围。
@@ -218,93 +189,16 @@ gh pr view --json number,url,headRefOid
 
 ### Lefthook 本地入口
 
-`lefthook==2.2.2` 定义在开发依赖组 `--group dev` 中。由**主管理 checkout**（通常为主 checkout `main`）从锁文件同步共享环境（必须保留 `--inexact`），并安装共用 Hook：
+Lefthook 由开发依赖组 `--group dev` 锁定（当前 2.2.2）。先按[环境准备](getting-started.md#统一环境的管理与更新边界)维护或复用共享环境，再从主管理 checkout 安装共用 Hook：
 
 ```sh
-uv sync --locked --no-install-project --inexact --group dev
 uv run --locked --no-sync lefthook validate
 uv run --locked --no-sync lefthook install
 ```
 
-在已共享同一 `.git` Hook 的 **linked worktree（消费端）**，不要运行省略 `--no-install-project` 的 `uv sync`；直接验证配置或检查启动器身份时绑定 `UV_PROJECT_ENVIRONMENT` 并使用 `--no-sync`（Hook 前置校验因使用 `--no-dev` 不检查 `--group dev`，若共享环境缺少 `lefthook`，`uv run --no-sync` 会回退查找 `PATH`，必要时可用原生 `lefthook version` 核对）：
+linked worktree 共享已安装的 Git Hook；直接验证配置时采用 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization)。必要时用 `uv run --locked --no-sync lefthook version` 确认锁定启动器，避免缺失时 uv 回退 PATH。已有 `core.hooksPath` 时默认安装返回冲突，保留原文件。
 
-```sh
-UV_PROJECT_ENVIRONMENT=<共享环境路径> uv run --locked --no-sync lefthook validate
-UV_PROJECT_ENVIRONMENT=<共享环境路径> uv run --locked --no-sync lefthook version
-```
-
-已有 `core.hooksPath` 时，默认安装会返回 Lefthook 的冲突诊断，已有 Hook
-文件保持原字节。普通仓和它的 linked worktree 共享安装的 Git Hook，各次调用各自保留
-Invocation。Hook 的候选源码绑定归口 `#66` / `#152` / `#162 A0`。
-
-并行开发使用 linked worktree 时，默认统一复用主管理 checkout 维护的共享 `.venv`，不在每个
-worktree 重复维护环境（支持标准 `.git` 及配置了 `core.worktree` 的 `--separate-git-dir`
-布局；bare 仓或未配置 `core.worktree` 的 `--separate-git-dir` 因 Git 自身不保存指向主
-checkout 的反向路径，不隐式推导 `.venv`，须显式传入 `UV_PROJECT_ENVIRONMENT`）：
-- **共享环境更新责任与 `--inexact` 语义**：
-  - 仅由指定的主管理 checkout（通常为主 checkout `main`）执行
-    `uv sync --locked --no-install-project --inexact --group dev` 维护共享依赖环境。
-    旧项目安装按[环境迁移步骤](getting-started.md#统一环境的管理与更新边界)显式处理；
-  - 其他 worktree 新增或需要兼容锁定依赖时，在命令作用域通过
-    `UV_PROJECT_ENVIRONMENT=<共享环境路径> uv sync --locked --no-install-project --inexact --group dev`
-    增量补齐依赖（`--inexact` 保留其他并行分支需要的兼容超集包）；
-  - 分支存在不兼容版本冲突时，使用显式独立环境
-    `UV_PROJECT_ENVIRONMENT=<独立环境> uv sync --locked --no-install-project --group dev`
-    并在运行时显式传入。
-- **Git Hook（自动默认共享环境 + 运行时就绪校验 + 候选源码绑定）**：
-  - 未显式设置 `UV_PROJECT` / `UV_PROJECT_ENVIRONMENT` 时，
-    [`scripts/lefthook-arguments.sh`](../scripts/lefthook-arguments.sh) 默认将
-    linked worktree 的 `UV_PROJECT_ENVIRONMENT` 指向主 checkout 的 `.venv`，不把
-    worktree 目录内任意遗留的 `.venv` 当作显式授权；
-  - 调用 Lefthook 前执行只读原生
-    `uv sync --locked --check --no-install-project --no-dev --inexact --offline`
-    确认运行时环境已准备且满足核心锁定依赖，防止 `uv run --locked --no-sync` 建出空
-    `.venv`，同时避免每次 `git commit` / `git push` 在 Lefthook 调度前把不适用的全开发
-    依赖（如 `ruff`、`pytest`）强加为 Hook 门禁（若显式指定 `UV_PROJECT`，校验与诊断
-    均对应所选 `UV_PROJECT/pyproject.toml` 与 `UV_PROJECT/uv.lock`；`lefthook==2.2.2`
-    属于 `--group dev`，由环境准备确保其在共享或所选环境中可用；完整开发依赖校验在
-    环境准备或测试前由 `uv sync --locked --check --no-install-project --inexact --offline`
-    承担；当前工作区 lock 校验也不替代受检 Index/逐 Ref Source 的验证）；
-  - 在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到 `PYTHONPATH`（无论使用默认
-    主仓 `.venv`、显式外部共享 `UV_PROJECT_ENVIRONMENT` 还是显式 `UV_PROJECT`），确保
-    Hook 执行当前 worktree 的候选源码。
-- **Hook 之外的本地入口（`verify` / CLI / `pytest` / `ruff`）**：
-  - 标准入口为 [`scripts/engineering-ci.sh`](../scripts/engineering-ci.sh)（Windows 可直接
-    `pwsh -NoProfile -File scripts/engineering-ci.ps1 ...`）。入口先经共享
-    [`scripts/eci-env.sh`](../scripts/eci-env.sh) 解析主管理 checkout、共享环境、候选
-    `src/`、实际解释器与工具，再按操作的实际边界执行一次只读
-    `uv sync --locked --check --no-install-project --inexact --offline`：
-    - `cli`、`verify --help` 等 runtime 操作只要求 runtime 依赖；
-    - `cli version`、`verify report`、`cli verify report` 是诊断/只读入口，只绑定环境、
-      解释器与候选源码；不要求当前候选锁新鲜，也不要求 uv/cache 或开发工具，以便原生
-      诊断/修正锁和查询历史报告；
-    - 普通 `pytest` 在分派前检查运行时就绪，再验证已安装的锁定 pytest。pytest 按原生
-      参数与配置确定默认报告是否适用，适用时检查锁定的 `pytest-reportlog` 是否激活。
-      `--eci-no-auto-report` / `ECI_PYTEST_NO_AUTO_REPORT=1` 可关闭自动报告。
-      `--version`/`--help` 只要求锁定的 pytest 可启动；`ruff` 只要求实际安装的
-      Ruff 身份/版本，不要求 ECI runtime、cache 或
-      候选导入，不因无关开发工具缺失阻断；
-    - 完整 `verify` 要求 runtime 依赖、绑定的 Lefthook 与 Dagger 可用，并保留锁定
-      runtime 检查与 `gate`/`uv` 绑定；容器内 pytest/Ruff 不由宿主前置。
-    只有实际使用 uv/cache 的 runtime、普通 pytest、Verify 才执行有效 cache 检查；
-    report/version、pytest 诊断与直接 Ruff 不启动 uv 子进程。
-    检查使用 `--python <实际解释器>`、`--no-python-downloads`，并清除继承的
-    `UV_PYTHON` / `UV_NO_DEV` / `UV_NO_GROUP` / `UV_NO_SYNC` 等会改变已确定请求的覆盖。
-  - pytest 在所选解释器中核对已加载模块与已安装发行版，然后调用该模块的 `pytest.main`；
-    Ruff 执行已验证发行版的控制台脚本。两者均核对适用的 `uv.lock` 版本。共享环境及工具
-    版本更新仍由主管理检出的显式维护步骤负责。
-  - 环境缺失、实际解释器 `sys.prefix` 不符、工具缺失/来源或版本不符、候选源码绑定错误、
-    有效 cache 不稳定或锁定检查失败时，入口在实际操作前非零退出并给出维护命令。入口不创建
-    `.venv`、不执行写式 `uv sync`、不改 cache、不回退系统 PATH 工具；不要把
-    `uv sync --check` 的退出 0 单独当作环境存在或工具就绪。
-  - linked worktree 默认使用主管理 checkout 的 `.venv`；普通入口不采用任意继承的
-    `UV_PROJECT_ENVIRONMENT` / `UV_CACHE_DIR` / `UV_NO_CACHE` / uv config 覆盖，显式隔离
-    环境通过 `--environment <已准备路径>` 选择。合法宿主自定义 cache-dir 保留；项目/用户
-    有效配置使 cache 失效时明确拒绝，而不是 grep 猜测。维护或直接调试原生命令时仍可按上节
-    手工绑定，但必须自行保证同一有效绑定。
-  - 入口只分派 `verify` / `cli` / `pytest` / `ruff` 四类原生操作，不新建总 Runner，也不
-    强迫原生 `git` / `dagger` 经过 Python CLI；不会向独立消费者或测试 fixture 传播
-    `UV_NO_SYNC` / `UV_PYTHON_DOWNLOADS` 等宿主限制。
+自动共享环境、只读核心就绪检查、特殊 Git 布局及候选源码前置的详细合同见[运行时与 Hook 绑定](getting-started.md#运行时与-hook-绑定)及[参数交接脚本](../scripts/lefthook-arguments.sh)。Hook 不自动同步环境；核心就绪检查不证明完整开发工具已就绪，也不替代受检 Index / 逐 Ref Source 的验证。Hook 之外的直接命令遵循根初始化，不依赖 Hook 隐式设置变量；定向 pytest 另有 `pyproject.toml` 的原生 `pythonpath = ["src"]`，Ruff 为独立可执行文件。
 
 `git commit` 唤醒 Lefthook 的 Index 采集 Job。采集一次本次 Index 和基线，
 再把 Invocation 引用传给 `pre-commit-checks` 的准备、检查及最终对账 Job。
@@ -389,8 +283,8 @@ Receipt，缺失最终对账时阻断。
 
 ```powershell
 $env:ECI_RUN_LIVE_COLLECTOR_TESTS = "1"
-scripts/engineering-ci.sh pytest -q tests/test_github_receiver.py::test_live_collector_to_otlp_to_weaver_v1_45_0_e2e
-scripts/engineering-ci.sh pytest -q tests/test_issue52_githubreceiver_e2e.py::test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e
+pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest -q tests/test_github_receiver.py::test_live_collector_to_otlp_to_weaver_v1_45_0_e2e
+pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest -q tests/test_issue52_githubreceiver_e2e.py::test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e
 ```
 
 需要本机 `docker` / `dagger` 在 PATH、已拉取 `otelcol-contrib` 固定镜像，以及 Issue #52
@@ -414,12 +308,10 @@ pwsh -NoProfile -File scripts/engineering-ci.ps1 verify --out .artifacts/verify
 scripts/engineering-ci.sh verify --out .artifacts/verify
 ```
 
-入口自动解析共享 `.venv`、候选 `src/`、解释器、绑定的 Lefthook 与 Dagger，在实际启动
-Verify 前完成一次只读 runtime 锁定检查；宿主 pytest/Ruff 不是必要前置，失败会先停止并给出维护命令。复用共享 `.venv` 的
-linked worktree 不需要手工设置 `UV_PROJECT_ENVIRONMENT` / `PYTHONPATH`。维护或直接调试时
-仍可等价运行
-`UV_PROJECT_ENVIRONMENT=<共享环境路径> uv run --locked --no-sync python -P -m engineering_ci.cli verify --out .artifacts/verify`
-并自行保证候选源码绑定，但这不属于普通入口合同。
+入口绑定共享依赖环境、候选 `src/`、解释器、Lefthook 与 Dagger，在 Verify 启动前完成
+适用的只读 runtime 锁定检查。宿主 pytest/Ruff 不参与此前置。直接调试时可按
+[手工初始化](../AGENTS.md#environment-initialization)绑定环境和 Source，再运行
+`uv run --locked --no-sync python -P -m engineering_ci.cli verify --out .artifacts/verify`。
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
 format、version/lock、核心测试四组。前三组运行原生 Dagger Check。核心测试组调用
@@ -472,7 +364,7 @@ Dagger 和查询共用标准库 pytest/JUnit 计数规则。`--pytest-invocation
 `--pytest-reportlog`。查询保留原始文件，完整性冲突或输出路径覆盖输入时退出 2。
 
 ```powershell
-scripts/engineering-ci.sh cli verify report `
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli verify report `
   --verify-dir .artifacts/verify/<verify-invocation> `
   --hook-root . `
   --invocation-ref invocation:<32hex> `
@@ -493,7 +385,7 @@ scripts/engineering-ci.sh cli verify report `
 JUnit 用 `classname::name` 和 `case_total`。模块/阶段的统计为实际可见记录累计。
 
 ```powershell
-scripts/engineering-ci.sh cli verify report `
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli verify report `
   --pytest-invocation <baseline-invocation-dir> `
   --pytest-invocation <candidate-invocation-dir> `
   --test-node 'tests/test_sample.py::test_case' --test-phase call --compare-tests
@@ -511,6 +403,8 @@ Windows 终端下若遇到 Dagger 非交互调用无输出挂起（历史观察�
 
 ### 审查与合并
 
+独立工程审阅使用 [ECI Review Requirements](../docs/architecture/eci-review-requirements.md)；本节仅描述 GitHub PR 操作，不替代审阅合同。
+
 在当前分支执行以下命令，取得当前 PR 的身份和真实检查：
 
 ```powershell
@@ -519,8 +413,7 @@ $pr.url
 gh pr checks $pr.number --watch
 ```
 
-核对当前 head 的四个实际检查 `python-ci / checks`、`sync-tool-tests`、`version-metadata`、`dagger-native-telemetry / a1-gate`，
-完成代码审查后再 Ready 和合并。合并权限遵循 [AGENTS.md](../AGENTS.md)。
+按当前候选、实际 Workflow 和适用 Required 规则核对检查。现有 `ci.yml` 含 `change-applicability / candidate scope`、`python-ci / checks`、`sync-tool-tests`、`version-metadata`、`dagger-native-telemetry / a1-gate` 五个 Job；范围决策不等于实际 Check 通过。完成独立审阅和适用检查后再 Ready 和合并。合并权限遵循 [AGENTS.md](../AGENTS.md#delivery)。
 如果检查尚未完成或失败，在此停止；修复并提交到同一分支，再查同一 PR。
 
 ```powershell
@@ -530,7 +423,7 @@ gh pr merge $pr.number --squash --delete-branch --match-head-commit $pr.headRefO
 git switch main
 git pull --ff-only
 uv sync --locked --no-install-project --inexact --group dev
-scripts/engineering-ci.sh cli version check
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version check
 ```
 
 若合并后仍有未交付改动，保留它们并另行交付，不能认为已合并 PR 的 CI 已验证这些内容。
@@ -539,10 +432,10 @@ scripts/engineering-ci.sh cli version check
 ## 默认发布流程
 
 main 已包含相应版本且完成 Release Readiness 后，由获授权的操作者请求一次正式发布。
-下面命令会触发真正的 Release Workflow；它不提交、不 Push、不创建或合并 PR（`scripts/release.py` 会自动加载所在 checkout 的 `src/`；若在复用共享 `.venv` 的 linked worktree 调用，先设置 `UV_PROJECT_ENVIRONMENT=<共享环境路径>` 并始终携带 `--no-sync`）：
+下面命令通过当前 checkout 的薄入口触发真正的 Release Workflow，无需额外提交、Push 或 PR 操作：
 
 ```powershell
-scripts/engineering-ci.sh cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
+pwsh -NoProfile -File scripts/engineering-ci.ps1 cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
 ```
 
 GitHub 在同一 Run 完成完整验收、生成 Manifest、准备 Draft、读回验证 Asset，再正式发布。
@@ -607,7 +500,7 @@ fine-grained PAT 不支持 `gh run watch` 时，status 仍只查同一 Run API�
 
 ## 下载已有 Run
 
-将输出中的真实 Run ID 传入 `--run`（`scripts/download.py` 会自动加载所在 checkout 的 `src/`；若在复用共享 `.venv` 的 linked worktree 调用，先设置 `UV_PROJECT_ENVIRONMENT=<共享环境路径>` 并始终携带 `--no-sync`）。下例 RUN_ID 表示该明确 ID：
+通过当前 checkout 的薄入口调用下载，并将输出中的真实 Run ID 传入 `--run`。下例 RUN_ID 表示该明确 ID：
 
 ```sh
 scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --run RUN_ID --save-log

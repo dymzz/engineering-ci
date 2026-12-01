@@ -1,6 +1,6 @@
 # 开始使用 Engineering CI
 
-环境准备见本页；实际操作见[常用操作](common-tasks.md)，命令与输出见[CLI 参考](cli-reference.md)。
+首次或变更环境的准备与维护见本页；任务实际执行初始化见 [AGENTS.md](../AGENTS.md#environment-initialization)。实际操作见[常用操作](common-tasks.md)，命令与输出见[CLI 参考](cli-reference.md)。
 
 如果是在另一个新 Python 仓库使用共享 CI，直接从[新仓库接入](new-repository.md)
 开始；本页面向 engineering-ci 自身的开发。
@@ -121,11 +121,7 @@ Run 等待、日志和 Artifact 下载使用原生 gh，无额外下载器。
 
 ## 工程验证入口
 
-本仓日常综合验证使用[显式本地综合验证](common-tasks.md#显式本地综合验证)
-的默认入口 `scripts/engineering-ci.sh verify --out .artifacts/verify`，由 ECI CLI 保留同次
-原生 Lefthook 调用结果与计时；入口先完成环境与候选源码就绪检查。
-Git commit/push 仍走原生 Git Hook；单项或定向检查使用适用的原生入口，
-不为局部修改默认扩大为完整验证。
+按[工程验证入口与选择](common-tasks.md#engineering-verification-entry-and-selection)及 [AGENTS.md 标准命令](../AGENTS.md#3-engineering-commands)选择适用入口。
 
 Windows 的完整本地 PR 检查默认在 Dagger Linux 容器内执行，需要 Docker Linux
 Engine 和固定版本的 Dagger，安装见[Dagger 配置](../docs/configuration/dagger.md)。
