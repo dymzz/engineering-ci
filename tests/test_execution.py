@@ -2553,11 +2553,13 @@ def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
     (path / "uv.lock").write_text(
         '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
     )
-    docs = docs_only_plan(base, base)
-    docs["selection"].update(tests=["tests/test_pkg.py"], framework="pytest")
-    report = execution.execute(docs, root=path, hygiene_config=path / "ci-hygiene.toml")
+    (path / "docs/guide.md").write_text("# Updated guide\n", encoding="utf-8")
+    value = docs_only_plan(base, base)
+    value["selection"].update(tests=["tests/test_pkg.py"], framework="pytest")
+    value["check_scope"] = [{"name": "whitespace", "status": "selected"}]
+    report = execution.execute(value, root=path, hygiene_config=path / "ci-hygiene.toml")
     assert [(item["name"], item["status"]) for item in report["checks"]] == [
-        ("docs", "passed")
+        ("whitespace", "passed")
     ], report
     assert report["status"] == "blocked"
     assert report["exit_code"] == 5

@@ -25,7 +25,14 @@ def _load_pytest(lock_path: str):
         for key in ("purelib", "platlib")
         if (path := Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
     }
-    dist = next(metadata.distributions(name="pytest", path=sorted(sites)), None)
+    dist = next(
+        (
+            candidate
+            for candidate in metadata.distributions(name="pytest", path=sorted(sites))
+            if (candidate.name or "").casefold() == "pytest"
+        ),
+        None,
+    )
     if dist is None:
         raise PytestToolError(
             f"pytest is not installed in the selected environment: {prefix}"
