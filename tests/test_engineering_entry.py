@@ -721,8 +721,11 @@ def test_entry_full_verify_requires_bound_lefthook(tmp_path, entry_env):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell wrapper is Windows-only")
-def test_powershell_wrapper_delegates_to_git_bash(tmp_path, entry_env):
-    _primary, linked, env, _log = _fixture(tmp_path, entry_env)
+@pytest.mark.parametrize("arguments", [("-h",), ("verify", "--out", "verify output")])
+def test_powershell_wrapper_delegates_to_git_bash(tmp_path, entry_env, arguments):
+    primary, linked, env, _log = _fixture(tmp_path, entry_env)
+    if arguments[0] == "verify":
+        _write_tools(primary / ".venv", lefthook=True)
     powershell = shutil.which("pwsh") or shutil.which("powershell")
     assert powershell, "PowerShell executable not found"
     result = subprocess.run(
@@ -731,7 +734,7 @@ def test_powershell_wrapper_delegates_to_git_bash(tmp_path, entry_env):
             "-NoProfile",
             "-File",
             str(ROOT / "scripts/engineering-ci.ps1"),
-            "-h",
+            *arguments,
         ],
         cwd=linked,
         env=env,
@@ -742,7 +745,10 @@ def test_powershell_wrapper_delegates_to_git_bash(tmp_path, entry_env):
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Usage: engineering-ci.sh" in result.stdout
+    if arguments == ("-h",):
+        assert "Usage: engineering-ci.sh" in result.stdout
+    else:
+        assert _json_output(result)["argv"] == list(arguments)
 
 
 def _cache_project(tmp_path: Path, *, uv_toml: str | None = None) -> Path:

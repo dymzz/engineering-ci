@@ -1,9 +1,3 @@
-[CmdletBinding()]
-param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]] $Arguments
-)
-
 $ErrorActionPreference = "Stop"
 
 function Find-GitBash {
@@ -43,5 +37,6 @@ if (-not (Test-Path -LiteralPath $script)) {
     throw "Missing engineering-ci.sh next to $PSCommandPath"
 }
 
-& $bash $script @Arguments
+# Forward the CLI arguments without PowerShell common-parameter binding.
+& $bash $script @args
 exit $LASTEXITCODE
