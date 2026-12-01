@@ -1,0 +1,8 @@
+..........                                                               [100%]
+============================ slowest 10 durations =============================
+42.90s call     tests/test_execution.py::test_first_commit_index_report_and_reconciliation[sha1-VALUE = 1\n-0]
+16.56s call     tests/test_execution.py::test_first_commit_index_report_and_reconciliation[sha256-VALUE = 1 \n-2]
+0.23s call     tests/test_plan_contract.py::test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-False-2]
+
+(7 durations < 0.05s hidden.)
+10 passed in 59.92s

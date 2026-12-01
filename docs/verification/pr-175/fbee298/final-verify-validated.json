@@ -1,0 +1,30 @@
+{
+  "read_only_consumer_exit": 0,
+  "invocation": "verify-dd4f5dc406e145a89fbb580599519d98",
+  "head": "fbee298c691a2e960e7c71870b47b0967e91699f",
+  "status": "completed",
+  "evidence_complete": true,
+  "native_exit": 0,
+  "outer_exit": 0,
+  "wrapper_exit": 0,
+  "native_streams": [
+    "verified",
+    "verified"
+  ],
+  "artifact_verification": "verified",
+  "child_exit": 0,
+  "core_counts": {
+    "errors": 0,
+    "failures": 0,
+    "passed": 2544,
+    "skipped": 10,
+    "tests": 2554
+  },
+  "elapsed_seconds": 268.2696847000625,
+  "jobs": {
+    "passed": 4,
+    "failed": 0,
+    "skipped": 0,
+    "unknown": 0
+  }
+}

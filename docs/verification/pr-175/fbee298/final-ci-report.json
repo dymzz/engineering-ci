@@ -1,0 +1,56 @@
+{
+  "run_id": 46612232533,
+  "core_job_id": 142520348859,
+  "head": "fbee298c691a2e960e7c71870b47b0967e91699f",
+  "base": "ef9a377f18f5698a072c930a78c2dbd157568c3b",
+  "checked_out_merge": "923d44bda2ce3ced978015dce0c75e5de0571fa9",
+  "head_tree": "9a67384d5f3ede20dab284b7e4733b4c27a26184",
+  "native_pytest_exit": 0,
+  "python": "3.14.8",
+  "pytest": "9.0.3",
+  "reportlog": "1.0.0",
+  "counts": {
+    "tests": 2554,
+    "passed": 2544,
+    "skipped": 10,
+    "failed": 0,
+    "errors": 0
+  },
+  "core_artifact": {
+    "id": 15468763036,
+    "size_in_bytes": 285534,
+    "observed_upload_sha256": "ca6531cf54cb363f79f0f8b02d00693644a8c568318d90860f8069b589e62061"
+  },
+  "jobs": [
+    {
+      "id": 142520135875,
+      "name": "change-applicability / candidate scope",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 142520136466,
+      "name": "dagger-native-telemetry / a1-gate",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 142520348859,
+      "name": "sync-tool-tests",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 142520348903,
+      "name": "version-metadata",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 142520348913,
+      "name": "python-ci / checks",
+      "status": "completed",
+      "conclusion": "success"
+    }
+  ]
+}

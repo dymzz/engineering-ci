@@ -1,0 +1,1 @@
+verify: running lefthook verify (outputs: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\final-verify\verify-944a7b85a78443b68fa177b12355fe08)

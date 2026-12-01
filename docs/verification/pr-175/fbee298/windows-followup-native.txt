@@ -1,0 +1,17 @@
+..........................................                               [100%]= ECI pytest report  wall=122.44s  selected=42 deselected=0  dir=D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-followup-invocation =
+reportlog: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-followup-invocation\pytest-reportlog.jsonl
+junit:     D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-followup-invocation\junit.xml
+
+- generated report log file: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-followup-invocation\pytest-reportlog.jsonl -
+============================ slowest 10 durations =============================
+7.56s call     tests/test_engineering_entry.py::test_entry_pytest_does_not_preflight_reportlog_ahead_of_native_opt_out
+5.68s call     tests/test_engineering_entry.py::test_entry_full_verify_requires_bound_lefthook
+5.27s call     tests/test_engineering_entry.py::test_entry_version_and_report_diagnostics_do_not_require_uv
+4.92s setup    tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow
+4.51s call     tests/test_engineering_entry.py::test_entry_verify_help_does_not_require_dev_tools
+4.49s call     tests/test_engineering_entry.py::test_entry_full_verify_does_not_require_host_pytest_or_ruff
+4.43s call     tests/test_engineering_entry.py::test_entry_pytest_help_and_version_skip_reportlog
+4.15s call     tests/test_engineering_entry.py::test_entry_pytest_scope_does_not_require_ruff
+3.75s call     tests/test_engineering_entry.py::test_entry_same_name_pth_module_is_not_an_installed_tool
+3.60s call     tests/test_engineering_entry.py::test_entry_pytest_ignores_candidate_same_name_module
+42 passed in 122.39s (0:02:02)

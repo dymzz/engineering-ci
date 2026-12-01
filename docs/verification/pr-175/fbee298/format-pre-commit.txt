@@ -1,0 +1,37 @@
+╭──────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit │
+╰──────────────────────────────────────╯
+┃  capture-index ❯ 
+╭─────────────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit-checks │
+╰─────────────────────────────────────────────╯
+┃  prepare-index-plan ❯ 
+
+│  group (1) ❯ check-docs (skip) by condition
+│  group (1) ❯ check-tach-external (skip) by condition
+│  group (1) ❯ check-index (skip) by condition
+│  group (1) ❯ check-source (skip) by condition
+│  group (1) ❯ check-tach (skip) by condition
+│  group (1) ❯ check-vulture (skip) by condition
+│  group (1) ❯ check-workflows (skip) by condition
+│  group (1) ❯ check-forwarding (skip) by condition
+│  group (1) ❯ check-tests (skip) by condition
+┃  group (1) ❯ check-whitespace ❯ 
+invocation:adb453cbe4f745f5941037653492b96a
+
+┃  reconcile-index ❯ 
+invocation:adb453cbe4f745f5941037653492b96a
+reconciliation: matched
+
+  ────────────────────────────────────
+summary: (done in 36.36 seconds)
+✓ prepare-index-plan (16.59 seconds)
+✓ group (1) (10.69 seconds)
+  ✓ check-whitespace (10.69 seconds)
+✓ reconcile-index (9.08 seconds)
+
+  ────────────────────────────────────
+summary: (done in 37.95 seconds)
+✓ capture-index (37.95 seconds)
+[feat/eci-173-e1-env-entry fbee298] style: format the pytest refusal regression
+ 1 file changed, 3 insertions(+), 1 deletion(-)

@@ -1,0 +1,21 @@
+[38;2;56;56;56m╭──────────────────────────────────╮[m
+[38;2;56;56;56m│[m lefthook  v2.2.2   hook:  [1mverify[m [38;2;56;56;56m│[m
+[38;2;56;56;56m╰──────────────────────────────────╯[m
+┃  lint ❯ 
+┃  metadata ❯ 
+
+exit status 1
+┃  format ❯ 
+
+
+exit status 1
+exit status 1
+┃  core-tests ❯ 
+
+exit status 1
+[38;2;56;56;56m  ────────────────────────────────────[m
+summary: (done in 463.65 seconds)
+✗ metadata (462.65 seconds)
+✗ lint (462.65 seconds)
+✗ format (462.65 seconds)
+✗ core-tests (463.65 seconds)

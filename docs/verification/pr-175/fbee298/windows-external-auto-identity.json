@@ -1,0 +1,21 @@
+{
+  "candidate_source": "D:\\workspace\\engineering-ci\\src\\engineering_ci\\__init__.py",
+  "child_source": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\__init__.py",
+  "python": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+  "python_prefix": "D:\\workspace\\engineering-ci\\.venv",
+  "pytest_origin": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+  "pytest_version": "9.0.3",
+  "cwd": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "pytest_config": "D:\\workspace\\engineering-ci\\pyproject.toml",
+  "native_arguments": [
+    "-q",
+    "--color=no",
+    "--tb=short",
+    "-p",
+    "_eci_pytest_report",
+    "--rootdir",
+    "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+    "D:\\workspace\\engineering-ci\\.work\\r175t\\final-source/test_bound_pytest.py"
+  ],
+  "utf8_mode": 1
+}

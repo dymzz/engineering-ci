@@ -1,0 +1,11 @@
+{
+  "cli": "C:\\Users\\Aurola\\dagger\\dagger.exe",
+  "arguments": [
+    "--help"
+  ],
+  "timed_out": true,
+  "native_exit_code": null,
+  "timeout_seconds": 15,
+  "stdout_length": 0,
+  "stderr_length": 0
+}

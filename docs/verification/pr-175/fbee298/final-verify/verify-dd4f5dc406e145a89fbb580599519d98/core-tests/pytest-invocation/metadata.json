@@ -1,0 +1,50 @@
+{
+  "argv": [
+    "-q",
+    "--tb=short",
+    "--junitxml=/tmp/engineering-ci-pytest-invocation/junit.xml",
+    "tests",
+    "--full-suite"
+  ],
+  "artifact_path_base": "invocation_directory",
+  "collect_only": false,
+  "cwd": "/workspace",
+  "invocation_binding": {
+    "note": "local invocation id and colocated paths do not prove an outer ECI Invocation or Receipt",
+    "outer_invocation_ref": null,
+    "scope": "process_local"
+  },
+  "invocation_id": "20261201T091914-dac1dbd0",
+  "junit_explicit": true,
+  "junit_xml": "junit.xml",
+  "kind": "engineering-ci-pytest-invocation",
+  "out_dir": "/tmp/engineering-ci-pytest-invocation",
+  "phase": "configured",
+  "platform": "linux",
+  "plugin_versions": {
+    "pytest": "9.0.3",
+    "pytest-reportlog": "1.0.0",
+    "pytest-xdist": null
+  },
+  "pytest_version": "9.0.3",
+  "python_version": "3.14.8",
+  "report_delivery": {
+    "status": "pending"
+  },
+  "report_log": "pytest-reportlog.jsonl",
+  "report_log_explicit": false,
+  "rootpath": "/workspace",
+  "run_mode": "normal",
+  "schema_version": 1,
+  "source_observation": {
+    "reason": "not_observed_by_report_plugin",
+    "status": "unknown"
+  },
+  "started_at_unix": 1796116754.8087642,
+  "started_mono": 77157.301622501,
+  "timing": {
+    "phase_boundary": "pytest_configure \u2192 pytest_sessionfinish after inner sessionfinish hooks",
+    "started_at_unix": 1796116754.8087642,
+    "started_mono": 77157.301622501
+  }
+}

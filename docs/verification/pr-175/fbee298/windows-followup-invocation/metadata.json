@@ -1,0 +1,55 @@
+{
+  "argv": [
+    "-q",
+    "--color=no",
+    "--tb=short",
+    "--report-log-exclude-logs-on-passed-tests",
+    "--basetemp",
+    "D:\\workspace\\engineering-ci\\.work\\r175t\\retarget/base",
+    "tests/test_engineering_entry.py",
+    "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+    "tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal",
+    "tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow"
+  ],
+  "artifact_path_base": "invocation_directory",
+  "collect_only": false,
+  "cwd": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "invocation_binding": {
+    "note": "local invocation id and colocated paths do not prove an outer ECI Invocation or Receipt",
+    "outer_invocation_ref": null,
+    "scope": "process_local"
+  },
+  "invocation_id": "20261201T165108-be5473cc",
+  "junit_explicit": false,
+  "junit_xml": "junit.xml",
+  "kind": "engineering-ci-pytest-invocation",
+  "out_dir": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-followup-invocation",
+  "phase": "configured",
+  "platform": "win32",
+  "plugin_versions": {
+    "pytest": "9.0.3",
+    "pytest-reportlog": "1.0.0",
+    "pytest-xdist": null
+  },
+  "pytest_version": "9.0.3",
+  "python_version": "3.14.3",
+  "report_delivery": {
+    "status": "pending"
+  },
+  "report_log": "pytest-reportlog.jsonl",
+  "report_log_explicit": false,
+  "rootpath": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "run_mode": "normal",
+  "schema_version": 1,
+  "source_observation": {
+    "reason": "not_observed_by_report_plugin",
+    "status": "unknown"
+  },
+  "started_at_unix": 1796115068.536088,
+  "started_mono": 1319223.224016,
+  "timing": {
+    "phase_boundary": "pytest_configure \u2192 pytest_sessionfinish after inner sessionfinish hooks",
+    "started_at_unix": 1796115068.536088,
+    "started_mono": 1319223.224016
+  }
+}

@@ -1,0 +1,574 @@
+{
+  "schema_version": 2,
+  "read_only": true,
+  "commands_executed": [],
+  "time_source_verified": false,
+  "correlation_policy": "scoped_execution_over_content_over_revision",
+  "forbidden_matching_heuristics": [
+    "latest_mtime",
+    "filename_similarity",
+    "timestamp_proximity",
+    "directory_coexistence",
+    "revision_or_content_equivalence_as_same_execution"
+  ],
+  "correlation": {
+    "overall_status": "uncorrelated",
+    "execution_groups": [],
+    "context_groups": [],
+    "scoped_conflicts": []
+  },
+  "sources": [
+    {
+      "source_type": "verify",
+      "path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98",
+      "internal_conflicts": [],
+      "consumed_files": [
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\verify-timing.json",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\lefthook.stdout",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\lefthook.stderr",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\report.json",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\exit-code.txt",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\junit.xml",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\summary.md",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\ci.py",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\metadata.json",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\summary.json",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\pytest-reportlog.jsonl",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\junit.xml"
+      ],
+      "consumed_dirs": [
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests"
+      ],
+      "status": "completed",
+      "receipt_kind": "verify-timing.json",
+      "receipt_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\verify-timing.json",
+      "invocation_id": "verify-dd4f5dc406e145a89fbb580599519d98",
+      "git_commit": "fbee298c691a2e960e7c71870b47b0967e91699f",
+      "observed_lefthook_config_sha256": "554bd8ed474782169d1a6b9e7e1ae41d5855a93522d87cb3cf3230b55e5e56c7",
+      "native_started": true,
+      "native_exit_code": 0,
+      "native_exit_source": "natural_exit",
+      "outer_exit_code": 0,
+      "elapsed_seconds": 268.2696847000625,
+      "stages": {
+        "cli_preflight": {
+          "elapsed_seconds": 0.5726813999935985,
+          "status": "ok"
+        },
+        "lefthook_native": {
+          "elapsed_seconds": 267.66354379989207,
+          "status": "passed"
+        },
+        "report_preparation": {
+          "elapsed_seconds": 0.02874050009995699,
+          "status": "ok"
+        }
+      },
+      "started_at_ns": 1796116715262656800,
+      "completed_at_ns": 1796116982926196500,
+      "time_source_verified": false,
+      "native_outputs_verification": {
+        "stdout": {
+          "status": "verified",
+          "path": "lefthook.stdout",
+          "sha256": "e7759683b32b66b2b1c9f41c97703fe65b058cddb2a5bffc2dadbb0abce18f7c",
+          "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\lefthook.stdout"
+        },
+        "stderr": {
+          "status": "verified",
+          "path": "lefthook.stderr",
+          "sha256": "95f5949f1f12600255d5c8d68b8102f2b2ab2b0225942a83fed3cced6ebbd9a8",
+          "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\lefthook.stderr"
+        }
+      },
+      "missing_native_streams": [],
+      "evidence_complete": true,
+      "declared_verify_jobs": [
+        "lint",
+        "format",
+        "metadata",
+        "core-tests"
+      ],
+      "core_test_delivery_obligation": "required",
+      "timing_receipt_present": true,
+      "status_receipt_present": false,
+      "child_references": {
+        "status": "recorded",
+        "producer": "dagger:repository-test-artifacts",
+        "job": "core-tests",
+        "references": [
+          {
+            "path": "core-tests/report.json",
+            "sha256": "ebdc83d10262de05918a8b2ddbccfd790b2120a9d3b3e3a3d839c305add0ef52"
+          },
+          {
+            "path": "core-tests/exit-code.txt",
+            "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+          },
+          {
+            "path": "core-tests/junit.xml",
+            "sha256": "d03614f0c80393f10fac44daf889ba31534f980e6f40195a7a05b98ee06718a0"
+          },
+          {
+            "path": "core-tests/summary.md",
+            "sha256": "c485433672a190b75332df9162cf967e517a1dd2cfdba349dc323bd1c10c70ed"
+          },
+          {
+            "path": "core-tests/ci.py",
+            "sha256": "a57b4659c674f29cc376b3da56e027b5379a9228d79786dad755de613df96e96"
+          },
+          {
+            "path": "core-tests/pytest-invocation/metadata.json",
+            "sha256": "e26c7a2ea4cb3d134c0e30805b2677373b28578aa34affec6a20a134d78b6e6a"
+          },
+          {
+            "path": "core-tests/pytest-invocation/summary.json",
+            "sha256": "72284de6457591752258793fc0f224cb72f9bdf2b9040661bf5ec3261b302ca9"
+          },
+          {
+            "path": "core-tests/pytest-invocation/pytest-reportlog.jsonl",
+            "sha256": "2e4da5d435aaae8a2fc674085bb2f37fc3630a90275ff6c85a1308d35f994a50"
+          },
+          {
+            "path": "core-tests/pytest-invocation/junit.xml",
+            "sha256": "d03614f0c80393f10fac44daf889ba31534f980e6f40195a7a05b98ee06718a0"
+          }
+        ],
+        "report_delivery_status": "available",
+        "reference_verification": "verified",
+        "verification": "verified",
+        "files": {
+          "core-tests/report.json": {
+            "status": "verified",
+            "path": "core-tests/report.json",
+            "sha256": "ebdc83d10262de05918a8b2ddbccfd790b2120a9d3b3e3a3d839c305add0ef52",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\report.json"
+          },
+          "core-tests/exit-code.txt": {
+            "status": "verified",
+            "path": "core-tests/exit-code.txt",
+            "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\exit-code.txt"
+          },
+          "core-tests/junit.xml": {
+            "status": "verified",
+            "path": "core-tests/junit.xml",
+            "sha256": "d03614f0c80393f10fac44daf889ba31534f980e6f40195a7a05b98ee06718a0",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\junit.xml"
+          },
+          "core-tests/summary.md": {
+            "status": "verified",
+            "path": "core-tests/summary.md",
+            "sha256": "c485433672a190b75332df9162cf967e517a1dd2cfdba349dc323bd1c10c70ed",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\summary.md"
+          },
+          "core-tests/ci.py": {
+            "status": "verified",
+            "path": "core-tests/ci.py",
+            "sha256": "a57b4659c674f29cc376b3da56e027b5379a9228d79786dad755de613df96e96",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\ci.py"
+          },
+          "core-tests/pytest-invocation/metadata.json": {
+            "status": "verified",
+            "path": "core-tests/pytest-invocation/metadata.json",
+            "sha256": "e26c7a2ea4cb3d134c0e30805b2677373b28578aa34affec6a20a134d78b6e6a",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\metadata.json"
+          },
+          "core-tests/pytest-invocation/summary.json": {
+            "status": "verified",
+            "path": "core-tests/pytest-invocation/summary.json",
+            "sha256": "72284de6457591752258793fc0f224cb72f9bdf2b9040661bf5ec3261b302ca9",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\summary.json"
+          },
+          "core-tests/pytest-invocation/pytest-reportlog.jsonl": {
+            "status": "verified",
+            "path": "core-tests/pytest-invocation/pytest-reportlog.jsonl",
+            "sha256": "2e4da5d435aaae8a2fc674085bb2f37fc3630a90275ff6c85a1308d35f994a50",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\pytest-reportlog.jsonl"
+          },
+          "core-tests/pytest-invocation/junit.xml": {
+            "status": "verified",
+            "path": "core-tests/pytest-invocation/junit.xml",
+            "sha256": "d03614f0c80393f10fac44daf889ba31534f980e6f40195a7a05b98ee06718a0",
+            "resolved_path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation\\junit.xml"
+          }
+        },
+        "pytest_invocation_delivery": {
+          "reference_verification": "verified",
+          "diagnostic_directory": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\pytest-invocation"
+        },
+        "native_exit_code": 0,
+        "report": {
+          "counts": {
+            "errors": 0,
+            "failures": 0,
+            "passed": 2544,
+            "skipped": 10,
+            "tests": 2554
+          },
+          "exit_code": 0,
+          "failures": [],
+          "invocation_delivery": {
+            "file_status": {
+              "junit.xml": "available",
+              "metadata.json": "available",
+              "pytest-reportlog.jsonl": "available",
+              "summary.json": "available"
+            },
+            "files": [
+              "metadata.json",
+              "summary.json",
+              "pytest-reportlog.jsonl",
+              "junit.xml"
+            ],
+            "scope": "same_pytest_container"
+          },
+          "omitted_failures": 0,
+          "reason": "success",
+          "report_available": true,
+          "schema_version": 1,
+          "status": "passed"
+        },
+        "junit": {
+          "source_type": "junit_xml",
+          "path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\junit.xml",
+          "status": "loaded",
+          "sha256": "d03614f0c80393f10fac44daf889ba31534f980e6f40195a7a05b98ee06718a0",
+          "counts": {
+            "tests": 2554,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 10,
+            "passed": 2544
+          },
+          "collection_scope": "unverified",
+          "total_duration_seconds": 220.268,
+          "invalid_duration_count": 0,
+          "missing_duration_count": 0,
+          "slowest_tests": [
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env",
+              "status": "passed",
+              "duration_seconds": 10.945
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_pre_push_and_pre_commit_reconcile_deleted_paths",
+              "status": "passed",
+              "duration_seconds": 9.638
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_default_pre_push_uses_the_repository_profiles",
+              "status": "passed",
+              "duration_seconds": 8.276
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_repository_profiles_keep_forwarding_advisory_nonblocking",
+              "status": "passed",
+              "duration_seconds": 6.95
+            },
+            {
+              "classname": "tests.test_generated_producer_resolution",
+              "name": "test_generated_file_and_directory_producer_e2e_reconciles_matched[False-commit]",
+              "status": "passed",
+              "duration_seconds": 6.229
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_installed_lefthook_captures_linked_worktree_index_and_push_refs",
+              "status": "passed",
+              "duration_seconds": 4.059
+            },
+            {
+              "classname": "tests.test_execution",
+              "name": "test_first_commit_index_report_and_reconciliation[sha1-VALUE = 1\\n-0]",
+              "status": "passed",
+              "duration_seconds": 3.425
+            },
+            {
+              "classname": "tests.test_pytest_quality.RealPytestQualityTests",
+              "name": "test_ci_recomputes_gate_from_evidence_not_report_json",
+              "status": "passed",
+              "duration_seconds": 2.867
+            },
+            {
+              "classname": "tests.test_workflow_security_checks",
+              "name": "test_real_tools_positive_clean_and_single_shared_actionlint_run",
+              "status": "passed",
+              "duration_seconds": 2.771
+            },
+            {
+              "classname": "tests.test_execution",
+              "name": "test_index_plan_checks_read_staged_bytes_across_check_families",
+              "status": "passed",
+              "duration_seconds": 2.447
+            },
+            {
+              "classname": "tests.test_execution",
+              "name": "test_hook_whitespace_uses_isolated_tree_rules_and_rejects_local_config_parity",
+              "status": "passed",
+              "duration_seconds": 2.415
+            },
+            {
+              "classname": "tests.test_hooks",
+              "name": "test_lefthook_installed_pre_commit_passes_no_stage_fixed_and_isolates_index",
+              "status": "passed",
+              "duration_seconds": 2.325
+            },
+            {
+              "classname": "tests.test_verify_report",
+              "name": "test_verify_report_full_execution_matched_across_hook_bundle_manifest_and_bound_telemetry",
+              "status": "passed",
+              "duration_seconds": 2.142
+            },
+            {
+              "classname": "tests.test_verify_report",
+              "name": "test_verify_report_p1_hook_integrity_multiref_push_and_p2_fixes",
+              "status": "passed",
+              "duration_seconds": 2.062
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_installed_lefthook_reconciles_independent_jobs[overlapping-jobs]",
+              "status": "passed",
+              "duration_seconds": 2.025
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_installed_lefthook_reconciles_independent_jobs[failed-job-still-reconciles]",
+              "status": "passed",
+              "duration_seconds": 1.751
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_installed_lefthook_reconciles_independent_jobs[skipped-job-still-reconciles]",
+              "status": "passed",
+              "duration_seconds": 1.688
+            },
+            {
+              "classname": "tests.test_execution",
+              "name": "test_hook_source_worker_ignores_shadowing_package_in_checked_tree",
+              "status": "passed",
+              "duration_seconds": 1.523
+            },
+            {
+              "classname": "tests.test_native_hooks",
+              "name": "test_installed_lefthook_reconciles_independent_jobs[missing-final-receipt]",
+              "status": "passed",
+              "duration_seconds": 1.471
+            },
+            {
+              "classname": "tests.test_execution",
+              "name": "test_push_reconciles_each_target_with_its_approved_profile",
+              "status": "passed",
+              "duration_seconds": 1.462
+            },
+            {
+              "classname": "tests.test_execution",
+              "name": "test_first_commit_index_report_and_reconciliation[sha256-VALUE = 1 \\n-2]",
+              "status": "passed",
+              "duration_seconds": 1.422
+            },
+            {
+              "classname": "tests.test_workflow_security_checks",
+              "name": "test_profile_to_native_result_to_expected_strict_binding",
+              "status": "passed",
+              "duration_seconds": 1.323
+            },
+            {
+              "classname": "tests.test_verify_report",
+              "name": "test_verify_report_round6_core_junit_manifest_and_post_check_source_rejection",
+              "status": "passed",
+              "duration_seconds": 1.182
+            },
+            {
+              "classname": "tests.test_verify_report",
+              "name": "test_verify_report_round5_native_pytest_subset_handoff_binding_and_unit_disqualification",
+              "status": "passed",
+              "duration_seconds": 1.178
+            },
+            {
+              "classname": "tests.test_verify_report",
+              "name": "test_hook_and_standalone_reuse_native_occurrence_qualification",
+              "status": "passed",
+              "duration_seconds": 1.156
+            }
+          ],
+          "properties": {},
+          "testcase_properties_summary": {
+            "testcases_with_properties": 0,
+            "property_names": [],
+            "truncated": false,
+            "verifies_authority": "raw_junit_diagnostic_only_not_c2_delivery"
+          },
+          "testcase_properties": [],
+          "testcase_verifies": [],
+          "internal_conflicts": [],
+          "consumed_files": [
+            "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\final-verify\\verify-dd4f5dc406e145a89fbb580599519d98\\core-tests\\junit.xml"
+          ]
+        }
+      },
+      "lefthook_summary": {
+        "parser": "lefthook-v2.2.2-bounded",
+        "authority": "diagnostic_only",
+        "not_authoritative_for": [
+          "check_satisfaction",
+          "admission_63",
+          "release_gate_61"
+        ],
+        "summary_present": true,
+        "root_parallel": true,
+        "total_duration_seconds": 267.36,
+        "total_duration_raw": "267.36 seconds",
+        "total_duration_precision_seconds": 0.01,
+        "total_duration_semantics": "lefthook_reported_wall_seconds",
+        "output_truncated": false,
+        "stream_bytes_observed": {
+          "stdout": 915,
+          "stderr": 3620
+        },
+        "bytes_parsed": {
+          "stdout": 915,
+          "stderr": 3620,
+          "limit": 8388608
+        },
+        "counts": {
+          "passed": 4,
+          "failed": 0,
+          "skipped": 0,
+          "unknown": 0
+        },
+        "items": [
+          {
+            "name": "lint",
+            "path": [
+              "lint"
+            ],
+            "status": "passed",
+            "kind": "job",
+            "parallel": null,
+            "duration_seconds": 39.28,
+            "duration_raw": "39.28 seconds",
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "children": [],
+            "identity_source": "declared_config_name"
+          },
+          {
+            "name": "format",
+            "path": [
+              "format"
+            ],
+            "status": "passed",
+            "kind": "job",
+            "parallel": null,
+            "duration_seconds": 39.31,
+            "duration_raw": "39.31 seconds",
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "children": [],
+            "identity_source": "declared_config_name"
+          },
+          {
+            "name": "metadata",
+            "path": [
+              "metadata"
+            ],
+            "status": "passed",
+            "kind": "job",
+            "parallel": null,
+            "duration_seconds": 39.54,
+            "duration_raw": "39.54 seconds",
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "children": [],
+            "identity_source": "declared_config_name"
+          },
+          {
+            "name": "core-tests",
+            "path": [
+              "core-tests"
+            ],
+            "status": "passed",
+            "kind": "job",
+            "parallel": null,
+            "duration_seconds": 267.36,
+            "duration_raw": "267.36 seconds",
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "children": [],
+            "identity_source": "declared_config_name"
+          }
+        ],
+        "jobs": [
+          {
+            "name": "lint",
+            "path": [
+              "lint"
+            ],
+            "status": "passed",
+            "duration_seconds": 39.28,
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "identity_source": "declared_config_name"
+          },
+          {
+            "name": "format",
+            "path": [
+              "format"
+            ],
+            "status": "passed",
+            "duration_seconds": 39.31,
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "identity_source": "declared_config_name"
+          },
+          {
+            "name": "metadata",
+            "path": [
+              "metadata"
+            ],
+            "status": "passed",
+            "duration_seconds": 39.54,
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "identity_source": "declared_config_name"
+          },
+          {
+            "name": "core-tests",
+            "path": [
+              "core-tests"
+            ],
+            "status": "passed",
+            "duration_seconds": 267.36,
+            "duration_precision_seconds": 0.01,
+            "duration_semantics": "job_result_duration",
+            "skip_reason": null,
+            "identity_source": "declared_config_name"
+          }
+        ],
+        "unresolved_declared_jobs": []
+      },
+      "query_correlation": {
+        "strength": "standalone_uncorrelated",
+        "same_execution_proven": false,
+        "reason": "no_shared_correlation_keys",
+        "execution_keys": {},
+        "context_keys": {},
+        "content_keys": {},
+        "revision_keys": []
+      }
+    }
+  ]
+}

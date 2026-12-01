@@ -1,0 +1,3 @@
+attempt=status_interrupted_after_cli_timeouts
+native_verify_exit=unobserved
+managed_session_exit_after_interrupt=1

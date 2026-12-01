@@ -1,0 +1,7 @@
+..                                                                       [100%]
+============================ slowest 10 durations =============================
+4.98s call     tests/test_engineering_entry.py::test_powershell_wrapper_delegates_to_git_bash[arguments1]
+1.26s call     tests/test_engineering_entry.py::test_powershell_wrapper_delegates_to_git_bash[arguments0]
+
+(4 durations < 0.05s hidden.)
+2 passed in 6.41s

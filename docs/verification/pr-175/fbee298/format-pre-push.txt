@@ -1,0 +1,29 @@
+[38;2;56;56;56m╭────────────────────────────────────╮[m
+[38;2;56;56;56m│[m lefthook  v2.2.2   hook:  [1mpre-push[m [38;2;56;56;56m│[m
+[38;2;56;56;56m╰────────────────────────────────────╯[m
+┃  capture-refs ❯ 
+[38;2;56;56;56m╭───────────────────────────────────────────╮[m
+[38;2;56;56;56m│[m lefthook  v2.2.2   hook:  [1mpre-push-checks[m [38;2;56;56;56m│[m
+[38;2;56;56;56m╰───────────────────────────────────────────╯[m
+┃  prepare-push-plan ❯ 
+
+┃  check-push ❯ 
+invocation:5f5c64a2bd734f4998edafc0de826ca8
+refs/heads/feat/eci-173-e1-env-entry
+
+┃  reconcile-push ❯ 
+invocation:5f5c64a2bd734f4998edafc0de826ca8
+refs/heads/feat/eci-173-e1-env-entry: matched
+
+[38;2;56;56;56m  ────────────────────────────────────[m
+summary: (done in 34.93 seconds)
+✓ prepare-push-plan (15.57 seconds)
+✓ check-push (9.96 seconds)
+✓ reconcile-push (9.40 seconds)
+
+[38;2;56;56;56m  ────────────────────────────────────[m
+summary: (done in 36.33 seconds)
+✓ capture-refs (36.33 seconds)
+To https://github.com/dymzz/engineering-ci.git
+ 	HEAD:refs/heads/feat/eci-173-e1-env-entry	c85658f..fbee298
+Done

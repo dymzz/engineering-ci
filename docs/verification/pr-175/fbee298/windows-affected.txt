@@ -1,0 +1,250 @@
+........................................................................ [ 16%]
+..............................ssssss....ssss.....................F...... [ 32%]
+.................s....................................s................. [ 49%]
+........................................................................ [ 65%]
+..............................FFFF....................................FF [ 81%]
+.....................................................................FFF [ 98%]
+FFFFsF.F                                                                 [100%]= ECI pytest report  wall=674.65s  selected=440 deselected=0  dir=D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-invocation =
+reportlog: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-invocation\pytest-reportlog.jsonl
+junit:     D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-invocation\junit.xml
+
+================================== FAILURES ===================================
+__ test_first_commit_index_report_and_reconciliation[sha256-VALUE = 1 \n-2] ___
+tests\test_execution.py:1568: in test_first_commit_index_report_and_reconciliation
+    run(path, "add", "-A")
+tests\test_execution.py:27: in run
+    return subprocess.run(
+D:\SDE\Python\Python314\Lib\subprocess.py:577: in run
+    raise CalledProcessError(retcode, process.args,
+E   subprocess.CalledProcessError: Command '['git', 'add', '-A']' returned non-zero exit status 128.
+_ test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-False-1] _
+tests\test_plan_contract.py:396: in test_optional_legacy_snapshot_keeps_the_existing_binding_default
+    assert execution._verify_execution_binding(value, tmp_path) == (True, None, tree)
+E   AssertionError: assert (False, 'sour... 'known-tree') == (True, None, 'known-tree')
+E     
+E     At index 0 diff: False != True
+E     Use -v to get more diff
+_ test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-False-2] _
+tests\test_plan_contract.py:396: in test_optional_legacy_snapshot_keeps_the_existing_binding_default
+    assert execution._verify_execution_binding(value, tmp_path) == (True, None, tree)
+E   AssertionError: assert (False, 'sour... 'known-tree') == (True, None, 'known-tree')
+E     
+E     At index 0 diff: False != True
+E     Use -v to get more diff
+_ test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-True-1] _
+tests\test_plan_contract.py:396: in test_optional_legacy_snapshot_keeps_the_existing_binding_default
+    assert execution._verify_execution_binding(value, tmp_path) == (True, None, tree)
+E   AssertionError: assert (False, 'sour... 'known-tree') == (True, None, 'known-tree')
+E     
+E     At index 0 diff: False != True
+E     Use -v to get more diff
+_ test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-True-2] _
+tests\test_plan_contract.py:396: in test_optional_legacy_snapshot_keeps_the_existing_binding_default
+    assert execution._verify_execution_binding(value, tmp_path) == (True, None, tree)
+E   AssertionError: assert (False, 'sour... 'known-tree') == (True, None, 'known-tree')
+E     
+E     At index 0 diff: False != True
+E     Use -v to get more diff
+________ test_entry_missing_installed_tool_does_not_fall_back_to_path _________
+tests\test_engineering_entry.py:507: in test_entry_missing_installed_tool_does_not_fall_back_to_path
+    assert "pytest is not installed" in result.stderr
+E   AssertionError: assert 'pytest is not installed' in 'pytest startup refused: pytest version mismatch: environment has 1.0.0, uv.lock requires 9.0.3\n'
+E    +  where 'pytest startup refused: pytest version mismatch: environment has 1.0.0, uv.lock requires 9.0.3\n' = CompletedProcess(args=['D:\\SDE\\Git\\bin\\sh.EXE', 'D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agent..., stdout='', stderr='pytest startup refused: pytest version mismatch: environment has 1.0.0, uv.lock requires 9.0.3\n').stderr
+__________ test_entry_same_name_pth_module_is_not_an_installed_tool ___________
+tests\test_engineering_entry.py:520: in test_entry_same_name_pth_module_is_not_an_installed_tool
+    assert "pytest is not installed" in result.stderr
+E   AssertionError: assert 'pytest is not installed' in 'pytest startup refused: pytest version mismatch: environment has 1.0.0, uv.lock requires 9.0.3\n'
+E    +  where 'pytest startup refused: pytest version mismatch: environment has 1.0.0, uv.lock requires 9.0.3\n' = CompletedProcess(args=['D:\\SDE\\Git\\bin\\sh.EXE', 'D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agent..., stdout='', stderr='pytest startup refused: pytest version mismatch: environment has 1.0.0, uv.lock requires 9.0.3\n').stderr
+____ test_installed_lefthook_reconciles_independent_jobs[overlapping-jobs] ____
+tests\test_native_hooks.py:258: in test_installed_lefthook_reconciles_independent_jobs
+    commit = _run(
+tests\test_native_hooks.py:57: in _run
+    assert result.returncode == exit_code, _diagnostic(result)
+E   AssertionError: ('git', 'commit', '-m', 'Check staged source') exited 1
+E     
+E     Would use project environment at: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.venv
+E     Resolved 19 packages in 10ms
+E     Would install 4 packages
+E      + grpcio==1.85.1
+E      + opentelemetry-proto==1.45.2
+E      + protobuf==7.36.2
+E      + typing-extensions==4.16.0
+E     error: The environment is outdated; run `uv sync` to update the environment
+E     engineering-ci hook: uv runtime environment is missing or does not satisfy D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/uv.lock: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv
+E     Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).
+E     Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):
+E       uv sync --locked --inexact --group dev
+E     To update the shared environment for compatible locked dependencies from another worktree without changing its editable binding:
+E       UV_PROJECT_ENVIRONMENT=D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv uv sync --locked --no-install-project --inexact --group dev
+E     For a branch with incompatible locked dependencies, prepare and select a dedicated environment:
+E       UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev
+E     
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=('git', 'commit', '-m', 'Check staged source'), returncode=1, stdout='', stderr='Would use proje...ndencies, prepare and select a dedicated environment:\n  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev\n').returncode
+_ test_installed_lefthook_reconciles_independent_jobs[failed-job-still-reconciles] _
+tests\test_native_hooks.py:267: in test_installed_lefthook_reconciles_independent_jobs
+    binding = _new_invocation(_invocations(root, hook_env), commit)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_native_hooks.py:166: in _new_invocation
+    assert len(new) == 1, f"{new}\n{_diagnostic(result)}"
+E   AssertionError: set()
+E     ('git', 'commit', '-m', 'Check staged source') exited 1
+E     
+E     Would use project environment at: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.venv
+E     Resolved 19 packages in 1ms
+E     Would install 4 packages
+E      + grpcio==1.85.1
+E      + opentelemetry-proto==1.45.2
+E      + protobuf==7.36.2
+E      + typing-extensions==4.16.0
+E     error: The environment is outdated; run `uv sync` to update the environment
+E     engineering-ci hook: uv runtime environment is missing or does not satisfy D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/uv.lock: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv
+E     Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).
+E     Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):
+E       uv sync --locked --inexact --group dev
+E     To update the shared environment for compatible locked dependencies from another worktree without changing its editable binding:
+E       UV_PROJECT_ENVIRONMENT=D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv uv sync --locked --no-install-project --inexact --group dev
+E     For a branch with incompatible locked dependencies, prepare and select a dedicated environment:
+E       UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev
+E     
+E   assert 0 == 1
+E    +  where 0 = len(set())
+_ test_installed_lefthook_reconciles_independent_jobs[skipped-job-still-reconciles] _
+tests\test_native_hooks.py:267: in test_installed_lefthook_reconciles_independent_jobs
+    binding = _new_invocation(_invocations(root, hook_env), commit)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_native_hooks.py:166: in _new_invocation
+    assert len(new) == 1, f"{new}\n{_diagnostic(result)}"
+E   AssertionError: set()
+E     ('git', 'commit', '-m', 'Check staged source') exited 1
+E     
+E     Would use project environment at: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.venv
+E     Resolved 19 packages in 0.97ms
+E     Would install 4 packages
+E      + grpcio==1.85.1
+E      + opentelemetry-proto==1.45.2
+E      + protobuf==7.36.2
+E      + typing-extensions==4.16.0
+E     error: The environment is outdated; run `uv sync` to update the environment
+E     engineering-ci hook: uv runtime environment is missing or does not satisfy D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/uv.lock: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv
+E     Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).
+E     Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):
+E       uv sync --locked --inexact --group dev
+E     To update the shared environment for compatible locked dependencies from another worktree without changing its editable binding:
+E       UV_PROJECT_ENVIRONMENT=D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv uv sync --locked --no-install-project --inexact --group dev
+E     For a branch with incompatible locked dependencies, prepare and select a dedicated environment:
+E       UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev
+E     
+E   assert 0 == 1
+E    +  where 0 = len(set())
+_ test_installed_lefthook_reconciles_independent_jobs[missing-final-receipt] __
+tests\test_native_hooks.py:267: in test_installed_lefthook_reconciles_independent_jobs
+    binding = _new_invocation(_invocations(root, hook_env), commit)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_native_hooks.py:166: in _new_invocation
+    assert len(new) == 1, f"{new}\n{_diagnostic(result)}"
+E   AssertionError: set()
+E     ('git', 'commit', '-m', 'Check staged source') exited 1
+E     
+E     Would use project environment at: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.venv
+E     Resolved 19 packages in 1ms
+E     Would install 4 packages
+E      + grpcio==1.85.1
+E      + opentelemetry-proto==1.45.2
+E      + protobuf==7.36.2
+E      + typing-extensions==4.16.0
+E     error: The environment is outdated; run `uv sync` to update the environment
+E     engineering-ci hook: uv runtime environment is missing or does not satisfy D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/uv.lock: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv
+E     Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).
+E     Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):
+E       uv sync --locked --inexact --group dev
+E     To update the shared environment for compatible locked dependencies from another worktree without changing its editable binding:
+E       UV_PROJECT_ENVIRONMENT=D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry/.venv uv sync --locked --no-install-project --inexact --group dev
+E     For a branch with incompatible locked dependencies, prepare and select a dedicated environment:
+E       UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev
+E     
+E   assert 0 == 1
+E    +  where 0 = len(set())
+____ test_installed_lefthook_captures_linked_worktree_index_and_push_refs _____
+tests\test_native_hooks.py:342: in test_installed_lefthook_captures_linked_worktree_index_and_push_refs
+    git(root, "push", "-q", "origin", "baseline:main", env=hook_env)
+tests\test_hooks.py:22: in git
+    return subprocess.run(
+D:\SDE\Python\Python314\Lib\subprocess.py:577: in run
+    raise CalledProcessError(retcode, process.args,
+E   subprocess.CalledProcessError: Command '['git', 'push', '-q', 'origin', 'baseline:main']' returned non-zero exit status 1.
+_____________ test_default_pre_push_uses_the_repository_profiles ______________
+tests\test_native_hooks.py:412: in test_default_pre_push_uses_the_repository_profiles
+    git(root, "push", "-q", "origin", "main", env=hook_env)
+tests\test_hooks.py:22: in git
+    return subprocess.run(
+D:\SDE\Python\Python314\Lib\subprocess.py:577: in run
+    raise CalledProcessError(retcode, process.args,
+E   subprocess.CalledProcessError: Command '['git', 'push', '-q', 'origin', 'main']' returned non-zero exit status 1.
+________ test_repository_profiles_keep_forwarding_advisory_nonblocking ________
+tests\test_native_hooks.py:536: in test_repository_profiles_keep_forwarding_advisory_nonblocking
+    git(root, "push", "-q", "origin", "main", env=hook_env)
+tests\test_hooks.py:22: in git
+    return subprocess.run(
+D:\SDE\Python\Python314\Lib\subprocess.py:577: in run
+    raise CalledProcessError(retcode, process.args,
+E   subprocess.CalledProcessError: Command '['git', 'push', '-q', 'origin', 'main']' returned non-zero exit status 1.
+____________ test_pre_push_and_pre_commit_reconcile_deleted_paths _____________
+tests\test_native_hooks.py:801: in test_pre_push_and_pre_commit_reconcile_deleted_paths
+    git(root, "push", "-q", "origin", "main", "feature", env=hook_env)
+tests\test_hooks.py:22: in git
+    return subprocess.run(
+D:\SDE\Python\Python314\Lib\subprocess.py:577: in run
+    raise CalledProcessError(retcode, process.args,
+E   subprocess.CalledProcessError: Command '['git', 'push', '-q', 'origin', 'main', 'feature']' returned non-zero exit status 1.
+_______ test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env _______
+tests\test_native_hooks.py:1338: in test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env
+    commit = _run(linked, clean_env, "git", "commit", "-m", "candidate hook and verify")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_native_hooks.py:57: in _run
+    assert result.returncode == exit_code, _diagnostic(result)
+E   AssertionError: ('git', 'commit', '-m', 'candidate hook and verify') exited 1
+E     
+E     [38;2;56;56;56m╭──────────────────────────────────────╮[m
+E     [38;2;56;56;56m│[m lefthook  v2.2.2   hook:  [1mpre-commit[m [38;2;56;56;56m│[m
+E     [38;2;56;56;56m╰──────────────────────────────────────╯[m
+E           0 [main] sh (5036) D:\SDE\Git\usr\bin\sh.exe: *** fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-1ecc1806121a82b2): 0xC0000022
+E     ┃  capture-index ❯ 
+E     
+E     exit status 0xc0000142
+E     [38;2;56;56;56m  ────────────────────────────────────[m
+E     summary: (done in 0.19 seconds)
+E     ✗ capture-index (0.19 seconds)
+E     
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=('git', 'commit', '-m', 'candidate hook and verify'), returncode=1, stdout='', stderr='\x1b[38;2...56;56m  ────────────────────────────────────\x1b[m\nsummary: (done in 0.19 seconds)\n✗ capture-index (0.19 seconds)\n').returncode
+- generated report log file: D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\review-6127365657\windows-invocation\pytest-reportlog.jsonl -
+============================ slowest 10 durations =============================
+42.58s call     tests/test_execution.py::test_hook_whitespace_uses_isolated_tree_rules_and_rejects_local_config_parity
+39.80s call     tests/test_execution.py::test_first_commit_index_report_and_reconciliation[sha1-VALUE = 1\n-0]
+33.75s call     tests/test_execution.py::test_index_plan_checks_read_staged_bytes_across_check_families
+20.97s call     tests/test_execution.py::test_deleted_path_resolution_with_overlays_and_ignored_reappearance
+18.94s call     tests/test_execution.py::test_push_reconciles_each_target_with_its_approved_profile
+17.99s call     tests/test_execution.py::test_hook_source_worker_ignores_shadowing_package_in_checked_tree
+15.74s call     tests/test_native_hooks.py::test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src
+13.25s call     tests/test_execution.py::test_a2_index_and_commit_produce_full_input_closure_byte_tree
+12.04s call     tests/test_selection.py::test_p1_2_multi_ref_independent_per_ref_selection_and_scope
+11.15s call     tests/test_engineering_entry.py::test_entry_same_name_pth_module_is_not_an_installed_tool
+=========================== short test summary info ===========================
+FAILED tests/test_execution.py::test_first_commit_index_report_and_reconciliation[sha256-VALUE = 1 \n-2]
+FAILED tests/test_plan_contract.py::test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-False-1]
+FAILED tests/test_plan_contract.py::test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-False-2]
+FAILED tests/test_plan_contract.py::test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-True-1]
+FAILED tests/test_plan_contract.py::test_optional_legacy_snapshot_keeps_the_existing_binding_default[known-tree-True-2]
+FAILED tests/test_engineering_entry.py::test_entry_missing_installed_tool_does_not_fall_back_to_path
+FAILED tests/test_engineering_entry.py::test_entry_same_name_pth_module_is_not_an_installed_tool
+FAILED tests/test_native_hooks.py::test_installed_lefthook_reconciles_independent_jobs[overlapping-jobs]
+FAILED tests/test_native_hooks.py::test_installed_lefthook_reconciles_independent_jobs[failed-job-still-reconciles]
+FAILED tests/test_native_hooks.py::test_installed_lefthook_reconciles_independent_jobs[skipped-job-still-reconciles]
+FAILED tests/test_native_hooks.py::test_installed_lefthook_reconciles_independent_jobs[missing-final-receipt]
+FAILED tests/test_native_hooks.py::test_installed_lefthook_captures_linked_worktree_index_and_push_refs
+FAILED tests/test_native_hooks.py::test_default_pre_push_uses_the_repository_profiles
+FAILED tests/test_native_hooks.py::test_repository_profiles_keep_forwarding_advisory_nonblocking
+FAILED tests/test_native_hooks.py::test_pre_push_and_pre_commit_reconcile_deleted_paths
+FAILED tests/test_native_hooks.py::test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env
+16 failed, 411 passed, 13 skipped in 674.60s (0:11:14)

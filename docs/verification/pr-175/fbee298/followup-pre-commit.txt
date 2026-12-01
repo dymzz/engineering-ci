@@ -1,0 +1,40 @@
+╭──────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit │
+╰──────────────────────────────────────╯
+┃  capture-index ❯ 
+╭─────────────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit-checks │
+╰─────────────────────────────────────────────╯
+┃  prepare-index-plan ❯ 
+
+│  group (1) ❯ check-tests (skip) by condition
+│  group (1) ❯ check-docs (skip) by condition
+│  group (1) ❯ check-tach (skip) by condition
+│  group (1) ❯ check-vulture (skip) by condition
+│  group (1) ❯ check-index (skip) by condition
+│  group (1) ❯ check-workflows (skip) by condition
+│  group (1) ❯ check-source (skip) by condition
+│  group (1) ❯ check-tach-external (skip) by condition
+┃  group (1) ❯ check-forwarding ❯ 
+invocation:f683283392b8459e9a3a4b5860e23060
+
+┃  group (1) ❯ check-whitespace ❯ 
+invocation:f683283392b8459e9a3a4b5860e23060
+
+┃  reconcile-index ❯ 
+invocation:f683283392b8459e9a3a4b5860e23060
+reconciliation: matched
+
+  ────────────────────────────────────
+summary: (done in 42.03 seconds)
+✓ prepare-index-plan (18.77 seconds)
+✓ group (1) (23.61 seconds)
+  ✓ check-forwarding (11.13 seconds)
+  ✓ check-whitespace (12.47 seconds)
+✓ reconcile-index (10.79 seconds)
+
+  ────────────────────────────────────
+summary: (done in 43.68 seconds)
+✓ capture-index (43.68 seconds)
+[feat/eci-173-e1-env-entry ec8f18e] fix(#173): match exact pytest distribution metadata
+ 2 files changed, 14 insertions(+), 5 deletions(-)

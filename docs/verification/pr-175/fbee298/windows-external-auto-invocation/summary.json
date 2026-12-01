@@ -1,0 +1,182 @@
+{
+  "argv": [
+    "-q",
+    "--color=no",
+    "--tb=short",
+    "-p",
+    "_eci_pytest_report",
+    "--rootdir",
+    "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+    "D:\\workspace\\engineering-ci\\.work\\r175t\\final-source/test_bound_pytest.py"
+  ],
+  "artifact_path_base": "invocation_directory",
+  "collect_only": false,
+  "collection": {
+    "complete": true,
+    "errors": [],
+    "hook_exception": null,
+    "hook_returned": true,
+    "internal_error": false,
+    "keyboard_interrupt": false,
+    "observed": true,
+    "unknown_reasons": [],
+    "usage_error": false
+  },
+  "cwd": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "deselected_items": 0,
+  "durations": {
+    "effective": 10,
+    "min": 0.05,
+    "source": "native CLI/config (not rewritten by this plugin)"
+  },
+  "execution": {
+    "complete": true,
+    "completed_items": 1,
+    "completed_node_ids": [
+      "::test_bound_pytest"
+    ],
+    "duplicate_node_ids": [],
+    "incomplete_node_ids": [],
+    "mode": "run",
+    "not_started_node_ids": [],
+    "phase_counts": {
+      "call": {
+        "failed": 1
+      },
+      "setup": {
+        "passed": 1
+      },
+      "teardown": {
+        "passed": 1
+      }
+    },
+    "started_items": 1,
+    "started_node_ids": [
+      "::test_bound_pytest"
+    ],
+    "status": "complete",
+    "unknown_reasons": []
+  },
+  "exitstatus": 1,
+  "exitstatus_scope": "pytest_sessionfinish_hook_stage",
+  "finished_at_unix": 1796115967.2551656,
+  "invocation_binding": {
+    "note": "local invocation id and colocated paths do not prove an outer ECI Invocation or Receipt",
+    "outer_invocation_ref": null,
+    "scope": "process_local"
+  },
+  "invocation_id": "20261201T170606-ee35b9de",
+  "junit_explicit": false,
+  "junit_xml": "junit.xml",
+  "kind": "engineering-ci-pytest-invocation",
+  "native_exit_observation": {
+    "outer_process_exit": null,
+    "session_exitstatus": 1,
+    "sessionfinish_hook_exception": null,
+    "source": "pytest_sessionfinish_hook_stage",
+    "stage_exitstatus": 1,
+    "status": "unknown_in_process"
+  },
+  "out_dir": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-external-auto-invocation",
+  "phase": "finished",
+  "platform": "win32",
+  "plugin_versions": {
+    "pytest": "9.0.3",
+    "pytest-reportlog": "1.0.0",
+    "pytest-xdist": null
+  },
+  "pytest_version": "9.0.3",
+  "python_version": "3.14.3",
+  "report_delivery": {
+    "artifacts": {
+      "junit_xml": {
+        "artifact": "junit_xml",
+        "attribution": "colocated_invocation_dir",
+        "bytes": 1110,
+        "content_completeness": "unverified",
+        "exists": true,
+        "explicit": false,
+        "format": "junit_xml",
+        "limited_check_scope": "junit_root_parse",
+        "limited_checks_passed": true,
+        "non_empty": true,
+        "path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-external-auto-invocation\\junit.xml",
+        "reasons": [],
+        "root_tag": "testsuites",
+        "status": "limited_ok"
+      },
+      "report_log": {
+        "artifact": "report_log",
+        "attribution": "colocated_invocation_dir",
+        "bytes": 4096,
+        "content_completeness": "unverified",
+        "exists": true,
+        "exitstatus_match": true,
+        "explicit": false,
+        "format": "reportlog_jsonl",
+        "limited_check_scope": "reportlog_tail_session_finish_and_exit_match",
+        "limited_checks_passed": true,
+        "non_empty": true,
+        "path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-external-auto-invocation\\pytest-reportlog.jsonl",
+        "reasons": [],
+        "session_finish_observed": true,
+        "status": "limited_ok"
+      }
+    },
+    "attribution_verified": true,
+    "content_completeness": "unverified",
+    "errors": [],
+    "invalid": [],
+    "limited_check_scope": [
+      "reportlog_tail_session_finish_and_exit_match",
+      "junit_root_parse"
+    ],
+    "limited_checks_passed": true,
+    "missing": [],
+    "native_artifacts_available": true,
+    "report_sealed": true,
+    "sessionfinish_hook_exception": null,
+    "status": "limited",
+    "summary_seal": "ok",
+    "unknown": []
+  },
+  "report_log": "pytest-reportlog.jsonl",
+  "report_log_explicit": false,
+  "report_sealed": true,
+  "rootpath": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "run_mode": "normal",
+  "schema_version": 1,
+  "selected_items": 1,
+  "selection": {
+    "collected_items": 1,
+    "complete": true,
+    "deselected_items": 0,
+    "deselected_node_ids": [],
+    "deselection_observed": false,
+    "mode": "serial",
+    "selected_items": 1,
+    "selected_node_ids": [
+      "::test_bound_pytest"
+    ],
+    "unknown_reasons": []
+  },
+  "session_exitstatus": 1,
+  "session_finished": true,
+  "sessionfinish_hook_exception": null,
+  "source_observation": {
+    "reason": "not_observed_by_report_plugin",
+    "status": "unknown"
+  },
+  "started_at_unix": 1796115966.9484973,
+  "started_mono": 1320121.6364256,
+  "timing": {
+    "finished_at_unix": 1796115967.2551656,
+    "finished_mono": 1320121.9297599,
+    "phase_boundary": "pytest_configure \u2192 pytest_sessionfinish after inner sessionfinish hooks",
+    "started_at_unix": 1796115966.9484973,
+    "started_mono": 1320121.6364256,
+    "wall_time_seconds": 0.293
+  },
+  "wall_time_seconds": 0.293,
+  "workers": null
+}

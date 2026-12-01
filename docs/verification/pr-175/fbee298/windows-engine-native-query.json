@@ -1,0 +1,13 @@
+{
+  "engine": "container://dagger-engine-v1.0.0-beta.16",
+  "cli": "C:\\Users\\Aurola\\dagger\\dagger.exe",
+  "arguments": [
+    "--progress=plain",
+    "query"
+  ],
+  "timed_out": true,
+  "native_exit_code": null,
+  "timeout_seconds": 25,
+  "stdout": "",
+  "stderr": ""
+}

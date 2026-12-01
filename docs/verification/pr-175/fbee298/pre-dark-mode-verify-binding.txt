@@ -1,0 +1,6 @@
+commit=fbee298c691a2e960e7c71870b47b0967e91699f
+tree=9a67384d5f3ede20dab284b7e4733b4c27a26184
+engine=2b6dab109e71e3ab2c4dac24ca26f2663a223facec926dcf6e03ddc084036049
+context=desktop-linux
+runner=container://dagger-engine-v1.0.0-beta.16
+dagger=C:\Users\Aurola\dagger\dagger.exe

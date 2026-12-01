@@ -1,0 +1,21 @@
+engine_socket=/run/dagger/engine.sock
+1   : connect
+1   : [0.0s] | cloud url=https://dagger.cloud/traces/setup
+2   : ┆ starting engine
+2   : ┆ starting engine DONE [0.0s]
+3   : ┆ connecting to engine
+3   : ┆ [0.2s] | 09:11:45 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+3   : ┆ connecting to engine DONE [0.2s]
+4   : ┆ starting session
+4   : ┆ starting session DONE [0.1s]
+1   : connect DONE [0.3s]
+
+5   : version: String!
+5   : version DONE [0.0s]
+
+
+Setup tracing at https://dagger.cloud/traces/setup. To hide set DAGGER_NO_NAG=1
+
+{
+    "version": "v1.0.0-beta.16+2d95ef98"
+}

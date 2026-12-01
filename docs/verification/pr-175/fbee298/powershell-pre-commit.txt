@@ -1,0 +1,37 @@
+╭──────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit │
+╰──────────────────────────────────────╯
+┃  capture-index ❯ 
+╭─────────────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit-checks │
+╰─────────────────────────────────────────────╯
+┃  prepare-index-plan ❯ 
+
+│  group (1) ❯ check-docs (skip) by condition
+│  group (1) ❯ check-tach (skip) by condition
+│  group (1) ❯ check-forwarding (skip) by condition
+│  group (1) ❯ check-vulture (skip) by condition
+│  group (1) ❯ check-tests (skip) by condition
+│  group (1) ❯ check-workflows (skip) by condition
+│  group (1) ❯ check-source (skip) by condition
+│  group (1) ❯ check-index (skip) by condition
+│  group (1) ❯ check-tach-external (skip) by condition
+┃  group (1) ❯ check-whitespace ❯ 
+invocation:c0a210c7b8c5451db9504a26b8f84a4b
+
+┃  reconcile-index ❯ 
+invocation:c0a210c7b8c5451db9504a26b8f84a4b
+reconciliation: matched
+
+  ────────────────────────────────────
+summary: (done in 36.28 seconds)
+✓ prepare-index-plan (16.44 seconds)
+✓ group (1) (10.12 seconds)
+  ✓ check-whitespace (10.12 seconds)
+✓ reconcile-index (9.72 seconds)
+
+  ────────────────────────────────────
+summary: (done in 37.90 seconds)
+✓ capture-index (37.90 seconds)
+[feat/eci-173-e1-env-entry c85658f] fix(#173): forward PowerShell wrapper arguments unchanged
+ 2 files changed, 12 insertions(+), 11 deletions(-)

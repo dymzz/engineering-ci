@@ -1,0 +1,24 @@
+2026/12/01 17:15:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/01 17:15:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/01 17:15:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/01 17:15:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+Dagger could not start the local engine using docker.
+
+Make sure the runtime is running and your user can access it.
+Run `docker version` to diagnose the problem.
+To select another engine, see `dagger help engine`.
+Dagger could not start the local engine using docker.
+
+Make sure the runtime is running and your user can access it.
+Run `docker version` to diagnose the problem.
+To select another engine, see `dagger help engine`.
+Dagger could not start the local engine using docker.
+
+Make sure the runtime is running and your user can access it.
+Run `docker version` to diagnose the problem.
+To select another engine, see `dagger help engine`.
+Dagger could not start the local engine using docker.
+
+Make sure the runtime is running and your user can access it.
+Run `docker version` to diagnose the problem.
+To select another engine, see `dagger help engine`.

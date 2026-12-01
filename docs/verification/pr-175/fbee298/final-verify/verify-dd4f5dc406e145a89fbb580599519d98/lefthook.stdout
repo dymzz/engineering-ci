@@ -1,0 +1,18 @@
+[38;2;56;56;56m╭──────────────────────────────────╮[m
+[38;2;56;56;56m│[m lefthook  v2.2.2   hook:  [1mverify[m [38;2;56;56;56m│[m
+[38;2;56;56;56m╰──────────────────────────────────╯[m
+┃  lint ❯ 
+
+┃  format ❯ 
+
+┃  metadata ❯ 
+
+┃  core-tests ❯ 
+D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/final-verify/verify-dd4f5dc406e145a89fbb580599519d98/core-testsOriginal pytest exit code: 0
+
+[38;2;56;56;56m  ────────────────────────────────────[m
+summary: (done in 267.36 seconds)
+✓ lint (39.28 seconds)
+✓ format (39.31 seconds)
+✓ metadata (39.54 seconds)
+✓ core-tests (267.36 seconds)
