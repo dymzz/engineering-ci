@@ -488,7 +488,10 @@ def test_configure_requires_active_reportlog_when_auto_report_applies(
     from _pytest.outcomes import Exit
 
     root = _probe_root(tmp_path)
-    monkeypatch.setattr(report_plugin, "_package_version", lambda _name: None)
+
+    monkeypatch.setattr(
+        report_plugin.metadata, "distributions", lambda **_kwargs: iter(())
+    )
     config = SimpleNamespace(
         option=SimpleNamespace(
             help=False,
@@ -510,13 +513,25 @@ def test_configure_requires_active_reportlog_when_auto_report_applies(
     assert "pytest-reportlog is required" in str(exited.value)
 
 
-def test_configure_rejects_inactive_reportlog_plugin(tmp_path, monkeypatch):
+@pytest.mark.parametrize("plugin", ["pytest_reportlog", "pytest_reportlog.plugin"])
+def test_explicit_native_reportlog_activation(tmp_path, plugin):
+    root = _probe_root(tmp_path)
+    result = _run_probe(
+        root,
+        BODY_OK,
+        "-p",
+        plugin,
+        env_overrides={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (_report_dir(result) / "pytest-reportlog.jsonl").is_file()
+    assert (_report_dir(result) / "junit.xml").is_file()
+
+
+def test_configure_rejects_inactive_reportlog_plugin(tmp_path):
     from _pytest.outcomes import Exit
 
     root = _probe_root(tmp_path)
-    monkeypatch.setattr(
-        report_plugin, "_package_version", lambda name: "1.0.0" if name else None
-    )
     config = SimpleNamespace(
         option=SimpleNamespace(
             help=False,
@@ -528,7 +543,7 @@ def test_configure_rejects_inactive_reportlog_plugin(tmp_path, monkeypatch):
         ),
         rootpath=root,
         pluginmanager=SimpleNamespace(
-            has_plugin=lambda _name: False,
+            get_plugins=set,
             register=lambda *_args, **_kwargs: None,
         ),
     )
@@ -536,6 +551,45 @@ def test_configure_rejects_inactive_reportlog_plugin(tmp_path, monkeypatch):
         report_plugin.pytest_configure(config)
     assert exited.value.returncode == 1
     assert "not active" in str(exited.value)
+
+
+def test_configure_rejects_same_named_reportlog_from_outside_distribution(tmp_path):
+    root = _probe_root(tmp_path)
+    fake = tmp_path / "shadow" / "pytest_reportlog"
+    fake.mkdir(parents=True)
+    (fake / "__init__.py").touch()
+    (fake / "plugin.py").write_text(
+        "def pytest_configure(config):\n    pass\n", encoding="utf-8"
+    )
+    result = _run_probe(
+        root,
+        BODY_OK,
+        "-p",
+        "pytest_reportlog.plugin",
+        env_overrides={
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTHONPATH": os.pathsep.join([str(PLUGIN_DIR), str(fake.parent)]),
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "no registered writer from distribution" in result.stderr
+    assert not _artifacts_root(root).exists()
+
+
+def test_reportlog_wrong_locked_version_respects_native_addopts_opt_out(tmp_path):
+    root = _probe_root(tmp_path)
+    (root / "uv.lock").write_text(
+        '[[package]]\nname = "pytest-reportlog"\nversion = "0.0.0"\n',
+        encoding="utf-8",
+    )
+    result = _run_probe(root, BODY_OK)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "pytest-reportlog version mismatch" in result.stderr
+    opted_out = _run_probe(
+        root, BODY_OK, env_overrides={"PYTEST_ADDOPTS": "--eci-no-auto-report"}
+    )
+    assert opted_out.returncode == 0, opted_out.stdout + opted_out.stderr
+    assert not _artifacts_root(root).exists()
 
 
 def test_configure_skips_reportlog_requirement_when_opted_out(tmp_path, monkeypatch):

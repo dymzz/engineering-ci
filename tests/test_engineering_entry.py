@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
 import shutil
@@ -60,6 +59,32 @@ print(json.dumps({
     },
 }))
 ' "__TOOL__" "__VERSION__" "$@"
+"""
+
+FAKE_PYTEST = """\
+import json
+import os
+import pathlib
+import sys
+
+__version__ = "__VERSION__"
+
+
+def main(argv):
+    if "--version" in argv:
+        print(f"pytest {__version__}")
+        return 0
+    print(json.dumps({
+        "tool": "pytest",
+        "prefix": sys.prefix,
+        "cwd": str(pathlib.Path.cwd()),
+        "argv": argv,
+        "env": {key: os.environ.get(key) for key in (
+            "PYTHONPATH", "UV_NO_SYNC", "UV_PYTHON_DOWNLOADS",
+            "UV_NO_DEV", "UV_NO_GROUP", "UV_PYTHON",
+        )},
+    }))
+    return 0
 """
 
 FAKE_CLI = """\
@@ -123,6 +148,10 @@ exit 0
 
 @pytest.fixture
 def entry_env():
+    return _clean_entry_env()
+
+
+def _clean_entry_env():
     env = _clean_uv_env(_git_sh_env())
     for key in (
         "UV_CACHE_DIR",
@@ -171,10 +200,25 @@ def _write_tool_script(venv: Path, name: str, version: str) -> None:
     target.chmod(0o755)
 
 
+def _write_pytest(venv: Path, version: str) -> None:
+    site = _venv_site(venv)
+    _write_dist(venv, "pytest", version)
+    for package, code in (
+        ("pytest", FAKE_PYTEST.replace("__VERSION__", version)),
+        ("_pytest", ""),
+    ):
+        module = site / package / "__init__.py"
+        module.parent.mkdir(exist_ok=True)
+        module.write_text(code, encoding="utf-8")
+    (site / f"pytest-{version}.dist-info" / "RECORD").write_text(
+        "pytest/__init__.py,,\n_pytest/__init__.py,,\n", encoding="utf-8"
+    )
+
+
 def _write_tools(venv: Path, *, lefthook: bool = False) -> None:
-    for name, version in (("pytest", "9.0.3"), ("ruff", "0.16.10")):
-        _write_dist(venv, name, version)
-        _write_tool_script(venv, name, version)
+    _write_pytest(venv, "9.0.3")
+    _write_dist(venv, "ruff", "0.16.10")
+    _write_tool_script(venv, "ruff", "0.16.10")
     _write_dist(venv, "pytest-reportlog", "1.0.0")
     if lefthook:
         _write_dist(venv, "lefthook", "2.2.2")
@@ -335,7 +379,7 @@ def test_entry_binds_shared_environment_and_candidate_source(tmp_path, entry_env
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
     assert output["cwd"] == str(linked.resolve())
     assert output["argv"] == ["-q", "tests/example.py"]
-    assert output["env"]["PYTHONPATH"] is None
+    assert Path(output["env"]["PYTHONPATH"]) == linked / "src"
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None
     assert not (linked / ".venv").exists()
@@ -389,7 +433,10 @@ def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entr
     assert result.returncode == 0, result.stdout + result.stderr
     output = _json_output(result)
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
-    assert output["env"]["PYTHONPATH"] is None
+    assert output["env"]["PYTHONPATH"].split(os.pathsep) == [
+        str(linked / "src"),
+        str(primary / "src"),
+    ]
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None
     lines = _sync_lines(log)
@@ -426,12 +473,13 @@ def test_entry_missing_environment_blocks_before_operation(tmp_path, entry_env):
 
 def test_entry_tool_version_mismatch_blocks_before_operation(tmp_path, entry_env):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
-    _write_tool_script(primary / ".venv", "pytest", "9.9.9")
+    _remove_tool(primary / ".venv", "pytest")
+    _write_pytest(primary / ".venv", "9.9.9")
     result = _entry(linked, env, "pytest", "-q")
     assert result.returncode != 0
     assert "pytest version mismatch" in result.stderr
     assert "9.9.9" in result.stderr
-    assert not log.exists()
+    assert log.exists()
 
 
 def test_entry_pytest_ignores_candidate_same_name_module(tmp_path, entry_env):
@@ -456,8 +504,8 @@ def test_entry_missing_installed_tool_does_not_fall_back_to_path(tmp_path, entry
     env["PATH"] = os.pathsep.join([str(fallback), env["PATH"]])
     result = _entry(linked, env, "pytest", "-q")
     assert result.returncode != 0
-    assert "pytest is not available" in result.stderr
-    assert not log.exists()
+    assert "pytest is not installed" in result.stderr
+    assert log.exists()
 
 
 def test_entry_same_name_pth_module_is_not_an_installed_tool(tmp_path, entry_env):
@@ -469,8 +517,8 @@ def test_entry_same_name_pth_module_is_not_an_installed_tool(tmp_path, entry_env
     )
     result = _entry(linked, env, "pytest", "-q")
     assert result.returncode != 0
-    assert "pytest is not available" in result.stderr
-    assert not log.exists()
+    assert "pytest is not installed" in result.stderr
+    assert log.exists()
 
 
 def test_entry_readiness_failure_blocks_before_operation(tmp_path, entry_env):
@@ -789,49 +837,18 @@ def test_real_uv_inherited_cache_overrides_are_ignored(tmp_path, entry_env):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_real_pytest_probe_uses_dispatch_import_environment(tmp_path, entry_env):
+def test_real_pytest_diagnostic_uses_selected_environment(tmp_path, entry_env):
+    _primary, linked, env, _log = _fixture(tmp_path, entry_env)
     shadow = tmp_path / "shadow pytest"
     shadow.mkdir()
     (shadow / "pytest.py").write_text(
         'raise RuntimeError("shadow pytest must not be imported")\n',
         encoding="utf-8",
     )
-    sh_bin = shutil.which("sh", path=entry_env.get("PATH"))
-    assert sh_bin, "POSIX sh executable not found"
-    project = tmp_path / "locked project"
-    project.mkdir()
-    lock = (
-        "version = 1\n\n"
-        "[[package]]\n"
-        'name = "pytest"\n'
-        f'version = "{importlib.metadata.version("pytest")}"\n\n'
-        "[[package]]\n"
-        'name = "pytest-reportlog"\n'
-        f'version = "{importlib.metadata.version("pytest-reportlog")}"\n'
-    )
-    (project / "uv.lock").write_text(lock, encoding="utf-8")
-    env = {
-        **entry_env,
-        "ECI_ENV_DIR": sys.prefix,
-        "ECI_PYTHON": sys.executable,
-        "ECI_PROJECT_ROOT": str(project),
-        "PYTHONPATH": str(shadow),
-    }
-    result = subprocess.run(
-        [
-            sh_bin,
-            "-c",
-            f'. "{ROOT / "scripts" / "eci-env.sh"}"; _eci_require_pytest',
-        ],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=120,
-    )
+    env["PYTHONPATH"] = str(shadow)
+    result = _entry(linked, env, "--environment", sys.prefix, "pytest", "--version")
     assert result.returncode == 0, result.stdout + result.stderr
+    assert f"pytest {pytest.__version__}" in result.stdout
 
 
 def test_entry_version_and_report_diagnostics_do_not_require_uv(tmp_path, entry_env):

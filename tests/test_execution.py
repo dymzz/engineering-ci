@@ -2547,6 +2547,26 @@ def test_execute_keeps_native_pytest_exit_four(repo, tmp_path):
     assert report["native_stderr"]
 
 
+def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
+    path, base = repo
+    (path / "src/engineering_ci").mkdir()
+    (path / "uv.lock").write_text(
+        '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
+    )
+    docs = docs_only_plan(base, base)
+    docs["selection"].update(tests=["tests/test_pkg.py"], framework="pytest")
+    report = execution.execute(docs, root=path, hygiene_config=path / "ci-hygiene.toml")
+    assert [(item["name"], item["status"]) for item in report["checks"]] == [
+        ("docs", "passed")
+    ], report
+    assert report["status"] == "blocked"
+    assert report["exit_code"] == 5
+    assert report["tests"]["status"] == "not_executed"
+    assert "version mismatch" in report["tests"]["tool_refusal"]
+    assert "exit_code" not in report["tests"]
+    assert "observation" not in report["tests"]
+
+
 def test_run_tests_reports_source_refusal_separately(repo):
     path, _ = repo
     capture = {}

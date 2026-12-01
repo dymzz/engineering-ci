@@ -73,25 +73,6 @@ fi
 operation=$1
 shift
 
-report_disabled=0
-pytest_diagnostic=0
-if [ "${ECI_PYTEST_NO_AUTO_REPORT:-}" = "1" ]; then
-  report_disabled=1
-fi
-for argument in "$@"; do
-  case "$argument" in
-    --eci-no-auto-report|--eci-no-auto-report=*)
-      report_disabled=1
-      ;;
-    --version|-h|--help)
-      pytest_diagnostic=1
-      ;;
-  esac
-done
-# Do not Shell-tokenize PYTEST_ADDOPTS: quoting and -k expressions are not
-# equivalent to pytest's native parser. Env/argv opt-out above remains a host
-# readiness hint; native report applicability is owned by pytest_configure.
-
 case "$operation" in
   verify)
     case "${1:-}" in
@@ -114,13 +95,13 @@ case "$operation" in
     fi
     ;;
   pytest)
-    if [ "$pytest_diagnostic" -eq 1 ]; then
-      scope=pytest-diagnostic
-    elif [ "$report_disabled" -eq 1 ]; then
-      scope=pytest-noreport
-    else
-      scope=pytest
-    fi
+    scope=pytest
+    for argument in "$@"; do
+      case "$argument" in
+        --) break ;;
+        --version|-h|--help) scope=pytest-diagnostic; break ;;
+      esac
+    done
     ;;
   ruff)
     scope=ruff
@@ -138,6 +119,8 @@ fi
 
 eci_entry_resolve normal "$environment" || exit $?
 eci_entry_validate "$scope" || exit $?
+# Preserve inherited consumer inputs before stripping interpreter startup paths.
+pytest_pythonpath=${PYTHONPATH-}
 eci_entry_export "$scope"
 
 case "$operation" in
@@ -148,7 +131,11 @@ case "$operation" in
     exec "$ECI_PYTHON" -P -m engineering_ci.cli "$@"
     ;;
   pytest)
-    exec "$ECI_PYTEST_BIN" "$@"
+    launcher=$(_eci_native_path "$SCRIPT_DIR/../src/engineering_ci/pytest_tool.py")
+    source_dir=$(_eci_native_path "$ECI_SRC_DIR")
+    lock_path=$(_eci_native_path "$ECI_PROJECT_ROOT/uv.lock")
+    ECI_PYTEST_SESSION_PYTHONPATH=$pytest_pythonpath \
+      exec "$ECI_PYTHON" -X utf8 -P "$launcher" "$source_dir" "$lock_path" "" "$@"
     ;;
   ruff)
     exec "$ECI_RUFF_BIN" "$@"

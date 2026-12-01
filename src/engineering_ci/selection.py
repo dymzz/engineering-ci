@@ -34,11 +34,7 @@ from engineering_ci._paths import (
     read_source_entry,
     read_source_file,
 )
-from engineering_ci.pytest_tool import (
-    PytestToolError,
-    eci_locked_pytest_version,
-    pytest_command,
-)
+from engineering_ci.pytest_tool import run_pytest
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
 SCHEMA_VERSION = 1
@@ -4548,39 +4544,19 @@ def run_tests(
         if junit_path is not None:
             arguments.append(f"--junitxml={Path(junit_path).resolve()}")
         arguments.extend(modules)
-        try:
-            command, tool, tool_version = pytest_command(
-                python=executable,
-                candidate_source=source,
-                arguments=arguments,
-                expected_version=eci_locked_pytest_version(root),
-                session_env=environment,
-            )
-        except (PytestToolError, OSError) as exc:
-            message = str(exc)
-            print(message, file=sys.stderr)
-            if capture is not None:
-                capture["stdout"] = ""
-                capture["stderr"] = message + "\n"
-                capture["argv"] = None
-                capture["executable"] = str(Path(executable))
-                capture["execution_source"] = str(root.resolve())
-                capture["tool_refusal"] = message
-            # Distinct from native pytest failures (exit 1) and usage (exit 2/4).
-            return 4
-        # Restored PYTHONPATH is already baked into the launcher argv by
-        # pytest_command(session_env=...). Strip it from the subprocess env so
-        # Python startup cannot poison sys.path before the identity import.
-        environment.pop("PYTHONPATH", None)
-        if capture is not None:
-            capture["tool"] = str(tool)
-            capture["tool_version"] = tool_version
-    elif framework == "unittest":
-        existing = environment.get("PYTHONPATH")
-        environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
-        command = [executable, "-X", "utf8", "-m", "unittest", *modules, "-v"]
-    else:
+        return run_pytest(
+            arguments,
+            python=executable,
+            root=root,
+            candidate_source=source,
+            environment=environment,
+            capture=capture,
+        )
+    if framework != "unittest":
         raise SelectionError("framework_unsupported")
+    existing = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = source + (os.pathsep + existing if existing else "")
+    command = [executable, "-X", "utf8", "-m", "unittest", *modules, "-v"]
     result = subprocess.run(
         command,
         cwd=root,

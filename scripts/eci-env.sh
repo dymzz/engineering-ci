@@ -320,16 +320,6 @@ _eci_require_distribution_tool() {
   return 0
 }
 
-_eci_require_pytest() {
-  _eci_report_mode=${1:-report}
-  # shellcheck disable=SC2034
-  _eci_require_distribution_tool pytest pytest pytest --version && ECI_PYTEST_BIN=$ECI_TOOL_BIN || return 1
-  if [ "$_eci_report_mode" = report ]; then
-    _eci_require_metadata_distribution pytest-reportlog pytest-reportlog || return 1
-  fi
-  return 0
-}
-
 _eci_require_ruff() {
   # shellcheck disable=SC2034
   _eci_require_distribution_tool ruff ruff ruff --version && ECI_RUFF_BIN=$ECI_TOOL_BIN
@@ -510,9 +500,8 @@ eci_entry_validate() {
       return 0
       ;;
     pytest-diagnostic)
-      _eci_validate_interpreter || return 1
-      _eci_require_pytest no-report || return 1
-      return 0
+      _eci_validate_interpreter
+      return $?
       ;;
   esac
   _eci_validate_environment || return 1
@@ -523,12 +512,6 @@ eci_entry_validate() {
   esac
   _eci_require_persistent_cache || return 1
   case "$_eci_scope" in
-    pytest|pytest-noreport)
-      # Tool identity only here. Default-report applicability (including
-      # PYTEST_ADDOPTS-native --eci-no-auto-report) is owned by pytest_configure;
-      # Shell must not pre-require reportlog ahead of native opt-out.
-      _eci_require_pytest no-report || return 1
-      ;;
     verify)
       _eci_require_lefthook || return 1
       _eci_require_dagger || return 1
@@ -547,7 +530,7 @@ eci_entry_export() {
   # shellcheck disable=SC2031
   export UV_PROJECT="$_eci_native_project"
   case "$_eci_scope" in
-    pytest|pytest-noreport|pytest-diagnostic|ruff)
+    pytest|pytest-diagnostic|ruff)
       unset PYTHONPATH
       ;;
     *)
@@ -560,8 +543,8 @@ eci_entry_export() {
   if _eci_is_windows && command -v cygpath >/dev/null 2>&1; then
     _eci_bin=$(_eci_unix_path "$_eci_bin")
   fi
-  _eci_entry_path="$_eci_bin$(_eci_path_sep)$PATH"
-  export PATH="$_eci_entry_path"
+  # Shell PATH uses colons under POSIX and MSYS. MSYS converts it for native children.
+  export PATH="$_eci_bin:$PATH"
   unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG
   unset UV_NO_DEV UV_NO_GROUP UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_SYNC
   unset UV_PYTHON_DOWNLOADS

@@ -83,13 +83,13 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   `--environment <已准备路径>` 选择显式隔离环境。就绪范围按实际操作确定：runtime
   CLI/help 只要求 runtime 依赖；`cli version` 与 `verify report`/`cli verify report`
   作为诊断/只读入口只绑定环境、解释器与候选源码，不要求当前锁新鲜，也不要求 uv/cache；
-  `pytest` 要求 pytest 与默认报告的 `pytest-reportlog`（显式 `--eci-no-auto-report`
-  或 `--version`/`--help` 可关闭）；`ruff` 只要求实际安装的 Ruff 身份/版本，不要求
-  ECI runtime、cache 或候选导入；完整 `verify` 要求 runtime 依赖、Lefthook 与 Dagger
-  可用，容器内 pytest/Ruff 不由宿主前置。pytest/Ruff 以所选环境中实际
-  安装的发行版、控制台脚本及 `uv.lock` 版本为准并执行同一脚本，不因候选 `src/` 同名
-  模块换源。环境缺失、解释器不匹配、工具来源/版本不符、有效 cache 不稳定或锁定检查
-  失败时，入口在实际操作前以非零退出并打印维护命令；**不会**创建 `.venv`、执行写式
+  直接 `pytest`、`select --run` 和 `execute` 在所选解释器内验证并调用已安装的
+  pytest，然后将候选源码和继承的 `PYTHONPATH` 按顺序提供给测试及其子进程。仓库的默认
+  报告由 pytest 确认锁定的 `pytest-reportlog` 已激活。可用 `--eci-no-auto-report`
+  或 `ECI_PYTEST_NO_AUTO_REPORT=1` 关闭，`--version` 和 `--help` 同样跳过报告检查。
+  `ruff` 验证并执行所选环境的控制台脚本，完整 `verify` 要求 runtime 依赖、Lefthook
+  与 Dagger 可用。环境缺失、解释器不匹配、工具来源或版本不符、有效 cache 不稳定及
+  锁定检查失败时，入口在实际操作前以非零退出并给出原因；**不会**创建 `.venv`、执行写式
   `uv sync`、改 cache 或回退系统工具。入口使用 uv 原生参数绑定实际解释器与依赖组，
   清除会改变该请求的继承覆盖，并保留合法宿主自定义 cache-dir；有效配置禁用 cache 时
   明确拒绝。Windows 的 `engineering-ci.ps1` 定位 Git for Windows 的 Bash（可用

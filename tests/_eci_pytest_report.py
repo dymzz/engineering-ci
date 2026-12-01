@@ -19,12 +19,15 @@ import json
 import os
 import platform
 import sys
+import sysconfig
 import time
+import tomllib
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
 from importlib import metadata
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -46,14 +49,6 @@ def _package_version(name: str) -> str | None:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
         return None
-
-
-def _plugin_versions() -> dict[str, str | None]:
-    return {
-        "pytest": pytest.__version__,
-        "pytest-reportlog": _package_version("pytest-reportlog"),
-        "pytest-xdist": _package_version("pytest-xdist"),
-    }
 
 
 def _is_xdist_worker(config) -> bool:
@@ -84,55 +79,58 @@ def _locked_reportlog_version(root: Path | None) -> str | None:
     lock_file = root / "uv.lock"
     if not lock_file.is_file():
         return None
-    name = ""
-    for raw in lock_file.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if line == "[[package]]":
-            name = ""
-            continue
-        if line.startswith("name = "):
-            name = line.split("=", 1)[1].strip().strip('"')
-            continue
-        if line.startswith("version = ") and name == "pytest-reportlog":
-            return line.split("=", 1)[1].strip().strip('"')
-    return None
+    with lock_file.open("rb") as stream:
+        packages = tomllib.load(stream).get("package", ())
+    return next(
+        (item["version"] for item in packages if item["name"] == "pytest-reportlog"),
+        None,
+    )
 
 
-def _reportlog_activation_error(config) -> str | None:
-    """Return an error when auto-report applies but reportlog is not active."""
-    version = _package_version("pytest-reportlog")
-    if version is None:
-        return (
+def _reportlog_activation(config) -> tuple[str | None, str | None]:
+    """Verify the registered writer belongs to the applicable distribution."""
+    opt_out = "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1"
+    sites = {sysconfig.get_path(name) for name in ("purelib", "platlib")}
+    distribution = next(
+        metadata.distributions(name="pytest-reportlog", path=sorted(sites)), None
+    )
+    if distribution is None:
+        return None, (
             "pytest-reportlog is required for ECI auto invocation reports; "
-            "install the locked plugin or pass --eci-no-auto-report / "
-            "ECI_PYTEST_NO_AUTO_REPORT=1"
+            f"install the locked plugin or pass {opt_out}"
         )
-    root = _eci_repo_root(config)
-    expected = _locked_reportlog_version(root)
+    version = distribution.version
+    expected = _locked_reportlog_version(_eci_repo_root(config))
     if expected is not None and version != expected:
-        return (
+        return None, (
             "pytest-reportlog version mismatch for ECI auto invocation reports: "
             f"environment has {version}, uv.lock requires {expected}; pass "
-            "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out"
+            f"{opt_out} to opt out"
         )
-    plugin_names = ("pytest_reportlog", "reportlog")
-    if any(config.pluginmanager.has_plugin(name) for name in plugin_names):
-        return None
-    # Distribution metadata alone is not delivery proof; the plugin must be
-    # loaded for the running session (disabled via -p no:... still fails).
-    try:
-        import pytest_reportlog  # noqa: F401
-    except ImportError:
-        return (
-            "pytest-reportlog plugin is not active for ECI auto invocation "
-            f"reports (distribution {version} present but not loaded); pass "
-            "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out"
-        )
-    # Importable but not registered on this session.
-    return (
-        "pytest-reportlog plugin is not active for ECI auto invocation "
-        f"reports (distribution {version} present but not registered); pass "
-        "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out"
+    entry_modules = {
+        entry.module for entry in distribution.entry_points if entry.group == "pytest11"
+    }
+    owned_files = {
+        distribution.locate_file(file).resolve()
+        for file in distribution.files or ()
+        if file.suffix == ".py" and ".." not in file.parts
+    }
+    for plugin in config.pluginmanager.get_plugins():
+        if not isinstance(plugin, ModuleType) or plugin.__name__ not in entry_modules:
+            continue
+        origin = getattr(plugin, "__file__", None)
+        configure = getattr(plugin, "pytest_configure", None)
+        code = getattr(configure, "__code__", None)
+        if (
+            origin
+            and Path(origin).resolve() in owned_files
+            and code
+            and Path(code.co_filename).resolve() in owned_files
+        ):
+            return version, None
+    return None, (
+        "pytest-reportlog plugin is not active for ECI auto invocation reports "
+        f"(no registered writer from distribution {version}); pass {opt_out} to opt out"
     )
 
 
@@ -447,6 +445,7 @@ def _build_meta(
     junit_xml: Path,
     report_log_explicit: bool,
     junit_explicit: bool,
+    reportlog_version: str | None = None,
 ) -> dict[str, Any]:
     collect_only = bool(getattr(config.option, "collectonly", False))
     started_at_unix = time.time()
@@ -470,7 +469,11 @@ def _build_meta(
         "pytest_version": pytest.__version__,
         "python_version": platform.python_version(),
         "platform": sys.platform,
-        "plugin_versions": _plugin_versions(),
+        "plugin_versions": {
+            "pytest": pytest.__version__,
+            "pytest-reportlog": reportlog_version,
+            "pytest-xdist": _package_version("pytest-xdist"),
+        },
         "argv": argv,
         "started_at_unix": started_at_unix,
         "started_mono": started_mono,
@@ -518,7 +521,7 @@ def pytest_configure(config):
         return
     # Native configure owns default-report applicability. Require an active
     # reportlog plugin (not merely distribution metadata) before tests run.
-    reportlog_error = _reportlog_activation_error(config)
+    reportlog_version, reportlog_error = _reportlog_activation(config)
     if reportlog_error is not None:
         pytest.exit(reportlog_error, returncode=1)
 
@@ -553,6 +556,7 @@ def pytest_configure(config):
         junit_xml=junit_xml,
         report_log_explicit=bool(existing_log),
         junit_explicit=bool(existing_junit),
+        reportlog_version=reportlog_version,
     )
     if (
         export_dir

@@ -920,3 +920,54 @@ def test_v2_data_dependency_closure_passes_with_digest_and_refuses_missing_artif
     assert report_missing["reason"] == "data_artifact_missing"
     assert report_missing["tests"]["status"] == "not_executed"
     assert report_missing["artifact_closure"][0]["verified"] is False
+
+
+def test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal(tmp_path):
+    from pathlib import Path
+
+    root = tmp_path / "checkout"
+    (root / "src/engineering_ci").mkdir(parents=True)
+    (root / "uv.lock").write_text(
+        '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
+    )
+    marker = tmp_path / "producer-started"
+    output = "manifest.json"
+    payload = b"{}"
+    sha = hashlib.sha256(payload).hexdigest()
+    writer = (
+        "import os; from pathlib import Path; "
+        f"Path({str(marker)!r}).touch(); "
+        f"(Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']) / {output!r})"
+        f".write_bytes({payload!r})"
+    )
+    plan = _v2_plan(
+        edges=[
+            {
+                "producer_ref": {"kind": "prerequisite_action", "name": "gen"},
+                "consumer_ref": {"kind": "tests"},
+                "dependency_kind": "data",
+                "requires_pass": True,
+                "output_ref": {"kind": "file", "path": output, "sha256": sha},
+                "source_binding_ref": "git",
+                "declaration_ref": _decl("gen"),
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "unresolved_reason": None,
+            }
+        ],
+        prerequisites=["gen"],
+        actions={"gen": {"type": "command", "argv": [sys.executable, "-c", writer]}},
+        tests=["tests/test_probe.py"],
+    )
+    plan["selection"]["framework"] = "pytest"
+    report = execution.execute(plan, root=root)
+    assert Path(marker).is_file(), report
+    assert report["prerequisites"][0]["status"] == "passed"
+    assert report["artifact_closure"][0]["verified"] is True
+    assert report["artifact_closure"][0]["sha256"] == sha
+    assert report["status"] == "blocked"
+    assert report["exit_code"] == 5
+    assert report["tests"]["status"] == "not_executed"
+    assert "version mismatch" in report["tests"]["tool_refusal"]
+    assert "exit_code" not in report["tests"]
+    assert "observation" not in report["tests"]

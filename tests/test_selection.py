@@ -1,6 +1,7 @@
 """Generic Git impact selection, plan identity and native unittest execution."""
 
 import dataclasses
+import importlib.metadata
 import json
 import os
 import shutil
@@ -8,6 +9,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_engineering_entry import _clean_entry_env, _entry, _fixture
+from test_native_hooks import _create_test_venv
 
 from engineering_ci import execution, plan_contract, selection, weaver_tool
 
@@ -521,12 +524,10 @@ def test_pytest_runner_uses_installed_console_script_not_candidate_module(repo):
     )
     assert result == 0, capture
     assert marker.is_file()
-    assert capture["argv"] is not None
-    assert "-c" in capture["argv"]
     assert "-X" in capture["argv"] and "utf8" in capture["argv"]
-    assert "import pytest" in capture["argv"][capture["argv"].index("-c") + 1]
-    assert "-m" not in capture["argv"]
-    assert Path(capture["tool"]).name in {"pytest", "pytest.exe"}
+    assert Path(capture["argv"][4]).name == "pytest_tool.py"
+    assert Path(capture["tool"]) == Path(pytest.__file__).resolve()
+    assert capture["tool_version"] == pytest.__version__
 
 
 def test_pytest_runner_ignores_shadowing_pythonpath_for_tool_identity(repo, tmp_path):
@@ -572,6 +573,115 @@ def test_pytest_runner_ignores_shadowing_pythonpath_for_tool_identity(repo, tmp_
             os.environ["PYTHONPATH"] = env_pythonpath
     assert result == 0, capture
     assert marker.is_file()
+
+
+@pytest.fixture
+def installed_pytest(tmp_path):
+    venv = tmp_path / "selected environment"
+    site = _create_test_venv(venv)
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    projects = ["pytest", "iniconfig", "packaging", "pluggy", "pygments"]
+    if os.name == "nt":
+        projects.append("colorama")
+    for name in projects:
+        dist = importlib.metadata.distribution(name)
+        for package_file in dist.files:
+            if ".." in package_file.parts or package_file.suffix == ".pyc":
+                continue
+            destination = site / package_file
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(dist.locate_file(package_file), destination)
+    return python, site
+
+
+def test_pytest_runner_refuses_same_version_startup_shadow(repo, installed_pytest):
+    root, _ = repo
+    python, site = installed_pytest
+    marker = root / "real-pytest-started"
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_fails():\n"
+        "    Path('real-pytest-started').touch()\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+    kwargs = {"root": root, "framework": "pytest", "python": python}
+    targets = ["tests/test_pkg.py"]
+    assert selection.run_tests(targets, **kwargs) == 1
+    assert marker.is_file()
+    marker.unlink()
+    shadow = root / "outside-venv"
+    shadow.mkdir()
+    (shadow / "pytest.py").write_text(
+        f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+        encoding="utf-8",
+    )
+    (site / "shadow.pth").write_text(
+        f"import sys; sys.path.insert(0, {str(shadow)!r})\n", encoding="utf-8"
+    )
+    capture = {}
+    assert selection.run_tests(targets, capture=capture, **kwargs) == 4, capture
+    assert capture["tool_refusal"]
+    assert not marker.exists()
+
+
+def test_pytest_runner_external_input_precedes_same_named_installed_module(
+    repo, installed_pytest, monkeypatch
+):
+    root, _ = repo
+    python, site = installed_pytest
+    external = root / "external support"
+    external.mkdir()
+    (external / "consumer_support.py").write_text("VALUE = '外部'\n", encoding="utf-8")
+    (site / "consumer_support.py").write_text("VALUE = 'installed'\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", external.name)
+    (root / "tests/test_pkg.py").write_text(
+        "import subprocess\nimport sys\nimport consumer_support\n\n"
+        "def test_external_precedence():\n"
+        "    assert consumer_support.VALUE == '外部'\n"
+        "    result = subprocess.check_output([sys.executable, '-c',\n"
+        "        'import consumer_support; print(consumer_support.VALUE)'],\n"
+        "        encoding='utf-8')\n"
+        "    assert result.strip() == '外部'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=capture,
+        )
+        == 0
+    ), capture
+
+
+def test_direct_entry_binds_child_to_linked_source(tmp_path, installed_pytest):
+    primary, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
+    python, site = installed_pytest
+    (site / "primary_editable.pth").write_text(f"{primary / 'src'}\n", encoding="utf-8")
+    (linked / "test_source.py").write_text(
+        "import subprocess\nimport sys\nimport engineering_ci\n\n"
+        "def test_linked_source():\n"
+        "    assert engineering_ci.MARKER == 'linked'\n"
+        "    actual = subprocess.check_output([sys.executable, '-c',\n"
+        "        'import engineering_ci; print(engineering_ci.MARKER)'], text=True)\n"
+        "    assert actual.strip() == 'linked'\n",
+        encoding="utf-8",
+    )
+    result = _entry(
+        linked,
+        env,
+        "--environment",
+        str(python.parent.parent),
+        "pytest",
+        "-q",
+        "test_source.py",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):
@@ -636,27 +746,41 @@ def test_pytest_runner_accepts_source_path_with_spaces(tmp_path):
         capture=capture,
     )
     assert result == 0, capture
-    assert " " in capture["argv"][capture["argv"].index("-c") + 2]
+    assert Path(capture["execution_source"]) == root.resolve()
+    assert str(root / "src") in capture["argv"]
 
 
-def test_pytest_runner_tool_refusal_for_missing_tool(repo, monkeypatch):
+def test_pytest_runner_tool_refusal_for_missing_tool(repo, tmp_path):
     path, _ = repo
-    from engineering_ci import pytest_tool
-
-    def _boom(*_args, **_kwargs):
-        raise pytest_tool.PytestToolError("pytest is not available in test bindir")
-
-    monkeypatch.setattr(pytest_tool, "require_pytest_tool", _boom)
+    venv = tmp_path / "empty environment"
+    _create_test_venv(venv)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     capture = {}
     result = selection.run_tests(
         ("tests/test_pkg.py",),
         root=path,
         framework="pytest",
+        python=python,
         capture=capture,
     )
     assert result == 4
-    assert capture["tool_refusal"]
-    assert capture["argv"] is None
+    assert "pytest is not installed" in capture["tool_refusal"]
+    assert "tool" not in capture
+
+
+def test_pytest_runner_tool_refusal_for_unlaunchable_python(repo, tmp_path):
+    path, _ = repo
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=path,
+        framework="pytest",
+        python=tmp_path / "missing-python",
+        capture=capture,
+    )
+    assert result == 4
+    assert "not launchable" in capture["tool_refusal"]
+    assert "tool" not in capture
 
 
 def test_pytest_runner_propagates_failure_from_one_target(repo):
