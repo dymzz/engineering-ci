@@ -1,11 +1,11 @@
 {
   "files": {
     "A0-baseline.md": "1a982e5243ede6bdac31a06e24703fb9cfa763815b388e48e42211567cfa6196",
-    "A1-specification.md": "641f4a37837f5863b12f0156adec221bf6e1b8d28b1bde33a4dddf5ba45da039",
+    "A1-specification.md": "942373b33d9773db531a6bb9a2e7c5c6e28842f1ffba09c33292c304f848866f",
     "A2-structure.md": "607913368caa27703f4fed84d5434816dab49b5c9870ce962fb52f68e4d10ba1",
-    "A3-behavior.md": "a915917701fb004f84cb55e0841acbe5408f797e5e3835b9b36bab714350ec20",
-    "A4-verification.md": "0dbbf029d7993c8dc29b4f16dc344b7c2a4563f384b4885249c8d86217d9eb90",
-    "A5-reconciliation.md": "72cba415f8fc3e97dbfb521a2b93dbe85ee4584c6e4384fe74b10a3b41bb2a29",
+    "A3-behavior.md": "b0fe04fddfdc72ac61e523fdfc57e872f2a14eaab62e1fe77b7735aa4f2def7e",
+    "A4-verification.md": "fe1f4d0a201984c6c854025e953013a417e2e55653541b1621668188e50fbe7e",
+    "A5-reconciliation.md": "7c6442d45562e19536188d51ec38bfee92dfe3250f9537a5b4084edeef5a8497",
     "delivery.md": "f15b08d2dc9e89c3a58705c4213dd74ee6058b8ae311f28475535479adc553b8",
     "result-format.md": "bae0b65dd10bdf01fc42e8f66fc728c860df5b3ec5b4c501619b1bf3c4225a24"
   }

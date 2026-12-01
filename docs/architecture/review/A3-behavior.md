@@ -30,16 +30,16 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 
 #### ECI-B03 — Inputs and native results
 
-- **Discover:** Start with actual native invocation or source path for each applicable execution: arguments, environment, tool version, target identity, materialization/export, collection/reads, native inputs and outputs. Trace claimed target/result back to the actual inputs.
-- **Challenge:** Challenge transformations, new input/output modes, option parsing and target substitutions that may produce plausible success for different work. Distinguish not started, failed, cancelled and missing result; source inference is not measured execution.
+- **Discover:** Start with actual native invocation or source path for each applicable execution: arguments, environment, tool version, target identity, materialization/export, collection/reads, native inputs and outputs. Trace claimed target/result back to the actual inputs. For public entrypoints, adapters and input transformations, independently derive the native behavior that must be preserved from actual callers and contracts; compare native and managed inputs, initialization order, reads, target, results and side effects.
+- **Challenge:** Challenge transformations, new input/output modes, option parsing and target substitutions that may produce plausible success for different work. Challenge regressions in legitimate unchanged native behavior as well as added capabilities. Separate normalized representations used for comparison or attribution from the original values delivered to actual consumers; verify equivalence or an adopted change rather than assume it. Distinguish not started, failed, cancelled and missing result; source inference is not measured execution.
 - **Record:** Record the actual binding, input/target and observed exit/result (or explicit inference), proof scope and any unavailable native observation.
 
 <a name="eci-b04"></a>
 
 #### ECI-B04 — Identity and timing
 
-- **Discover:** Start from actual execution, event, resource and result identities and lifecycles, including new types. Follow correlation keys, parent/child and producer/consumer edges, timing, retries, concurrency, cancellation and legitimate multiple occurrences.
-- **Challenge:** Challenge mismatched occurrence, stale or reordered results and conflicting identity boundaries; identical revision/Plan or latest file/time alone cannot prove same occurrence. Do not reject legitimate multiple occurrences.
+- **Discover:** Start from actual execution, event, resource and result identities and lifecycles, including new types. Follow correlation keys, parent/child and producer/consumer edges, timing, retries, concurrency, cancellation and legitimate multiple occurrences. Identify which identities can vary independently and follow their actual changes through inherited context, explicit target changes and lifecycle boundaries.
+- **Challenge:** Challenge mismatched occurrence, stale or reordered results and conflicting identity boundaries; identical revision/Plan or latest file/time alone cannot prove same occurrence. Sharing a resource, environment, interpreter, path or parent does not establish another identity or an unchanged applicable contract. Test consequential legitimate changes of target, caller, cwd, input origin or lifetime against actual binding and inheritance; do not override a caller's valid independent target on the basis of shared identity. Do not reject legitimate multiple occurrences.
 - **Record:** Record actual correlation and lifecycle facts, missing links, ambiguity and any unobserved execution ordering.
 
 <a name="eci-b05"></a>
