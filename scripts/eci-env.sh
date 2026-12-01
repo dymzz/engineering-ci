@@ -146,7 +146,7 @@ _configure_worktree_uv_env() {
       printf 'engineering-ci hook: uv runtime environment is missing or does not satisfy %s/uv.lock: %s\n' "$project_root" "$target_env" >&2
       printf 'Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).\n' >&2
       project_install_option=""
-      if [ -f "$worktree_root/src/engineering_ci/cli/__init__.py" ]; then
+      if [ -f "$project_root/src/engineering_ci/cli/__init__.py" ]; then
         project_install_option=" --no-install-project"
       fi
       printf 'Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):\n  uv sync --locked%s --inexact --group dev\n' "$project_install_option" >&2

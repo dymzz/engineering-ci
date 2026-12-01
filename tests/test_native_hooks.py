@@ -1199,6 +1199,50 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         reported_lock, reported_env = lock_and_env.rsplit(": ", 1)
         assert Path(reported_lock).resolve() == expected_lock.resolve()
         assert Path(reported_env).resolve() == expected_env.resolve()
+        expected_no_install = (
+            expected_lock.parent / "src/engineering_ci/cli/__init__.py"
+        ).is_file()
+        failed_lines = failed.stderr.splitlines()
+        assert (
+            "  uv sync --locked --no-install-project --inexact --group dev"
+            in failed_lines
+        ) is expected_no_install
+        assert (
+            "  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked"
+            " --no-install-project --group dev" in failed_lines
+        ) is expected_no_install
+
+    consumer_override = subprocess.run(
+        [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+        cwd=consumer_linked,
+        env={
+            **base_env,
+            "UV_PROJECT": str(linked),
+            "UV_STUB_FAIL_SYNC_CHECK": "1",
+        },
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert consumer_override.returncode == 1
+    override_lines = consumer_override.stderr.splitlines()
+    override_diag = next(
+        line
+        for line in consumer_override.stderr.splitlines()
+        if line.startswith("engineering-ci hook: ")
+    )
+    override_lock, _ = override_diag.split("does not satisfy ", 1)[1].rsplit(": ", 1)
+    assert Path(override_lock).resolve() == (linked / "uv.lock").resolve()
+    assert (
+        "  uv sync --locked --no-install-project --inexact --group dev"
+        in override_lines
+    )
+    assert (
+        "  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked"
+        " --no-install-project --group dev" in override_lines
+    )
 
     # 11. F12 cross-repo scope: inherited ECI session vars propagate across `cd` into independent consumer repos
     #     until explicitly cleared or re-targeted (matching guides/common-tasks.md).
