@@ -256,7 +256,7 @@ def _init_repo(root: Path, env: dict[str, str]) -> None:
     ):
         git(root, "config", key, value, env=env)
     (root / "pyproject.toml").write_text(
-        '[project]\nname = "entry-probe"\nversion = "0.0.0"\n'
+        '[project]\nname = "engineering-ci"\nversion = "0.0.0"\n'
         'requires-python = ">=3.14"\n'
         "\n"
         "[dependency-groups]\n"
@@ -382,7 +382,7 @@ def test_entry_binds_shared_environment_and_candidate_source(tmp_path, entry_env
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
     assert output["cwd"] == str(linked.resolve())
     assert output["argv"] == ["-q", "tests/example.py"]
-    assert Path(output["env"]["PYTHONPATH"]) == linked / "src"
+    assert Path(output["env"]["PYTHONPATH"].split(os.pathsep)[-1]) == linked / "src"
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None
     assert not (linked / ".venv").exists()
@@ -436,9 +436,9 @@ def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entr
     assert result.returncode == 0, result.stdout + result.stderr
     output = _json_output(result)
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
-    assert output["env"]["PYTHONPATH"].split(os.pathsep) == [
-        str(linked / "src"),
-    ]
+    paths = [Path(entry) for entry in output["env"]["PYTHONPATH"].split(os.pathsep)]
+    assert [entry.name for entry in paths] == ["_pytest_child_site", "src"]
+    assert paths[-1] == linked / "src"
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None
     lines = _sync_lines(log)

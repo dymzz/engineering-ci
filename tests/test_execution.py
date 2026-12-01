@@ -12,9 +12,11 @@ from pathlib import Path
 import pytest
 
 from engineering_ci import (
+    admission,
     check_contract,
     execution,
     hygiene,
+    pytest_tool,
     reconciliation,
     selection,
 )
@@ -2550,6 +2552,9 @@ def test_execute_keeps_native_pytest_exit_four(repo, tmp_path):
 def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
     path, base = repo
     (path / "src/engineering_ci").mkdir()
+    (path / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
     (path / "uv.lock").write_text(
         '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
     )
@@ -2569,6 +2574,80 @@ def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
     assert "version mismatch" in report["tests"]["tool_refusal"]
     assert "exit_code" not in report["tests"]
     assert "observation" not in report["tests"]
+
+
+def test_execute_fingerprints_the_pytest_git_path_filter(repo, tmp_path, monkeypatch):
+    primary, base = repo
+    linked = tmp_path / "linked"
+    run(primary, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+    (primary / "src" / "retired_test_helper.py").write_text(
+        "VALUE = True\n", encoding="utf-8"
+    )
+    (linked / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    (linked / "uv.lock").write_text(
+        f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+        encoding="utf-8",
+    )
+    (linked / "tests" / "test_pkg.py").write_text(
+        "from retired_test_helper import VALUE\n\n"
+        "def test_uses_helper():\n    assert VALUE\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(primary / "src"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    implementation_dir = tmp_path / "implementation"
+    for name, source in pytest_tool.implementation_sources().items():
+        destination = implementation_dir / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+    monkeypatch.setattr(
+        pytest_tool,
+        "__file__",
+        str(implementation_dir / "engineering_ci/pytest_tool.py"),
+    )
+    value = plan(
+        ["tests/test_pkg.py"],
+        framework="pytest",
+        git={"snapshot": "worktree", "head_commit": base},
+    )
+    original = execution.execute(value, root=linked)["tests"]
+    assert original["exit_code"] == 2, original
+
+    helper_key = "engineering_ci/git_source.py"
+    helper = implementation_dir / helper_key
+    source = helper.read_text(encoding="utf-8")
+    comparison = "return common is not None and _git_common_dir(candidate_root, env=env) == common"
+    assert source.count(comparison) == 1
+    helper.write_text(source.replace(comparison, "return False"), encoding="utf-8")
+    changed = execution.execute(value, root=linked)["tests"]
+    assert changed["exit_code"] == 0, changed
+
+    assert (
+        original["implementation_sources"].keys()
+        == changed["implementation_sources"].keys()
+    )
+    assert [
+        name
+        for name, digest in original["implementation_sources"].items()
+        if digest != changed["implementation_sources"][name]
+    ] == [helper_key]
+    original_impl = original["verification_implementation"]
+    changed_impl = changed["verification_implementation"]
+    assert (
+        original_impl["implementation_sha256"] != changed_impl["implementation_sha256"]
+    )
+    approved = {
+        **original_impl,
+        "check_id": original["check_id"],
+        "definition_version": original["definition_version"],
+    }
+    policy = {"approved_implementations": [approved]}
+    assert (
+        admission._approved_implementation(policy, original, original_impl) == approved
+    )
+    assert admission._approved_implementation(policy, changed, changed_impl) is None
 
 
 def test_run_tests_reports_source_refusal_separately(repo):

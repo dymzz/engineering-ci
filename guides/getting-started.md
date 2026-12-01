@@ -84,9 +84,12 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   CLI/help 只要求 runtime 依赖；`cli version` 与 `verify report`/`cli verify report`
   作为诊断/只读入口只绑定环境、解释器与候选源码，不要求当前锁新鲜，也不要求 uv/cache；
   直接 `pytest`、`select --run` 和 `execute` 在所选解释器内验证并调用已安装的
-  pytest。启动器从 pytest 的搜索路径及传给测试子进程的 `PYTHONPATH` 中移除同仓其他
-  检出的旧路径，保留候选源码和独立外部路径的顺序。子进程仍按 Python 原生规则读取所选
-  环境的 `.pth`。适用 ECI 锁定合同的调用要求 `uv.lock` 提供 pytest 版本，仓库的默认
+  pytest。ECI 自测从 pytest 搜索路径及传给测试子进程的 `PYTHONPATH` 中过滤同仓其他
+  检出的旧路径，保留候选源码和独立外部路径的顺序。选定解释器的普通子进程处理共享环境
+  的 `.pth` 后也会过滤已发现的旧路径，并接续已有的 `sitecustomize`。该处理限于此次
+  测试会话，主管理 checkout 的 editable 安装方式继续适用。Select 和 Execute 按被测
+  项目的 `[project].name` 选择 ECI 自测合同，独立消费者可保留显式参考路径。适用 ECI
+  合同的调用要求 `uv.lock` 提供 pytest 版本，仓库的默认
   报告还要求锁定的 `pytest-reportlog` 已激活。可用 `--eci-no-auto-report`
   或 `ECI_PYTEST_NO_AUTO_REPORT=1` 关闭，`--version` 和 `--help` 同样跳过报告检查。
   `ruff` 验证并执行所选环境的控制台脚本，完整 `verify` 要求 runtime 依赖、Lefthook

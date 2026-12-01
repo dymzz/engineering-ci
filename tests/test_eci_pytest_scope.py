@@ -20,6 +20,7 @@ def checkout(tmp_path):
     tests = root / "tests"
     tests.mkdir()
     (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n'
         '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
         'markers = ["quick: one selected test"]\n',
         encoding="utf-8",

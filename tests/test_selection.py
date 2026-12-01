@@ -664,7 +664,10 @@ def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
 ):
     primary, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
     python, site = installed_pytest
-    (site / "primary_editable.pth").write_text(f"{primary / 'src'}\n", encoding="utf-8")
+    editable = site / "primary_editable.pth"
+    original_pth = f"{primary / 'src'}\n"
+    editable.write_text(original_pth, encoding="utf-8")
+    (site / "sitecustomize.py").write_text("SITE_MARKER = 'native'\n", encoding="utf-8")
     (linked / "src" / "eci_retired_helper.py").unlink()
     stale = primary / "old test helpers"
     first = tmp_path / "preferred external"
@@ -685,11 +688,18 @@ def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
         "    assert importlib.util.find_spec('eci_retired_helper') is None\n"
         "    paths = os.environ['PYTHONPATH'].split(os.pathsep)\n"
         "    assert [Path(path).name for path in paths] == "
-        "['src', 'preferred external', 'second external']\n"
+        "['_pytest_child_site', 'src', 'preferred external', 'second external']\n"
         "    actual = subprocess.check_output([sys.executable, '-c',\n"
         "        'import consumer_support, engineering_ci; "
-        "print(engineering_ci.MARKER, consumer_support.VALUE)'], text=True)\n"
-        "    assert actual.strip() == 'linked first'\n",
+        "import importlib.util, sitecustomize; "
+        "print(engineering_ci.MARKER, consumer_support.VALUE, "
+        'sitecustomize.SITE_MARKER, importlib.util.find_spec("eci_retired_helper"))\'], '
+        "text=True)\n"
+        "    assert actual.strip() == 'linked first native None'\n"
+        "    missing = subprocess.run([sys.executable, '-c', 'import eci_retired_helper'], "
+        "capture_output=True, text=True)\n"
+        "    assert missing.returncode == 1, missing\n"
+        "    assert 'ModuleNotFoundError' in missing.stderr\n",
         encoding="utf-8",
     )
     result = _entry(
@@ -702,6 +712,39 @@ def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
         "test_source.py",
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert editable.read_text(encoding="utf-8") == original_pth
+
+
+def test_pytest_runner_keeps_independent_consumer_worktree_input(
+    repo, tmp_path, monkeypatch
+):
+    primary, _ = repo
+    linked = tmp_path / "consumer worktree"
+    run(primary, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+    reference = primary / "references"
+    reference.mkdir()
+    (reference / "comparison.py").write_text("VALUE = 'primary'\n", encoding="utf-8")
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "comparison.py").write_text("VALUE = 'external'\n", encoding="utf-8")
+    (external / "support.py").write_text("VALUE = 'external'\n", encoding="utf-8")
+    (linked / "src" / "engineering_ci").mkdir()
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, (reference, external))))
+    (linked / "tests" / "test_pkg.py").write_text(
+        "import comparison\nimport support\n\n"
+        "def test_consumer():\n"
+        "    assert comparison.VALUE == 'primary'\n"
+        "    assert support.VALUE == 'external'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"], root=linked, framework="pytest", capture=capture
+        )
+        == 0
+    ), capture
+    assert not (linked / "uv.lock").exists()
 
 
 @pytest.mark.parametrize(
@@ -717,6 +760,9 @@ def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
 def test_pytest_runner_requires_applicable_lock(repo, lock, diagnostic):
     root, _ = repo
     (root / "src" / "engineering_ci").mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
     if lock is not None:
         (root / "uv.lock").write_text(lock, encoding="utf-8")
     (root / "tests" / "test_pkg.py").write_text(

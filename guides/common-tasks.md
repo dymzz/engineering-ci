@@ -280,18 +280,21 @@ checkout 的反向路径，不隐式推导 `.venv`，须显式传入 `UV_PROJECT
     - `cli version`、`verify report`、`cli verify report` 是诊断/只读入口，只绑定环境、
       解释器与候选源码；不要求当前候选锁新鲜，也不要求 uv/cache 或开发工具，以便原生
       诊断/修正锁和查询历史报告；
-    - `pytest` 要求 pytest 与默认报告所需的 `pytest-reportlog`（显式
-      `--eci-no-auto-report` / `ECI_PYTEST_NO_AUTO_REPORT=1`、`--version`/`--help`
-      可关闭）；`ruff` 只要求实际安装的 Ruff 身份/版本，不要求 ECI runtime、cache 或
+    - 普通 `pytest` 在分派前检查运行时就绪，再验证已安装的锁定 pytest。pytest 按原生
+      参数与配置确定默认报告是否适用，适用时检查锁定的 `pytest-reportlog` 是否激活。
+      `--eci-no-auto-report` / `ECI_PYTEST_NO_AUTO_REPORT=1` 可关闭自动报告。
+      `--version`/`--help` 只要求锁定的 pytest 可启动；`ruff` 只要求实际安装的
+      Ruff 身份/版本，不要求 ECI runtime、cache 或
       候选导入，不因无关开发工具缺失阻断；
     - 完整 `verify` 要求 runtime 依赖、绑定的 Lefthook 与 Dagger 可用，并保留锁定
       runtime 检查与 `gate`/`uv` 绑定；容器内 pytest/Ruff 不由宿主前置。
-    只有实际使用 uv/cache 的 runtime、pytest、Verify 才执行有效 cache 检查；
-    report/version 与直接 Ruff 不启动 uv 子进程。
+    只有实际使用 uv/cache 的 runtime、普通 pytest、Verify 才执行有效 cache 检查；
+    report/version、pytest 诊断与直接 Ruff 不启动 uv 子进程。
     检查使用 `--python <实际解释器>`、`--no-python-downloads`，并清除继承的
     `UV_PYTHON` / `UV_NO_DEV` / `UV_NO_GROUP` / `UV_NO_SYNC` 等会改变已确定请求的覆盖。
-  - pytest/Ruff 以所选环境中实际安装的发行版、控制台脚本及其 `uv.lock` 版本为准；
-    正式分派执行同一已验证脚本，不因候选 `src/` 存在同名模块而换用其他来源。
+  - pytest 在所选解释器中核对已加载模块与已安装发行版，然后调用该模块的 `pytest.main`；
+    Ruff 执行已验证发行版的控制台脚本。两者均核对适用的 `uv.lock` 版本。共享环境及工具
+    版本更新仍由主管理检出的显式维护步骤负责。
   - 环境缺失、实际解释器 `sys.prefix` 不符、工具缺失/来源或版本不符、候选源码绑定错误、
     有效 cache 不稳定或锁定检查失败时，入口在实际操作前非零退出并给出维护命令。入口不创建
     `.venv`、不执行写式 `uv sync`、不改 cache、不回退系统 PATH 工具；不要把

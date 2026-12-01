@@ -7011,6 +7011,7 @@ def _execute_with_dependencies(
                     junit_path=junit_path,
                     capture=native,
                     full_suite=bool(chosen.get("full_tests")),
+                    source_checkout=root.resolve(),
                 )
             finally:
                 if previous_env is None:
@@ -7170,7 +7171,11 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
             {
                 "engineering_ci/execution.py": Path(__file__),
                 "engineering_ci/selection.py": Path(selection.__file__),
-                "engineering_ci/pytest_tool.py": Path(pytest_tool.__file__),
+                **(
+                    pytest_tool.implementation_sources()
+                    if report["framework"] == "pytest"
+                    else {"engineering_ci/pytest_tool.py": Path(pytest_tool.__file__)}
+                ),
             },
         )
         native_producer.test_check(

@@ -927,6 +927,9 @@ def test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal(tmp
 
     root = tmp_path / "checkout"
     (root / "src/engineering_ci").mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
     (root / "uv.lock").write_text(
         '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
     )

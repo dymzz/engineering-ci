@@ -4499,6 +4499,18 @@ def validate_post_completion_binding(plan, root):
     return result
 
 
+def _pytest_project_lock(root: Path) -> Path | None:
+    """Select the ECI self-test contract from the target's project metadata."""
+    try:
+        with (root / "pyproject.toml").open("rb") as stream:
+            project = tomllib.load(stream).get("project")
+    except (FileNotFoundError, tomllib.TOMLDecodeError):
+        return None
+    if isinstance(project, dict) and project.get("name") == "engineering-ci":
+        return root.resolve() / "uv.lock"
+    return None
+
+
 def run_tests(
     modules,
     *,
@@ -4512,6 +4524,7 @@ def run_tests(
     junit_path=None,
     capture=None,
     full_suite=False,
+    source_checkout=None,
 ):
     """Run selected targets with their native framework; return the native exit."""
     modules = tuple(modules)
@@ -4550,6 +4563,8 @@ def run_tests(
             root=root,
             candidate_source=source,
             environment=environment,
+            lock_path=_pytest_project_lock(root),
+            source_checkout=source_checkout,
             capture=capture,
         )
     if framework != "unittest":
