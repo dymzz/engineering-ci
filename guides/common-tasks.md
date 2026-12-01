@@ -163,7 +163,7 @@ Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 ### 本地 pytest 试验
 
 `pytest-experiments` 是显式依赖组。使用 `uv run --locked --group pytest-experiments` 启动时，
-按[共享环境规则](#开发审查与合并)选择独立环境。xdist 从隔离的明确文件开始，例如
+按[共享环境规则](getting-started.md#统一环境的管理与更新边界)选择独立环境。xdist 从隔离的明确文件开始，例如
 `pytest tests/test_eci_pytest_scope.py -n 2`。使用 testmon 时将 `TESTMON_DATAFILE` 指向本工作区
 `.artifacts/` 下的数据库，先通过 `pytest tests/<file>.py --testmon-noselect` 在已知范围内采集。
 空库或过期库不能让隐式全套执行生效。CI、Verify 和发布验证继续由原适用义务决定范围。
@@ -394,6 +394,8 @@ Windows 终端下若遇到 Dagger 非交互调用无输出挂起（历史观察�
 
 ### 审查与合并
 
+独立工程审阅使用 [ECI Review Requirements](../docs/architecture/eci-review-requirements.md)；本节仅描述 GitHub PR 操作，不替代审阅合同。
+
 在当前分支执行以下命令，取得当前 PR 的身份和真实检查：
 
 ```powershell
@@ -402,8 +404,7 @@ $pr.url
 gh pr checks $pr.number --watch
 ```
 
-核对当前 head 的四个实际检查 `python-ci / checks`、`sync-tool-tests`、`version-metadata`、`dagger-native-telemetry / a1-gate`，
-完成代码审查后再 Ready 和合并。合并权限遵循 [AGENTS.md](../AGENTS.md)。
+按当前候选、实际 Workflow 和适用 Required 规则核对检查。现有 `ci.yml` 含 `change-applicability / candidate scope`、`python-ci / checks`、`sync-tool-tests`、`version-metadata`、`dagger-native-telemetry / a1-gate` 五个 Job；范围决策不等于实际 Check 通过。完成独立审阅和适用检查后再 Ready 和合并。合并权限遵循 [AGENTS.md](../AGENTS.md#delivery)。
 如果检查尚未完成或失败，在此停止；修复并提交到同一分支，再查同一 PR。
 
 ```powershell

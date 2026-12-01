@@ -6,9 +6,9 @@ Engineering CI provides reusable Python CI/CD capabilities through Dagger and Gi
 
 ## 1. Start or resume work
 
-Before implementation, review or engineering execution:
+Before implementation or engineering execution:
 
-1. Identify the actual task, checkout, current revision and applicable authority. Run `git rev-parse --show-toplevel`, `git status --short --branch` and `git rev-parse HEAD` in the task checkout. Resolve applicable local instructions, task history, dependencies and evidence through [task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse). Re-establish affected bindings when resuming or switching subjects.
+1. Identify the actual task, checkout, current revision and applicable authority. For local work run `git rev-parse --show-toplevel`, `git status --short --branch` and `git rev-parse HEAD` in the task checkout; for connector-only work identify the actual remote subject and revision. Resolve applicable local instructions, task history, dependencies and evidence through [task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse). Re-establish affected bindings when resuming or switching subjects.
 2. For local engineering commands, initialize the environment below before the first execution. Read-only connector work does not require a local Python environment; do not claim local verification from it.
 3. Open the applicable documents in the following table before the corresponding work. A link is navigation, not evidence that its target has been read.
 
@@ -19,7 +19,6 @@ Before implementation, review or engineering execution:
 | Design, implementation across modules, ownership or dependency changes | [Repository overview](docs/architecture/repository-overview.md), then the actual interface/design in [architecture](docs/architecture/README.md) |
 | Tool selection, adoption or version changes | [Technology inventory](docs/architecture/technology.md) |
 | Task start/resume and submission | [Task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse); [graph maintenance](docs/architecture/agent-instructions.md#graph-maintenance-on-every-submission) |
-| Design/code review, re-review, acceptance or repository audit | [ECI Review Requirements](docs/architecture/eci-review-requirements.md); follow its current stage and delivery navigation |
 | Formal Release preparation | [Release Readiness](docs/delivery/release-readiness.md) |
 
 Use the [documentation index](docs/README.md) for other topics. The [authorization dependency review](docs/verification/authorization-closure/README.md) is pinned historical evidence, not current execution or authorization state. Read applicable policy at its authoritative revision and examine source/evidence at the actual subject revision.

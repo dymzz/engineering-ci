@@ -31,7 +31,7 @@ Separately establish the applicable policy revision, actual subject source/confi
 
 This section owns task/relationship navigation, evidence reuse and continuity. [#162 C](https://github.com/dymzz/engineering-ci/issues/162) owns tool adoption, derived relationships and query capabilities; the rules below operate using existing authorities.
 
-Independent review follows the [sole review entry](eci-review-requirements.md) and its stage-local contracts. Chat/Connector reads the authoritative main policy directly; repository agents enter through AGENTS.md. Review scope, discovery, continuation, records and delivery belong to that policy, not this general procedure.
+Independent review uses the [sole review entry](eci-review-requirements.md), also indexed in [Architecture](README.md). Review scope, discovery, continuation, records and delivery belong to that contract; this general procedure supplies engineering authorities only.
 
 <a name="关系导航"></a>
 
