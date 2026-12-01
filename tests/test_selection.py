@@ -659,17 +659,37 @@ def test_pytest_runner_external_input_precedes_same_named_installed_module(
     ), capture
 
 
-def test_direct_entry_binds_child_to_linked_source(tmp_path, installed_pytest):
+def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
+    tmp_path, installed_pytest
+):
     primary, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
     python, site = installed_pytest
     (site / "primary_editable.pth").write_text(f"{primary / 'src'}\n", encoding="utf-8")
+    (linked / "src" / "eci_retired_helper.py").unlink()
+    stale = primary / "old test helpers"
+    first = tmp_path / "preferred external"
+    second = tmp_path / "second external"
+    for directory, value in ((stale, "stale"), (first, "first"), (second, "second")):
+        directory.mkdir()
+        (directory / "consumer_support.py").write_text(
+            f"VALUE = {value!r}\n", encoding="utf-8"
+        )
+    env["PYTHONPATH"] = os.pathsep.join(map(str, (stale, first, second)))
     (linked / "test_source.py").write_text(
-        "import subprocess\nimport sys\nimport engineering_ci\n\n"
+        "import importlib.util\nimport os\nimport subprocess\nimport sys\n"
+        "from pathlib import Path\n\n"
+        "import consumer_support\nimport engineering_ci\n\n"
         "def test_linked_source():\n"
         "    assert engineering_ci.MARKER == 'linked'\n"
+        "    assert consumer_support.VALUE == 'first'\n"
+        "    assert importlib.util.find_spec('eci_retired_helper') is None\n"
+        "    paths = os.environ['PYTHONPATH'].split(os.pathsep)\n"
+        "    assert [Path(path).name for path in paths] == "
+        "['src', 'preferred external', 'second external']\n"
         "    actual = subprocess.check_output([sys.executable, '-c',\n"
-        "        'import engineering_ci; print(engineering_ci.MARKER)'], text=True)\n"
-        "    assert actual.strip() == 'linked'\n",
+        "        'import consumer_support, engineering_ci; "
+        "print(engineering_ci.MARKER, consumer_support.VALUE)'], text=True)\n"
+        "    assert actual.strip() == 'linked first'\n",
         encoding="utf-8",
     )
     result = _entry(
@@ -682,6 +702,42 @@ def test_direct_entry_binds_child_to_linked_source(tmp_path, installed_pytest):
         "test_source.py",
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("lock", "diagnostic"),
+    [
+        (None, "cannot read required uv.lock"),
+        ("version = 1\n", "required pytest version is missing"),
+        ('[[package]]\nname = "pytest"\nversion = "0.0.0"\n', "version mismatch"),
+        (f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n', None),
+    ],
+    ids=["missing-lock", "missing-package", "wrong-version", "locked-version"],
+)
+def test_pytest_runner_requires_applicable_lock(repo, lock, diagnostic):
+    root, _ = repo
+    (root / "src" / "engineering_ci").mkdir()
+    if lock is not None:
+        (root / "uv.lock").write_text(lock, encoding="utf-8")
+    (root / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_start():\n"
+        "    Path('test-started').touch()\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    exit_code = selection.run_tests(
+        ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+    )
+    if diagnostic is None:
+        assert exit_code == 0, capture
+        assert (root / "test-started").is_file()
+        assert capture["tool_version"] == pytest.__version__
+    else:
+        assert exit_code == 4, capture
+        assert diagnostic in capture["tool_refusal"]
+        assert not (root / "test-started").exists()
+        assert "tool_version" not in capture
 
 
 def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):

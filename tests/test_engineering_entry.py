@@ -271,6 +271,9 @@ def _init_repo(root: Path, env: dict[str, str]) -> None:
     package = root / "src" / "engineering_ci"
     (package / "cli").mkdir(parents=True)
     (package / "__init__.py").write_text('MARKER = "primary"\n', encoding="utf-8")
+    (package.parent / "eci_retired_helper.py").write_text(
+        "VALUE = 'primary'\n", encoding="utf-8"
+    )
     (package / "cli" / "__init__.py").write_text("", encoding="utf-8")
     (package / "cli" / "__main__.py").write_text(FAKE_CLI, encoding="utf-8")
     git(root, "add", "--all", env=env)
@@ -435,7 +438,6 @@ def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entr
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
     assert output["env"]["PYTHONPATH"].split(os.pathsep) == [
         str(linked / "src"),
-        str(primary / "src"),
     ]
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None

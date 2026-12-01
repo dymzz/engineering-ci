@@ -72,22 +72,27 @@ def _auto_report_disabled(config) -> bool:
     return bool(getattr(config.option, "eci_no_auto_report", False))
 
 
-def _locked_reportlog_version(root: Path | None) -> str | None:
+def _locked_reportlog_version(root: Path) -> str:
     """Read pytest-reportlog from the checkout uv.lock without importing ECI."""
-    if root is None:
-        return None
     lock_file = root / "uv.lock"
-    if not lock_file.is_file():
-        return None
     with lock_file.open("rb") as stream:
         packages = tomllib.load(stream).get("package", ())
-    return next(
-        (item["version"] for item in packages if item["name"] == "pytest-reportlog"),
+    version = next(
+        (
+            item.get("version")
+            for item in packages
+            if item.get("name") == "pytest-reportlog"
+        ),
         None,
     )
+    if not isinstance(version, str) or not version:
+        raise ValueError(
+            f"required pytest-reportlog version is missing from uv.lock: {lock_file}"
+        )
+    return version
 
 
-def _reportlog_activation(config) -> tuple[str | None, str | None]:
+def _reportlog_activation(config, root: Path) -> tuple[str | None, str | None]:
     """Verify the registered writer belongs to the applicable distribution."""
     opt_out = "--eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1"
     sites = {sysconfig.get_path(name) for name in ("purelib", "platlib")}
@@ -100,8 +105,14 @@ def _reportlog_activation(config) -> tuple[str | None, str | None]:
             f"install the locked plugin or pass {opt_out}"
         )
     version = distribution.version
-    expected = _locked_reportlog_version(_eci_repo_root(config))
-    if expected is not None and version != expected:
+    try:
+        expected = _locked_reportlog_version(root)
+    except (OSError, ValueError) as exc:
+        return None, (
+            "cannot verify the required pytest-reportlog version for ECI auto "
+            f"invocation reports: {exc}; pass {opt_out} to opt out"
+        )
+    if version != expected:
         return None, (
             "pytest-reportlog version mismatch for ECI auto invocation reports: "
             f"environment has {version}, uv.lock requires {expected}; pass "
@@ -521,7 +532,7 @@ def pytest_configure(config):
         return
     # Native configure owns default-report applicability. Require an active
     # reportlog plugin (not merely distribution metadata) before tests run.
-    reportlog_version, reportlog_error = _reportlog_activation(config)
+    reportlog_version, reportlog_error = _reportlog_activation(config, root)
     if reportlog_error is not None:
         pytest.exit(reportlog_error, returncode=1)
 

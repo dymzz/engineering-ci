@@ -13,6 +13,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -143,6 +144,11 @@ def _probe_root(tmp_path: Path) -> Path:
         "\n"
         "[tool.pytest.ini_options]\n"
         'testpaths = ["tests"]\n',
+        encoding="utf-8",
+    )
+    version = metadata.version("pytest-reportlog")
+    (root / "uv.lock").write_text(
+        f'[[package]]\nname = "pytest-reportlog"\nversion = "{version}"\n',
         encoding="utf-8",
     )
     return root
@@ -576,19 +582,43 @@ def test_configure_rejects_same_named_reportlog_from_outside_distribution(tmp_pa
     assert not _artifacts_root(root).exists()
 
 
-def test_reportlog_wrong_locked_version_respects_native_addopts_opt_out(tmp_path):
+@pytest.mark.parametrize(
+    ("lock", "diagnostic"),
+    [
+        (None, "cannot verify the required pytest-reportlog version"),
+        ("version = 1\n", "required pytest-reportlog version is missing"),
+        (
+            '[[package]]\nname = "pytest-reportlog"\nversion = "0.0.0"\n',
+            "pytest-reportlog version mismatch",
+        ),
+    ],
+    ids=["missing-lock", "missing-package", "wrong-version"],
+)
+def test_reportlog_requires_a_locked_version_and_respects_native_opt_out(
+    tmp_path, lock, diagnostic
+):
     root = _probe_root(tmp_path)
-    (root / "uv.lock").write_text(
-        '[[package]]\nname = "pytest-reportlog"\nversion = "0.0.0"\n',
-        encoding="utf-8",
+    lock_path = root / "uv.lock"
+    if lock is None:
+        lock_path.unlink()
+    else:
+        lock_path.write_text(lock, encoding="utf-8")
+    body = (
+        "from pathlib import Path\n\n"
+        "def test_start():\n"
+        "    Path('test-started').touch()\n"
     )
-    result = _run_probe(root, BODY_OK)
+    marker = root / "test-started"
+    result = _run_probe(root, body)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "pytest-reportlog version mismatch" in result.stderr
+    assert diagnostic in result.stderr
+    assert not marker.exists()
+    assert not _artifacts_root(root).exists()
     opted_out = _run_probe(
-        root, BODY_OK, env_overrides={"PYTEST_ADDOPTS": "--eci-no-auto-report"}
+        root, body, env_overrides={"PYTEST_ADDOPTS": "--eci-no-auto-report"}
     )
     assert opted_out.returncode == 0, opted_out.stdout + opted_out.stderr
+    assert marker.is_file()
     assert not _artifacts_root(root).exists()
 
 

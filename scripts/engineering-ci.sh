@@ -128,6 +128,9 @@ case "$operation" in
     exec "$ECI_PYTHON" -P -m engineering_ci.cli verify "$@"
     ;;
   cli)
+    case "${1:-}" in
+      select|execute) export ECI_PYTEST_SESSION_PYTHONPATH="$pytest_pythonpath" ;;
+    esac
     exec "$ECI_PYTHON" -P -m engineering_ci.cli "$@"
     ;;
   pytest)

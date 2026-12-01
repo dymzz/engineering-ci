@@ -37,18 +37,31 @@ def _load_pytest(lock_path: str):
         raise PytestToolError(
             f"pytest is not installed in the selected environment: {prefix}"
         )
-    expected = None
-    if lock_path and (lock := Path(lock_path)).is_file():
-        with lock.open("rb") as stream:
-            packages = tomllib.load(stream).get("package", ())
+    if lock_path:
+        lock = Path(lock_path)
+        try:
+            with lock.open("rb") as stream:
+                packages = tomllib.load(stream).get("package", ())
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise PytestToolError(
+                f"cannot read required uv.lock: {lock}: {exc}"
+            ) from exc
         expected = next(
-            (package["version"] for package in packages if package["name"] == "pytest"),
+            (
+                package.get("version")
+                for package in packages
+                if package.get("name") == "pytest"
+            ),
             None,
         )
-    if expected and dist.version != expected:
-        raise PytestToolError(
-            f"pytest version mismatch: environment has {dist.version}, uv.lock requires {expected}"
-        )
+        if not isinstance(expected, str) or not expected:
+            raise PytestToolError(
+                f"required pytest version is missing from uv.lock: {lock}"
+            )
+        if dist.version != expected:
+            raise PytestToolError(
+                f"pytest version mismatch: environment has {dist.version}, uv.lock requires {expected}"
+            )
 
     files = {
         dist.locate_file(file).resolve()
@@ -87,11 +100,52 @@ def _load_pytest(lock_path: str):
     }
 
 
+def _session_paths(source: str, inherited: str) -> list[str]:
+    source = str(Path(source).resolve())
+    paths = (
+        [str(Path(entry).resolve()) for entry in inherited.split(os.pathsep)]
+        if inherited
+        else []
+    )
+
+    # The standalone -P launcher cannot import helpers through consumer paths.
+    spec = importlib.util.spec_from_file_location(
+        "_eci_pytest_git_source", Path(__file__).with_name("git_source.py")
+    )
+    git_source = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(git_source)
+    checkout = git_source.enclosing_git_checkout(Path.cwd())
+    if checkout is None:
+        return list(dict.fromkeys([source, *paths]))
+
+    prefix = Path(sys.prefix).resolve()
+    base_prefix = Path(sys.base_prefix).resolve()
+    stale_checkouts = {}
+
+    def is_stale(entry: str) -> bool:
+        path = Path(entry).resolve()
+        if path.is_relative_to(prefix) or path.is_relative_to(base_prefix):
+            return False
+        owner = git_source.enclosing_git_checkout(path)
+        if owner is None or owner == checkout:
+            return False
+        if owner not in stale_checkouts:
+            stale_checkouts[owner] = git_source.shared_git_common_dir(checkout, owner)
+        return stale_checkouts[owner]
+
+    # A prepared shared virtualenv may have added another checkout through .pth.
+    sys.path[:] = [entry for entry in sys.path if not is_stale(entry)]
+    return list(
+        dict.fromkeys([source, *(entry for entry in paths if not is_stale(entry))])
+    )
+
+
 def _launch(source: str, lock_path: str, record_path: str, arguments: list[str]) -> int:
     inherited = os.environ.pop("ECI_PYTEST_SESSION_PYTHONPATH", "")
     # Callers remove PYTHONPATH before interpreter startup and pass -P.
     try:
         pytest_main, record = _load_pytest(lock_path)
+        paths = _session_paths(source, inherited)
     except Exception as exc:  # noqa: BLE001 - classify errors raised while importing pytest
         reason = f"pytest startup refused: {exc}"
         print(reason, file=sys.stderr)
@@ -101,12 +155,6 @@ def _launch(source: str, lock_path: str, record_path: str, arguments: list[str])
             )
         return 4
 
-    paths = [str(Path(source).resolve())]
-    if inherited:
-        paths.extend(
-            str(Path(entry).resolve()) for entry in inherited.split(os.pathsep)
-        )
-    paths = list(dict.fromkeys(paths))
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     sys.path[:0] = [str(Path.cwd()), *paths]
     if record_path:
@@ -124,7 +172,8 @@ def run_pytest(
     capture=None,
 ):
     """Capture launcher readiness separately from the native pytest exit."""
-    environment["ECI_PYTEST_SESSION_PYTHONPATH"] = environment.pop("PYTHONPATH", "")
+    inherited = environment.pop("PYTHONPATH", "")
+    environment.setdefault("ECI_PYTEST_SESSION_PYTHONPATH", inherited)
     lock_path = (
         root.resolve() / "uv.lock" if (root / "src" / "engineering_ci").is_dir() else ""
     )
