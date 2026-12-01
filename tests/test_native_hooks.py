@@ -1585,7 +1585,10 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         "must fail with missing env",
         exit_code=1,
     )
-    assert "uv sync --locked --inexact --group dev" in blocked_missing.stderr
+    assert (
+        "uv sync --locked --no-install-project --inexact --group dev"
+        in blocked_missing.stderr
+    )
     assert "--no-install-project --inexact --group dev" in blocked_missing.stderr
     assert not missing_env.exists()
 
@@ -1654,7 +1657,7 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
     )
     runtime_diag = _diagnostic(blocked_runtime)
     assert "protobuf" in runtime_diag
-    assert "uv sync --locked --inexact --group dev" in runtime_diag
+    assert "uv sync --locked --no-install-project --inexact --group dev" in runtime_diag
     assert "--no-install-project --inexact --group dev" in runtime_diag
     assert not (linked / ".venv").exists()
 

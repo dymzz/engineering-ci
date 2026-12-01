@@ -305,7 +305,7 @@ def _fixture(tmp_path: Path, env: dict[str, str]):
     primary = tmp_path / "primary repo"
     linked = tmp_path / "linked worktree"
     _init_repo(primary, env)
-    _create_test_venv(primary / ".venv", primary / "src")
+    _create_test_venv(primary / ".venv")
     _write_tools(primary / ".venv")
     git(
         primary,
@@ -437,8 +437,7 @@ def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entr
     output = _json_output(result)
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
     paths = [Path(entry) for entry in output["env"]["PYTHONPATH"].split(os.pathsep)]
-    assert [entry.name for entry in paths] == ["_pytest_child_site", "src"]
-    assert paths[-1] == linked / "src"
+    assert paths == [linked / "src"]
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None
     lines = _sync_lines(log)
@@ -448,6 +447,33 @@ def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entr
     assert "UV_NO_DEV=" in lines[5]
     assert "UV_NO_GROUP=" in lines[6]
     assert "UV_PYTHON=" in lines[7]
+
+
+def test_entry_refuses_installed_project_in_source_test_environment(
+    tmp_path, entry_env
+):
+    primary, linked, env, _log = _fixture(tmp_path, entry_env)
+    site = _venv_site(primary / ".venv")
+    export = site / "engineering_ci.pth"
+    export.write_text(f"{primary / 'src'}\n", encoding="utf-8")
+    installed = site / "engineering_ci-0.7.0.dist-info"
+    installed.mkdir()
+    (installed / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: engineering-ci\nVersion: 0.7.0\n",
+        encoding="utf-8",
+    )
+
+    tested = _entry(linked, env, "pytest", "-q")
+    assert tested.returncode == 4, tested.stdout + tested.stderr
+    assert "still has engineering-ci installed" in tested.stderr
+    assert "uv pip uninstall --python" in tested.stderr
+    assert not tested.stdout
+
+    verification = _entry(linked, env, "verify")
+    assert verification.returncode == 1, verification.stdout + verification.stderr
+    assert "already binds engineering_ci" in verification.stderr
+    assert export.is_file()
+    assert installed.is_dir()
 
 
 def test_entry_rejects_unstable_cache(tmp_path, entry_env):
@@ -468,7 +494,9 @@ def test_entry_missing_environment_blocks_before_operation(tmp_path, entry_env):
     result = _entry(linked, env, "--environment", str(missing), "pytest", "-q")
     assert result.returncode != 0
     assert "environment is missing" in result.stderr
-    assert "uv sync --locked --inexact --group dev" in result.stderr
+    assert (
+        "uv sync --locked --no-install-project --inexact --group dev" in result.stderr
+    )
     assert not (linked / ".venv").exists()
     assert not log.exists()
 

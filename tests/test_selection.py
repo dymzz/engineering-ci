@@ -640,7 +640,7 @@ def test_pytest_runner_external_input_precedes_same_named_installed_module(
         "import subprocess\nimport sys\nimport consumer_support\n\n"
         "def test_external_precedence():\n"
         "    assert consumer_support.VALUE == '外部'\n"
-        "    result = subprocess.check_output([sys.executable, '-c',\n"
+        "    result = subprocess.check_output([sys.executable, '-X', 'utf8', '-c',\n"
         "        'import consumer_support; print(consumer_support.VALUE)'],\n"
         "        encoding='utf-8')\n"
         "    assert result.strip() == '外部'\n",
@@ -654,6 +654,67 @@ def test_pytest_runner_external_input_precedes_same_named_installed_module(
             framework="pytest",
             python=python,
             capture=capture,
+        )
+        == 0
+    ), capture
+
+
+def test_pytest_runner_preserves_consumer_sitecustomize(repo, monkeypatch):
+    root, _ = repo
+    startup = root / "startup support"
+    startup.mkdir()
+    (root / "src" / "consumer_startup_value.py").write_text(
+        "VALUE = 'native-startup'\n", encoding="utf-8"
+    )
+    (startup / "sitecustomize.py").write_text(
+        "import os\n"
+        "from consumer_startup_value import VALUE\n"
+        "os.environ['CONSUMER_STARTUP_MARKER'] = VALUE\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CONSUMER_STARTUP_MARKER", raising=False)
+    monkeypatch.setenv("PYTHONPATH", startup.name)
+    (root / "tests" / "test_pkg.py").write_text(
+        "import os\n\n"
+        "def test_native_startup():\n"
+        "    assert os.environ['CONSUMER_STARTUP_MARKER'] == 'native-startup'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+        )
+        == 0
+    ), capture
+
+
+def test_pytest_runner_preserves_relative_pythonpath_for_explicit_child_cwd(
+    repo, monkeypatch
+):
+    root, _ = repo
+    for cwd, value in ((root, "parent"), (root / "child", "child")):
+        fixtures = cwd / "fixtures"
+        fixtures.mkdir(parents=True)
+        (fixtures / "cwd_reference.py").write_text(
+            f"VALUE = {value!r}\n", encoding="utf-8"
+        )
+    monkeypatch.setenv("PYTHONPATH", "fixtures")
+    (root / "tests" / "test_pkg.py").write_text(
+        "import os\nimport subprocess\nimport sys\n\nimport cwd_reference\n\n"
+        "def test_native_relative_path():\n"
+        "    assert cwd_reference.VALUE == 'parent'\n"
+        "    child = subprocess.check_output([sys.executable, '-c',\n"
+        "        'import cwd_reference; print(cwd_reference.VALUE)'],\n"
+        "        cwd='child', text=True)\n"
+        "    assert child.strip() == 'child'\n"
+        "    assert os.environ['PYTHONPATH'].split(os.pathsep)[-1] == 'fixtures'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
         )
         == 0
     ), capture
@@ -688,7 +749,7 @@ def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
         "    assert importlib.util.find_spec('eci_retired_helper') is None\n"
         "    paths = os.environ['PYTHONPATH'].split(os.pathsep)\n"
         "    assert [Path(path).name for path in paths] == "
-        "['_pytest_child_site', 'src', 'preferred external', 'second external']\n"
+        "['src', 'preferred external', 'second external']\n"
         "    actual = subprocess.check_output([sys.executable, '-c',\n"
         "        'import consumer_support, engineering_ci; "
         "import importlib.util, sitecustomize; "
@@ -699,20 +760,36 @@ def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
         "    missing = subprocess.run([sys.executable, '-c', 'import eci_retired_helper'], "
         "capture_output=True, text=True)\n"
         "    assert missing.returncode == 1, missing\n"
-        "    assert 'ModuleNotFoundError' in missing.stderr\n",
+        "    assert 'ModuleNotFoundError' in missing.stderr\n"
+        f"    primary = Path({str(primary)!r})\n"
+        "    child_env = {**os.environ, 'PYTHONPATH': os.pathsep.join([\n"
+        "        str(primary / 'src'), os.environ['PYTHONPATH']])}\n"
+        "    explicit = subprocess.run([sys.executable, '-c',\n"
+        "        'import eci_retired_helper, engineering_ci; print(engineering_ci.MARKER)'],\n"
+        "        cwd=primary, env=child_env, capture_output=True, text=True)\n"
+        "    assert explicit.returncode == 0, explicit.stderr\n"
+        "    assert explicit.stdout.strip() == 'primary'\n",
         encoding="utf-8",
     )
-    result = _entry(
-        linked,
-        env,
+    arguments = (
         "--environment",
         str(python.parent.parent),
         "pytest",
         "-q",
         "test_source.py",
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    refused = _entry(linked, env, *arguments)
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    assert "selected environment adds another checkout at startup" in refused.stderr
     assert editable.read_text(encoding="utf-8") == original_pth
+    editable.unlink()
+    result = _entry(
+        linked,
+        env,
+        *arguments,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not editable.exists()
 
 
 def test_pytest_runner_keeps_independent_consumer_worktree_input(

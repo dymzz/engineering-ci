@@ -13,28 +13,32 @@ import tomllib
 from importlib import metadata
 from pathlib import Path
 
-_CHILD_SITE_ENV = "ECI_PYTEST_CHILD_SITE"
+_SESSION_PATH_ENV = "ECI_PYTEST_SESSION_PYTHONPATH"
 
 
 class PytestToolError(RuntimeError):
     """The selected interpreter cannot provide the required pytest."""
 
 
-def _load_pytest(lock_path: str):
-    prefix = Path(sys.prefix).resolve()
+def _installed_distribution(name: str, prefix: Path):
     sites = {
         path
         for key in ("purelib", "platlib")
         if (path := Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
     }
-    dist = next(
+    return next(
         (
             candidate
-            for candidate in metadata.distributions(name="pytest", path=sorted(sites))
-            if (candidate.name or "").casefold() == "pytest"
+            for candidate in metadata.distributions(name=name, path=sorted(sites))
+            if (candidate.name or "").casefold() == name
         ),
         None,
     )
+
+
+def _load_pytest(lock_path: str):
+    prefix = Path(sys.prefix).resolve()
+    dist = _installed_distribution("pytest", prefix)
     if dist is None:
         raise PytestToolError(
             f"pytest is not installed in the selected environment: {prefix}"
@@ -103,21 +107,39 @@ def _load_pytest(lock_path: str):
 
 
 def implementation_sources():
-    """Return the files used by the standalone launcher and its child startup."""
+    """Return the files that determine the standalone launcher's behavior."""
     launcher = Path(__file__).resolve()
     return {
         "engineering_ci/pytest_tool.py": launcher,
         "engineering_ci/git_source.py": launcher.with_name("git_source.py"),
-        "engineering_ci/_pytest_child_site/sitecustomize.py": (
-            launcher.parent / "_pytest_child_site" / "sitecustomize.py"
-        ),
     }
+
+
+def _load_consumer_pytest(native_pythonpath: str):
+    # Native startup has already run. Temporarily omit consumer roots only
+    # while binding the pytest distribution, then restore the native sys.path.
+    consumer_paths = {
+        Path(entry).resolve() for entry in native_pythonpath.split(os.pathsep)
+    }
+    runtime_paths = {
+        Path(sysconfig.get_path(name)).resolve()
+        for name in ("stdlib", "platstdlib", "purelib", "platlib")
+    }
+    excluded_paths = consumer_paths - runtime_paths
+    original = sys.path[:]
+    sys.path[:] = [
+        entry for entry in original if Path(entry).resolve() not in excluded_paths
+    ]
+    try:
+        return _load_pytest("")
+    finally:
+        sys.path[:] = original
 
 
 def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
     # The selected source may be an Execute view with no Git metadata of its own.
     if not (checkout / ".git").exists():
-        return paths, set()
+        return paths
     helper = implementation_sources()["engineering_ci/git_source.py"]
     spec = importlib.util.spec_from_file_location("_eci_pytest_git_source", helper)
     git_source = importlib.util.module_from_spec(spec)
@@ -140,55 +162,47 @@ def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
             )
         return stale_checkouts[owner]
 
-    # A prepared shared virtualenv may have added another checkout through .pth.
-    site_paths = {entry for entry in sys.path if is_stale(entry)}
-    sys.path[:] = [entry for entry in sys.path if entry not in site_paths]
-    return [entry for entry in paths if not is_stale(entry)], site_paths
+    stale_startup_paths = sorted({entry for entry in sys.path if is_stale(entry)})
+    if stale_startup_paths:
+        raise PytestToolError(
+            f"selected environment adds another checkout at startup: {', '.join(stale_startup_paths)}; "
+            "remove the obsolete editable or startup binding through explicit environment maintenance"
+        )
+    return [entry for entry in paths if not is_stale(entry)]
 
 
-def _session_paths(source: str, inherited: str, lock_path: str, checkout: str):
-    previous = os.environ.pop(_CHILD_SITE_ENV, "")
-    previous_site = Path(json.loads(previous)[1]) if previous else None
-    paths = (
-        [
-            str(path)
-            for entry in inherited.split(os.pathsep)
-            if (path := Path(entry).resolve()) != previous_site
-        ]
-        if inherited
-        else []
-    )
-    site_paths = set()
-    if lock_path:
-        paths, site_paths = _filter_checkout_paths(
+def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: str):
+    paths = inherited.split(os.pathsep) if inherited else []
+    if checkout:
+        prefix = Path(sys.prefix).resolve()
+        if _installed_distribution("engineering-ci", prefix) is not None:
+            raise PytestToolError(
+                f"the selected source-test environment still has engineering-ci installed: {prefix}\n"
+                f'  uv pip uninstall --python "{sys.executable}" engineering-ci\n'
+                "Then prepare the locked dependencies with uv sync --locked "
+                "--no-install-project --inexact --group dev."
+            )
+        paths = _filter_checkout_paths(
             paths,
             project_root=Path(lock_path).parent.resolve(),
             checkout=Path(checkout).resolve(),
         )
-    paths = list(dict.fromkeys([str(Path(source).resolve()), *paths]))
-    inherited_paths = paths
-    if site_paths:
-        startup = implementation_sources()[
-            "engineering_ci/_pytest_child_site/sitecustomize.py"
-        ]
-        if not startup.is_file():
-            raise PytestToolError(f"missing pytest child startup: {startup}")
-        os.environ[_CHILD_SITE_ENV] = json.dumps(
-            [str(Path(sys.prefix).resolve()), str(startup.parent), sorted(site_paths)]
-        )
-        inherited_paths = [str(startup.parent), *paths]
-    os.environ["PYTHONPATH"] = os.pathsep.join(inherited_paths)
-    return paths
+    paths = [source, *paths]
+    os.environ["PYTHONPATH"] = os.pathsep.join(paths)
+    return list(dict.fromkeys(str(Path(entry).resolve()) for entry in paths))
 
 
 def _launch(
     source: str, lock_path: str, record_path: str, checkout: str, arguments: list[str]
 ) -> int:
-    inherited = os.environ.pop("ECI_PYTEST_SESSION_PYTHONPATH", "")
-    # Callers remove PYTHONPATH before interpreter startup and pass -P.
+    inherited = os.environ.pop(_SESSION_PATH_ENV, "")
     try:
-        pytest_main, record = _load_pytest(lock_path)
-        paths = _session_paths(source, inherited, lock_path, checkout)
+        if lock_path:
+            pytest_main, record = _load_pytest(lock_path)
+            paths = _bind_source_session(source, inherited, lock_path, checkout)
+        else:
+            pytest_main, record = _load_consumer_pytest(inherited)
+            paths = []
     except Exception as exc:  # noqa: BLE001 - classify errors raised while importing pytest
         reason = f"pytest startup refused: {exc}"
         print(reason, file=sys.stderr)
@@ -216,8 +230,11 @@ def run_pytest(
     capture=None,
 ):
     """Capture launcher readiness separately from the native pytest exit."""
-    inherited = environment.pop("PYTHONPATH", "")
-    environment.setdefault("ECI_PYTEST_SESSION_PYTHONPATH", inherited)
+    inherited = environment.pop(_SESSION_PATH_ENV, environment.pop("PYTHONPATH", ""))
+    if lock_path is None:
+        inherited = os.pathsep.join(filter(None, (str(candidate_source), inherited)))
+        environment["PYTHONPATH"] = inherited
+    environment[_SESSION_PATH_ENV] = inherited
     command = [
         os.fspath(python),
         "-X",

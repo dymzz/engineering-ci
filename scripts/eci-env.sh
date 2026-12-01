@@ -145,9 +145,13 @@ _configure_worktree_uv_env() {
       printf '%s\n' "$check_output" >&2
       printf 'engineering-ci hook: uv runtime environment is missing or does not satisfy %s/uv.lock: %s\n' "$project_root" "$target_env" >&2
       printf 'Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).\n' >&2
-      printf 'Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):\n  uv sync --locked --inexact --group dev\n' >&2
-      printf 'To update the shared environment for compatible locked dependencies from another worktree without changing its editable binding:\n  UV_PROJECT_ENVIRONMENT=%s uv sync --locked --no-install-project --inexact --group dev\n' "$target_env" >&2
-      printf 'For a branch with incompatible locked dependencies, prepare and select a dedicated environment:\n  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev\n' >&2
+      project_install_option=""
+      if [ -f "$worktree_root/src/engineering_ci/cli/__init__.py" ]; then
+        project_install_option=" --no-install-project"
+      fi
+      printf 'Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):\n  uv sync --locked%s --inexact --group dev\n' "$project_install_option" >&2
+      printf 'To update compatible locked dependencies from another worktree:\n  UV_PROJECT_ENVIRONMENT=%s uv sync --locked --no-install-project --inexact --group dev\n' "$target_env" >&2
+      printf 'For a branch with incompatible locked dependencies, prepare and select a dedicated environment:\n  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked%s --group dev\n' "$project_install_option" >&2
       exit "$check_rc"
     fi
   fi
@@ -352,7 +356,7 @@ _eci_validate_interpreter() {
     _eci_maintenance_hint
     return 1
   fi
-  _eci_prefix=$("$ECI_PYTHON" -P -c 'import sys; print(sys.prefix)' </dev/null 2>/dev/null) || {
+  _eci_prefix=$(PYTHONPATH='' "$ECI_PYTHON" -P -c 'import sys; print(sys.prefix)' </dev/null 2>/dev/null) || {
     _eci_error "cannot start the selected interpreter: $ECI_PYTHON"
     _eci_maintenance_hint
     return 1
@@ -379,7 +383,7 @@ _eci_validate_interpreter() {
     _eci_expected_python=$(grep -E '^requires-python' "$ECI_PROJECT_ROOT/pyproject.toml" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)
   fi
   if [ -n "$_eci_expected_python" ]; then
-    _eci_actual_python=$("$ECI_PYTHON" -P -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
+    _eci_actual_python=$(PYTHONPATH='' "$ECI_PYTHON" -P -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
     if [ "$_eci_actual_python" != "$_eci_expected_python" ]; then
       _eci_error "interpreter version mismatch: environment has $_eci_actual_python, project requires $_eci_expected_python"
       _eci_maintenance_hint
@@ -392,16 +396,26 @@ _eci_validate_interpreter() {
 
 _eci_validate_environment() {
   _eci_validate_interpreter || return 1
-  _eci_native_src=$(_eci_native_path "$ECI_SRC_DIR")
   _eci_native_pkg=$(_eci_native_path "$ECI_SRC_DIR/engineering_ci")
-  _eci_import_result=$(PYTHONPATH="$_eci_native_src" "$ECI_PYTHON" -P -c '
+  _eci_import_result=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
+import importlib.util
 import pathlib
 import sys
-import engineering_ci
+
+if sys.argv[2] in ("runtime", "verify"):
+    existing = importlib.util.find_spec("engineering_ci")
+    if existing is not None:
+        print(f"the selected environment already binds engineering_ci: {existing.origin}")
+        print(f"  uv pip uninstall --python \"{sys.executable}\" engineering-ci")
+        print("Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev.")
+        raise SystemExit(3)
 expected = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(expected.parent))
+import engineering_ci
+
 actual = pathlib.Path(engineering_ci.__file__).resolve()
 print("OK" if actual == expected / "__init__.py" else f"MISMATCH {actual}")
-' "$_eci_native_pkg" </dev/null 2>&1) || {
+' "$_eci_native_pkg" "$1" </dev/null 2>&1) || {
     _eci_error "candidate source binding failed: $ECI_SRC_DIR"
     printf '%s\n' "$_eci_import_result" >&2
     return 1
@@ -486,9 +500,9 @@ _eci_maintenance_hint() {
   _eci_hint_env=${ECI_ENV_DIR:-<environment>}
   printf 'Target environment: %s\n' "$_eci_hint_env" >&2
   printf 'Project: %s\n' "${ECI_PROJECT_ROOT:-$ECI_WORKTREE_ROOT}" >&2
-  printf 'Prepare/update the shared environment from its managing checkout:\n  uv sync --locked --inexact --group dev\n' >&2
-  printf 'Update compatible locked dependencies from another worktree without changing its editable binding:\n  UV_PROJECT_ENVIRONMENT=%s uv sync --locked --no-install-project --inexact --group dev\n' "$_eci_hint_env" >&2
-  printf 'For incompatible locked dependencies, prepare a dedicated environment and pass it with --environment:\n  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --group dev\n' >&2
+  printf 'Prepare/update the shared dependencies from the managing checkout:\n  uv sync --locked --no-install-project --inexact --group dev\n' >&2
+  printf 'Update compatible locked dependencies from another worktree:\n  UV_PROJECT_ENVIRONMENT=%s uv sync --locked --no-install-project --inexact --group dev\n' "$_eci_hint_env" >&2
+  printf 'For incompatible locked dependencies, prepare a dedicated environment and pass it with --environment:\n  UV_PROJECT_ENVIRONMENT=<path> uv sync --locked --no-install-project --group dev\n' >&2
 }
 
 eci_entry_validate() {
@@ -504,7 +518,7 @@ eci_entry_validate() {
       return $?
       ;;
   esac
-  _eci_validate_environment || return 1
+  _eci_validate_environment "$_eci_scope" || return 1
   case "$_eci_scope" in
     report|version)
       return 0

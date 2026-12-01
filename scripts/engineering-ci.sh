@@ -136,7 +136,10 @@ case "$operation" in
   pytest)
     launcher=$(_eci_native_path "$SCRIPT_DIR/../src/engineering_ci/pytest_tool.py")
     source_dir=$(_eci_native_path "$ECI_SRC_DIR")
-    checkout=$(_eci_native_path "$ECI_PROJECT_ROOT")
+    checkout=""
+    if [ "$scope" != pytest-diagnostic ]; then
+      checkout=$(_eci_native_path "$ECI_PROJECT_ROOT")
+    fi
     lock_path=$(_eci_native_path "$ECI_PROJECT_ROOT/uv.lock")
     ECI_PYTEST_SESSION_PYTHONPATH=$pytest_pythonpath \
       exec "$ECI_PYTHON" -X utf8 -P "$launcher" "$source_dir" "$lock_path" "" "$checkout" "$@"

@@ -77,10 +77,8 @@ linked worktree 默认复用主管理 checkout 的 `.venv`，候选源码固定�
 独立环境用 `--environment <已准备路径>` 显式选择。普通入口会忽略继承的
 `UV_PROJECT_ENVIRONMENT` / `UV_CACHE_DIR` 等任意会话覆盖，维护或直接调试原生命令时仍可
 手工绑定环境变量。切换目录不会自动重绑手工变量：
-- 在同一 Shell 切换至另一个 ECI worktree 时，手工绑定的 `PYTHONPATH` 必须重设；普通入口
-  则按当前 cwd/Git common dir 自动解析。切回主管理 checkout 的手工会话应移除
-  `PYTHONPATH`（含守卫的新版 editable CLI 在同仓另一检出触发 `PYTHONPATH` 错配时会以
-  退出码 `2` 阻断提示）。
+- 在同一 Shell 切换 ECI 检出时，手工会话需要重设 `PYTHONPATH` 为目标检出的 `src/`。
+  普通入口按当前 cwd/Git common dir 自动绑定，包括切回主管理 checkout。
 - 进入独立消费者项目（如 `cd ../consumer`）执行消费者 `git` / `uv` / `dagger` 时，必须
   先清除手工的 `UV_PROJECT_ENVIRONMENT`、`UV_PROJECT`、`VIRTUAL_ENV`、`PYTHONPATH`
   （PowerShell：`Remove-Item Env:UV_PROJECT_ENVIRONMENT, Env:UV_PROJECT, Env:VIRTUAL_ENV, Env:PYTHONPATH -ErrorAction SilentlyContinue`；sh：`unset UV_PROJECT_ENVIRONMENT UV_PROJECT VIRTUAL_ENV PYTHONPATH`）
@@ -102,7 +100,7 @@ $env:PYTHONPATH = "<当前检出>/src"   # 需要当前检出候选源码时
 PYTHONPATH="<当前检出>/src" "<共享 .venv>/bin/python" -P -m engineering_ci.tools.consumer --consumer <消费者目录>
 ```
 
-标准入口 `uv run --locked --no-sync python -P -m engineering_ci.tools.consumer ...` 在 `UV_PROJECT_ENVIRONMENT` 指向共享环境时同样适用。若改用其他解释器启动，工具无法从解释器前缀识别原宿主环境。先退出已激活的 ECI 虚拟环境（`deactivate`），或在未激活该环境的新 Shell 中执行；若曾手动修改 `PATH`，先恢复原 `PATH`，确认不含 ECI 宿主 `Scripts`/`bin` 项。仅清除环境变量不会恢复 `PATH`。随后使用明确选定、已满足 ECI 运行时依赖的解释器绝对路径，并在本次调用作用域清除或重设 ECI 绑定。不要假定系统 Python 已安装所需依赖：
+标准入口 `uv run --locked --no-sync python -P -m engineering_ci.tools.consumer ...` 在 `UV_PROJECT_ENVIRONMENT` 指向共享环境且 `PYTHONPATH` 指向当前检出 `src/` 时同样适用。若改用其他解释器启动，工具无法从解释器前缀识别原宿主环境。先退出已激活的 ECI 虚拟环境（`deactivate`），或在未激活该环境的新 Shell 中执行；若曾手动修改 `PATH`，先恢复原 `PATH`，确认不含 ECI 宿主 `Scripts`/`bin` 项。仅清除环境变量不会恢复 `PATH`。随后使用明确选定、已满足 ECI 运行时依赖的解释器绝对路径，并在本次调用作用域清除或重设 ECI 绑定。不要假定系统 Python 已安装所需依赖：
 
 ```powershell
 Remove-Item Env:UV_PROJECT_ENVIRONMENT, Env:UV_PROJECT, Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
@@ -118,7 +116,8 @@ env -u UV_PROJECT_ENVIRONMENT -u UV_PROJECT -u VIRTUAL_ENV \
   PYTHONPATH="<当前检出>/src" "<已准备的其他解释器绝对路径>" -P -m engineering_ci.tools.consumer --consumer <消费者目录>
 ```
 
-查看状态并核对或准备版本（消费端始终携带 `--no-sync`，避免触发隐式同步改写共享环境的 editable `.pth` 或误删超集包）；例如准备 v0.7.0：
+查看状态并核对或准备版本。手工通过 uv 消费共享依赖环境时始终携带 `--no-sync`。
+以下以 v0.7.0 为例：
 
 ```powershell
 git status --short --branch
@@ -222,7 +221,7 @@ gh pr view --json number,url,headRefOid
 `lefthook==2.2.2` 定义在开发依赖组 `--group dev` 中。由**主管理 checkout**（通常为主 checkout `main`）从锁文件同步共享环境（必须保留 `--inexact`），并安装共用 Hook：
 
 ```sh
-uv sync --locked --inexact --group dev
+uv sync --locked --no-install-project --inexact --group dev
 uv run --locked --no-sync lefthook validate
 uv run --locked --no-sync lefthook install
 ```
@@ -235,10 +234,8 @@ UV_PROJECT_ENVIRONMENT=<共享环境路径> uv run --locked --no-sync lefthook v
 ```
 
 已有 `core.hooksPath` 时，默认安装会返回 Lefthook 的冲突诊断，已有 Hook
-文件保持原字节。普通仓和它的 linked worktree 共享安装的 Git Hook，各次
-调用各自保留 Invocation（若 linked worktree 共享主仓的 editable `.venv`，
-默认 `python` 仍解析主仓源码而非候选 worktree 源码；该候选环境绑定归口
-`#66` / `#152` / `#162 A0` 入口维护）。
+文件保持原字节。普通仓和它的 linked worktree 共享安装的 Git Hook，各次调用各自保留
+Invocation。Hook 的候选源码绑定归口 `#66` / `#152` / `#162 A0`。
 
 并行开发使用 linked worktree 时，默认统一复用主管理 checkout 维护的共享 `.venv`，不在每个
 worktree 重复维护环境（支持标准 `.git` 及配置了 `core.worktree` 的 `--separate-git-dir`
@@ -246,13 +243,14 @@ worktree 重复维护环境（支持标准 `.git` 及配置了 `core.worktree` �
 checkout 的反向路径，不隐式推导 `.venv`，须显式传入 `UV_PROJECT_ENVIRONMENT`）：
 - **共享环境更新责任与 `--inexact` 语义**：
   - 仅由指定的主管理 checkout（通常为主 checkout `main`）执行
-    `uv sync --locked --inexact --group dev` 维护共享环境及其 editable `.pth` 绑定；
+    `uv sync --locked --no-install-project --inexact --group dev` 维护共享依赖环境。
+    旧项目安装按[环境迁移步骤](getting-started.md#统一环境的管理与更新边界)显式处理；
   - 其他 worktree 新增或需要兼容锁定依赖时，在命令作用域通过
     `UV_PROJECT_ENVIRONMENT=<共享环境路径> uv sync --locked --no-install-project --inexact --group dev`
-    增量补齐依赖（`--no-install-project` 避免覆盖主管理 checkout 的 editable 绑定，
-    `--inexact` 保留其他并行分支需要的兼容超集包）；
+    增量补齐依赖（`--inexact` 保留其他并行分支需要的兼容超集包）；
   - 分支存在不兼容版本冲突时，使用显式独立环境
-    `UV_PROJECT_ENVIRONMENT=<独立环境> uv sync --locked --group dev` 并在运行时显式传入。
+    `UV_PROJECT_ENVIRONMENT=<独立环境> uv sync --locked --no-install-project --group dev`
+    并在运行时显式传入。
 - **Git Hook（自动默认共享环境 + 运行时就绪校验 + 候选源码绑定）**：
   - 未显式设置 `UV_PROJECT` / `UV_PROJECT_ENVIRONMENT` 时，
     [`scripts/lefthook-arguments.sh`](../scripts/lefthook-arguments.sh) 默认将
@@ -269,7 +267,7 @@ checkout 的反向路径，不隐式推导 `.venv`，须显式传入 `UV_PROJECT
     承担；当前工作区 lock 校验也不替代受检 Index/逐 Ref Source 的验证）；
   - 在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到 `PYTHONPATH`（无论使用默认
     主仓 `.venv`、显式外部共享 `UV_PROJECT_ENVIRONMENT` 还是显式 `UV_PROJECT`），确保
-    Hook 执行当前 worktree 的候选源码而非共享环境里另一检出的 editable `.pth`。
+    Hook 执行当前 worktree 的候选源码。
 - **Hook 之外的本地入口（`verify` / CLI / `pytest` / `ruff`）**：
   - 标准入口为 [`scripts/engineering-ci.sh`](../scripts/engineering-ci.sh)（Windows 可直接
     `pwsh -NoProfile -File scripts/engineering-ci.ps1 ...`）。入口先经共享
@@ -528,10 +526,10 @@ gh pr checks $pr.number --watch
 ```powershell
 gh pr ready $pr.number
 gh pr merge $pr.number --squash --delete-branch --match-head-commit $pr.headRefOid
-# 以下在主管理 checkout 切回 main 同步共享环境（保留 --inexact 超集并恢复主仓 editable .pth 绑定）
+# 以下在主管理 checkout 切回 main 同步共享依赖（保留 --inexact 超集）
 git switch main
 git pull --ff-only
-uv sync --locked --inexact --group dev
+uv sync --locked --no-install-project --inexact --group dev
 scripts/engineering-ci.sh cli version check
 ```
 
