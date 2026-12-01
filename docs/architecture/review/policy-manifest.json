@@ -1,12 +1,12 @@
 {
   "files": {
     "A0-baseline.md": "1a982e5243ede6bdac31a06e24703fb9cfa763815b388e48e42211567cfa6196",
-    "A1-specification.md": "d66a7647bbe59ac60889840b09359384c695a84573e3ff0ccc6ec73f1986f0ba",
-    "A2-structure.md": "bb59fe4c7348627368a1905dbf70160cfb90069477a42f478a0df7580dd00d65",
-    "A3-behavior.md": "aaae2a7016b4e6e5a9556fd0cca62d6ac7347a3d9e3ee6842356a96f2b3222dc",
-    "A4-verification.md": "4b2cc3092b556f6b44f10dfa4ba7ed9ab80115522472fa1f054d912cd7fd13b6",
-    "A5-reconciliation.md": "b35386fcaa841870399858d0a4add4b7198a25bf5ba41678e85e6d4970883841",
-    "delivery.md": "279ee21cf74a2b1ec4878984c848461bbf3f8641672eeeb4a08eea774d1d0d3d",
+    "A1-specification.md": "951d5f113fc52120212ec17f3c999f701777939187abdf7427c13ae29a2647c1",
+    "A2-structure.md": "0b4b10c849b27eaedf270548f67dd1468bf3637fce03d7aef253aa38c1d5da05",
+    "A3-behavior.md": "02f96300cd4b03985324cc6bdd6f652c985f58ec97d6802a50f88fd2baba234b",
+    "A4-verification.md": "8cdf7f11b6e64901f1414488451502effbbbca65ae1c7f2d3c86b98cc88e85b8",
+    "A5-reconciliation.md": "22337533258e6e6576133fa547500641bd56fc5e22490acfe3e0c445674ebaa8",
+    "delivery.md": "eb69c6b37a31cd4eb85e0e2b47ae9b08089ab274283e2c703fecc86ffc94a413",
     "result-format.md": "122df503c9c714a6c41e6a237a9c718ab4255fcef9b1b5c84131b25932c4a30d"
   }
 }

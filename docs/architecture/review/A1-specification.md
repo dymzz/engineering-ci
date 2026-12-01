@@ -23,7 +23,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-S02 — Authoritative contracts
 
 - **Discover:** Start with adopted interfaces, decisions and actual consumers; compare the proposed upstream/downstream contracts and constraints. Trace consumer requirements back to providers and each provider change to affected consumers.
-- **Challenge:** Challenge the claimed necessity of new contracts, incompatibilities and prerequisites. Distinguish actual interface/data/authorization dependencies from parallel tasks, Git stacks, file overlap and replacement; do not block without grounds.
+- **Challenge:** Challenge the claimed necessity of new contracts, incompatibilities and prerequisites. Distinguish actual interface/data/authorization dependencies from parallel tasks, Git stacks, file overlap and replacement; do not block without grounds. Identify the missing or existing capability, provider, consumer, independently deliverable slice and acceptance owner. Separate implementation prerequisites from later integration, shared evidence and merge order. Reassess interface and ownership when dependencies appear reciprocal.
 - **Record:** Record the relevant authority and revision, conflict or compatibility, required migration and necessary versus incidental prerequisites, with remaining relationships.
 
 <a name="eci-s03"></a>
@@ -46,7 +46,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 
 #### ECI-S05 — Semantics and invariants
 
-- **Discover:** Start with applicable existing and proposed contracts and derive their properties, preconditions, postconditions and invariants. Trace them to actual data/state transitions and observed behavior back to the governing property, including modified and new contracts.
+- **Discover:** Start with applicable existing and proposed contracts and derive their properties, preconditions, postconditions and invariants. Trace them to actual data/state transitions and observed behavior back to the governing property, including modified and new contracts. Establish the affected behavioral baseline: legitimate behavior to retain, existing defects to correct, and justified new or changed behavior. Include interactions with native defaults and other consumers. Preserve legitimate properties, not accidental implementation details or known defects.
 - **Challenge:** Challenge consistency, completeness and verifiability with allowed and disallowed cases, conflicting requirements or missing semantics. Selection must not reduce independent required obligations; diagnostics/native computation do not constitute authorization/trusted reuse.
 - **Record:** Record property, normative source, scope, expected and actual behavior, contradictions and gaps; distinguish a proposed requirement from an adopted one.
 
@@ -55,7 +55,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-S06 — Tools and selection
 
 - **Discover:** Start with the actual problem, constraints and pinned native tools; locate their documented or observed capabilities, version, limitations and existing integrations. Compare native reuse, justified extension and suitable alternatives against the same obligations.
-- **Challenge:** Compare the candidate and feasible alternatives against actual native capabilities, constraints, functionality, cost and engineering benefit. Identify demonstrated needs and limitations, including existing mechanisms that no longer meet the goal. Reconsider the mechanism when repeated fixes or cost growth undermine its value. Do not defer reasonable design in the name of defense or equate minimal code with optimal design.
+- **Challenge:** Compare the candidate and feasible alternatives against actual native capabilities, constraints, functionality, cost and engineering benefit. Identify demonstrated needs and limitations, including existing mechanisms that no longer meet the goal. Reconsider the mechanism when repeated fixes or cost growth undermine its value. Do not defer reasonable design in the name of defense or equate minimal code with optimal design. Substantiate consequential repair recommendations (including earlier reviewer advice) against actual tool/version, interfaces and preserved properties through existing implementations, native capabilities or proportionate comparison/probes. A demonstrated defect does not prove a particular repair works; identify untested assumptions and recommend supported outcomes or feasible options.
 - **Record:** Record native capability and version evidence, unmet requirements, feasible options, trade-offs and applicable measured benefit or unmeasured cost.
 
 <a name="eci-s07"></a>
