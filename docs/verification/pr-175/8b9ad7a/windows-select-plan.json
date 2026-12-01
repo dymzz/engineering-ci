@@ -1,0 +1,703 @@
+{
+  "check_scope": [
+    {
+      "inputs": [
+        "tests.test_pkg"
+      ],
+      "name": "pytest",
+      "reason": null,
+      "status": "targeted"
+    },
+    {
+      "inputs": [
+        "tests/test_pkg.py"
+      ],
+      "name": "whitespace",
+      "reason": "changed files",
+      "status": "selected"
+    },
+    {
+      "inputs": [],
+      "name": "forwarding",
+      "reason": "no_python_changes",
+      "status": "not_applicable"
+    },
+    {
+      "inputs": [],
+      "name": "docs",
+      "reason": "no document changes",
+      "recheck_all": false,
+      "status": "not_applicable"
+    },
+    {
+      "inputs": [
+        "tests/test_pkg.py"
+      ],
+      "name": "vulture",
+      "reason": "code changed",
+      "status": "selected"
+    },
+    {
+      "inputs": [
+        "tests/test_pkg.py"
+      ],
+      "name": "tach",
+      "reason": "code changed",
+      "status": "selected"
+    },
+    {
+      "inputs": [],
+      "name": "source",
+      "reason": "no source changes",
+      "status": "not_applicable"
+    }
+  ],
+  "dependency_contract": {
+    "edges": [],
+    "required_semantics": [
+      "prerequisite_policy_aggregation"
+    ],
+    "schema_version": 1
+  },
+  "expected_checks": {
+    "applicability_status": "requested_scope",
+    "checks": [
+      {
+        "applicability": {
+          "reason": null,
+          "status": "targeted"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/tests/pytest",
+        "definition_status": "resolved",
+        "definition_version": 1,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:bf05af9c026abe2d82394026259a045e0d98aca3fb996cab9b7140809623acae",
+        "input_refs": [
+          {
+            "kind": "test_target",
+            "path": "tests.test_pkg"
+          }
+        ],
+        "name": "pytest",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "changed files",
+          "status": "selected"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/hygiene/whitespace",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:33c86d261d65bcccb1a682641f7c353bcc50443ab058a4b8f234acaee62cf1b8",
+        "input_refs": [
+          {
+            "kind": "changed_path",
+            "path": "tests/test_pkg.py"
+          }
+        ],
+        "name": "whitespace",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no_python_changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/hygiene/forwarding",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:123fad95367b5c175b5fcadf8d761a60f283f9f0245811345d27420d722ad210",
+        "input_refs": [],
+        "name": "forwarding",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no document changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/hygiene/docs",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:e5bd02c23610756a95a26c177ac7d88566936d8723f5eac25393bf7d696b19e7",
+        "input_refs": [],
+        "name": "docs",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "code changed",
+          "status": "selected"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/hygiene/vulture",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:c58b9616df7dd507d16ff456d449ae32ddba9836019ff96ffae8b0c8d75c6011",
+        "input_refs": [
+          {
+            "kind": "changed_path",
+            "path": "tests/test_pkg.py"
+          }
+        ],
+        "name": "vulture",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "code changed",
+          "status": "selected"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/hygiene/tach",
+        "definition_status": "resolved",
+        "definition_version": 2,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:9434cfd240a71e8bc59eaed1612be79bac49c5d5b9fe2f56c9c67b4290d8f651",
+        "input_refs": [
+          {
+            "kind": "changed_path",
+            "path": "tests/test_pkg.py"
+          }
+        ],
+        "name": "tach",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      },
+      {
+        "applicability": {
+          "reason": "no source changes",
+          "status": "not_applicable"
+        },
+        "baseline_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c"
+        },
+        "check_id": "eci/sources/reconcile",
+        "definition_status": "resolved",
+        "definition_version": 1,
+        "event_ref": {
+          "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "head_ref": "HEAD",
+          "references": []
+        },
+        "expected_check_ref": "sha256:2d00b84f1c7b38de80b1bb44ed54c8da0178a9aa34f78476785b03d2e74bb42c",
+        "input_refs": [],
+        "name": "source",
+        "policy_status": "unknown",
+        "profile_ref": null,
+        "rule_ref": null,
+        "rule_status": "unknown",
+        "selection_rule_ref": {
+          "name": "engineering-ci.selection",
+          "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+          "version": "1"
+        },
+        "source_ref": {
+          "actual_execution_source": "unknown",
+          "binding_status": "content_digest",
+          "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+          "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+          "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": [
+            "tests/test_pkg.py"
+          ]
+        }
+      }
+    ],
+    "conflicts": [],
+    "consumer": null,
+    "consumer_completeness": "not_claimed",
+    "definitions_status": "requested_names_complete",
+    "event_ref": {
+      "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "head_ref": "HEAD",
+      "references": []
+    },
+    "expected_set_ref": "sha256:9411b549728372d8c3dd5e704efb97d91cbc30a239b56b8959a9a51425931af9",
+    "kind": "engineering-ci-expected-checks",
+    "missing": [],
+    "profile_ref": null,
+    "profile_source": null,
+    "projection_source": "check_scope",
+    "reason": "consumer_profile_not_resolved",
+    "schema_version": 1,
+    "scope_id": "sha256:1d6de1f9d307c19e97ade50c0bfa6b125e91035618a9b0d36315c20d9493da91",
+    "selection_rule_ref": {
+      "name": "engineering-ci.selection",
+      "sha256": "sha256:72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+      "version": "1"
+    },
+    "source_ref": {
+      "actual_execution_source": "unknown",
+      "binding_status": "content_digest",
+      "content_digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+      "declared_target_tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+      "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "scope_kind": "changed_paths",
+      "snapshot": "worktree",
+      "verified_input_scope": [
+        "tests/test_pkg.py"
+      ]
+    },
+    "status": "partial"
+  },
+  "generator": {
+    "config_sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+    "name": "engineering-ci",
+    "tach_sha256": "6a15279728e3460feb6448c8a5ea9bc3e1a391785a60a6824cd5dc7912b582ab",
+    "version": "0.7.0"
+  },
+  "git": {
+    "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+    "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+    "base_tip": null,
+    "baseline_status": null,
+    "changed_paths": [
+      "tests/test_pkg.py"
+    ],
+    "content_binding": {
+      "algorithm": "sha256-paths",
+      "digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+      "paths": {
+        "tests/test_pkg.py": "8a755359a661d4fbeed7460631a97d1123d4f096f586c1cb4f8c608a4e6624a0"
+      }
+    },
+    "deleted_paths": [],
+    "execution_tree": null,
+    "force_push": false,
+    "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+    "head_ref": "HEAD",
+    "index_file": null,
+    "index_tree": null,
+    "merge_tree": null,
+    "non_check_obligations": [],
+    "object_type": null,
+    "ref_action": null,
+    "references": [],
+    "repo_root": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+    "snapshot": "worktree",
+    "source_tree_id": null,
+    "tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+    "worktree_dirty": true
+  },
+  "inputs": {
+    "config": {
+      "effective_check_config_ref": {
+        "name": "engineering-ci.selection",
+        "path": "ci-selection.toml",
+        "sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+        "version": "1"
+      },
+      "effective_config_ref": {
+        "name": "engineering-ci.selection",
+        "sha256": "sha256:d051ea084044ef5b913dd2d7328c56cbe30cb6ffe35ac7e183eb40670fdec4c5",
+        "version": "1"
+      },
+      "normalized": {
+        "check_scope": {
+          "code_prefixes": [
+            "src/",
+            "scripts/",
+            "tests/"
+          ],
+          "docs_suffixes": [
+            ".md",
+            ".html"
+          ],
+          "shell_prefixes": [],
+          "source_prefixes": [
+            "data/",
+            "sources/"
+          ],
+          "weaver_prefixes": [
+            "telemetry/",
+            "ci-weaver.toml",
+            ".weaver.toml"
+          ],
+          "workflow_prefixes": [
+            ".github/workflows/"
+          ]
+        },
+        "checks": [
+          "pytest"
+        ],
+        "coverage_required": false,
+        "dependency_edges": [],
+        "effective_profile": null,
+        "escalation_files": [
+          ".gitattributes",
+          "pyproject.toml",
+          "tach.toml",
+          "uv.lock"
+        ],
+        "escalation_prefixes": [
+          ".github/workflows/"
+        ],
+        "framework": "pytest",
+        "ignored_files": [
+          ".gitignore",
+          "README.md"
+        ],
+        "ignored_prefixes": [
+          "docs/"
+        ],
+        "module_tests": {
+          "pkg": [
+            "tests/test_pkg.py"
+          ],
+          "pkg.other": [
+            "tests/test_other.py"
+          ],
+          "pkg.sub": [
+            "tests/test_sub.py"
+          ]
+        },
+        "non_code_rules": [
+          {
+            "exact": null,
+            "prefix": "data/",
+            "reason": "data input",
+            "tests": [
+              "tests/test_pkg.py"
+            ]
+          }
+        ],
+        "prerequisite_actions": {},
+        "prerequisites": {
+          "identity_commit": [
+            "tests/test_sub.py"
+          ],
+          "wheel_smoke": [
+            "tests/test_other.py"
+          ]
+        },
+        "push": {
+          "new_ref_baseline": null,
+          "target_baselines": {}
+        },
+        "schema_version": 1,
+        "src_root": "src",
+        "strict_modules": true,
+        "tach": "tach.toml",
+        "tests_dir": "tests",
+        "workflow_checks": {
+          "actionlint_config": "",
+          "shellcheck_config": "",
+          "shellcheck_inline": true,
+          "zizmor_config": "",
+          "zizmor_offline": true,
+          "zizmor_persona": ""
+        }
+      },
+      "path": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\ci-selection.toml",
+      "policy_scope": "repo_target_tree",
+      "schema_version": 1,
+      "sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a"
+    },
+    "hygiene": {
+      "effective_check_config_ref": {
+        "name": "engineering-ci.hygiene",
+        "sha256": "sha256:34e74088569524e554dc5a4102a524d534c8967e6e060e1ef5b12968e0d3481c",
+        "version": "1"
+      },
+      "normalized": {
+        "checks": [
+          "whitespace",
+          "forwarding",
+          "docs",
+          "vulture",
+          "tach"
+        ],
+        "docs": {
+          "excluded_prefixes": [
+            "docs/archive/"
+          ],
+          "suffixes": [
+            ".md",
+            ".html"
+          ]
+        },
+        "forwarding": {
+          "source_prefix": "src/"
+        },
+        "lychee": {
+          "arguments": [
+            "--offline",
+            "--no-progress"
+          ],
+          "executable": "lychee"
+        },
+        "schema_version": 1,
+        "tach": {
+          "executable": "tach",
+          "external": false,
+          "path": "tach.toml"
+        },
+        "vulture": {
+          "advisory_exit_codes": [
+            3
+          ],
+          "executable": "vulture",
+          "min_confidence": 60,
+          "paths": [
+            "src"
+          ]
+        }
+      },
+      "path": "ci-hygiene.toml",
+      "policy_scope": "repo_target_tree",
+      "schema_version": 1,
+      "sha256": "9cbcf17ed319719c1999bc9c7a813622b97c5e528590e042d73cb010882e3086"
+    },
+    "tach": {
+      "all_tests": [
+        "tests.test_other",
+        "tests.test_pkg",
+        "tests.test_sub"
+      ],
+      "modules": [
+        "pkg",
+        "pkg.other",
+        "pkg.sub"
+      ],
+      "path": "tach.toml",
+      "reverse": {
+        "pkg": [
+          "pkg.other"
+        ],
+        "pkg.other": [],
+        "pkg.sub": [
+          "pkg"
+        ]
+      },
+      "sha256": "6a15279728e3460feb6448c8a5ea9bc3e1a391785a60a6824cd5dc7912b582ab"
+    }
+  },
+  "kind": "engineering-ci-selection-plan",
+  "prerequisite_actions": {},
+  "schema_version": 2,
+  "selection": {
+    "checks": [
+      "pytest"
+    ],
+    "code_prefixes": [
+      "src/",
+      "scripts/",
+      "tests/"
+    ],
+    "coverage_required": false,
+    "escalated": false,
+    "escalation_reason": null,
+    "framework": "pytest",
+    "full_tests": false,
+    "prerequisites": [],
+    "reasons": {
+      "tests.test_pkg": [
+        "Direct test file modification: tests/test_pkg.py"
+      ]
+    },
+    "requires_tach_check": true,
+    "source_prefixes": [
+      "data/",
+      "sources/"
+    ],
+    "src_root": "src",
+    "status": "targeted",
+    "tach_graph_validation": {
+      "status": "not_executed"
+    },
+    "tests": [
+      "tests.test_pkg"
+    ],
+    "tests_dir": "tests",
+    "weaver_prefixes": {
+      "weaver_semantic_conventions": [
+        "telemetry/",
+        "ci-weaver.toml",
+        ".weaver.toml"
+      ]
+    }
+  }
+}

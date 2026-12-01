@@ -1,0 +1,112 @@
+2026/11/29 23:10:08 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/29 23:10:08 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/29 23:10:08 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+TRACE  ✘ FAILED
+repository-test-artifacts --core-evidence=false export --path D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\verify-e1-f09-retry\verify-db7ef319f8e0488d9a6754b4901bc5dd\core-tests  28.4s
+! exit code 1
+! query module objects: loading modules: loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+
+✔ connect 2.5s
+✘ load workspace: . 25.9s ERROR
+  ✔ uploading D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry 0.8s ████████████ 4.9 MB
+! query module objects: loading modules: loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+
+Setup tracing at https://dagger.cloud/traces/setup. To hide set DAGGER_NO_NAG=1
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=version --check=lock  28.5s
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 46ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      × Failed to download `typing-extensions==4.16.0`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `typing-extensions` (v4.16.0) was included because
+            `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+            depends on `typing-extensions`
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=format-check  28.5s
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 46ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      × Failed to download `typing-extensions==4.16.0`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `typing-extensions` (v4.16.0) was included because
+            `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+            depends on `typing-extensions`
+TRACE  ✘ FAILED
+dagger.exe check --engineering-ci --check=version --check=lock  24.6s
+! no checks selected; use 'dagger check -l' to list available checks
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 39ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      × Failed to download `opentelemetry-exporter-otlp-common==0.66b1`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/fc/39/8c23d67665c762aa51840fa06f86e902e8f6f1693bc8d7e3d98cd6e2f753/opentelemetry_exporter_otlp_common-0.66b1-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/fc/39/8c23d67665c762aa51840fa06f86e902e8f6f1693bc8d7e3d98cd6e2f753/opentelemetry_exporter_otlp_common-0.66b1-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `opentelemetry-exporter-otlp-common` (v0.66b1) was included because
+            `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+            depends on `opentelemetry-exporter-otlp-proto-http` (v1.45.1) which
+            depends on `opentelemetry-exporter-otlp-common`
+Error: no checks selected; use 'dagger check -l' to list available checks
+TRACE  ✘ FAILED
+dagger.exe check --engineering-ci --check=format-check  24.6s
+! no checks selected; use 'dagger check -l' to list available checks
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 39ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      × Failed to download `opentelemetry-exporter-otlp-common==0.66b1`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/fc/39/8c23d67665c762aa51840fa06f86e902e8f6f1693bc8d7e3d98cd6e2f753/opentelemetry_exporter_otlp_common-0.66b1-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/fc/39/8c23d67665c762aa51840fa06f86e902e8f6f1693bc8d7e3d98cd6e2f753/opentelemetry_exporter_otlp_common-0.66b1-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `opentelemetry-exporter-otlp-common` (v0.66b1) was included because
+            `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+            depends on `opentelemetry-exporter-otlp-proto-http` (v1.45.1) which
+            depends on `opentelemetry-exporter-otlp-common`
+Error: no checks selected; use 'dagger check -l' to list available checks

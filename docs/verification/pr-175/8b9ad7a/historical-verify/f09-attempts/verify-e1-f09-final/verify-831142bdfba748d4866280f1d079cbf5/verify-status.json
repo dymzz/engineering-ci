@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "invocation_id": "verify-831142bdfba748d4866280f1d079cbf5",
+  "status": "preflight_ok",
+  "observed_git_head": "aea54b7eddb18c3bfabf88479de6a62fbdc08d05",
+  "observed_lefthook_config_sha256": "554bd8ed474782169d1a6b9e7e1ae41d5855a93522d87cb3cf3230b55e5e56c7",
+  "lefthook_version": "2.2.2",
+  "native_started": false,
+  "native_exit_code": null,
+  "started_at_ns": null,
+  "completed_at_ns": null,
+  "time_source_verified": false,
+  "timing_clock": "monotonic_perf_counter",
+  "elapsed_seconds": 0.5333885999862105,
+  "stages": {
+    "cli_preflight": {
+      "elapsed_seconds": 0.5333457000087947,
+      "status": "ok"
+    }
+  },
+  "timing_boundaries": {
+    "post_seal_io_excluded": true,
+    "outer_launcher_startup_excluded": true,
+    "note": "Measured via time.perf_counter inside Python process; post-seal rename/cleanup and outer uv/shell startup are excluded."
+  },
+  "declared_verify_jobs": [
+    "lint",
+    "format",
+    "metadata",
+    "core-tests"
+  ]
+}

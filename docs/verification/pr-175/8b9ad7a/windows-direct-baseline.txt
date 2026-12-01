@@ -1,0 +1,34 @@
+F                                                                        [100%]
+================================== FAILURES ===================================
+_______________ test_direct_entry_binds_child_to_linked_source ________________
+tests\test_selection.py:690: in test_direct_entry_binds_child_to_linked_source
+    assert result.returncode == 0, result.stdout + result.stderr
+E   AssertionError: F                                                                        [100%]
+E     ================================== FAILURES ===================================
+E     _____________________________ test_linked_source ______________________________
+E     
+E         def test_linked_source():
+E             assert engineering_ci.MARKER == 'linked'
+E             actual = subprocess.check_output([sys.executable, '-c',
+E                 'import engineering_ci; print(engineering_ci.MARKER)'], text=True)
+E     >       assert actual.strip() == 'linked'
+E     E       AssertionError: assert 'primary' == 'linked'
+E     E         
+E     E         - linked
+E     E         + primary
+E     
+E     test_source.py:9: AssertionError
+E     =========================== short test summary info ===========================
+E     FAILED test_source.py::test_linked_source - AssertionError: assert 'primary' ...
+E     1 failed in 0.09s
+E     
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=['D:\\SDE\\Git\\bin\\sh.EXE', 'D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agent...===\nFAILED test_source.py::test_linked_source - AssertionError: assert 'primary' ...\n1 failed in 0.09s\n", stderr='').returncode
+============================ slowest 10 durations =============================
+5.91s call     tests/test_selection.py::test_direct_entry_binds_child_to_linked_source
+0.52s setup    tests/test_selection.py::test_direct_entry_binds_child_to_linked_source
+
+(1 durations < 0.05s hidden.)
+=========================== short test summary info ===========================
+FAILED tests/test_selection.py::test_direct_entry_binds_child_to_linked_source
+1 failed in 6.74s

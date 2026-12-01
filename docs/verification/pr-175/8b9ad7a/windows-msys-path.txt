@@ -1,0 +1,4 @@
+shell-first=/d/workspace/engineering-ci/.venv/Scripts
+/d/workspace/engineering-ci/.venv/Scripts/python
+['D:\\workspace\\engineering-ci\\.venv\\Scripts', 'D:\\SDE\\Git\\ucrt64\\bin', 'D:\\SDE\\Git\\usr\\bin']
+D:\workspace\engineering-ci\.venv\Scripts\python.EXE

@@ -1,0 +1,43 @@
+╭──────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit │
+╰──────────────────────────────────────╯
+┃  capture-index ❯ 
+╭─────────────────────────────────────────────╮
+│ lefthook  v2.2.2   hook:  pre-commit-checks │
+╰─────────────────────────────────────────────╯
+┃  prepare-index-plan ❯ 
+
+│  group (1) ❯ check-tach (skip) by condition
+│  group (1) ❯ check-vulture (skip) by condition
+│  group (1) ❯ check-tests (skip) by condition
+│  group (1) ❯ check-tach-external (skip) by condition
+│  group (1) ❯ check-docs (skip) by condition
+│  group (1) ❯ check-source (skip) by condition
+│  group (1) ❯ check-index (skip) by condition
+┃  group (1) ❯ check-whitespace ❯ 
+invocation:4e67fcd4b6cf4069be08b8cbb340e9c4
+
+┃  group (1) ❯ check-forwarding ❯ 
+invocation:4e67fcd4b6cf4069be08b8cbb340e9c4
+
+┃  group (1) ❯ check-workflows ❯ 
+invocation:4e67fcd4b6cf4069be08b8cbb340e9c4
+
+┃  reconcile-index ❯ 
+invocation:4e67fcd4b6cf4069be08b8cbb340e9c4
+reconciliation: matched
+
+  ────────────────────────────────────
+summary: (done in 66.66 seconds)
+✓ prepare-index-plan (20.71 seconds)
+✓ group (1) (57.73 seconds)
+  ✓ check-whitespace (15.52 seconds)
+  ✓ check-forwarding (16.11 seconds)
+  ✓ check-workflows (26.10 seconds)
+✓ reconcile-index (19.85 seconds)
+
+  ────────────────────────────────────
+summary: (done in 69.85 seconds)
+✓ capture-index (69.85 seconds)
+[feat/eci-173-e1-env-entry 8b9ad7a] fix(#173): unify pytest startup and preserve execution evidence
+ 12 files changed, 609 insertions(+), 603 deletions(-)

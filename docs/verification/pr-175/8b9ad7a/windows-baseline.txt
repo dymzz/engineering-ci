@@ -1,0 +1,363 @@
+FFF.FFF                                                                  [100%]
+================================== FAILURES ===================================
+___________ test_pytest_runner_refuses_same_version_startup_shadow ____________
+
+repo = (WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_refuses_sam0/repo'), 'cd6b871c75737d964a0d35f3b9a60cfa5fde4a46')
+installed_pytest = (WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artif...v-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_refuses_sam0/selected environment/Lib/site-packages'))
+
+    def test_pytest_runner_refuses_same_version_startup_shadow(repo, installed_pytest):
+        root, _ = repo
+        python, site = installed_pytest
+        marker = root / "real-pytest-started"
+        (root / "tests/test_pkg.py").write_text(
+            "from pathlib import Path\n\n"
+            "def test_fails():\n"
+            "    Path('real-pytest-started').touch()\n"
+            "    assert False\n",
+            encoding="utf-8",
+        )
+        kwargs = dict(root=root, framework="pytest", python=python)
+        targets = ["tests/test_pkg.py"]
+        assert selection.run_tests(targets, **kwargs) == 1
+        assert marker.is_file()
+        marker.unlink()
+        shadow = root / "outside-venv"
+        shadow.mkdir()
+        (shadow / "pytest.py").write_text(
+            f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+            encoding="utf-8",
+        )
+        (site / "shadow.pth").write_text(
+            f"import sys; sys.path.insert(0, {str(shadow)!r})\n", encoding="utf-8"
+        )
+        capture = {}
+>       assert selection.run_tests(targets, capture=capture, **kwargs) == 4, capture
+E       AssertionError: {'argv': ['D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\...i-173-e1-env-entry\\.artifacts\\review-6127365657\\red-temp\\test_pytest_runner_refuses_sam0\\repo', 'stderr': '', ...}
+E       assert 0 == 4
+E        +  where 0 = <function run_tests at 0x000001C5A63E9BC0>(['tests/test_pkg.py'], capture={'argv': ['D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\...i-173-e1-env-entry\\.artifacts\\review-6127365657\\red-temp\\test_pytest_runner_refuses_sam0\\repo', 'stderr': '', ...}, **{'framework': 'pytest', 'python': WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees...gents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_refuses_sam0/repo')})
+E        +    where <function run_tests at 0x000001C5A63E9BC0> = selection.run_tests
+
+tests\test_selection.py:629: AssertionError
+---------------------------- Captured stdout call -----------------------------
+F                                                                        [100%]
+
+================================== FAILURES ===================================
+
+_________________________________ test_fails __________________________________
+
+
+
+    def test_fails():
+
+        Path('real-pytest-started').touch()
+
+>       assert False
+
+E       assert False
+
+
+
+tests\test_pkg.py:5: AssertionError
+
+============================ slowest 10 durations =============================
+
+
+
+(3 durations < 0.05s hidden.)
+
+=========================== short test summary info ===========================
+
+FAILED tests\test_pkg.py::test_fails - assert False
+
+1 failed in 0.09s
+
+___ test_pytest_runner_external_input_precedes_same_named_installed_module ____
+
+repo = (WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_external_in0/repo'), 'f09e96dd5c0cc650d67e5e2a24ff4353fcf40121')
+installed_pytest = (WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artif...v-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_external_in0/selected environment/Lib/site-packages'))
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001C5A5A4C640>
+
+    def test_pytest_runner_external_input_precedes_same_named_installed_module(
+        repo, installed_pytest, monkeypatch
+    ):
+        root, _ = repo
+        python, site = installed_pytest
+        external = root / "external support"
+        external.mkdir()
+        (external / "consumer_support.py").write_text("VALUE = '外部'\n", encoding="utf-8")
+        (site / "consumer_support.py").write_text("VALUE = 'installed'\n", encoding="utf-8")
+        monkeypatch.setenv("PYTHONPATH", external.name)
+        (root / "tests/test_pkg.py").write_text(
+            "import subprocess\nimport sys\nimport consumer_support\n\n"
+            "def test_external_precedence():\n"
+            "    assert consumer_support.VALUE == '外部'\n"
+            "    result = subprocess.check_output([sys.executable, '-c',\n"
+            "        'import consumer_support; print(consumer_support.VALUE)'],\n"
+            "        encoding='utf-8')\n"
+            "    assert result.strip() == '外部'\n",
+            encoding="utf-8",
+        )
+        capture = {}
+>       assert selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", python=python,
+            capture=capture,
+        ) == 0, capture
+E       AssertionError: {'argv': ['D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\...i-173-e1-env-entry\\.artifacts\\review-6127365657\\red-temp\\test_pytest_runner_external_in0\\repo', 'stderr': '', ...}
+E       assert 1 == 0
+E        +  where 1 = <function run_tests at 0x000001C5A63E9BC0>(['tests/test_pkg.py'], root=WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_external_in0/repo'), framework='pytest', python=WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_pytest_runner_external_in0/selected environment/Scripts/python.exe'), capture={'argv': ['D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\...i-173-e1-env-entry\\.artifacts\\review-6127365657\\red-temp\\test_pytest_runner_external_in0\\repo', 'stderr': '', ...})
+E        +    where <function run_tests at 0x000001C5A63E9BC0> = selection.run_tests
+
+tests\test_selection.py:655: AssertionError
+_______________ test_direct_entry_binds_child_to_linked_source ________________
+
+tmp_path = WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_direct_entry_binds_child_0')
+[environment fixture values redacted]
+installed_pytest = (WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artif...v-entry/.artifacts/review-6127365657/red-temp/test_direct_entry_binds_child_0/selected environment/Lib/site-packages'))
+
+    def test_direct_entry_binds_child_to_linked_source(tmp_path, entry_env, installed_pytest):
+        primary, linked, env, _ = _fixture(tmp_path, entry_env)
+        python, site = installed_pytest
+        (site / "primary_editable.pth").write_text(
+            f"{primary / 'src'}\n", encoding="utf-8"
+        )
+        (linked / "test_source.py").write_text(
+            "import subprocess\nimport sys\nimport engineering_ci\n\n"
+            "def test_linked_source():\n"
+            "    assert engineering_ci.MARKER == 'linked'\n"
+            "    actual = subprocess.check_output([sys.executable, '-c',\n"
+            "        'import engineering_ci; print(engineering_ci.MARKER)'], text=True)\n"
+            "    assert actual.strip() == 'linked'\n",
+            encoding="utf-8",
+        )
+        result = _entry(
+            linked, env, "--environment", str(python.parent.parent),
+            "pytest", "-q", "test_source.py",
+        )
+>       assert result.returncode == 0, result.stdout + result.stderr
+E       AssertionError: F                                                                        [100%]
+E         ================================== FAILURES ===================================
+E         _____________________________ test_linked_source ______________________________
+E         
+E             def test_linked_source():
+E                 assert engineering_ci.MARKER == 'linked'
+E         >       actual = subprocess.check_output([sys.executable, '-c',
+E                     'import engineering_ci; print(engineering_ci.MARKER)'], text=True)
+E         
+E         test_source.py:7: 
+E         _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+E         D:\SDE\Python\Python314\Lib\subprocess.py:472: in check_output
+E             return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,
+E         _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+E         
+E         input = None, capture_output = False, timeout = None, check = True
+E         popenargs = (['D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe', '-c', 'import engineering_ci; print(engineering_ci.MARKER)'],)
+E         kwargs = {'stdout': -1, 'text': True}
+E         process = <Popen: returncode: 1 args: ['D:\\workspace\\engineering-ci\\.venv\\Scripts\...>
+E         stdout = '', stderr = None, retcode = 1
+E         
+E             def run(*popenargs,
+E                     input=None, capture_output=False, timeout=None, check=False, **kwargs):
+E                 """Run command with arguments and return a CompletedProcess instance.
+E             
+E                 The returned instance will have attributes args, returncode, stdout and
+E                 stderr. By default, stdout and stderr are not captured, and those attributes
+E                 will be None. Pass stdout=PIPE and/or stderr=PIPE in order to capture them,
+E                 or pass capture_output=True to capture both.
+E             
+E                 If check is True and the exit code was non-zero, it raises a
+E                 CalledProcessError. The CalledProcessError object will have the return code
+E                 in the returncode attribute, and output & stderr attributes if those streams
+E                 were captured.
+E             
+E                 If timeout (seconds) is given and the process takes too long,
+E                  a TimeoutExpired exception will be raised.
+E             
+E                 There is an optional argument "input", allowing you to
+E                 pass bytes or a string to the subprocess's stdin.  If you use this argument
+E                 you may not also use the Popen constructor's "stdin" argument, as
+E                 it will be used internally.
+E             
+E                 By default, all communication is in bytes, and therefore any "input" should
+E                 be bytes, and the stdout and stderr will be bytes. If in text mode, any
+E                 "input" should be a string, and stdout and stderr will be strings decoded
+E                 according to locale encoding, or by "encoding" if set. Text mode is
+E                 triggered by setting any of text, encoding, errors or universal_newlines.
+E             
+E                 The other arguments are the same as for the Popen constructor.
+E                 """
+E                 if input is not None:
+E                     if kwargs.get('stdin') is not None:
+E                         raise ValueError('stdin and input arguments may not both be used.')
+E                     kwargs['stdin'] = PIPE
+E             
+E                 if capture_output:
+E                     if kwargs.get('stdout') is not None or kwargs.get('stderr') is not None:
+E                         raise ValueError('stdout and stderr arguments may not be used '
+E                                          'with capture_output.')
+E                     kwargs['stdout'] = PIPE
+E                     kwargs['stderr'] = PIPE
+E             
+E                 with Popen(*popenargs, **kwargs) as process:
+E                     try:
+E                         stdout, stderr = process.communicate(input, timeout=timeout)
+E                     except TimeoutExpired as exc:
+E                         process.kill()
+E                         if _mswindows:
+E                             # Windows accumulates the output in a single blocking
+E                             # read() call run on child threads, with the timeout
+E                             # being done in a join() on those threads.  communicate()
+E                             # _after_ kill() is required to collect that and add it
+E                             # to the exception.
+E                             exc.stdout, exc.stderr = process.communicate()
+E                         else:
+E                             # POSIX _communicate already populated the output so
+E                             # far into the TimeoutExpired exception.
+E                             process.wait()
+E                         raise
+E                     except:  # Including KeyboardInterrupt, communicate handled that.
+E                         process.kill()
+E                         # We don't call process.wait() as .__exit__ does that for us.
+E                         raise
+E                     retcode = process.poll()
+E                     if check and retcode:
+E         >               raise CalledProcessError(retcode, process.args,
+E                                                  output=stdout, stderr=stderr)
+E         E               subprocess.CalledProcessError: Command '['D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe', '-c', 'import engineering_ci; print(engineering_ci.MARKER)']' returned non-zero exit status 1.
+E         
+E         D:\SDE\Python\Python314\Lib\subprocess.py:577: CalledProcessError
+E         ---------------------------- Captured stderr call -----------------------------
+E         Traceback (most recent call last):
+E         
+E           File "<string>", line 1, in <module>
+E         
+E             import engineering_ci; print(engineering_ci.MARKER)
+E         
+E                                          ^^^^^^^^^^^^^^^^^^^^^
+E         
+E         AttributeError: module 'engineering_ci' has no attribute 'MARKER'
+E         
+E         =========================== short test summary info ===========================
+E         FAILED test_source.py::test_linked_source - subprocess.CalledProcessError: Co...
+E         1 failed in 0.19s
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['D:\\SDE\\Git\\bin\\sh.EXE', 'D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agent...===\nFAILED test_source.py::test_linked_source - subprocess.CalledProcessError: Co...\n1 failed in 0.19s\n', stderr='').returncode
+
+tests\test_selection.py:680: AssertionError
+_____ test_explicit_native_reportlog_activation[pytest_reportlog.plugin] ______
+
+tmp_path = WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_explicit_native_reportlog1')
+plugin = 'pytest_reportlog.plugin'
+
+    @pytest.mark.parametrize("plugin", ["pytest_reportlog", "pytest_reportlog.plugin"])
+    def test_explicit_native_reportlog_activation(tmp_path, plugin):
+        root = _probe_root(tmp_path)
+        result = _run_probe(
+            root,
+            BODY_OK,
+            "-p",
+            plugin,
+            env_overrides={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        )
+>       assert result.returncode == 0, result.stdout + result.stderr
+E       AssertionError: Exit: pytest-reportlog plugin is not active for ECI auto invocation reports (distribution 1.0.0 present but not registered); pass --eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe', '-m', 'pytest', '-q', '-p', '_eci_...(distribution 1.0.0 present but not registered); pass --eci-no-auto-report / ECI_PYTEST_NO_AUTO_REPORT=1 to opt out\n').returncode
+
+tests\test_eci_pytest_report.py:523: AssertionError
+___________ test_execute_keeps_native_check_on_pytest_tool_refusal ____________
+
+repo = (WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_execute_keeps_native_chec0/repo'), 'e8a6e427923effaddcc9bd43ca431803ebf34da5')
+
+    def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
+        path, base = repo
+        (path / "src/engineering_ci").mkdir()
+        (path / "uv.lock").write_text(
+            '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
+        )
+        docs = docs_only_plan(base, base)
+        docs["selection"].update(tests=["tests/test_pkg.py"], framework="pytest")
+        report = execution.execute(
+            docs, root=path, hygiene_config=path / "ci-hygiene.toml"
+        )
+>       assert [(item["name"], item["status"]) for item in report["checks"]] == [
+            ("docs", "passed")
+        ], report
+E       AssertionError: {'check_contract': {'kind': 'engineering-ci-check-contract', 'schema_version': 2}, 'checks': [], 'coverage': {'required': False, 'satisfied': False, 'scope': 'unverified'}, 'dependency_contract': None, ...}
+E       assert [] == [('docs', 'passed')]
+E         
+E         Right contains one more item: ('docs', 'passed')
+E         Use -v to get more diff
+
+tests\test_execution.py:2561: AssertionError
+---------------------------- Captured stderr call -----------------------------
+pytest version mismatch: environment has 9.0.3, uv.lock requires 0.0.0
+__ test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal ___
+
+tmp_path = WindowsPath('D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry/.artifacts/review-6127365657/red-temp/test_v2_execute_keeps_native_p0')
+
+    def test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal(tmp_path):
+        from pathlib import Path
+    
+        root = tmp_path / "checkout"
+        (root / "src/engineering_ci").mkdir(parents=True)
+        (root / "uv.lock").write_text(
+            '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
+        )
+        marker = tmp_path / "producer-started"
+        output = "manifest.json"
+        payload = b"{}"
+        sha = hashlib.sha256(payload).hexdigest()
+        writer = (
+            "import os; from pathlib import Path; "
+            f"Path({str(marker)!r}).touch(); "
+            f"(Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']) / {output!r})"
+            f".write_bytes({payload!r})"
+        )
+        plan = _v2_plan(
+            edges=[{
+                "producer_ref": {"kind": "prerequisite_action", "name": "gen"},
+                "consumer_ref": {"kind": "tests"},
+                "dependency_kind": "data",
+                "requires_pass": True,
+                "output_ref": {"kind": "file", "path": output, "sha256": sha},
+                "source_binding_ref": "git",
+                "declaration_ref": _decl("gen"),
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "unresolved_reason": None,
+            }],
+            prerequisites=["gen"],
+            actions={"gen": {"type": "command", "argv": [sys.executable, "-c", writer]}},
+            tests=["tests/test_probe.py"],
+        )
+        plan["selection"]["framework"] = "pytest"
+        report = execution.execute(plan, root=root)
+        assert Path(marker).is_file(), report
+>       assert report["prerequisites"][0]["status"] == "passed"
+               ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'prerequisites'
+
+tests\test_plan_contract.py:963: KeyError
+---------------------------- Captured stderr call -----------------------------
+pytest version mismatch: environment has 9.0.3, uv.lock requires 0.0.0
+============================ slowest 10 durations =============================
+7.71s setup    tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow
+5.99s call     tests/test_selection.py::test_direct_entry_binds_child_to_linked_source
+3.59s call     tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow
+2.73s call     tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module
+2.05s call     tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal
+1.01s call     tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal
+0.92s setup    tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module
+0.58s setup    tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal
+0.58s call     tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog]
+0.49s setup    tests/test_selection.py::test_direct_entry_binds_child_to_linked_source
+=========================== short test summary info ===========================
+FAILED tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow
+FAILED tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module
+FAILED tests/test_selection.py::test_direct_entry_binds_child_to_linked_source
+FAILED tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog.plugin]
+FAILED tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal
+FAILED tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal
+6 failed, 1 passed in 27.18s

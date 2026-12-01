@@ -1,0 +1,581 @@
+{
+  "check_contract": {
+    "kind": "engineering-ci-check-contract",
+    "schema_version": 2
+  },
+  "checks": [
+    {
+      "check_contract": {
+        "kind": "engineering-ci-check-contract",
+        "schema_version": 2,
+        "status": "valid"
+      },
+      "check_id": "eci/tests/pytest",
+      "check_version": 1,
+      "definition_version": 1,
+      "execution_started": true,
+      "exit_code": 0,
+      "implementation_sources": {
+        "engineering_ci/check_contract.py": "66d85944d4b637d7cc4eb54ab68977428eb80e42db779c699eb97c15328b0e25",
+        "engineering_ci/execution.py": "618f009fec436213cf39b969db7101683da364db30961de5adbd58fc23cd6401",
+        "engineering_ci/native_producer.py": "34f9650b2af317ba2f7d41e5e286bde788a4bf65598702d16805148d17c32add",
+        "engineering_ci/pytest_tool.py": "555eb47a73a84a02cdbbc2f08e4915cae9f55c3b10ba5a1c6bb846e95faffb22",
+        "engineering_ci/selection.py": "55ac70b446e49d6ae188b5c322b44ab3235b54a5275eb97007c0bb22aa4506d8",
+        "engineering_ci/weaver_tool.py": "2d776ddebe2713c31623ef75d83f9c49263aad0b378c43a7c991475fae85e865"
+      },
+      "name": "pytest",
+      "native_result": {
+        "artifact_refs": [],
+        "baseline_ref": null,
+        "check": {
+          "access_id": null,
+          "check_id": "eci/tests/pytest",
+          "definition_version": 1,
+          "profile_ref": null,
+          "rule_ref": {
+            "name": "selected-pytest",
+            "sha256": "e44084321a29ae4d4694416bf0db98e7ca846e2db3ce22885c96d6e52e5ef9e4",
+            "version": "1"
+          },
+          "tool_id": null
+        },
+        "content_id": "sha256:2fa6200dc8818bfa5ac7d31a16eaaefe6be685eb088d714c34033202b7fe44d1",
+        "coverage": null,
+        "evidence": {
+          "execution": {
+            "attempt_ref": null,
+            "execution_ref": "execution:c338a0ba6fbf4a9daea173644ff68da4",
+            "origin_execution_attributed": false,
+            "run_attempt_verification": "not_supplied",
+            "run_ref": null
+          },
+          "observation": {
+            "argv": [
+              "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+              "-X",
+              "utf8",
+              "-P",
+              "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\pytest_tool.py",
+              "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\src",
+              "",
+              "D:\\workspace\\engineering-ci\\.work\\r175t\\public-tmp\\eci-pytest-xf4ao8ks\\launch.json",
+              "-q",
+              "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+              "tests/test_pkg.py"
+            ],
+            "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "execution_source": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+            "parent_execution_context": null,
+            "stderr": "",
+            "stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+            "tool": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+            "tool_version": "9.0.3"
+          },
+          "source_limit": "input_closure_not_proven",
+          "verification_implementation": {
+            "implementation_id": "engineering-ci/host/tests",
+            "implementation_sha256": "e593bfab80cc09f160104ebf918096f4b8bde0b79d38e18bd511d6859b8472c4",
+            "implementation_version": "1"
+          }
+        },
+        "input_refs": [
+          {
+            "kind": "test_target",
+            "path": "tests/test_pkg.py"
+          }
+        ],
+        "kind": "engineering-ci-native-check-result",
+        "native_exit_code": 0,
+        "reason": null,
+        "result_id": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+        "result_instance": "execution:c338a0ba6fbf4a9daea173644ff68da4:python/pytest",
+        "result_origin": "host",
+        "runner_ref": "execution:host",
+        "schema_version": 2,
+        "source_ref": {
+          "actual_execution_source": "worktree",
+          "binding_status": "identity_only",
+          "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": []
+        },
+        "status": "passed",
+        "tool": {
+          "access_id": "python/pytest",
+          "artifact_sha256": null,
+          "authority": "eci_local_entry",
+          "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "tool_id": null,
+          "tool_id_source": null,
+          "version": "9.0.3"
+        }
+      },
+      "native_results": [
+        {
+          "artifact_refs": [],
+          "baseline_ref": null,
+          "check": {
+            "access_id": null,
+            "check_id": "eci/tests/pytest",
+            "definition_version": 1,
+            "profile_ref": null,
+            "rule_ref": {
+              "name": "selected-pytest",
+              "sha256": "e44084321a29ae4d4694416bf0db98e7ca846e2db3ce22885c96d6e52e5ef9e4",
+              "version": "1"
+            },
+            "tool_id": null
+          },
+          "content_id": "sha256:2fa6200dc8818bfa5ac7d31a16eaaefe6be685eb088d714c34033202b7fe44d1",
+          "coverage": null,
+          "evidence": {
+            "execution": {
+              "attempt_ref": null,
+              "execution_ref": "execution:c338a0ba6fbf4a9daea173644ff68da4",
+              "origin_execution_attributed": false,
+              "run_attempt_verification": "not_supplied",
+              "run_ref": null
+            },
+            "observation": {
+              "argv": [
+                "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+                "-X",
+                "utf8",
+                "-P",
+                "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\pytest_tool.py",
+                "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\src",
+                "",
+                "D:\\workspace\\engineering-ci\\.work\\r175t\\public-tmp\\eci-pytest-xf4ao8ks\\launch.json",
+                "-q",
+                "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+                "tests/test_pkg.py"
+              ],
+              "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+              "execution_source": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+              "parent_execution_context": null,
+              "stderr": "",
+              "stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+              "tool": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+              "tool_version": "9.0.3"
+            },
+            "source_limit": "input_closure_not_proven",
+            "verification_implementation": {
+              "implementation_id": "engineering-ci/host/tests",
+              "implementation_sha256": "e593bfab80cc09f160104ebf918096f4b8bde0b79d38e18bd511d6859b8472c4",
+              "implementation_version": "1"
+            }
+          },
+          "input_refs": [
+            {
+              "kind": "test_target",
+              "path": "tests/test_pkg.py"
+            }
+          ],
+          "kind": "engineering-ci-native-check-result",
+          "native_exit_code": 0,
+          "reason": null,
+          "result_id": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+          "result_instance": "execution:c338a0ba6fbf4a9daea173644ff68da4:python/pytest",
+          "result_origin": "host",
+          "runner_ref": "execution:host",
+          "schema_version": 2,
+          "source_ref": {
+            "actual_execution_source": "worktree",
+            "binding_status": "identity_only",
+            "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+            "scope_kind": "changed_paths",
+            "snapshot": "worktree",
+            "verified_input_scope": []
+          },
+          "status": "passed",
+          "tool": {
+            "access_id": "python/pytest",
+            "artifact_sha256": null,
+            "authority": "eci_local_entry",
+            "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "tool_id": null,
+            "tool_id_source": null,
+            "version": "9.0.3"
+          }
+        }
+      ],
+      "native_satisfaction": {
+        "check_id": "eci/tests/pytest",
+        "consumer_scope": "supplied_results_only",
+        "definition_version": 1,
+        "kind": "engineering-ci-check-satisfaction",
+        "reason": "all_requirements_satisfied",
+        "required": false,
+        "requirements": [
+          {
+            "after": [],
+            "alternatives": [
+              "python/pytest"
+            ],
+            "observed": [
+              "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca"
+            ],
+            "reason": "native_pass",
+            "requirement_id": "test-runner",
+            "satisfied_by": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+            "status": "satisfied"
+          }
+        ],
+        "result_ids": [
+          "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca"
+        ],
+        "schema_version": 2,
+        "selected_result_ids": [
+          "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca"
+        ],
+        "status": "satisfied",
+        "trusted": false
+      },
+      "observation": {
+        "argv": [
+          "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-P",
+          "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\pytest_tool.py",
+          "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\src",
+          "",
+          "D:\\workspace\\engineering-ci\\.work\\r175t\\public-tmp\\eci-pytest-xf4ao8ks\\launch.json",
+          "-q",
+          "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+          "tests/test_pkg.py"
+        ],
+        "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+        "execution_source": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+        "stderr": "",
+        "stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+        "tool": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+        "tool_version": "9.0.3"
+      },
+      "plan_authorized": true,
+      "result_id": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+      "result_origin": "host",
+      "source_ref": {
+        "actual_execution_source": "worktree",
+        "binding_status": "identity_only",
+        "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+        "scope_kind": "changed_paths",
+        "snapshot": "worktree",
+        "verified_input_scope": []
+      },
+      "status": "passed",
+      "verification_implementation": {
+        "implementation_id": "engineering-ci/host/tests",
+        "implementation_sha256": "e593bfab80cc09f160104ebf918096f4b8bde0b79d38e18bd511d6859b8472c4",
+        "implementation_version": "1"
+      }
+    }
+  ],
+  "coverage": {
+    "required": false,
+    "satisfied": false,
+    "scope": "unverified"
+  },
+  "dependency_contract": null,
+  "execution_context": "host",
+  "execution_identity": {
+    "attempt_ref": null,
+    "execution_ref": "execution:c338a0ba6fbf4a9daea173644ff68da4",
+    "origin_execution_attributed": false,
+    "run_attempt_verification": "not_supplied",
+    "run_ref": null
+  },
+  "exit_code": 0,
+  "framework": "pytest",
+  "junit": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+  "kind": "engineering-ci-execution-report",
+  "native_stderr": "",
+  "native_stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+  "plan": {
+    "generator": {
+      "name": "engineering-ci",
+      "version": "0.7.0"
+    },
+    "git": {
+      "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+      "snapshot": "worktree"
+    }
+  },
+  "plan_declaration_consistent": null,
+  "prerequisites": [],
+  "reason": null,
+  "requested_check_names": null,
+  "schema_version": 1,
+  "source_binding_verified": "unknown",
+  "status": "passed",
+  "targets": [
+    "tests/test_pkg.py"
+  ],
+  "tests": {
+    "check_contract": {
+      "kind": "engineering-ci-check-contract",
+      "schema_version": 2,
+      "status": "valid"
+    },
+    "check_id": "eci/tests/pytest",
+    "check_version": 1,
+    "definition_version": 1,
+    "execution_started": true,
+    "exit_code": 0,
+    "implementation_sources": {
+      "engineering_ci/check_contract.py": "66d85944d4b637d7cc4eb54ab68977428eb80e42db779c699eb97c15328b0e25",
+      "engineering_ci/execution.py": "618f009fec436213cf39b969db7101683da364db30961de5adbd58fc23cd6401",
+      "engineering_ci/native_producer.py": "34f9650b2af317ba2f7d41e5e286bde788a4bf65598702d16805148d17c32add",
+      "engineering_ci/pytest_tool.py": "555eb47a73a84a02cdbbc2f08e4915cae9f55c3b10ba5a1c6bb846e95faffb22",
+      "engineering_ci/selection.py": "55ac70b446e49d6ae188b5c322b44ab3235b54a5275eb97007c0bb22aa4506d8",
+      "engineering_ci/weaver_tool.py": "2d776ddebe2713c31623ef75d83f9c49263aad0b378c43a7c991475fae85e865"
+    },
+    "native_result": {
+      "artifact_refs": [],
+      "baseline_ref": null,
+      "check": {
+        "access_id": null,
+        "check_id": "eci/tests/pytest",
+        "definition_version": 1,
+        "profile_ref": null,
+        "rule_ref": {
+          "name": "selected-pytest",
+          "sha256": "e44084321a29ae4d4694416bf0db98e7ca846e2db3ce22885c96d6e52e5ef9e4",
+          "version": "1"
+        },
+        "tool_id": null
+      },
+      "content_id": "sha256:2fa6200dc8818bfa5ac7d31a16eaaefe6be685eb088d714c34033202b7fe44d1",
+      "coverage": null,
+      "evidence": {
+        "execution": {
+          "attempt_ref": null,
+          "execution_ref": "execution:c338a0ba6fbf4a9daea173644ff68da4",
+          "origin_execution_attributed": false,
+          "run_attempt_verification": "not_supplied",
+          "run_ref": null
+        },
+        "observation": {
+          "argv": [
+            "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "-X",
+            "utf8",
+            "-P",
+            "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\pytest_tool.py",
+            "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\src",
+            "",
+            "D:\\workspace\\engineering-ci\\.work\\r175t\\public-tmp\\eci-pytest-xf4ao8ks\\launch.json",
+            "-q",
+            "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+            "tests/test_pkg.py"
+          ],
+          "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "execution_source": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+          "parent_execution_context": null,
+          "stderr": "",
+          "stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+          "tool": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+          "tool_version": "9.0.3"
+        },
+        "source_limit": "input_closure_not_proven",
+        "verification_implementation": {
+          "implementation_id": "engineering-ci/host/tests",
+          "implementation_sha256": "e593bfab80cc09f160104ebf918096f4b8bde0b79d38e18bd511d6859b8472c4",
+          "implementation_version": "1"
+        }
+      },
+      "input_refs": [
+        {
+          "kind": "test_target",
+          "path": "tests/test_pkg.py"
+        }
+      ],
+      "kind": "engineering-ci-native-check-result",
+      "native_exit_code": 0,
+      "reason": null,
+      "result_id": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+      "result_instance": "execution:c338a0ba6fbf4a9daea173644ff68da4:python/pytest",
+      "result_origin": "host",
+      "runner_ref": "execution:host",
+      "schema_version": 2,
+      "source_ref": {
+        "actual_execution_source": "worktree",
+        "binding_status": "identity_only",
+        "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+        "scope_kind": "changed_paths",
+        "snapshot": "worktree",
+        "verified_input_scope": []
+      },
+      "status": "passed",
+      "tool": {
+        "access_id": "python/pytest",
+        "artifact_sha256": null,
+        "authority": "eci_local_entry",
+        "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+        "tool_id": null,
+        "tool_id_source": null,
+        "version": "9.0.3"
+      }
+    },
+    "native_results": [
+      {
+        "artifact_refs": [],
+        "baseline_ref": null,
+        "check": {
+          "access_id": null,
+          "check_id": "eci/tests/pytest",
+          "definition_version": 1,
+          "profile_ref": null,
+          "rule_ref": {
+            "name": "selected-pytest",
+            "sha256": "e44084321a29ae4d4694416bf0db98e7ca846e2db3ce22885c96d6e52e5ef9e4",
+            "version": "1"
+          },
+          "tool_id": null
+        },
+        "content_id": "sha256:2fa6200dc8818bfa5ac7d31a16eaaefe6be685eb088d714c34033202b7fe44d1",
+        "coverage": null,
+        "evidence": {
+          "execution": {
+            "attempt_ref": null,
+            "execution_ref": "execution:c338a0ba6fbf4a9daea173644ff68da4",
+            "origin_execution_attributed": false,
+            "run_attempt_verification": "not_supplied",
+            "run_ref": null
+          },
+          "observation": {
+            "argv": [
+              "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+              "-X",
+              "utf8",
+              "-P",
+              "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\pytest_tool.py",
+              "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\src",
+              "",
+              "D:\\workspace\\engineering-ci\\.work\\r175t\\public-tmp\\eci-pytest-xf4ao8ks\\launch.json",
+              "-q",
+              "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+              "tests/test_pkg.py"
+            ],
+            "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+            "execution_source": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+            "parent_execution_context": null,
+            "stderr": "",
+            "stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+            "tool": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+            "tool_version": "9.0.3"
+          },
+          "source_limit": "input_closure_not_proven",
+          "verification_implementation": {
+            "implementation_id": "engineering-ci/host/tests",
+            "implementation_sha256": "e593bfab80cc09f160104ebf918096f4b8bde0b79d38e18bd511d6859b8472c4",
+            "implementation_version": "1"
+          }
+        },
+        "input_refs": [
+          {
+            "kind": "test_target",
+            "path": "tests/test_pkg.py"
+          }
+        ],
+        "kind": "engineering-ci-native-check-result",
+        "native_exit_code": 0,
+        "reason": null,
+        "result_id": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+        "result_instance": "execution:c338a0ba6fbf4a9daea173644ff68da4:python/pytest",
+        "result_origin": "host",
+        "runner_ref": "execution:host",
+        "schema_version": 2,
+        "source_ref": {
+          "actual_execution_source": "worktree",
+          "binding_status": "identity_only",
+          "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+          "scope_kind": "changed_paths",
+          "snapshot": "worktree",
+          "verified_input_scope": []
+        },
+        "status": "passed",
+        "tool": {
+          "access_id": "python/pytest",
+          "artifact_sha256": null,
+          "authority": "eci_local_entry",
+          "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+          "tool_id": null,
+          "tool_id_source": null,
+          "version": "9.0.3"
+        }
+      }
+    ],
+    "native_satisfaction": {
+      "check_id": "eci/tests/pytest",
+      "consumer_scope": "supplied_results_only",
+      "definition_version": 1,
+      "kind": "engineering-ci-check-satisfaction",
+      "reason": "all_requirements_satisfied",
+      "required": false,
+      "requirements": [
+        {
+          "after": [],
+          "alternatives": [
+            "python/pytest"
+          ],
+          "observed": [
+            "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca"
+          ],
+          "reason": "native_pass",
+          "requirement_id": "test-runner",
+          "satisfied_by": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+          "status": "satisfied"
+        }
+      ],
+      "result_ids": [
+        "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca"
+      ],
+      "schema_version": 2,
+      "selected_result_ids": [
+        "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca"
+      ],
+      "status": "satisfied",
+      "trusted": false
+    },
+    "observation": {
+      "argv": [
+        "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+        "-X",
+        "utf8",
+        "-P",
+        "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\src\\engineering_ci\\pytest_tool.py",
+        "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\src",
+        "",
+        "D:\\workspace\\engineering-ci\\.work\\r175t\\public-tmp\\eci-pytest-xf4ao8ks\\launch.json",
+        "-q",
+        "--junitxml=D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-explicit.xml",
+        "tests/test_pkg.py"
+      ],
+      "executable": "D:\\workspace\\engineering-ci\\.venv\\Scripts\\python.exe",
+      "execution_source": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+      "stderr": "",
+      "stdout": ".                                                                        [100%]\n============================ slowest 10 durations =============================\n0.24s call     .work/r175t/cli-fixture/tests/test_pkg.py::test_cli_launch\n\n(2 durations < 0.05s hidden.)\n1 passed in 0.31s\n",
+      "tool": "D:\\workspace\\engineering-ci\\.venv\\Lib\\site-packages\\pytest\\__init__.py",
+      "tool_version": "9.0.3"
+    },
+    "plan_authorized": true,
+    "result_id": "sha256:72c9e81292342d1f456e05c30d7d113796dd34c4dc2df714017b6d759cc89eca",
+    "result_origin": "host",
+    "source_ref": {
+      "actual_execution_source": "worktree",
+      "binding_status": "identity_only",
+      "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+      "scope_kind": "changed_paths",
+      "snapshot": "worktree",
+      "verified_input_scope": []
+    },
+    "status": "passed",
+    "verification_implementation": {
+      "implementation_id": "engineering-ci/host/tests",
+      "implementation_sha256": "e593bfab80cc09f160104ebf918096f4b8bde0b79d38e18bd511d6859b8472c4",
+      "implementation_version": "1"
+    }
+  }
+}

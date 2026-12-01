@@ -1,0 +1,63 @@
+{
+  "argv": [
+    "-q",
+    "--color=no",
+    "--tb=short",
+    "--report-log-exclude-logs-on-passed-tests",
+    "--basetemp",
+    "D:\\workspace\\engineering-ci\\.work\\r175t\\target/base",
+    "tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow",
+    "tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module",
+    "tests/test_selection.py::test_direct_entry_binds_child_to_linked_source",
+    "tests/test_selection.py::test_pytest_runner_preserves_external_pythonpath_and_native_roots",
+    "tests/test_selection.py::test_pytest_runner_tool_refusal_for_missing_tool",
+    "tests/test_selection.py::test_pytest_runner_tool_refusal_for_unlaunchable_python",
+    "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation",
+    "tests/test_eci_pytest_report.py::test_configure_rejects_same_named_reportlog_from_outside_distribution",
+    "tests/test_eci_pytest_report.py::test_reportlog_wrong_locked_version_respects_native_addopts_opt_out",
+    "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+    "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+    "tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal"
+  ],
+  "artifact_path_base": "invocation_directory",
+  "collect_only": false,
+  "cwd": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "invocation_binding": {
+    "note": "local invocation id and colocated paths do not prove an outer ECI Invocation or Receipt",
+    "outer_invocation_ref": null,
+    "scope": "process_local"
+  },
+  "invocation_id": "20261201T164105-ff7966b9",
+  "junit_explicit": false,
+  "junit_xml": "junit.xml",
+  "kind": "engineering-ci-pytest-invocation",
+  "out_dir": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-public-invocation",
+  "phase": "configured",
+  "platform": "win32",
+  "plugin_versions": {
+    "pytest": "9.0.3",
+    "pytest-reportlog": "1.0.0",
+    "pytest-xdist": null
+  },
+  "pytest_version": "9.0.3",
+  "python_version": "3.14.3",
+  "report_delivery": {
+    "status": "pending"
+  },
+  "report_log": "pytest-reportlog.jsonl",
+  "report_log_explicit": false,
+  "rootpath": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "run_mode": "normal",
+  "schema_version": 1,
+  "source_observation": {
+    "reason": "not_observed_by_report_plugin",
+    "status": "unknown"
+  },
+  "started_at_unix": 1796114465.2455895,
+  "started_mono": 1318619.9335172,
+  "timing": {
+    "phase_boundary": "pytest_configure \u2192 pytest_sessionfinish after inner sessionfinish hooks",
+    "started_at_unix": 1796114465.2455895,
+    "started_mono": 1318619.9335172
+  }
+}

@@ -1,0 +1,105 @@
+2026/11/30 19:58:18 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/30 19:58:18 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/30 19:58:18 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+[dagger] 30.0s elapsed · 16 steps running
+[dagger] 30.0s elapsed · 1 steps running
+[dagger] 30.0s elapsed · 1 steps running
+[dagger] 1m0s elapsed · 16 steps running
+[dagger] 1m0s elapsed · 1 steps running
+[dagger] 1m0s elapsed · 1 steps running
+[dagger] 1m30s elapsed · 16 steps running
+[dagger] 1m30s elapsed · 1 steps running
+[dagger] 1m30s elapsed · 1 steps running
+[dagger] 2m0s elapsed · 16 steps running
+[dagger] 2m0s elapsed · 1 steps running
+[dagger] 2m0s elapsed · 1 steps running
+[dagger] 2m30s elapsed · 16 steps running
+[dagger] 2m30s elapsed · 1 steps running
+[dagger] 2m30s elapsed · 1 steps running
+[dagger] 3m0s elapsed · 70 steps running
+[dagger] 3m0s elapsed · 6 steps running
+[dagger] 3m0s elapsed · 3 steps running
+[dagger] 3m30s elapsed · 68 steps running
+[dagger] 3m30s elapsed · 6 steps running
+[dagger] 3m30s elapsed · 3 steps running
+[dagger] 4m0s elapsed · 68 steps running
+[dagger] 4m0s elapsed · 6 steps running
+[dagger] 4m0s elapsed · 3 steps running
+[dagger] 4m30s elapsed · 1 steps running
+[dagger] 4m30s elapsed · 1 steps running
+[dagger] 4m30s elapsed · 1 steps running
+[dagger] 5m0s elapsed · 19 steps running
+[dagger] 30.0s elapsed · checks: 0/1 done · running: dag://?check=lint (27.8s)
+[dagger] 30.0s elapsed · checks: 0/2 done · running: dag://?check=lock (28.1s), dag://?check=version (28.1s)
+[dagger] 5m30s elapsed · 16 steps running
+[dagger] 1m0s elapsed · checks: 0/2 done · running: dag://?check=lock (58.1s), dag://?check=version (58.1s)
+[dagger] 1m0s elapsed · checks: 0/1 done · running: dag://?check=lint (57.8s)
+[dagger] 6m0s elapsed · 16 steps running
+[dagger] 1m30s elapsed · checks: 0/2 done · running: dag://?check=lock (1m28s), dag://?check=version (1m28s)
+[dagger] 1m30s elapsed · checks: 0/1 done · running: dag://?check=lint (1m28s)
+[dagger] 6m30s elapsed · 15 steps running
+[dagger] 2m0s elapsed · checks: 0/2 done · running: dag://?check=lock (1m58s), dag://?check=version (1m58s)
+[dagger] 2m0s elapsed · checks: 0/1 done · running: dag://?check=lint (1m58s)
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=lint  2m24s
+
+CHECKS  ✔ 1 passed
+✔ dag://?check=lint 2m21s OK
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=version --check=lock  2m24s
+
+CHECKS  ✔ 2 passed
+✔ dag://?check=lock 2m22s OK
+✔ dag://?check=version 2m22s OK
+[dagger] 7m0s elapsed · 14 steps running
+[dagger] 7m30s elapsed · 14 steps running
+[dagger] 8m0s elapsed · 14 steps running
+[dagger] 8m30s elapsed · 14 steps running
+[dagger] 9m0s elapsed · 14 steps running
+[dagger] 9m30s elapsed · 14 steps running
+[dagger] 10m0s elapsed · 14 steps running
+[dagger] 10m30s elapsed · 14 steps running
+[dagger] 11m0s elapsed · 14 steps running
+[dagger] 11m30s elapsed · 14 steps running
+[dagger] 12m0s elapsed · 14 steps running
+[dagger] 12m30s elapsed · 13 steps running
+[dagger] 13m0s elapsed · 13 steps running
+[dagger] 13m30s elapsed · 13 steps running
+[dagger] 14m0s elapsed · 13 steps running
+[dagger] 14m30s elapsed · 13 steps running
+[dagger] 15m0s elapsed · 13 steps running
+[dagger] 15m30s elapsed · 13 steps running
+[dagger] 16m0s elapsed · 13 steps running
+[dagger] 16m30s elapsed · 13 steps running
+[dagger] 17m0s elapsed · 3 steps running
+[dagger] 17m30s elapsed · 3 steps running
+[dagger] 18m0s elapsed · 3 steps running
+[dagger] 18m30s elapsed · 3 steps running
+[dagger] 19m0s elapsed · 3 steps running
+[dagger] 19m30s elapsed · 3 steps running
+[dagger] 20m0s elapsed · 3 steps running
+[dagger] 20m30s elapsed · 3 steps running
+[dagger] 21m0s elapsed · 3 steps running
+[dagger] 21m30s elapsed · 3 steps running
+[dagger] 22m0s elapsed · 3 steps running
+[dagger] 22m30s elapsed · 3 steps running
+[dagger] 23m0s elapsed · 2 steps running
+TRACE  ✔ PASSED
+repository-test-artifacts --core-evidence=false export --path D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\verify-e1-f09-final\verify-831142bdfba748d4866280f1d079cbf5\core-tests  23m8s
+
+✔ connect 1.4s
+✔ load workspace: . 4m31s
+  ✔ 1 upload, 1 unpack 1.4s
+✔ parsing command line arguments 0.0s
+
+✔ engineeringCi: EngineeringCi! 2.1s
+✔ .repositoryTestArtifacts(
+  ┆ source: Host.directory(path: "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry", exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"], noCache: true): Directory!
+  ┆ coreEvidence: false
+  ): Directory! 18m30s
+  ✔ 1 pull, 1 unpack 1m47s
+✔ .export(path: "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\verify-e1-f09-final\\verify-831142bdfba748d4866280f1d079cbf5\\core-tests"): String! 0.2s
+  ✔ downloading D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\verify-e1-f09-final\verify-831142bdfba748d4866280f1d079cbf5\core-tests 0.1s ████████████ 6.1 MB
+
+
+Setup tracing at https://dagger.cloud/traces/setup. To hide set DAGGER_NO_NAG=1

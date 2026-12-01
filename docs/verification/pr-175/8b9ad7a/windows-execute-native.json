@@ -1,0 +1,81 @@
+{
+  "check_contract": {
+    "kind": "engineering-ci-check-contract",
+    "schema_version": 2
+  },
+  "checks": [],
+  "coverage": {
+    "required": false,
+    "satisfied": false,
+    "scope": "unverified"
+  },
+  "dependency_contract": {
+    "edges": [],
+    "required_semantics": [
+      "prerequisite_policy_aggregation"
+    ],
+    "schema_version": 1
+  },
+  "execution_context": "host",
+  "execution_identity": {
+    "attempt_ref": null,
+    "execution_ref": "execution:5122e902c3944907bcc5b8af05c3bd6e",
+    "origin_execution_attributed": false,
+    "run_attempt_verification": "not_supplied",
+    "run_ref": null
+  },
+  "exit_code": 5,
+  "framework": "pytest",
+  "junit": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-native.xml",
+  "kind": "engineering-ci-execution-report",
+  "plan": {
+    "generator": {
+      "config_sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+      "name": "engineering-ci",
+      "tach_sha256": "6a15279728e3460feb6448c8a5ea9bc3e1a391785a60a6824cd5dc7912b582ab",
+      "version": "0.7.0"
+    },
+    "git": {
+      "base_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "base_ref": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "base_tip": null,
+      "baseline_status": null,
+      "changed_paths": [
+        "tests/test_pkg.py"
+      ],
+      "content_binding": {
+        "algorithm": "sha256-paths",
+        "digest": "05c69e03b97b386521d80d549535678fc3ee4822b3cfb1a24e51655e601dbe5d",
+        "paths": {
+          "tests/test_pkg.py": "8a755359a661d4fbeed7460631a97d1123d4f096f586c1cb4f8c608a4e6624a0"
+        }
+      },
+      "deleted_paths": [],
+      "execution_tree": null,
+      "force_push": false,
+      "head_commit": "2880ea94dbb388352a541e811bc9b895fa26ed5c",
+      "head_ref": "HEAD",
+      "index_file": null,
+      "index_tree": null,
+      "merge_tree": null,
+      "non_check_obligations": [],
+      "object_type": null,
+      "ref_action": null,
+      "references": [],
+      "repo_root": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+      "snapshot": "worktree",
+      "source_tree_id": null,
+      "tree": "8c6d5d12fcee4a2d320006ebb39e8c81cdea177c",
+      "worktree_dirty": true
+    }
+  },
+  "plan_declaration_consistent": true,
+  "reason": "tach_graph_unvalidated",
+  "requested_check_names": null,
+  "schema_version": 1,
+  "source_binding_verified": "unknown",
+  "status": "blocked",
+  "targets": [
+    "tests.test_pkg"
+  ]
+}

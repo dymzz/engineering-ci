@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "kind": "engineering-ci-selection-plan",
+  "generator": {
+    "version": "0.7.0",
+    "name": "engineering-ci"
+  },
+  "git": {
+    "snapshot": "worktree",
+    "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a"
+  },
+  "selection": {
+    "src_root": "src",
+    "framework": "pytest",
+    "tests_dir": "tests",
+    "tests": [
+      "tests/test_pkg.py"
+    ]
+  }
+}

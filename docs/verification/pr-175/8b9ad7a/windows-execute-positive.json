@@ -1,0 +1,140 @@
+{
+  "check_contract": {
+    "kind": "engineering-ci-check-contract",
+    "schema_version": 2
+  },
+  "checks": [],
+  "coverage": {
+    "required": false,
+    "satisfied": false,
+    "scope": "unverified"
+  },
+  "dependency_contract": {
+    "edges": [
+      {
+        "consumer_ref": {
+          "kind": "execution_report",
+          "name": "prerequisites"
+        },
+        "declaration_ref": {
+          "path": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\ci-selection.toml",
+          "section": "prerequisite_actions.identity_commit",
+          "sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a"
+        },
+        "dependency_kind": "policy_only",
+        "execution_phase": "post_check",
+        "output_ref": null,
+        "producer_ref": {
+          "kind": "prerequisite_action",
+          "name": "identity_commit"
+        },
+        "requires_pass": false,
+        "resolution": "unresolved",
+        "selection": {
+          "escalation_reason": "Unknown or unmapped path changed: tests/__pycache__/test_pkg.cpython-314-pytest-9.0.3.pyc",
+          "selected_by": "escalated"
+        },
+        "source_binding_ref": "git",
+        "unresolved_reason": "action_parameters_missing"
+      },
+      {
+        "consumer_ref": {
+          "kind": "execution_report",
+          "name": "prerequisites"
+        },
+        "declaration_ref": {
+          "path": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture\\ci-selection.toml",
+          "section": "prerequisite_actions.wheel_smoke",
+          "sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a"
+        },
+        "dependency_kind": "policy_only",
+        "execution_phase": "post_check",
+        "output_ref": null,
+        "producer_ref": {
+          "kind": "prerequisite_action",
+          "name": "wheel_smoke"
+        },
+        "requires_pass": false,
+        "resolution": "unresolved",
+        "selection": {
+          "escalation_reason": "Unknown or unmapped path changed: tests/__pycache__/test_pkg.cpython-314-pytest-9.0.3.pyc",
+          "selected_by": "escalated"
+        },
+        "source_binding_ref": "git",
+        "unresolved_reason": "action_parameters_missing"
+      }
+    ],
+    "required_semantics": [
+      "prerequisite_policy_aggregation"
+    ],
+    "schema_version": 1
+  },
+  "execution_context": "host",
+  "execution_identity": {
+    "attempt_ref": null,
+    "execution_ref": "execution:2009e9ba95c04cb5b739080161c9ab32",
+    "origin_execution_attributed": false,
+    "run_attempt_verification": "not_supplied",
+    "run_ref": null
+  },
+  "exit_code": 5,
+  "framework": "pytest",
+  "junit": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-execute-positive.xml",
+  "kind": "engineering-ci-execution-report",
+  "plan": {
+    "generator": {
+      "config_sha256": "72c23b1d9e893ce013bf852a8523333ff35452ab5ab865ad2dcb0a550e6c750a",
+      "name": "engineering-ci",
+      "tach_sha256": "6a15279728e3460feb6448c8a5ea9bc3e1a391785a60a6824cd5dc7912b582ab",
+      "version": "0.7.0"
+    },
+    "git": {
+      "base_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+      "base_ref": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+      "base_tip": null,
+      "baseline_status": null,
+      "changed_paths": [
+        "src/pkg/__init__.py",
+        "src/pkg/__pycache__/__init__.cpython-314.pyc",
+        "tests/__pycache__/test_pkg.cpython-314-pytest-9.0.3.pyc"
+      ],
+      "content_binding": {
+        "algorithm": "sha256-paths",
+        "digest": "9ac4ad7d17b1d3f9ebca8d696e6771b821a8081cca2947c89b9047e47c3b550f",
+        "paths": {
+          "src/pkg/__init__.py": "7b715e7e7a71e37a58deeec5e306c9ed9896be8379fe10831cbcc52b6d631cd6",
+          "src/pkg/__pycache__/__init__.cpython-314.pyc": "0b3e1260fd9421d82521cd590ed3f14aa81dd7fe58ba262c8a08893c2c7df448",
+          "tests/__pycache__/test_pkg.cpython-314-pytest-9.0.3.pyc": "e7baa47998a4510fc01d9f5e13ae8476a60b7c1a260eb67d30ccb364a167f5cc"
+        }
+      },
+      "deleted_paths": [],
+      "execution_tree": null,
+      "force_push": false,
+      "head_commit": "0a801a3b5c09e17b5615805e8c9ac18ef891ff0a",
+      "head_ref": "HEAD",
+      "index_file": null,
+      "index_tree": null,
+      "merge_tree": null,
+      "non_check_obligations": [],
+      "object_type": null,
+      "ref_action": null,
+      "references": [],
+      "repo_root": "D:\\workspace\\engineering-ci\\.work\\r175t\\cli-fixture",
+      "snapshot": "worktree",
+      "source_tree_id": null,
+      "tree": "c9e0817c41f7b2a0d25687a938dd25b6fe674e05",
+      "worktree_dirty": true
+    }
+  },
+  "plan_declaration_consistent": true,
+  "reason": "tach_graph_unvalidated",
+  "requested_check_names": null,
+  "schema_version": 1,
+  "source_binding_verified": "unknown",
+  "status": "blocked",
+  "targets": [
+    "tests.test_other",
+    "tests.test_pkg",
+    "tests.test_sub"
+  ]
+}

@@ -1,0 +1,39 @@
+2026/11/30 20:26:17 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/30 20:26:17 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/30 20:26:17 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=format-check  12.0s
+
+CHECKS  ✔ 1 passed
+✔ dag://?check=format-check 9.1s OK
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=version --check=lock  12.0s
+
+CHECKS  ✔ 2 passed
+✔ dag://?check=lock 9.1s OK
+✔ dag://?check=version 9.1s OK
+[dagger] 30.0s elapsed · 3 steps running
+[dagger] 1m0s elapsed · 3 steps running
+[dagger] 1m30s elapsed · 3 steps running
+[dagger] 2m0s elapsed · 3 steps running
+[dagger] 2m30s elapsed · 3 steps running
+[dagger] 3m0s elapsed · 3 steps running
+[dagger] 3m30s elapsed · 2 steps running
+TRACE  ✔ PASSED
+repository-test-artifacts --core-evidence=false export --path D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\verify-e1-f09-final2\verify-c734ff38a6364bdf871d4d2135851d25\core-tests  3m32s
+
+✔ connect 1.0s
+✔ load workspace: . 3.5s
+  ✔ uploading D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry 0.7s ████████████ 4.9 MB
+✔ parsing command line arguments 0.0s
+
+$ engineeringCi: EngineeringCi! 0.0s CACHED
+✔ .repositoryTestArtifacts(
+  ┆ source: Host.directory(path: "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry", exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"], noCache: true): Directory!
+  ┆ coreEvidence: false
+  ): Directory! 3m24s
+✔ .export(path: "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\verify-e1-f09-final2\\verify-c734ff38a6364bdf871d4d2135851d25\\core-tests"): String! 0.2s
+  ✔ downloading D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\verify-e1-f09-final2\verify-c734ff38a6364bdf871d4d2135851d25\core-tests 0.1s ████████████ 6.1 MB
+
+
+Setup tracing at https://dagger.cloud/traces/setup. To hide set DAGGER_NO_NAG=1

@@ -1,0 +1,2 @@
+pytest-version=0
+verify-report=0

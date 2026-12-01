@@ -1,0 +1,228 @@
+{
+  "argv": [
+    "-q",
+    "--color=no",
+    "--tb=short",
+    "--report-log-exclude-logs-on-passed-tests",
+    "--basetemp",
+    "D:\\workspace\\engineering-ci\\.work\\r175t\\target/base",
+    "tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow",
+    "tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module",
+    "tests/test_selection.py::test_direct_entry_binds_child_to_linked_source",
+    "tests/test_selection.py::test_pytest_runner_preserves_external_pythonpath_and_native_roots",
+    "tests/test_selection.py::test_pytest_runner_tool_refusal_for_missing_tool",
+    "tests/test_selection.py::test_pytest_runner_tool_refusal_for_unlaunchable_python",
+    "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation",
+    "tests/test_eci_pytest_report.py::test_configure_rejects_same_named_reportlog_from_outside_distribution",
+    "tests/test_eci_pytest_report.py::test_reportlog_wrong_locked_version_respects_native_addopts_opt_out",
+    "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+    "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+    "tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal"
+  ],
+  "artifact_path_base": "invocation_directory",
+  "collect_only": false,
+  "collection": {
+    "complete": true,
+    "errors": [],
+    "hook_exception": null,
+    "hook_returned": true,
+    "internal_error": false,
+    "keyboard_interrupt": false,
+    "observed": true,
+    "unknown_reasons": [],
+    "usage_error": false
+  },
+  "cwd": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "deselected_items": 0,
+  "durations": {
+    "effective": 10,
+    "min": 0.05,
+    "source": "native CLI/config (not rewritten by this plugin)"
+  },
+  "execution": {
+    "complete": true,
+    "completed_items": 13,
+    "completed_node_ids": [
+      "tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow",
+      "tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module",
+      "tests/test_selection.py::test_direct_entry_binds_child_to_linked_source",
+      "tests/test_selection.py::test_pytest_runner_preserves_external_pythonpath_and_native_roots",
+      "tests/test_selection.py::test_pytest_runner_tool_refusal_for_missing_tool",
+      "tests/test_selection.py::test_pytest_runner_tool_refusal_for_unlaunchable_python",
+      "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog]",
+      "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog.plugin]",
+      "tests/test_eci_pytest_report.py::test_configure_rejects_same_named_reportlog_from_outside_distribution",
+      "tests/test_eci_pytest_report.py::test_reportlog_wrong_locked_version_respects_native_addopts_opt_out",
+      "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+      "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+      "tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal"
+    ],
+    "duplicate_node_ids": [],
+    "incomplete_node_ids": [],
+    "mode": "run",
+    "not_started_node_ids": [],
+    "phase_counts": {
+      "call": {
+        "passed": 13
+      },
+      "setup": {
+        "passed": 13
+      },
+      "teardown": {
+        "passed": 13
+      }
+    },
+    "started_items": 13,
+    "started_node_ids": [
+      "tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow",
+      "tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module",
+      "tests/test_selection.py::test_direct_entry_binds_child_to_linked_source",
+      "tests/test_selection.py::test_pytest_runner_preserves_external_pythonpath_and_native_roots",
+      "tests/test_selection.py::test_pytest_runner_tool_refusal_for_missing_tool",
+      "tests/test_selection.py::test_pytest_runner_tool_refusal_for_unlaunchable_python",
+      "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog]",
+      "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog.plugin]",
+      "tests/test_eci_pytest_report.py::test_configure_rejects_same_named_reportlog_from_outside_distribution",
+      "tests/test_eci_pytest_report.py::test_reportlog_wrong_locked_version_respects_native_addopts_opt_out",
+      "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+      "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+      "tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal"
+    ],
+    "status": "complete",
+    "unknown_reasons": []
+  },
+  "exitstatus": 0,
+  "exitstatus_scope": "pytest_sessionfinish_hook_stage",
+  "finished_at_unix": 1796114495.4109764,
+  "invocation_binding": {
+    "note": "local invocation id and colocated paths do not prove an outer ECI Invocation or Receipt",
+    "outer_invocation_ref": null,
+    "scope": "process_local"
+  },
+  "invocation_id": "20261201T164105-ff7966b9",
+  "junit_explicit": false,
+  "junit_xml": "junit.xml",
+  "kind": "engineering-ci-pytest-invocation",
+  "native_exit_observation": {
+    "outer_process_exit": null,
+    "session_exitstatus": 0,
+    "sessionfinish_hook_exception": null,
+    "source": "pytest_sessionfinish_hook_stage",
+    "stage_exitstatus": 0,
+    "status": "unknown_in_process"
+  },
+  "out_dir": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-public-invocation",
+  "phase": "finished",
+  "platform": "win32",
+  "plugin_versions": {
+    "pytest": "9.0.3",
+    "pytest-reportlog": "1.0.0",
+    "pytest-xdist": null
+  },
+  "pytest_version": "9.0.3",
+  "python_version": "3.14.3",
+  "report_delivery": {
+    "artifacts": {
+      "junit_xml": {
+        "artifact": "junit_xml",
+        "attribution": "colocated_invocation_dir",
+        "bytes": 1915,
+        "content_completeness": "unverified",
+        "exists": true,
+        "explicit": false,
+        "format": "junit_xml",
+        "limited_check_scope": "junit_root_parse",
+        "limited_checks_passed": true,
+        "non_empty": true,
+        "path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-public-invocation\\junit.xml",
+        "reasons": [],
+        "root_tag": "testsuites",
+        "status": "limited_ok"
+      },
+      "report_log": {
+        "artifact": "report_log",
+        "attribution": "colocated_invocation_dir",
+        "bytes": 26776,
+        "content_completeness": "unverified",
+        "exists": true,
+        "exitstatus_match": true,
+        "explicit": false,
+        "format": "reportlog_jsonl",
+        "limited_check_scope": "reportlog_tail_session_finish_and_exit_match",
+        "limited_checks_passed": true,
+        "non_empty": true,
+        "path": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry\\.artifacts\\review-6127365657\\windows-public-invocation\\pytest-reportlog.jsonl",
+        "reasons": [],
+        "session_finish_observed": true,
+        "status": "limited_ok"
+      }
+    },
+    "attribution_verified": true,
+    "content_completeness": "unverified",
+    "errors": [],
+    "invalid": [],
+    "limited_check_scope": [
+      "reportlog_tail_session_finish_and_exit_match",
+      "junit_root_parse"
+    ],
+    "limited_checks_passed": true,
+    "missing": [],
+    "native_artifacts_available": true,
+    "report_sealed": true,
+    "sessionfinish_hook_exception": null,
+    "status": "limited",
+    "summary_seal": "ok",
+    "unknown": []
+  },
+  "report_log": "pytest-reportlog.jsonl",
+  "report_log_explicit": false,
+  "report_sealed": true,
+  "rootpath": "D:\\workspace\\engineering-ci\\.work\\eci-worktree-uv-env\\.agents\\worktrees\\feat\\eci-173-e1-env-entry",
+  "run_mode": "normal",
+  "schema_version": 1,
+  "selected_items": 13,
+  "selection": {
+    "collected_items": 13,
+    "complete": true,
+    "deselected_items": 0,
+    "deselected_node_ids": [],
+    "deselection_observed": false,
+    "mode": "serial",
+    "selected_items": 13,
+    "selected_node_ids": [
+      "tests/test_selection.py::test_pytest_runner_refuses_same_version_startup_shadow",
+      "tests/test_selection.py::test_pytest_runner_external_input_precedes_same_named_installed_module",
+      "tests/test_selection.py::test_direct_entry_binds_child_to_linked_source",
+      "tests/test_selection.py::test_pytest_runner_preserves_external_pythonpath_and_native_roots",
+      "tests/test_selection.py::test_pytest_runner_tool_refusal_for_missing_tool",
+      "tests/test_selection.py::test_pytest_runner_tool_refusal_for_unlaunchable_python",
+      "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog]",
+      "tests/test_eci_pytest_report.py::test_explicit_native_reportlog_activation[pytest_reportlog.plugin]",
+      "tests/test_eci_pytest_report.py::test_configure_rejects_same_named_reportlog_from_outside_distribution",
+      "tests/test_eci_pytest_report.py::test_reportlog_wrong_locked_version_respects_native_addopts_opt_out",
+      "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+      "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+      "tests/test_plan_contract.py::test_v2_execute_keeps_native_producer_and_closure_on_pytest_tool_refusal"
+    ],
+    "unknown_reasons": []
+  },
+  "session_exitstatus": 0,
+  "session_finished": true,
+  "sessionfinish_hook_exception": null,
+  "source_observation": {
+    "reason": "not_observed_by_report_plugin",
+    "status": "unknown"
+  },
+  "started_at_unix": 1796114465.2455895,
+  "started_mono": 1318619.9335172,
+  "timing": {
+    "finished_at_unix": 1796114495.4109764,
+    "finished_mono": 1318650.0840322,
+    "phase_boundary": "pytest_configure \u2192 pytest_sessionfinish after inner sessionfinish hooks",
+    "started_at_unix": 1796114465.2455895,
+    "started_mono": 1318619.9335172,
+    "wall_time_seconds": 30.151
+  },
+  "wall_time_seconds": 30.151,
+  "workers": null
+}

@@ -1,0 +1,247 @@
+{
+  "schema_version": 2,
+  "invocation_id": "verify-d954c20733994b84842bb6a6b96b2b59",
+  "report_status": "sealed",
+  "observed_git_head": "3da1d22e1f59bcbf5b6fb94dd228ce19532bc0c9",
+  "observed_lefthook_config_sha256": "554bd8ed474782169d1a6b9e7e1ae41d5855a93522d87cb3cf3230b55e5e56c7",
+  "lefthook_version": "2.2.2",
+  "started_at_ns": 1796107841594337800,
+  "completed_at_ns": 1796108473882710700,
+  "time_source_verified": false,
+  "timing_clock": "monotonic_perf_counter",
+  "elapsed_seconds": 633.1095861999784,
+  "stages": {
+    "cli_preflight": {
+      "elapsed_seconds": 0.7856007998343557,
+      "status": "ok"
+    },
+    "lefthook_native": {
+      "elapsed_seconds": 632.2883766000159,
+      "status": "passed"
+    },
+    "report_preparation": {
+      "elapsed_seconds": 0.027198299998417497,
+      "status": "ok"
+    }
+  },
+  "timing_boundaries": {
+    "post_seal_io_excluded": true,
+    "outer_launcher_startup_excluded": true,
+    "note": "Measured via time.perf_counter inside Python process; post-seal rename/cleanup and outer uv/shell startup are excluded."
+  },
+  "clock_diagnostics": {
+    "wall_clock_regression_observed": false,
+    "utc_elapsed_ns": 632288372900
+  },
+  "native_started": true,
+  "native_exit_code": 0,
+  "native_exit_source": "natural_exit",
+  "outer_exit_code": 0,
+  "native_outputs": {
+    "stdout": {
+      "path": "lefthook.stdout",
+      "sha256": "660540384ae02029e9244553204ad7af0dd4f3948e6c6eeb36bf474c3ebab6a1"
+    },
+    "stderr": {
+      "path": "lefthook.stderr",
+      "sha256": "9ebadc11a17a77243c2297fb2488936d19f9a2b6654f819efc9cb3d2c60d90ca"
+    }
+  },
+  "lefthook_summary": {
+    "parser": "lefthook-v2.2.2-bounded",
+    "authority": "diagnostic_only",
+    "not_authoritative_for": [
+      "check_satisfaction",
+      "admission_63",
+      "release_gate_61"
+    ],
+    "summary_present": true,
+    "root_parallel": true,
+    "total_duration_seconds": 631.66,
+    "total_duration_raw": "631.66 seconds",
+    "total_duration_precision_seconds": 0.01,
+    "total_duration_semantics": "lefthook_reported_wall_seconds",
+    "output_truncated": false,
+    "stream_bytes_observed": {
+      "stdout": 894,
+      "stderr": 4036
+    },
+    "bytes_parsed": {
+      "stdout": 894,
+      "stderr": 4036,
+      "limit": 8388608
+    },
+    "counts": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "unknown": 0
+    },
+    "items": [
+      {
+        "name": "format",
+        "path": [
+          "format"
+        ],
+        "status": "passed",
+        "kind": "job",
+        "parallel": null,
+        "duration_seconds": 8.52,
+        "duration_raw": "8.52 seconds",
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "children": [],
+        "identity_source": "declared_config_name"
+      },
+      {
+        "name": "metadata",
+        "path": [
+          "metadata"
+        ],
+        "status": "passed",
+        "kind": "job",
+        "parallel": null,
+        "duration_seconds": 8.71,
+        "duration_raw": "8.71 seconds",
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "children": [],
+        "identity_source": "declared_config_name"
+      },
+      {
+        "name": "lint",
+        "path": [
+          "lint"
+        ],
+        "status": "passed",
+        "kind": "job",
+        "parallel": null,
+        "duration_seconds": 8.71,
+        "duration_raw": "8.71 seconds",
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "children": [],
+        "identity_source": "declared_config_name"
+      },
+      {
+        "name": "core-tests",
+        "path": [
+          "core-tests"
+        ],
+        "status": "passed",
+        "kind": "job",
+        "parallel": null,
+        "duration_seconds": 631.66,
+        "duration_raw": "631.66 seconds",
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "children": [],
+        "identity_source": "declared_config_name"
+      }
+    ],
+    "jobs": [
+      {
+        "name": "format",
+        "path": [
+          "format"
+        ],
+        "status": "passed",
+        "duration_seconds": 8.52,
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "identity_source": "declared_config_name"
+      },
+      {
+        "name": "metadata",
+        "path": [
+          "metadata"
+        ],
+        "status": "passed",
+        "duration_seconds": 8.71,
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "identity_source": "declared_config_name"
+      },
+      {
+        "name": "lint",
+        "path": [
+          "lint"
+        ],
+        "status": "passed",
+        "duration_seconds": 8.71,
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "identity_source": "declared_config_name"
+      },
+      {
+        "name": "core-tests",
+        "path": [
+          "core-tests"
+        ],
+        "status": "passed",
+        "duration_seconds": 631.66,
+        "duration_precision_seconds": 0.01,
+        "duration_semantics": "job_result_duration",
+        "skip_reason": null,
+        "identity_source": "declared_config_name"
+      }
+    ],
+    "unresolved_declared_jobs": []
+  },
+  "declared_verify_jobs": [
+    "lint",
+    "format",
+    "metadata",
+    "core-tests"
+  ],
+  "child_references": {
+    "status": "recorded",
+    "producer": "dagger:repository-test-artifacts",
+    "job": "core-tests",
+    "references": [
+      {
+        "path": "core-tests/report.json",
+        "sha256": "51e6b35ecd01907301499d51e3a5a0c9a925d9e8eaa04e0122e1c7ee07815fdc"
+      },
+      {
+        "path": "core-tests/exit-code.txt",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      {
+        "path": "core-tests/junit.xml",
+        "sha256": "9d49b6cbc64a600be691114163e360f84eaeeff09f2621d33c9ef583dc84aa05"
+      },
+      {
+        "path": "core-tests/summary.md",
+        "sha256": "026fbff7afad0aabc3c3f1039c5bb1f285ea0483793e8219a700cf1bfe4ad231"
+      },
+      {
+        "path": "core-tests/ci.py",
+        "sha256": "a57b4659c674f29cc376b3da56e027b5379a9228d79786dad755de613df96e96"
+      },
+      {
+        "path": "core-tests/pytest-invocation/metadata.json",
+        "sha256": "a3a4cddf876614bca1adb51a8f46284fb916184a83afbdca24aade2d1a60e9a0"
+      },
+      {
+        "path": "core-tests/pytest-invocation/summary.json",
+        "sha256": "7ea0164aeeecca3da663c2d16283b0178819bd9487b9efbc50a85d3471d34bdd"
+      },
+      {
+        "path": "core-tests/pytest-invocation/pytest-reportlog.jsonl",
+        "sha256": "d5decbebe89d6d7689ff75ac4000edbb197b318e5d38edaffbead5d16be6ca51"
+      },
+      {
+        "path": "core-tests/pytest-invocation/junit.xml",
+        "sha256": "9d49b6cbc64a600be691114163e360f84eaeeff09f2621d33c9ef583dc84aa05"
+      }
+    ]
+  }
+}

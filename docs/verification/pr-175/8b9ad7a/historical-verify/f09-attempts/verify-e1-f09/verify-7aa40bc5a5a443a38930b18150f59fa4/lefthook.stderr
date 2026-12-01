@@ -1,0 +1,135 @@
+2026/11/29 22:51:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/29 22:51:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/11/29 22:51:26 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+TRACE  ✘ FAILED
+repository-test-artifacts --core-evidence=false export --path D:\workspace\engineering-ci\.work\eci-worktree-uv-env\.agents\worktrees\feat\eci-173-e1-env-entry\.artifacts\verify-e1-f09\verify-7aa40bc5a5a443a38930b18150f59fa4\core-tests  29.7s
+! exit code 1
+! query module objects: loading modules: loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+
+✔ connect 2.9s
+✘ load workspace: . 26.8s ERROR
+  ✔ uploading D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry 1.1s ████████████ 4.9 MB
+┇ loading type definitions › load module: engineering-ci › ModuleSource.asModule(legacyNameOverride: "engineering-ci") › module SDK: load runtime › PythonSdk.moduleRuntime(
+  ┆ modSource: ModuleSource._implementationScoped
+  ) › 
+✘ withExec uv sync --no-dev --locked 21.3s ERROR
+Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+Creating virtual environment at: /opt/venv
+Resolved 48 packages in 58ms
+   Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+   Building dagger-io @ file:///src/xxh3:6a71ff9ed911f782/.dagger/sdk
+   Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      Built dagger-io @ file:///src/xxh3:6a71ff9ed911f782/.dagger/sdk
+  × Failed to download `opentelemetry-instrumentation-logging==0.66b1`
+  ├─▶ Request failed after 3 retries
+  ├─▶ Failed to fetch:
+  │   `https://mirrors.aliyun.com/pypi/packages/2e/7b/76bea1e80787848a9ac9882a598cbf1e761f16cebdb399d0e675221e34a0/opentelemetry_instrumentation_logging-0.66b1-py3-none-any.whl`
+  ├─▶ error sending request for url
+  │   (https://mirrors.aliyun.com/pypi/packages/2e/7b/76bea1e80787848a9ac9882a598cbf1e761f16cebdb399d0e675221e34a0/opentelemetry_instrumentation_logging-0.66b1-py3-none-any.whl)
+  ├─▶ client error (Connect)
+  ├─▶ dns error
+  ╰─▶ failed to lookup address information: Try again
+  help: `opentelemetry-instrumentation-logging` (v0.66b1) was included because
+        `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+        depends on `opentelemetry-instrumentation-logging`
+! exit code: 1
+
+Setup tracing at https://dagger.cloud/traces/setup. To hide set DAGGER_NO_NAG=1
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=lint  29.9s
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 58ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building dagger-io @ file:///src/xxh3:6a71ff9ed911f782/.dagger/sdk
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+          Built dagger-io @ file:///src/xxh3:6a71ff9ed911f782/.dagger/sdk
+      × Failed to download `opentelemetry-instrumentation-logging==0.66b1`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/2e/7b/76bea1e80787848a9ac9882a598cbf1e761f16cebdb399d0e675221e34a0/opentelemetry_instrumentation_logging-0.66b1-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/2e/7b/76bea1e80787848a9ac9882a598cbf1e761f16cebdb399d0e675221e34a0/opentelemetry_instrumentation_logging-0.66b1-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `opentelemetry-instrumentation-logging` (v0.66b1) was included because
+            `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+            depends on `opentelemetry-instrumentation-logging`
+TRACE  ✔ PASSED
+dagger.exe check --engineering-ci --check=version --check=lock  29.9s
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 58ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building dagger-io @ file:///src/xxh3:6a71ff9ed911f782/.dagger/sdk
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+          Built dagger-io @ file:///src/xxh3:6a71ff9ed911f782/.dagger/sdk
+      × Failed to download `opentelemetry-instrumentation-logging==0.66b1`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/2e/7b/76bea1e80787848a9ac9882a598cbf1e761f16cebdb399d0e675221e34a0/opentelemetry_instrumentation_logging-0.66b1-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/2e/7b/76bea1e80787848a9ac9882a598cbf1e761f16cebdb399d0e675221e34a0/opentelemetry_instrumentation_logging-0.66b1-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `opentelemetry-instrumentation-logging` (v0.66b1) was included because
+            `engineering-ci-module` (v0.7.0) depends on `dagger-io` (v0.0.0) which
+            depends on `opentelemetry-instrumentation-logging`
+TRACE  ✘ FAILED
+dagger.exe check --engineering-ci --check=version --check=lock  27.9s
+! no checks selected; use 'dagger check -l' to list available checks
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 73ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      × Failed to download `cattrs==26.2.1`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/e8/cf/22794a399d99480486120e26e879ef008e21f5e85274c2ed591d568bb326/cattrs-26.2.1-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/e8/cf/22794a399d99480486120e26e879ef008e21f5e85274c2ed591d568bb326/cattrs-26.2.1-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `cattrs` (v26.2.1) was included because `engineering-ci-module`
+            (v0.7.0) depends on `dagger-io` (v0.0.0) which depends on `cattrs`
+Error: no checks selected; use 'dagger check -l' to list available checks
+TRACE  ✘ FAILED
+dagger.exe check --engineering-ci --check=lint  28.0s
+! no checks selected; use 'dagger check -l' to list available checks
+
+SKIPPED MODULES
+✘ engineering-ci 0.0s ERROR
+  ! loading module "D:/workspace/engineering-ci/.work/eci-worktree-uv-env/.agents/worktrees/feat/eci-173-e1-env-entry": failed to get module definition for module "engineering-ci": failed to call module "engineering-ci" to get functions: call constructor: exit code: 1
+    Using CPython 3.14.3 interpreter at: /usr/local/bin/python3
+    Creating virtual environment at: /opt/venv
+    Resolved 48 packages in 73ms
+       Building engineering-ci-module @ file:///src/xxh3:6a71ff9ed911f782/.dagger
+       Building engineering-ci @ file:///src/xxh3:6a71ff9ed911f782
+      × Failed to download `cattrs==26.2.1`
+      ├─▶ Request failed after 3 retries
+      ├─▶ Failed to fetch:
+      │   `https://mirrors.aliyun.com/pypi/packages/e8/cf/22794a399d99480486120e26e879ef008e21f5e85274c2ed591d568bb326/cattrs-26.2.1-py3-none-any.whl`
+      ├─▶ error sending request for url
+      │   (https://mirrors.aliyun.com/pypi/packages/e8/cf/22794a399d99480486120e26e879ef008e21f5e85274c2ed591d568bb326/cattrs-26.2.1-py3-none-any.whl)
+      ├─▶ client error (Connect)
+      ├─▶ dns error
+      ╰─▶ failed to lookup address information: Try again
+      help: `cattrs` (v26.2.1) was included because `engineering-ci-module`
+            (v0.7.0) depends on `dagger-io` (v0.0.0) which depends on `cattrs`
+Error: no checks selected; use 'dagger check -l' to list available checks
