@@ -575,6 +575,17 @@ def test_pytest_runner_ignores_shadowing_pythonpath_for_tool_identity(repo, tmp_
     assert marker.is_file()
 
 
+def _copy_distributions(site: Path, names: list[str]) -> None:
+    for name in names:
+        dist = importlib.metadata.distribution(name)
+        for package_file in dist.files:
+            if ".." in package_file.parts or package_file.suffix == ".pyc":
+                continue
+            destination = site / package_file
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(dist.locate_file(package_file), destination)
+
+
 @pytest.fixture
 def installed_pytest(tmp_path):
     venv = tmp_path / "selected environment"
@@ -584,15 +595,174 @@ def installed_pytest(tmp_path):
     projects = ["pytest", "iniconfig", "packaging", "pluggy", "pygments"]
     if os.name == "nt":
         projects.append("colorama")
-    for name in projects:
-        dist = importlib.metadata.distribution(name)
-        for package_file in dist.files:
-            if ".." in package_file.parts or package_file.suffix == ".pyc":
-                continue
-            destination = site / package_file
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(dist.locate_file(package_file), destination)
+    _copy_distributions(site, projects)
     return python, site
+
+
+def test_pytest_runner_refuses_preloaded_tool_in_sys_modules(repo, installed_pytest):
+    root, _ = repo
+    python, site = installed_pytest
+    marker = root / "real-pytest-started"
+    shadow = root / "outside-preloaded"
+    shadow.mkdir()
+    (shadow / "pytest.py").write_text(
+        f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+        encoding="utf-8",
+    )
+    (site / "sitecustomize.py").write_text(
+        f"import sys\nsys.path.insert(0, {str(shadow)!r})\nimport pytest\n",
+        encoding="utf-8",
+    )
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_ok():\n"
+        "    Path('real-pytest-started').touch()\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=capture,
+        )
+        == 4
+    ), capture
+    assert "preloaded from outside" in capture["tool_refusal"]
+    assert not marker.exists()
+
+
+def test_pytest_runner_preserves_external_dependencies_with_scoped_tool_loading(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "consumer repo"
+    shutil.copytree(FIXTURE, root)
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "selection@example.invalid")
+    run(root, "config", "user.name", "Selection Test")
+    run(root, "add", "-A")
+    run(root, "commit", "-q", "-m", "base")
+
+    venv = tmp_path / "consumer venv"
+    site = _create_test_venv(venv)
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    base_projects = ["pytest", "iniconfig", "packaging", "pygments"]
+    if os.name == "nt":
+        base_projects.append("colorama")
+    _copy_distributions(site, base_projects)
+
+    external = tmp_path / "external deps"
+    _copy_distributions(external, ["pluggy"])
+    marker = root / "external-dep-ok"
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n"
+        "import pluggy\n\n"
+        "def test_external_pluggy():\n"
+        "    Path('external-dep-ok').write_text(pluggy.__file__, encoding='utf-8')\n"
+        f"    assert Path(pluggy.__file__).resolve().is_relative_to(Path({str(external)!r}).resolve())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(external))
+
+    # 1. External PYTHONPATH as the sole pluggy source (pluggy absent from venv).
+    sole = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=sole,
+        )
+        == 0
+    ), sole
+    assert (
+        Path(marker.read_text(encoding="utf-8"))
+        .resolve()
+        .is_relative_to(external.resolve())
+    )
+    marker.unlink()
+
+    # 2. Same-version pluggy installed in venv too: external PYTHONPATH wins natively.
+    _copy_distributions(site, ["pluggy"])
+    precedence = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=precedence,
+        )
+        == 0
+    ), precedence
+    marker.unlink()
+
+    # 3. Explicit consumer pytest/_pytest name shadows alongside legitimate external pluggy.
+    (external / "pytest.py").write_text(
+        "raise SystemExit('consumer shadow pytest must not run')\n",
+        encoding="utf-8",
+    )
+    (external / "_pytest.py").write_text(
+        "raise SystemExit('consumer shadow _pytest must not run')\n",
+        encoding="utf-8",
+    )
+    shadowed = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=shadowed,
+        )
+        == 0
+    ), shadowed
+    marker.unlink()
+
+    # 4. Native test failures still exit 1 cleanly when using external dependencies.
+    (root / "tests/test_fail.py").write_text(
+        "def test_failure():\n    assert False\n", encoding="utf-8"
+    )
+    failed = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_fail.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=failed,
+        )
+        == 1
+    ), failed
+
+    # 5. Startup-only .pth shadow is still refused even when legitimate external PYTHONPATH is set.
+    pth_shadow = tmp_path / "startup pth shadow"
+    pth_shadow.mkdir()
+    (pth_shadow / "pytest.py").write_text(
+        f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+        encoding="utf-8",
+    )
+    (site / "shadow.pth").write_text(
+        f"import sys; sys.path.insert(0, {str(pth_shadow)!r})\n", encoding="utf-8"
+    )
+    refused = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=refused,
+        )
+        == 4
+    ), refused
+    assert "not owned by the selected pytest distribution" in refused["tool_refusal"]
+    assert not marker.exists()
 
 
 def test_pytest_runner_refuses_same_version_startup_shadow(repo, installed_pytest):

@@ -68,7 +68,7 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   在 linked worktree 中默认将 `UV_PROJECT_ENVIRONMENT` 指向主 checkout 的 `.venv`
   （支持标准 `.git` 及配置了 `core.worktree` 的 `--separate-git-dir` 布局；bare 仓
   或未配置 `core.worktree` 的 `--separate-git-dir` 须显式传入 `UV_PROJECT_ENVIRONMENT`；
-  不把任意遗留 `worktree/.venv` 当作显式授权）。Hook 启动前仅执行只读
+  不把任意遗留 `worktree/.venv` 当作显式授权）。Hook 入口执行一次共同的受管源码环境组成检查（拒绝仍安装 `engineering-ci` 或残留隐式绑定的共享 `.venv`，不逐 Job 重复校验）与只读
   `uv sync --locked --check --no-install-project --no-dev --inexact --offline` 校验
   运行时环境就绪，不在每次 Hook 调度前强加不适用的全开发依赖（如 `ruff`/`pytest`）门禁，
   也不在 Hook 内自动 `uv sync`。在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到

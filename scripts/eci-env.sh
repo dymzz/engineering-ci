@@ -103,9 +103,9 @@ _prepend_pythonpath() {
   export PYTHONPATH
 }
 
-# The Hook adapter continues to use the #170 bootstrap semantics, including
-# inherited UV_PROJECT / UV_PROJECT_ENVIRONMENT compatibility and a runtime-only
-# readiness check before Lefthook runs.
+# Hook bootstrap preserves explicit UV_PROJECT / UV_PROJECT_ENVIRONMENT layout
+# resolution and runtime-only --no-dev readiness while enforcing the shared ECI
+# source-development environment composition check once before Lefthook runs.
 _configure_worktree_uv_env() {
   worktree_root=$(git rev-parse --path-format=absolute --show-toplevel </dev/null 2>/dev/null) || return 0
   if [ -z "$worktree_root" ]; then
@@ -123,16 +123,31 @@ _configure_worktree_uv_env() {
     fi
   fi
 
-  # 2. Verify runtime environment readiness natively via read-only
+  # 2. Enforce shared source-environment composition once per Hook entry (before
+  #    uv checks and Lefthook) whenever this Hook executes an ECI source checkout.
+  project_root="${UV_PROJECT:-$worktree_root}"
+  if [ "$project_root" != "/" ]; then
+    project_root="${project_root%/}"
+  fi
+  if [ -f "$project_root/src/engineering_ci/cli/__init__.py" ] || [ -f "$worktree_root/src/engineering_ci/cli/__init__.py" ]; then
+    if [ -n "${UV_PROJECT_ENVIRONMENT:-}" ]; then
+      _hook_env="$UV_PROJECT_ENVIRONMENT"
+    elif [ -d "$project_root/.venv" ]; then
+      _hook_env="$project_root/.venv"
+    else
+      _hook_env=""
+    fi
+    if [ -n "$_hook_env" ] && [ -d "$_hook_env" ] && _hook_python=$(_eci_find_env_python "$_hook_env"); then
+      _eci_check_source_env_composition "$_hook_env" "$_hook_python" || exit $?
+    fi
+  fi
+
+  # 3. Verify runtime environment readiness natively via read-only
   #    `uv sync --locked --check --no-install-project --no-dev --inexact --offline`
   #    against the active uv project (explicit UV_PROJECT or current worktree)
   #    without gating Hook runs on inapplicable full dev tools (such as ruff/pytest).
   #    Lefthook itself lives in [dependency-groups] dev and is ensured when preparing
   #    the environment via --group dev (uv run --no-sync falls back to PATH if absent).
-  project_root="${UV_PROJECT:-$worktree_root}"
-  if [ "$project_root" != "/" ]; then
-    project_root="${project_root%/}"
-  fi
   if [ -f "$project_root/pyproject.toml" ] && [ -f "$project_root/uv.lock" ]; then
     check_output=$(uv sync --locked --check --no-install-project --no-dev --inexact --offline </dev/null 2>&1)
     check_rc=$?
@@ -227,14 +242,74 @@ eci_entry_resolve() {
   return 0
 }
 
-eci_entry_python() {
-  for candidate in "$ECI_ENV_DIR/Scripts/python.exe" "$ECI_ENV_DIR/bin/python"; do
+_eci_find_env_python() {
+  _eci_py_root=$1
+  for candidate in "$_eci_py_root/Scripts/python.exe" "$_eci_py_root/bin/python"; do
     if [ -f "$candidate" ]; then
       printf '%s\n' "$candidate"
       return 0
     fi
   done
   return 1
+}
+
+_eci_check_source_env_composition() {
+  _eci_comp_env=$1
+  _eci_comp_python=$2
+  _eci_comp_output=$(PYTHONPATH='' "$_eci_comp_python" -P -c '
+import importlib.metadata as metadata
+import importlib.util
+import pathlib
+import re
+import sys
+import sysconfig
+
+
+def norm(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).casefold()
+
+
+prefix = pathlib.Path(sys.prefix).resolve()
+sites = {
+    path
+    for key in ("purelib", "platlib")
+    if (path := pathlib.Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
+}
+dist = next(
+    (
+        item
+        for item in (metadata.distributions(path=sorted(sites)) if sites else ())
+        if norm(item.metadata.get("Name") or item.name or "") == "engineering-ci"
+    ),
+    None,
+)
+existing = importlib.util.find_spec("engineering_ci")
+if existing is not None:
+    print(f"the selected environment already binds engineering_ci: {existing.origin}")
+    if dist is not None:
+        dist_name = dist.metadata.get("Name") or dist.name
+        dist_root = dist.locate_file("").resolve()
+        print(f"installed distribution: {dist_name} {dist.version} ({dist_root})")
+    print("  uv pip uninstall --python \"" + sys.executable + "\" engineering-ci")
+    print("If an obsolete editable .pth or startup file remains, remove it without uninstalling shared dependencies.")
+    print("Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev.")
+    raise SystemExit(3)
+if dist is not None:
+    location = dist.locate_file("").resolve()
+    print(f"the selected environment still has engineering-ci installed ({dist.version}) at {prefix}: {location}")
+    print("  uv pip uninstall --python \"" + sys.executable + "\" engineering-ci")
+    print("Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev.")
+    raise SystemExit(4)
+' </dev/null 2>&1) || {
+    _eci_error "incompatible source-development environment composition: $_eci_comp_env"
+    printf '%s\n' "$_eci_comp_output" >&2
+    return 1
+  }
+  return 0
+}
+
+eci_entry_python() {
+  _eci_find_env_python "$ECI_ENV_DIR"
 }
 
 eci_entry_bin_dir() {
@@ -396,26 +471,23 @@ _eci_validate_interpreter() {
 
 _eci_validate_environment() {
   _eci_validate_interpreter || return 1
+  case "$1" in
+    runtime|verify)
+      _eci_check_source_env_composition "$ECI_ENV_DIR" "$ECI_PYTHON" || return 1
+      ;;
+  esac
   _eci_native_pkg=$(_eci_native_path "$ECI_SRC_DIR/engineering_ci")
   _eci_import_result=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
-import importlib.util
 import pathlib
 import sys
 
-if sys.argv[2] in ("runtime", "verify"):
-    existing = importlib.util.find_spec("engineering_ci")
-    if existing is not None:
-        print(f"the selected environment already binds engineering_ci: {existing.origin}")
-        print(f"  uv pip uninstall --python \"{sys.executable}\" engineering-ci")
-        print("Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev.")
-        raise SystemExit(3)
 expected = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(expected.parent))
 import engineering_ci
 
 actual = pathlib.Path(engineering_ci.__file__).resolve()
 print("OK" if actual == expected / "__init__.py" else f"MISMATCH {actual}")
-' "$_eci_native_pkg" "$1" </dev/null 2>&1) || {
+' "$_eci_native_pkg" </dev/null 2>&1) || {
     _eci_error "candidate source binding failed: $ECI_SRC_DIR"
     printf '%s\n' "$_eci_import_result" >&2
     return 1

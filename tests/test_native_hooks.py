@@ -901,7 +901,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     (primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
     git(primary, "add", "--all", env=hook_env)
     git(primary, "commit", "-qm", "baseline", env=hook_env)
-    _create_test_venv(primary / ".venv", primary / "src")
+    primary_site = _create_test_venv(primary / ".venv")
 
     git(primary, "worktree", "add", "-qb", "linked", str(linked), "HEAD", env=hook_env)
     (linked / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "linked"\n')
@@ -976,7 +976,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert not (linked / ".venv").exists()
 
     # 2. A leftover linked/.venv (even populated) is NOT silently preferred over the default unified primary/.venv.
-    _create_test_venv(linked / ".venv", primary / "src")
+    linked_site = _create_test_venv(linked / ".venv")
     stale_leftover = invoke(linked, base_env, "run", "pre-commit")
     assert (
         Path(stale_leftover["UV_PROJECT_ENVIRONMENT"]).resolve()
@@ -1001,7 +1001,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
 
     # 4. Explicit non-primary shared UV_PROJECT_ENVIRONMENT still binds linked/src independently.
     external_venv = tmp_path / "external shared venv"
-    _create_test_venv(external_venv, primary / "src")
+    _create_test_venv(external_venv)
     explicit_external = invoke(
         linked,
         {**base_env, "UV_PROJECT_ENVIRONMENT": str(external_venv)},
@@ -1061,7 +1061,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     (sep_primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
     git(sep_primary, "add", "--all", env=hook_env)
     git(sep_primary, "commit", "-qm", "sep baseline", env=hook_env)
-    _create_test_venv(sep_primary / ".venv", sep_primary / "src")
+    _create_test_venv(sep_primary / ".venv")
     git(
         sep_primary,
         "worktree",
@@ -1273,6 +1273,62 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert cleared_in_consumer["PYTHONPATH"] == ""
     assert cleared_in_consumer["MARKER"] == "primary"
 
+    # 12. Shared Hook composition check refuses dormant editable metadata and active .pth bindings pre-uv/lefthook.
+    dormant_dist = primary_site / "engineering_ci-0.7.0.dist-info"
+    dormant_dist.mkdir()
+    (dormant_dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: engineering-ci\nVersion: 0.7.0\n",
+        encoding="utf-8",
+    )
+    (dormant_dist / "direct_url.json").write_text(
+        json.dumps(
+            {
+                "url": (tmp_path / "deleted-worktree").as_uri(),
+                "dir_info": {"editable": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    dormant_refused = subprocess.run(
+        [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+        cwd=linked,
+        env=base_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert dormant_refused.returncode == 1
+    assert "still has engineering-ci installed" in dormant_refused.stderr
+    assert "uv pip uninstall --python" in dormant_refused.stderr
+    assert not dormant_refused.stdout
+    assert dormant_dist.is_dir()
+    shutil.rmtree(dormant_dist)
+
+    active_pth = primary_site / "engineering_ci_legacy.pth"
+    active_pth.write_text(f"{primary / 'src'}\n", encoding="utf-8")
+    pth_refused = subprocess.run(
+        [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+        cwd=linked,
+        env=base_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert pth_refused.returncode == 1
+    assert "already binds engineering_ci" in pth_refused.stderr
+    assert "uv pip uninstall --python" in pth_refused.stderr
+    assert not pth_refused.stdout
+    assert active_pth.is_file()
+    active_pth.unlink()
+
+    restored = invoke(linked, base_env, "run", "pre-commit")
+    assert restored["MARKER"] == "linked"
+    assert linked_site.is_dir()
+
 
 def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, hook_env):
     """Joint native uv acceptance: shared venv, candidate Hook & CLI/Verify, and dependency drift."""
@@ -1291,6 +1347,13 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         ROOT / "src" / "engineering_ci",
         root / "src" / "engineering_ci",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    (root / "src" / "engineering_ci" / "retired_helper.py").write_bytes(
+        b'VALUE = "primary"\n'
+    )
+    shutil.copyfile(
+        ROOT / "scripts" / "engineering-ci.sh",
+        root / "scripts" / "engineering-ci.sh",
     )
     checks = ("whitespace",)
     (root / "ci-hygiene.toml").write_bytes(
@@ -1331,6 +1394,7 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
 
     git(root, "worktree", "add", "-qb", "topic", str(linked), "baseline", env=clean_env)
     assert not (linked / ".venv").exists()
+    git(linked, "rm", "-q", "src/engineering_ci/retired_helper.py", env=clean_env)
 
     # Make linked worktree's candidate CLI/Verify and Hook implementation distinguishable from primary.
     verify_py = linked / "src" / "engineering_ci" / "cli" / "verify.py"
@@ -1377,11 +1441,131 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         env=clean_env,
     )
 
+    directory = _invocations(linked, clean_env)
+    primary_python = (
+        root / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else root / ".venv" / "bin" / "python"
+    )
+    shared_only_env = {**clean_env, "UV_PROJECT_ENVIRONMENT": str(root / ".venv")}
+
+    # 0. Pre-migration refusal on legacy editable primary/.venv:
+    #    installed engineering-ci CLI still flags cross-worktree cwd, while
+    #    Hook (`git commit`) and thin source entry refuse before executing.
+    refused_legacy_cli = _run(
+        linked,
+        shared_only_env,
+        "uv",
+        "run",
+        "--locked",
+        "--no-sync",
+        "engineering-ci",
+        "verify",
+        "--help",
+        exit_code=2,
+    )
+    assert "is registered worktree" in refused_legacy_cli.stderr
+    assert "refusing to execute another checkout's CLI" in refused_legacy_cli.stderr
+    assert "PYTHONPATH=" in refused_legacy_cli.stderr
+
+    refused_commit = _run(
+        linked,
+        clean_env,
+        "git",
+        "commit",
+        "-m",
+        "must refuse pre-migration hook",
+        exit_code=1,
+    )
+    assert "already binds engineering_ci" in refused_commit.stderr
+    assert "uv pip uninstall --python" in refused_commit.stderr
+    assert not list(directory.glob("*.json")) if directory.exists() else True
+
+    sh_bin = shutil.which("sh", path=clean_env.get("PATH"))
+    assert sh_bin, "POSIX sh executable not found"
+    refused_entry = _run(
+        linked,
+        clean_env,
+        sh_bin,
+        "scripts/engineering-ci.sh",
+        "cli",
+        "select",
+        "--list",
+        exit_code=1,
+    )
+    assert "already binds engineering_ci" in refused_entry.stderr
+    assert "uv pip uninstall --python" in refused_entry.stderr
+
+    # Explicit migration: uninstall editable engineering-ci, sync dependencies only.
+    _run(
+        root,
+        clean_env,
+        "uv",
+        "pip",
+        "uninstall",
+        "--python",
+        str(primary_python),
+        "engineering-ci",
+    )
+    migrated_sync = subprocess.run(
+        [
+            "uv",
+            "sync",
+            "--locked",
+            "--no-install-project",
+            "--inexact",
+            "--group",
+            "dev",
+            "--offline",
+        ],
+        cwd=root,
+        env=clean_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=120,
+    )
+    if migrated_sync.returncode != 0:
+        _run(
+            root,
+            clean_env,
+            "uv",
+            "sync",
+            "--locked",
+            "--no-install-project",
+            "--inexact",
+            "--group",
+            "dev",
+            timeout=120,
+        )
+    _run(
+        root,
+        clean_env,
+        str(primary_python),
+        "-I",
+        "-c",
+        (
+            "import importlib.metadata as m, importlib.util; "
+            "assert importlib.util.find_spec('engineering_ci') is None; "
+            "assert not [d for d in m.distributions() if (d.name or '').lower() == 'engineering-ci']"
+        ),
+    )
+    retired_missing = _run(
+        linked,
+        {**shared_only_env, "PYTHONPATH": str(linked / "src")},
+        str(primary_python),
+        "-P",
+        "-c",
+        "import engineering_ci.retired_helper",
+        exit_code=1,
+    )
+    assert "ModuleNotFoundError" in retired_missing.stderr
+
     # 1. Real pre-commit & pre-push in linked worktree with NO local .venv and NO uv/PYTHONPATH overrides.
     expected_hook_source = str(hook_checks_py.resolve())
     commit = _run(linked, clean_env, "git", "commit", "-m", "candidate hook and verify")
     assert expected_hook_source in _diagnostic(commit)
-    directory = _invocations(linked, clean_env)
     index = _new_invocation(directory, commit)
     assert _artifact(index, ".receipt")["status"] == "matched"
     assert not (linked / ".venv").exists()
@@ -1392,17 +1576,19 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
     assert _artifact(binding, ".receipt")["receipts"][0]["status"] == "matched"
     assert not (linked / ".venv").exists()
 
-    # 2. Direct CLI / Verify against the SAME native shared primary/.venv (including cross-version).
-    shared_only_env = {**clean_env, "UV_PROJECT_ENVIRONMENT": str(root / ".venv")}
-    # Without PYTHONPATH, editable CLI from primary/.venv diagnoses the registered worktree mismatch.
+    # 2. Direct CLI / Verify against the SAME migrated shared primary/.venv.
+    # Passing primary/src in PYTHONPATH from linked diagnoses the registered worktree mismatch.
     refused_cli = _run(
         linked,
-        shared_only_env,
+        {**shared_only_env, "PYTHONPATH": str(root / "src")},
         "uv",
         "run",
         "--locked",
         "--no-sync",
-        "engineering-ci",
+        "python",
+        "-P",
+        "-m",
+        "engineering_ci.cli",
         "verify",
         "--help",
         exit_code=2,
@@ -1499,7 +1685,10 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         "run",
         "--locked",
         "--no-sync",
-        "engineering-ci",
+        "python",
+        "-P",
+        "-m",
+        "engineering_ci.cli",
         "verify",
         "--out",
         str(verify_out_dir),
@@ -1512,14 +1701,9 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
     direct_module = _run(
         linked,
         shared_candidate_env,
-        "uv",
-        "run",
-        "--locked",
-        "--no-sync",
-        "python",
-        "-P",
-        "-m",
-        "engineering_ci.cli",
+        sh_bin,
+        "scripts/engineering-ci.sh",
+        "cli",
         "verify",
         "--help",
     )
@@ -1544,7 +1728,10 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         "run",
         "--locked",
         "--no-sync",
-        "engineering-ci",
+        "python",
+        "-P",
+        "-m",
+        "engineering_ci.cli",
         "verify",
         "--help",
         exit_code=2,
@@ -1558,60 +1745,41 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         "run",
         "--locked",
         "--no-sync",
-        "engineering-ci",
+        "python",
+        "-P",
+        "-m",
+        "engineering_ci.cli",
         "verify",
         "--help",
     )
     assert "Verify" in rebound_switch.stdout or "--out" in rebound_switch.stdout
 
-    # Cross-version evidence: simulate primary/.venv holding an older main CLI without the guard.
-    # Without PYTHONPATH, the legacy editable CLI executes primary's code (guard is diagnostic-only for
-    # versions containing it); WITH PYTHONPATH=linked/src, both CLI and module still execute linked's candidate.
-    primary_cli_init = root / "src" / "engineering_ci" / "cli" / "__init__.py"
-    saved_cli_init = primary_cli_init.read_bytes()
-    try:
-        primary_cli_init.write_text(
-            'def main(argv=None):\n    print("LEGACY_PRIMARY_CLI")\n    return 0\n',
-            encoding="utf-8",
-            newline="\n",
-        )
-        legacy_without_pypath = _run(
-            linked,
-            shared_only_env,
-            "uv",
-            "run",
-            "--locked",
-            "--no-sync",
-            "engineering-ci",
-            "verify",
-            "--help",
-        )
-        assert "LEGACY_PRIMARY_CLI" in legacy_without_pypath.stdout
+    # Without PYTHONPATH after migration, primary/.venv does not silently import primary's CLI.
+    no_pythonpath_cli = _run(
+        linked,
+        shared_only_env,
+        str(primary_python),
+        "-P",
+        "-m",
+        "engineering_ci.cli",
+        "verify",
+        "--help",
+        exit_code=1,
+    )
+    assert "No module named 'engineering_ci'" in no_pythonpath_cli.stderr
 
-        cross_version_cli = _run(
-            linked,
-            shared_candidate_env,
-            "uv",
-            "run",
-            "--locked",
-            "--no-sync",
-            "engineering-ci",
-            "verify",
-            "--help",
-        )
-        assert "CANDIDATE_VERIFY_LINKED_MARKER" in cross_version_cli.stdout
-    finally:
-        primary_cli_init.write_bytes(saved_cli_init)
-
-    # Primary checkout itself continues running primary's unmodified CLI.
+    # Primary checkout itself executes primary's unmodified CLI when bound to root/src.
     primary_cli = _run(
         root,
-        clean_env,
+        {**clean_env, "PYTHONPATH": str(root / "src")},
         "uv",
         "run",
         "--locked",
         "--no-sync",
-        "engineering-ci",
+        "python",
+        "-P",
+        "-m",
+        "engineering_ci.cli",
         "verify",
         "--help",
     )
@@ -1638,15 +1806,10 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
 
     # 4. Lifecycle dependency check & --inexact semantics on the SAME native primary/.venv:
     #    (a) Missing unused dev tool (`ruff`) does NOT block a README/whitespace-only commit;
-    #    (b) Missing runtime dependency (`protobuf`) while top-level `import engineering_ci` still works
-    #        IS blocked by native `uv sync --locked --check --no-install-project --no-dev --inexact --offline`;
+    #    (b) Missing runtime dependency (`protobuf`) IS blocked by native
+    #        `uv sync --locked --check --no-install-project --no-dev --inexact --offline`;
     #    (c) Restoring with `uv sync --locked --no-install-project --inexact --group dev` preserves
-    #        compatible superset packages AND primary/.venv's editable primary/src binding, then unblocks commit.
-    primary_python = (
-        root / ".venv" / "Scripts" / "python.exe"
-        if os.name == "nt"
-        else root / ".venv" / "bin" / "python"
-    )
+    #        compatible superset packages WITHOUT reinstalling engineering-ci, then unblocks commit.
     _run(
         root,
         clean_env,
@@ -1679,12 +1842,12 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         str(primary_python),
         "protobuf",
     )
-    # Prove top-level `import engineering_ci` still succeeds when runtime `protobuf` is absent.
+    # Top-level import of engineering_ci from linked/src still succeeds when runtime `protobuf` is absent.
     _run(
         linked,
-        clean_env,
+        shared_candidate_env,
         str(primary_python),
-        "-I",
+        "-P",
         "-c",
         "import engineering_ci",
     )
@@ -1754,24 +1917,23 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
 
     def _assert_shared_venv_intact():
         assert superset_dist.is_dir()
-        editable_origin = _run(
+        _run(
             root,
             clean_env,
             str(primary_python),
             "-I",
             "-c",
-            "import engineering_ci; print(engineering_ci.__file__)",
-        )
-        assert (
-            Path(editable_origin.stdout.strip())
-            .resolve()
-            .is_relative_to((root / "src").resolve())
+            (
+                "import importlib.metadata as m, importlib.util; "
+                "assert importlib.util.find_spec('engineering_ci') is None; "
+                "assert not [d for d in m.distributions() if (d.name or '').lower() == 'engineering-ci']"
+            ),
         )
 
     _assert_shared_venv_intact()
 
     # Documented non-hook commands from common-tasks.md / cli-reference.md in the linked worktree
-    # run cleanly with `--no-sync` without overwriting primary/.venv's editable binding or superset deps.
+    # run cleanly with `--no-sync` without installing engineering-ci or overwriting superset deps.
     for rel in (".dagger/pyproject.toml", ".dagger/uv.lock", "scripts/release.py"):
         dest = linked / rel
         dest.parent.mkdir(exist_ok=True)
@@ -1788,30 +1950,6 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         "version",
     )
     assert "2.2.2" in lefthook_ver.stdout
-    refused_version = _run(
-        linked,
-        shared_only_env,
-        "uv",
-        "run",
-        "--locked",
-        "--no-sync",
-        "engineering-ci",
-        "version",
-        "show",
-        exit_code=2,
-    )
-    assert "refusing to execute another checkout's CLI" in refused_version.stderr
-    cli_version = _run(
-        linked,
-        shared_candidate_env,
-        "uv",
-        "run",
-        "--locked",
-        "--no-sync",
-        "engineering-ci",
-        "version",
-        "show",
-    )
     module_version = _run(
         linked,
         shared_candidate_env,
@@ -1826,8 +1964,17 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         "version",
         "show",
     )
-    assert cli_version.stdout.strip()
-    assert cli_version.stdout.strip() == module_version.stdout.strip()
+    entry_version = _run(
+        linked,
+        clean_env,
+        sh_bin,
+        "scripts/engineering-ci.sh",
+        "cli",
+        "version",
+        "show",
+    )
+    assert module_version.stdout.strip()
+    assert module_version.stdout.strip() == entry_version.stdout.strip()
     _run(
         linked,
         shared_only_env,

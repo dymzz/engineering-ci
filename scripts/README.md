@@ -5,8 +5,8 @@
 | 脚本 | 职责 |
 | --- | --- |
 | `engineering-ci.sh` / `engineering-ci.ps1` | 本地薄入口：解析共享环境/候选源码、按实际操作执行就绪检查后分派 verify / cli / pytest / ruff；Windows PowerShell 调用 Git Bash |
-| `eci-env.sh` | 薄入口使用的共享环境解析、候选源码绑定与操作级就绪合同；Hook 目前仍只消费其中 #170 旧 bootstrap，完整公共前置接线归 #173 E2 |
-| `lefthook-arguments.sh` | Git Hook 原生参数交接与旧 bootstrap 环境绑定（由 Lefthook 调用）；不等于已接入薄入口的完整就绪合同 |
+| `eci-env.sh` | 薄入口与 Git Hook 共享的宿主环境解析、组成检查（拒绝未迁移 ECI 安装/隐式绑定）、候选源码绑定与操作级就绪合同 |
+| `lefthook-arguments.sh` | Git Hook 原生参数交接与单次公共组成/runtime 绑定前置（调用 `eci-env.sh`，不逐 Job 重复校验；调度/高频优化归 #152/#66） |
 | `release.py` | 贯穿本地交付、审查合并与人工请求的正式发布；统一查询停点 |
 | `download.py` | 查询、恢复和下载已有 Run，不能 Dispatch |
 

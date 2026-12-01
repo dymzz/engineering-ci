@@ -476,6 +476,96 @@ def test_entry_refuses_installed_project_in_source_test_environment(
     assert installed.is_dir()
 
 
+def test_entry_refuses_dormant_editable_metadata_and_pth_only_independently(
+    tmp_path, entry_env
+):
+    primary, linked, env, log = _fixture(tmp_path, entry_env)
+    _write_tools(primary / ".venv", lefthook=True)
+    site = _venv_site(primary / ".venv")
+
+    # 1. Dormant editable .dist-info after the referenced checkout was deleted:
+    #    find_spec('engineering_ci') is None and uv sync --check returns 0, yet
+    #    distribution metadata remains installed and must be refused pre-sync.
+    removed = tmp_path / "removed worktree"
+    installed = site / "engineering_ci-0.7.0.dist-info"
+    installed.mkdir()
+    (installed / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: engineering-ci\nVersion: 0.7.0\n",
+        encoding="utf-8",
+    )
+    (installed / "direct_url.json").write_text(
+        json.dumps({"url": removed.as_uri(), "dir_info": {"editable": True}}),
+        encoding="utf-8",
+    )
+
+    for subcmd in (
+        ("cli", "version", "show"),
+        ("cli", "verify", "report", "--verify-dir", "x"),
+        ("pytest", "--version"),
+        ("ruff", "--version"),
+    ):
+        diag = _entry(linked, env, *subcmd)
+        assert diag.returncode == 0, f"{subcmd}: {diag.stdout}{diag.stderr}"
+
+    blocked_cli = _entry(linked, env, "cli", "select", "--list")
+    assert blocked_cli.returncode == 1, blocked_cli.stdout + blocked_cli.stderr
+    assert "still has engineering-ci installed" in blocked_cli.stderr
+    assert "uv pip uninstall --python" in blocked_cli.stderr
+    assert (
+        "uv sync --locked --no-install-project --inexact --group dev"
+        in blocked_cli.stderr
+    )
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+    blocked_verify = _entry(linked, env, "verify", "--out", ".artifacts/verify")
+    assert blocked_verify.returncode == 1, blocked_verify.stdout + blocked_verify.stderr
+    assert "still has engineering-ci installed" in blocked_verify.stderr
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+    blocked_pytest = _entry(linked, env, "pytest", "-q")
+    assert blocked_pytest.returncode == 4, blocked_pytest.stdout + blocked_pytest.stderr
+    assert "still has engineering-ci installed" in blocked_pytest.stderr
+    assert installed.is_dir()
+
+    shutil.rmtree(installed)
+    log.unlink(missing_ok=True)
+    _cache_log(env).unlink(missing_ok=True)
+
+    # 2. Active .pth-only binding without dist-info (checked from both linked and primary):
+    export = site / "engineering_ci_legacy.pth"
+    export.write_text(f"{primary / 'src'}\n", encoding="utf-8")
+
+    pth_verify = _entry(primary, env, "verify", "--out", ".artifacts/verify")
+    assert pth_verify.returncode == 1, pth_verify.stdout + pth_verify.stderr
+    assert "already binds engineering_ci" in pth_verify.stderr
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+    pth_pytest_primary = _entry(primary, env, "pytest", "-q")
+    assert pth_pytest_primary.returncode == 4, (
+        pth_pytest_primary.stdout + pth_pytest_primary.stderr
+    )
+    assert "already binds engineering_ci at startup" in pth_pytest_primary.stderr
+
+    pth_pytest_linked = _entry(linked, env, "pytest", "-q")
+    assert pth_pytest_linked.returncode == 4, (
+        pth_pytest_linked.stdout + pth_pytest_linked.stderr
+    )
+    assert (
+        "selected environment adds another checkout at startup"
+        in pth_pytest_linked.stderr
+    )
+    assert export.is_file()
+
+    # 3. After removing the obsolete .pth, all source-dev entries pass cleanly.
+    export.unlink()
+    assert _entry(primary, env, "verify", "--out", ".artifacts/verify").returncode == 0
+    assert _entry(primary, env, "pytest", "-q").returncode == 0
+    assert _entry(linked, env, "pytest", "-q").returncode == 0
+
+
 def test_entry_rejects_unstable_cache(tmp_path, entry_env):
     _primary, linked, env, log = _fixture(tmp_path, entry_env)
     env["UV_STUB_CACHE_UNSTABLE"] = "1"

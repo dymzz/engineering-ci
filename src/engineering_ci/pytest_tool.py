@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import sysconfig
@@ -14,13 +17,19 @@ from importlib import metadata
 from pathlib import Path
 
 _SESSION_PATH_ENV = "ECI_PYTEST_SESSION_PYTHONPATH"
+_TOOL_PACKAGES = ("pytest", "_pytest")
 
 
 class PytestToolError(RuntimeError):
     """The selected interpreter cannot provide the required pytest."""
 
 
+def _normalize_distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).casefold()
+
+
 def _installed_distribution(name: str, prefix: Path):
+    target = _normalize_distribution_name(name)
     sites = {
         path
         for key in ("purelib", "platlib")
@@ -29,14 +38,29 @@ def _installed_distribution(name: str, prefix: Path):
     return next(
         (
             candidate
-            for candidate in metadata.distributions(name=name, path=sorted(sites))
-            if (candidate.name or "").casefold() == name
+            for candidate in metadata.distributions(path=sorted(sites))
+            if _normalize_distribution_name(candidate.name or "") == target
         ),
         None,
     )
 
 
-def _load_pytest(lock_path: str):
+class _ScopedToolFinder(importlib.abc.MetaPathFinder):
+    """Bind only explicitly resolved top-level tool packages without hiding deps."""
+
+    def __init__(self, specs: dict[str, importlib.machinery.ModuleSpec]) -> None:
+        self._specs = specs
+
+    def find_spec(self, fullname, path=None, target=None):
+        if path is None:
+            return self._specs.get(fullname)
+        return None
+
+
+def _load_pytest(
+    lock_path: str,
+    excluded_paths: set[Path] | frozenset[Path] = frozenset(),
+):
     prefix = Path(sys.prefix).resolve()
     dist = _installed_distribution("pytest", prefix)
     if dist is None:
@@ -79,20 +103,56 @@ def _load_pytest(lock_path: str):
         path = Path(filename).resolve() if filename else None
         return path in files and path.is_relative_to(prefix)
 
-    for name in ("pytest", "_pytest"):
-        spec = importlib.util.find_spec(name)
-        if spec is None or not owned(spec.origin):
-            origin = spec.origin if spec is not None else None
+    for loaded_name, module in tuple(sys.modules.items()):
+        if loaded_name.partition(".")[0] in _TOOL_PACKAGES and not owned(
+            getattr(module, "__file__", None)
+        ):
             raise PytestToolError(
-                f"{name} import is not owned by the selected pytest distribution: {origin}"
+                f"{loaded_name} was preloaded from outside the selected pytest distribution: "
+                f"{getattr(module, '__file__', None)}"
             )
 
-    import pytest
+    non_consumer_paths = (
+        [
+            entry
+            for entry in sys.path
+            if Path(entry or ".").resolve() not in excluded_paths
+        ]
+        if excluded_paths
+        else None
+    )
+    scoped_specs: dict[str, importlib.machinery.ModuleSpec] = {}
+    for name in _TOOL_PACKAGES:
+        spec = importlib.util.find_spec(name)
+        if spec is not None and owned(spec.origin):
+            continue
+        if non_consumer_paths is not None:
+            scoped_spec = importlib.machinery.PathFinder.find_spec(
+                name, non_consumer_paths
+            )
+            if scoped_spec is not None and owned(scoped_spec.origin):
+                scoped_specs[name] = scoped_spec
+                continue
+        origin = spec.origin if spec is not None else None
+        raise PytestToolError(
+            f"{name} import is not owned by the selected pytest distribution: {origin}"
+        )
+
+    finder = _ScopedToolFinder(scoped_specs) if scoped_specs else None
+    if finder is not None:
+        sys.meta_path.insert(0, finder)
+    try:
+        import _pytest
+        import pytest
+    finally:
+        if finder is not None:
+            sys.meta_path.remove(finder)
 
     main = getattr(pytest, "main", None)
     code = getattr(main, "__code__", None)
     if (
         not owned(pytest.__file__)
+        or not owned(_pytest.__file__)
         or code is None
         or not owned(code.co_filename)
         or pytest.__version__ != dist.version
@@ -116,24 +176,20 @@ def implementation_sources():
 
 
 def _load_consumer_pytest(native_pythonpath: str):
-    # Native startup has already run. Temporarily omit consumer roots only
-    # while binding the pytest distribution, then restore the native sys.path.
+    # Preserve native sys.path so legitimate consumer dependencies (such as
+    # pluggy on PYTHONPATH) load normally while scoped tool loading bypasses
+    # only explicit consumer shadows of pytest/_pytest.
+    if not native_pythonpath:
+        return _load_pytest("")
     consumer_paths = {
-        Path(entry).resolve() for entry in native_pythonpath.split(os.pathsep)
+        Path(entry or ".").resolve() for entry in native_pythonpath.split(os.pathsep)
     }
     runtime_paths = {
         Path(sysconfig.get_path(name)).resolve()
         for name in ("stdlib", "platstdlib", "purelib", "platlib")
     }
     excluded_paths = consumer_paths - runtime_paths
-    original = sys.path[:]
-    sys.path[:] = [
-        entry for entry in original if Path(entry).resolve() not in excluded_paths
-    ]
-    try:
-        return _load_pytest("")
-    finally:
-        sys.path[:] = original
+    return _load_pytest("", excluded_paths=excluded_paths)
 
 
 def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
@@ -187,6 +243,14 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
             project_root=Path(lock_path).parent.resolve(),
             checkout=Path(checkout).resolve(),
         )
+        startup_spec = importlib.util.find_spec("engineering_ci")
+        if startup_spec is not None:
+            raise PytestToolError(
+                "the selected source-test environment already binds engineering_ci at startup: "
+                f"{startup_spec.origin}\n"
+                "Remove the obsolete editable or .pth binding, then ensure dependencies with "
+                "uv sync --locked --no-install-project --inexact --group dev."
+            )
     paths = [source, *paths]
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     return list(dict.fromkeys(str(Path(entry).resolve()) for entry in paths))

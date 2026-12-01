@@ -164,10 +164,12 @@ Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 
 ### 本地 pytest 试验
 
-`pytest-experiments` 是显式依赖组。使用 `uv run --locked --group pytest-experiments` 启动时，
-按[共享环境规则](getting-started.md#统一环境的管理与更新边界)选择独立环境。xdist 从隔离的明确文件开始，例如
-`pytest tests/test_eci_pytest_scope.py -n 2`。使用 testmon 时将 `TESTMON_DATAFILE` 指向本工作区
-`.artifacts/` 下的数据库，先通过 `pytest tests/<file>.py --testmon-noselect` 在已知范围内采集。
+`pytest-experiments` 是显式依赖组；按[共享环境规则](getting-started.md#统一环境的管理与更新边界)选择独立环境，不混入共享 `.venv`：
+
+- **源码开发试验（依赖-only，不安装 `engineering-ci`）**：先显式准备独立环境 `UV_PROJECT_ENVIRONMENT=<独立试验环境路径> uv sync --locked --no-install-project --group dev --group pytest-experiments`，随后通过 `scripts/engineering-ci.sh --environment <独立试验环境路径> pytest ...`（或绑定候选 `PYTHONPATH` 的 `UV_PROJECT_ENVIRONMENT=<独立试验环境路径> uv run --locked --no-sync pytest ...`）消费；**不要**直接执行不带 `--no-sync` 的 `uv run --locked --group pytest-experiments`（否则会隐式同步并重新安装 `engineering-ci`）。
+- **独立安装包试验**：仅在明确验证已安装发行版行为时使用专门的安装环境，并与受管源码开发路径隔离。
+
+xdist 从隔离的明确文件开始，例如 `scripts/engineering-ci.sh --environment <独立试验环境路径> pytest tests/test_eci_pytest_scope.py -n 2`。使用 testmon 时将 `TESTMON_DATAFILE` 指向本工作区 `.artifacts/` 下的数据库，先通过 `tests/<file>.py --testmon-noselect` 在已知范围内采集。
 空库或过期库不能让隐式全套执行生效。CI、Verify 和发布验证继续由原适用义务决定范围。
 
 ### 提交与交付
