@@ -2557,7 +2557,9 @@ def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
     value = docs_only_plan(base, base)
     value["selection"].update(tests=["tests/test_pkg.py"], framework="pytest")
     value["check_scope"] = [{"name": "whitespace", "status": "selected"}]
-    report = execution.execute(value, root=path, hygiene_config=path / "ci-hygiene.toml")
+    report = execution.execute(
+        value, root=path, hygiene_config=path / "ci-hygiene.toml"
+    )
     assert [(item["name"], item["status"]) for item in report["checks"]] == [
         ("whitespace", "passed")
     ], report
