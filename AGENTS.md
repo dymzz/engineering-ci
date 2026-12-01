@@ -1,6 +1,8 @@
 # Engineering CI — Agent Instructions
 
-Engineering CI owns reusable Python CI/CD quality policy, checks, release evidence and delivery through Dagger and GitHub Actions. All access to other directories requires manual approval.
+Engineering CI provides reusable Python CI/CD capabilities through Dagger and GitHub Actions. All access to other directories requires manual approval.
+
+<a name="project-navigation"></a>
 
 ## 1. Start or resume work
 
@@ -36,15 +38,20 @@ uv sync --locked --inexact --group dev
 
 For normal work use a clean shell in the task checkout. Inspect `git worktree list --porcelain` to identify the managing checkout; select its absolute `.venv` path (or the explicitly selected compatible independent environment). Do not infer permission to access another directory. Remove stale ECI/consumer `UV_PROJECT`, `VIRTUAL_ENV` and PATH activation before rebinding; if previously activated, deactivate or use a fresh shell. Do not reuse another checkout's `src`.
 
-PowerShell (substitute the verified absolute environment path):
+PowerShell (substitute the verified absolute environment path; run in the actual task checkout):
 
 ```powershell
 $root = git rev-parse --show-toplevel
-Set-Location -LiteralPath $root
+if ($LASTEXITCODE -ne 0) { throw "Cannot identify task checkout" }
+Set-Location -LiteralPath $root -ErrorAction Stop
+Remove-Item Env:UV_PROJECT, Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
 $env:UV_PROJECT_ENVIRONMENT = "<absolute managed .venv>"
 $env:PYTHONPATH = Join-Path $root "src"
+if (-not (Test-Path -LiteralPath (Join-Path $env:UV_PROJECT_ENVIRONMENT "pyvenv.cfg"))) { throw "Prepare the selected environment first" }
 uv sync --locked --check --no-install-project --inexact --offline
-uv run --locked --no-sync python -c "import sys, engineering_ci; print(sys.executable); print(sys.prefix); print(engineering_ci.__file__)"
+if ($LASTEXITCODE -ne 0) { throw "Environment not ready" }
+uv run --locked --no-sync python -P -c "import os, sys, engineering_ci; from pathlib import Path; print(sys.executable, sys.prefix, engineering_ci.__file__, sep='\n'); sys.exit(0 if Path(sys.prefix).samefile(os.environ['UV_PROJECT_ENVIRONMENT']) and Path(engineering_ci.__file__).resolve().is_relative_to((Path.cwd() / 'src').resolve()) else 'Wrong environment or candidate source')"
+if ($LASTEXITCODE -ne 0) { throw "Environment or source binding failed" }
 ```
 
 sh/bash:
@@ -52,13 +59,15 @@ sh/bash:
 ```sh
 root="$(git rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
+unset UV_PROJECT VIRTUAL_ENV
 export UV_PROJECT_ENVIRONMENT="<absolute managed .venv>"
 export PYTHONPATH="$root/src"
-uv sync --locked --check --no-install-project --inexact --offline
-uv run --locked --no-sync python -c 'import sys, engineering_ci; print(sys.executable); print(sys.prefix); print(engineering_ci.__file__)'
+test -f "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg" || exit 1
+uv sync --locked --check --no-install-project --inexact --offline || exit 1
+uv run --locked --no-sync python -P -c "import os, sys, engineering_ci; from pathlib import Path; print(sys.executable, sys.prefix, engineering_ci.__file__, sep='\n'); sys.exit(0 if Path(sys.prefix).samefile(os.environ['UV_PROJECT_ENVIRONMENT']) and Path(engineering_ci.__file__).resolve().is_relative_to((Path.cwd() / 'src').resolve()) else 'Wrong environment or candidate source')" || exit 1
 ```
 
-For ordinary development/test preparation the read-only sync check must succeed before running the Python command. Confirm that the interpreter/prefix belongs to the selected environment and that the package comes from the intended checkout. For runtime-only work, use the applicable readiness check in [Getting started](guides/getting-started.md); do not require all dev tools for unrelated operations. If the shell already has legitimate additional import paths, retain them after the intended candidate `src` only after checking their applicability.
+The commands verify environment readiness before invoking Python and check the selected prefix and candidate package path, rather than relying on the displayed interpreter name. Stop on failure. For runtime-only work, use the applicable readiness check in [Getting started](guides/getting-started.md); do not require all dev tools for unrelated operations. If the shell already has legitimate additional import paths, retain them after the intended candidate `src` only after checking their applicability.
 
 - Reuse established bindings; if tool calls start separate shells, supply the verified binding in each applicable command environment. Directory changes alone do not rebind inherited variables.
 - Use `uv run --locked --no-sync` for normal host invocations. Do not create empty worktree environments or implicitly sync shared dependencies. For missing compatible dependencies or incompatible locks, follow [environment management](guides/getting-started.md#统一环境的管理与更新边界).
@@ -81,6 +90,9 @@ Choose the entry by actual change, affected contracts and acceptance obligations
 
 Do not run unscoped pytest by default; intentional full-suite runs use the existing explicit guard option `--full-suite`. Read [pytest invocation reports](guides/common-tasks.md#本仓-pytest-调用报告) for actual selected nodes, native exit and report delivery. Direct native tools are legitimate; do not invent a common Runner. Reuse applicable evidence; only repeat verification for changed inputs, contradictions, unresolved obligations or explicit requests.
 
+<a name="architecture-and-ownership"></a>
+<a name="package-apis-and-cross-repository-execution"></a>
+
 ## 4. Architecture and ownership
 
 - ECI owns CI/CD quality policy, release evidence and delivery. Agent Harness, mining and generic Workflow execution are outside this repository; do not add forwarding or compatibility layers for them.
@@ -88,6 +100,8 @@ Do not run unscoped pytest by default; intentional full-suite runs use the exist
 - Native Dagger Checks define repository checks; standard Ruff settings and locked tools live in pyproject.toml. Dagger owns internal execution graphs, containers and caching; Lefthook owns native local Hook dispatch; GitHub Actions owns remote orchestration, permissions and release gates.
 - Use native Git/gh for Git/PR operations and selected Run downloads. Release CLI requests, inspects and waits for the Workflow. Do not recreate a generic scheduler, input-hash receipt, check registry, FSM, StateStore, download backend or host delivery lifecycle. Preserve concrete dispatch uncertainty and release evidence safeguards.
 - Installed Python packages expose reusable APIs directly; cross-repository tool execution uses Dagger interfaces and declared observation boundaries. If a forbidden dependency appears necessary, reassess responsibility rather than adding a compatibility layer.
+
+<a name="delivery"></a>
 
 ## 5. Submission and delivery
 

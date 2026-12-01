@@ -3,6 +3,8 @@
 在实际任务对应的 engineering-ci checkout 或 linked worktree 操作。宿主工具环境准备及共享边界见[开始使用](getting-started.md)，参数见[CLI 参考](cli-reference.md)。
 新消费者使用[新仓库接入](new-repository.md)，不把消费者当成本仓库的发布目标。
 
+<a name="engineering-verification-entry-and-selection"></a>
+
 ## 工程验证入口与选择
 
 先按实际变更、受影响工程性质及验收要求确定验证义务，再选择 [AGENTS.md 的标准工程命令](../AGENTS.md#3-engineering-commands)。详细入口按目的区分：
@@ -44,7 +46,7 @@ uv run --locked --no-sync python -m engineering_ci.cli ci-applicability \
 ```
 
 相对既有有效证据的增量复用仍属 #63 接纳，未实现前不因此跳过 Required 义务；
-测试目标选择仍用 #66 的 Selection 入口（#165 已关闭未合并），不把本决策当作受影响测试清单。
+测试目标由 [#66 的 Selection 入口](../docs/architecture/selection.md)生成，不把本决策当作受影响测试清单。
 
 ## 开发、审查与合并
 
