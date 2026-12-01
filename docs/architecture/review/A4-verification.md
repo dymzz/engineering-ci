@@ -15,7 +15,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-V01 — Obligation coverage
 
 - **Discover:** Start with existing and new goals, contracts, invariants and risks; derive verification obligations independently. Trace property ↔ tests/Checks/acceptance criteria ↔ actual verification, including unique positive, negative, failure and boundary cases.
-- **Challenge:** Challenge unproved properties despite green CI, irrelevant or duplicate proof and mismatched risk. Which necessary property lacks a test or appropriate evidence, and which existing evidence already proves it? Test count/format success is not coverage.
+- **Challenge:** Challenge unproved properties despite green CI, irrelevant or duplicate proof and mismatched risk. Which necessary property lacks a test or appropriate evidence, and which existing evidence already proves it? Test count/format success is not coverage. Separate proof needed to establish the present defect or current candidate behavior from proof of a proposed repair. For the latter, specify the property, actual entry/input, expected observation, evidence and responsible role for the next implementation submission. Reuse relevant original positive and negative evidence without repeating it absent an applicability reason. Maintain cumulative regression coverage for affected shared contracts: intended corrections, legitimate preserved behavior and relevant interactions. Derive expected outcomes from authority and native behavior, not candidate output. Identify suitable durable automated constraints, actual adoption and cost for material recurring properties.
 - **Record:** Record obligation, property and actual proof/contradiction or missing proof, evidence applicability and unexamined properties.
 
 <a name="eci-v02"></a>
@@ -23,7 +23,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-V02 — Test collection and value
 
 - **Discover:** Start from actual existing, added, changed, removed and replaced test functions within affected verification systems, fixtures, helpers, parameters, doubles, assertions and configuration in each verification system, not the implementation's test list. Trace actual discovery/collection, selection, execution/skips, setup/teardown, multiple instances, concurrency, isolation and mappings; reverse each case to its unique proof and resources.
-- **Challenge:** Challenge missed cases, redundant assertions/setup and repeated low-value verification: what unique property or boundary would be lost by removing, combining or sharing work? Distinguish proof of a distinct property from a duplicate scenario; use actual cost evidence when needed, preserve unique proof and don't infer waste from size alone.
+- **Challenge:** Challenge missed cases, redundant assertions/setup and repeated low-value verification: what unique property or boundary would be lost by removing, combining or sharing work? Distinguish proof of a distinct property from a duplicate scenario; use actual cost evidence when needed, preserve unique proof and don't infer waste from size alone. Challenge test oracles themselves; an assertion may enforce an incorrect contract. Combine representative native integration with appropriate deterministic, property-based or static checks rather than duplicate expensive executions.
 - **Record:** Record actual test/fixture/consumer scope, assertion-to-property relation, observed collection or inference, redundancy candidates and evidence, omitted or unexamined cases and necessary targeted checks.
 
 <a name="eci-v03"></a>
@@ -32,7 +32,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 
 - **Discover:** Start with actual entry, inputs, configuration, version, environment and scope → native exit/result, including new verification systems and methods. Trace the claimed proof back to these facts.
 - **Challenge:** Challenge substitutes: doubles, source reasoning and isolated probes cannot establish real locked candidate execution or a different entry. Select native verification according to actual changes and risk; reuse applicable observations, rather than re-run for form.
-- **Record:** Record native invocation/result reference or explicit proof type, binding and scope, exceptions and unverified behavior.
+- **Record:** Record native invocation/result reference or explicit proof type, binding and scope, exceptions and unverified behavior. Review-record checks establish only their actual data-consistency properties; they are not tests of reviewed engineering behavior. Assess additional verification by the unique property it proves and actual effort.
 
 <a name="eci-v04"></a>
 
@@ -63,7 +63,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-V07 — Historical re-verification
 
 - **Discover:** Start from actual original Finding, revision delta and previously applicable evidence, not a claimed resolution. Trace change → evidence of the original property → disposition; reverse each severity or status change to its basis.
-- **Challenge:** Challenge recurring same-root defects, adjacent regressions, unsupported closure or disappearance, and needless repeated probes. Preserve identity and valid resolutions; explain actual change, contradiction or unique value for re-verification or regrading.
+- **Challenge:** Challenge recurring same-root defects, adjacent regressions, unsupported closure or disappearance, and needless repeated probes. Preserve identity and valid resolutions; explain actual change, contradiction or unique value for re-verification or regrading. Trace successive repairs against accumulated properties and actual regression coverage; verify changed and adjacent preserved behavior, not merely disappearance of the latest symptom.
 - **Record:** Record carried/resolved/transferred obligations and actual basis, evidence applicability, new impacts and unclosed issues; reassess the mechanism when recurring defects warrant it.
 
 <a name="eci-v08"></a>

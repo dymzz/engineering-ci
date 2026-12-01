@@ -15,7 +15,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-B01 — Entries
 
 - **Discover:** Start from actual execution/event entries, APIs, services, automation and external consumers, including added, replaced and removed entries. Trace each to actual behavior and reverse from shared implementation to other entry paths.
-- **Challenge:** Challenge assumptions that one successful entry proves another, that a registered entry is used, or that removal has no caller. Examine distinct inputs, dispatch and behavior along affected entries.
+- **Challenge:** Challenge assumptions that one successful entry proves another, that a registered entry is used, or that removal has no caller. Examine distinct inputs, dispatch and behavior along affected entries. For multiple consumers of the same public input, compare interpretation, scope, failure behavior and reported identity on the same applicable input or Source. Determine whether the observable contract differs, including meaningful boundary cases.
 - **Record:** Record entry, trigger/caller, actual path, behavior/evidence type and unexamined entries; share observations for common behavior without conflating distinct paths.
 
 <a name="eci-b02"></a>
@@ -31,7 +31,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-B03 — Inputs and native results
 
 - **Discover:** Start with actual native invocation or source path for each applicable execution: arguments, environment, tool version, target identity, materialization/export, collection/reads, native inputs and outputs. Trace claimed target/result back to the actual inputs.
-- **Challenge:** Challenge transformations, new input/output modes, option parsing and target substitutions that may produce plausible success for different work. Distinguish not started, failed, cancelled and missing result; source inference is not measured execution.
+- **Challenge:** Challenge transformations, new input/output modes, option parsing and target substitutions that may produce plausible success for different work. Distinguish not started, failed, cancelled and missing result; source inference is not measured execution. Compare intended changes and legitimate baseline behavior on representative inputs, including native defaults. For isolated mechanism probes, identify differences from the supported public entry and reachability.
 - **Record:** Record the actual binding, input/target and observed exit/result (or explicit inference), proof scope and any unavailable native observation.
 
 <a name="eci-b04"></a>
@@ -55,7 +55,7 @@ Use the [common working method](../eci-review-requirements.md#common-method) and
 #### ECI-B06 — Permissions and failure
 
 - **Discover:** Start from actual execution and handoff boundaries; locate identity, permission, credential/secret, source validation and error propagation authorities, including new trust boundaries.
-- **Challenge:** Challenge false success, swallowed error, unauthorized source or action and improper denial of legitimate consumers or independent executions. Diagnostics or format success grant neither required decisions nor publication rights.
+- **Challenge:** Challenge false success, swallowed error, unauthorized source or action and improper denial of legitimate consumers or independent executions. Diagnostics or format success grant neither required decisions nor publication rights. Judge failures by applicable obligation, trigger, consequence, scope and recovery, not synthetic outcome labels alone. Decisive source contradictions may suffice; mechanism probes establish their demonstrated conditions. Distinguish product violations, plausible risks and missing review proof.
 - **Record:** Record boundary, authorized scope, actual success/failure propagation and source/credential evidence without exposing secrets, plus unresolved trust or failure behavior.
 
 <a name="eci-b07"></a>
