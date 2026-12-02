@@ -175,21 +175,41 @@ def implementation_sources():
     }
 
 
-def _load_consumer_pytest(native_pythonpath: str):
-    # Preserve native sys.path so legitimate consumer dependencies (such as
-    # pluggy on PYTHONPATH) load normally while scoped tool loading bypasses
-    # only explicit consumer shadows of pytest/_pytest.
-    if not native_pythonpath:
-        return _load_pytest("")
-    consumer_paths = {
-        Path(entry or ".").resolve() for entry in native_pythonpath.split(os.pathsep)
-    }
+def _native_cwd_entry() -> str | None:
+    """Return the entry native ``python -m pytest`` prepends for the cwd.
+
+    The launcher itself starts with ``-P`` so its own location never shadows
+    imports; that flag is not the consumer's choice.  An explicit consumer
+    ``PYTHONSAFEPATH`` keeps native safe-path semantics and adds no cwd entry.
+    """
+    if os.environ.get("PYTHONSAFEPATH"):
+        return None
+    return str(Path.cwd())
+
+
+def _consumer_exclusions(entries) -> set[Path]:
+    """Consumer-supplied import roots that must not choose pytest/_pytest."""
     runtime_paths = {
         Path(sysconfig.get_path(name)).resolve()
         for name in ("stdlib", "platstdlib", "purelib", "platlib")
     }
-    excluded_paths = consumer_paths - runtime_paths
-    return _load_pytest("", excluded_paths=excluded_paths)
+    return {Path(entry or ".").resolve() for entry in entries} - runtime_paths
+
+
+def _load_consumer_pytest(native_pythonpath: str, cwd_entry: str | None = None):
+    # Preserve native sys.path so legitimate consumer dependencies (such as
+    # pluggy on PYTHONPATH or in the cwd) load normally while scoped tool
+    # loading bypasses only explicit consumer shadows of pytest/_pytest.
+    entries = (
+        [entry for entry in native_pythonpath.split(os.pathsep) if entry]
+        if native_pythonpath
+        else []
+    )
+    if cwd_entry is not None:
+        entries.append(cwd_entry)
+    if not entries:
+        return _load_pytest("")
+    return _load_pytest("", excluded_paths=_consumer_exclusions(entries))
 
 
 def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
@@ -228,7 +248,9 @@ def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
 
 
 def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: str):
-    paths = inherited.split(os.pathsep) if inherited else []
+    paths = (
+        [entry for entry in inherited.split(os.pathsep) if entry] if inherited else []
+    )
     if checkout:
         prefix = Path(sys.prefix).resolve()
         if _installed_distribution("engineering-ci", prefix) is not None:
@@ -260,13 +282,23 @@ def _launch(
     source: str, lock_path: str, record_path: str, checkout: str, arguments: list[str]
 ) -> int:
     inherited = os.environ.pop(_SESSION_PATH_ENV, "")
+    # Restore the native ``python -m pytest`` import roots before the tool and
+    # its dependencies load, instead of appending them after tool selection.
+    cwd_entry = _native_cwd_entry()
     try:
         if lock_path:
-            pytest_main, record = _load_pytest(lock_path)
+            # Startup bindings are validated against the interpreter's own
+            # sys.path before any session root is added.
             paths = _bind_source_session(source, inherited, lock_path, checkout)
+            front = list(dict.fromkeys([*filter(None, [cwd_entry]), *paths]))
+            sys.path[:0] = front
+            pytest_main, record = _load_pytest(
+                lock_path, excluded_paths=_consumer_exclusions(front)
+            )
         else:
-            pytest_main, record = _load_consumer_pytest(inherited)
-            paths = []
+            if cwd_entry is not None:
+                sys.path.insert(0, cwd_entry)
+            pytest_main, record = _load_consumer_pytest(inherited, cwd_entry)
     except Exception as exc:  # noqa: BLE001 - classify errors raised while importing pytest
         reason = f"pytest startup refused: {exc}"
         print(reason, file=sys.stderr)
@@ -276,7 +308,6 @@ def _launch(
             )
         return 4
 
-    sys.path[:0] = [str(Path.cwd()), *paths]
     if record_path:
         Path(record_path).write_text(json.dumps(record), encoding="utf-8")
     return pytest_main(arguments)

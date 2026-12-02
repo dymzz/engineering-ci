@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -235,6 +236,93 @@ def test_verify_runs_real_lefthook_in_isolated_repo(tmp_path, monkeypatch, job_e
     ).read_bytes()
     assert b"sample-out" in combined
     assert b"sample-err" in combined
+
+
+def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
+    tmp_path, monkeypatch
+):
+    """Real Lefthook verify -> core-tests preserves spaced output paths on Windows/POSIX."""
+    repo_root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "linked worktree"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "verify@example.invalid"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Verify Test"], cwd=repo, check=True)
+    (repo / "scripts").mkdir()
+    shutil.copyfile(
+        repo_root / "scripts" / "verify-core-tests.sh",
+        repo / "scripts" / "verify-core-tests.sh",
+    )
+    (repo / "lefthook.yml").write_text(
+        'min_version: "2.2.2"\n'
+        "verify:\n"
+        "  jobs:\n"
+        "    - name: core-tests\n"
+        "      run: sh scripts/verify-core-tests.sh\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    subprocess.run(
+        ["git", "add", "lefthook.yml", "scripts/verify-core-tests.sh"],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    dagger_log = tmp_path / "dagger-path.txt"
+    gate_log = tmp_path / "gate-path.txt"
+    dagger_stub = bin_dir / "dagger"
+    dagger_stub.write_text(
+        "#!/bin/sh\n"
+        'out=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "--path" ]; then\n'
+        '    out="$2"\n'
+        "    break\n"
+        "  fi\n"
+        "  shift\n"
+        "done\n"
+        'mkdir -p "$out"\n'
+        f'printf "%s" "$out" > "{dagger_log.as_posix()}"\n'
+        'printf "0\\n" > "$out/exit-code.txt"\n'
+        'printf \'{"schema_version":1,"exit_code":0,"counts":{"tests":1,"passed":1,"failures":0,"errors":0,"skipped":0}}\\n\' > "$out/report.json"\n'
+        'printf "pass\\n" > "$out/ci.py"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    dagger_stub.chmod(0o755)
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        "#!/bin/sh\n"
+        'last=""\n'
+        'for arg in "$@"; do last="$arg"; done\n'
+        f'printf "%s" "$last" > "{gate_log.as_posix()}"\n'
+        'test -f "$last/report.json"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    uv_stub.chmod(0o755)
+
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    )
+    monkeypatch.chdir(repo)
+
+    out = repo / ".artifacts" / "verify"
+    rc = main(["verify", "--out", str(out)])
+    assert rc == 0
+    (receipt_path,) = out.glob("*/verify-timing.json")
+    expected_core = (receipt_path.parent / "core-tests").resolve()
+    assert " " in str(expected_core)
+    assert Path(dagger_log.read_text(encoding="utf-8")).resolve() == expected_core
+    assert Path(gate_log.read_text(encoding="utf-8")).resolve() == expected_core
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["native_exit_code"] == 0
+    assert receipt["child_references"]["job"] == "core-tests"
 
 
 def test_real_subprocess_signal_interrupts_verify_without_receipt(tmp_path):

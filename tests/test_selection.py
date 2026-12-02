@@ -12,7 +12,7 @@ import pytest
 from test_engineering_entry import _clean_entry_env, _entry, _fixture
 from test_native_hooks import _create_test_venv
 
-from engineering_ci import execution, plan_contract, selection, weaver_tool
+from engineering_ci import execution, plan_contract, pytest_tool, selection, weaver_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
@@ -763,6 +763,139 @@ def test_pytest_runner_preserves_external_dependencies_with_scoped_tool_loading(
     ), refused
     assert "not owned by the selected pytest distribution" in refused["tool_refusal"]
     assert not marker.exists()
+
+
+def _consumer_repo_with_venv(tmp_path, projects):
+    root = tmp_path / "consumer repo"
+    shutil.copytree(FIXTURE, root)
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "selection@example.invalid")
+    run(root, "config", "user.name", "Selection Test")
+    run(root, "add", "-A")
+    run(root, "commit", "-q", "-m", "base")
+    venv = tmp_path / "consumer venv"
+    site = _create_test_venv(venv)
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    if os.name == "nt":
+        projects = [*projects, "colorama"]
+    _copy_distributions(site, projects)
+    return root, site, python
+
+
+_ORIGIN_PROBE = (
+    "from pathlib import Path\n"
+    "import {module}\n\n"
+    "def test_origin():\n"
+    "    Path('origin.txt').write_text(str(Path({module}.__file__).resolve()), "
+    "encoding='utf-8')\n"
+)
+
+
+def _origin(root: Path) -> Path:
+    origin = root / "origin.txt"
+    try:
+        return Path(origin.read_text(encoding="utf-8"))
+    finally:
+        origin.unlink()
+
+
+@pytest.mark.parametrize("mode", ["consumer", "source"])
+def test_pytest_runner_restores_native_cwd_before_tool_load(
+    tmp_path, monkeypatch, mode
+):
+    """Native ``python -m pytest`` puts the cwd first before pytest imports."""
+    root, site, python = _consumer_repo_with_venv(
+        tmp_path, ["pytest", "iniconfig", "packaging", "pygments"]
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    (root / "tests/test_pkg.py").write_text(
+        _ORIGIN_PROBE.format(module="pluggy"), encoding="utf-8"
+    )
+    # A cwd shadow of the tool itself must not choose pytest.
+    (root / "pytest.py").write_text(
+        "raise SystemExit('cwd pytest shadow must not run')\n", encoding="utf-8"
+    )
+    extra = {}
+    if mode == "source":
+        (root / "uv.lock").write_text(
+            f'version = 1\n\n[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+        extra = {"lock_path": root / "uv.lock", "source_checkout": root}
+
+    def launch():
+        capture = {}
+        code = pytest_tool.run_pytest(
+            ["-q", "tests/test_pkg.py"],
+            python=python,
+            root=root,
+            candidate_source=root / "src",
+            environment=dict(os.environ),
+            capture=capture,
+            **extra,
+        )
+        return code, capture
+
+    # 1. The cwd is the only pluggy provider.
+    _copy_distributions(root, ["pluggy"])
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root).is_relative_to(root.resolve())
+    assert Path(capture["tool"]).is_relative_to(site.resolve())
+
+    # 2. A same-version installed pluggy does not displace the native cwd entry.
+    _copy_distributions(site, ["pluggy"])
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root).is_relative_to(root.resolve())
+
+
+@pytest.mark.parametrize("mode", ["consumer", "source"])
+def test_pytest_runner_keeps_explicit_safe_path_without_cwd(
+    tmp_path, monkeypatch, mode
+):
+    root, site, python = _consumer_repo_with_venv(
+        tmp_path, ["pytest", "iniconfig", "packaging", "pluggy", "pygments"]
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    (site / "probe_mod.py").write_text("SOURCE = 'installed'\n", encoding="utf-8")
+    (root / "probe_mod.py").write_text("SOURCE = 'cwd'\n", encoding="utf-8")
+    (root / "tests/test_pkg.py").write_text(
+        _ORIGIN_PROBE.format(module="probe_mod"), encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--import-mode=importlib")
+    extra = {}
+    if mode == "source":
+        (root / "uv.lock").write_text(
+            f'version = 1\n\n[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+        extra = {"lock_path": root / "uv.lock", "source_checkout": root}
+
+    def launch():
+        capture = {}
+        code = pytest_tool.run_pytest(
+            ["-q", "tests/test_pkg.py"],
+            python=python,
+            root=root,
+            candidate_source=root / "src",
+            environment=dict(os.environ),
+            capture=capture,
+            **extra,
+        )
+        return code, capture
+
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root) == (root / "probe_mod.py").resolve()
+
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root) == (site / "probe_mod.py").resolve()
 
 
 def test_pytest_runner_refuses_same_version_startup_shadow(repo, installed_pytest):

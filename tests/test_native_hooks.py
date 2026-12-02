@@ -899,6 +899,9 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     (primary / "src/engineering_ci/cli").mkdir(parents=True)
     (primary / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "primary"\n')
     (primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
+    (primary / "pyproject.toml").write_text(
+        "[project]\nname='engineering-ci'\n", encoding="utf-8"
+    )
     git(primary, "add", "--all", env=hook_env)
     git(primary, "commit", "-qm", "baseline", env=hook_env)
     primary_site = _create_test_venv(primary / ".venv")
@@ -1329,6 +1332,113 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert restored["MARKER"] == "linked"
     assert linked_site.is_dir()
 
+    # 13. F06/E2-R: Hook resolves UV_PROJECT via upward pyproject.toml discovery and
+    #     relative UV_PROJECT_ENVIRONMENT against the discovered project root (matching uv),
+    #     never silently skipping composition checks or allowing invalid UV_PROJECT targets.
+    active_pth.write_text(f"{primary / 'src'}\n", encoding="utf-8")
+    for override_label, override_env in (
+        (
+            "relative-env",
+            {
+                **base_env,
+                "UV_PROJECT": str(primary),
+                "UV_PROJECT_ENVIRONMENT": ".venv",
+            },
+        ),
+        (
+            "project-subdir",
+            {**base_env, "UV_PROJECT": str(primary / "src")},
+        ),
+        (
+            "project-subdir-relative-env",
+            {
+                **base_env,
+                "UV_PROJECT": str(primary / "src"),
+                "UV_PROJECT_ENVIRONMENT": ".venv",
+            },
+        ),
+    ):
+        refused_override = subprocess.run(
+            [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+            cwd=linked,
+            env=override_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        assert refused_override.returncode == 1, (
+            override_label,
+            refused_override.stdout,
+            refused_override.stderr,
+        )
+        assert "already binds engineering_ci" in refused_override.stderr
+        assert not refused_override.stdout
+    active_pth.unlink()
+
+    clean_rel = invoke(
+        linked,
+        {
+            **base_env,
+            "UV_PROJECT": str(primary),
+            "UV_PROJECT_ENVIRONMENT": ".venv",
+        },
+        "run",
+        "pre-commit",
+    )
+    assert (
+        Path(clean_rel["UV_PROJECT_ENVIRONMENT"]).resolve()
+        == (primary / ".venv").resolve()
+    )
+    assert clean_rel["MARKER"] == "linked"
+
+    clean_subdir = invoke(
+        linked,
+        {**base_env, "UV_PROJECT": str(primary / "src")},
+        "run",
+        "pre-commit",
+    )
+    assert clean_subdir["UV_PROJECT_ENVIRONMENT"] == ""
+    assert Path(clean_subdir["PYTHONPATH"]).resolve() == (linked / "src").resolve()
+
+    non_project_dir = tmp_path / "no-pyproject-dir"
+    non_project_dir.mkdir()
+    for invalid_env, expected_diag in (
+        (
+            {**base_env, "UV_PROJECT": str(tmp_path / "missing-project")},
+            "does not exist",
+        ),
+        (
+            {**base_env, "UV_PROJECT": str(non_project_dir)},
+            "does not resolve to a uv project",
+        ),
+        (
+            {
+                **base_env,
+                "UV_PROJECT_ENVIRONMENT": str(tmp_path / "missing-hook-venv"),
+            },
+            "is missing or does not satisfy",
+        ),
+    ):
+        invalid_res = subprocess.run(
+            [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+            cwd=linked,
+            env=invalid_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        assert invalid_res.returncode == 1, (
+            expected_diag,
+            invalid_res.stdout,
+            invalid_res.stderr,
+        )
+        assert expected_diag in invalid_res.stderr
+        assert not invalid_res.stdout
+
 
 def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, hook_env):
     """Joint native uv acceptance: shared venv, candidate Hook & CLI/Verify, and dependency drift."""
@@ -1481,6 +1591,24 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
     assert "uv pip uninstall --python" in refused_commit.stderr
     assert not list(directory.glob("*.json")) if directory.exists() else True
 
+    # F06/E2-R real uv refusal: relative UV_PROJECT_ENVIRONMENT and subdir UV_PROJECT
+    # both resolve to primary/.venv and refuse before any hook invocation starts.
+    for override_env in (
+        {**clean_env, "UV_PROJECT": str(root), "UV_PROJECT_ENVIRONMENT": ".venv"},
+        {**clean_env, "UV_PROJECT": str(root / "src")},
+    ):
+        refused_override_commit = _run(
+            linked,
+            override_env,
+            "git",
+            "commit",
+            "-m",
+            "must refuse pre-migration hook with explicit UV_PROJECT override",
+            exit_code=1,
+        )
+        assert "already binds engineering_ci" in refused_override_commit.stderr
+        assert not list(directory.glob("*.json")) if directory.exists() else True
+
     sh_bin = shutil.which("sh", path=clean_env.get("PATH"))
     assert sh_bin, "POSIX sh executable not found"
     refused_entry = _run(
@@ -1561,6 +1689,36 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         exit_code=1,
     )
     assert "ModuleNotFoundError" in retired_missing.stderr
+
+    # F06/E2-R real uv post-migration positive check: relative UV_PROJECT_ENVIRONMENT
+    # and subdir UV_PROJECT both bind primary/.venv (sys.prefix), linked/src, and no retired helper.
+    for override_env in (
+        {**clean_env, "UV_PROJECT": str(root), "UV_PROJECT_ENVIRONMENT": ".venv"},
+        {**clean_env, "UV_PROJECT": str(root / "src")},
+    ):
+        hook_probe = _run(
+            linked,
+            override_env,
+            sh_bin,
+            "-c",
+            (
+                ". scripts/eci-env.sh && _configure_worktree_uv_env && "
+                "uv run --locked --no-sync python -P -c "
+                "'import importlib.util, json, pathlib, sys, engineering_ci; "
+                "print(json.dumps({"
+                '"prefix": str(pathlib.Path(sys.prefix).resolve()), '
+                '"pkg": str(pathlib.Path(engineering_ci.__file__).resolve()), '
+                '"retired": importlib.util.find_spec("engineering_ci.retired_helper") is not None'
+                "}))'"
+            ),
+        )
+        probe_data = json.loads(hook_probe.stdout.strip().splitlines()[-1])
+        assert Path(probe_data["prefix"]).resolve() == (root / ".venv").resolve()
+        assert (
+            Path(probe_data["pkg"]).resolve()
+            == (linked / "src" / "engineering_ci" / "__init__.py").resolve()
+        )
+        assert probe_data["retired"] is False
 
     # 1. Real pre-commit & pre-push in linked worktree with NO local .venv and NO uv/PYTHONPATH overrides.
     expected_hook_source = str(hook_checks_py.resolve())
