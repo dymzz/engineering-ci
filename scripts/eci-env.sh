@@ -323,6 +323,8 @@ eci_entry_resolve() {
         return 1
       fi
       ECI_HOOK_EXPORT_PROJECT=1
+    elif [ "$ECI_IS_SOURCE_CHECKOUT" = 1 ]; then
+      ECI_PROJECT_ROOT=$ECI_WORKTREE_ROOT
     elif _eci_found_project=$(_eci_discover_project_root "$ECI_WORKTREE_ROOT"); then
       ECI_PROJECT_ROOT=$_eci_found_project
     fi
@@ -574,25 +576,24 @@ _eci_validate_interpreter() {
     _eci_maintenance_hint
     return 1
   fi
-  _eci_prefix=$(PYTHONPATH='' "$ECI_PYTHON" -P -c 'import sys; print(sys.prefix)' </dev/null 2>/dev/null) || {
-    _eci_error "cannot start the selected interpreter: $ECI_PYTHON"
+  _eci_prefix_check=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
+import pathlib
+import sys
+
+actual = pathlib.Path(sys.prefix).resolve()
+expected = pathlib.Path(sys.argv[1]).resolve()
+if actual != expected:
+    print(f"selected interpreter uses sys.prefix {sys.prefix} ({actual}), not {sys.argv[1]} ({expected})")
+    raise SystemExit(2)
+' "$(_eci_native_path "$ECI_ENV_DIR")" </dev/null 2>&1) || {
+    if [ -n "$_eci_prefix_check" ]; then
+      _eci_error "$_eci_prefix_check"
+    else
+      _eci_error "cannot start the selected interpreter: $ECI_PYTHON"
+    fi
     _eci_maintenance_hint
     return 1
   }
-  if _eci_is_windows; then
-    _eci_prefix=$(_eci_unix_path "$_eci_prefix")
-    _eci_env_cmp=$(cd "$ECI_ENV_DIR" && pwd -P)
-    _eci_prefix_cmp=$(printf '%s' "$_eci_prefix" | tr '[:upper:]' '[:lower:]')
-    _eci_env_cmp=$(printf '%s' "$_eci_env_cmp" | tr '[:upper:]' '[:lower:]')
-  else
-    _eci_prefix_cmp=$_eci_prefix
-    _eci_env_cmp=$(cd "$ECI_ENV_DIR" && pwd -P)
-  fi
-  if [ "$_eci_prefix_cmp" != "$_eci_env_cmp" ]; then
-    _eci_error "selected interpreter uses sys.prefix $_eci_prefix, not $ECI_ENV_DIR"
-    _eci_maintenance_hint
-    return 1
-  fi
 
   _eci_expected_python=""
   if [ -f "$ECI_PROJECT_ROOT/.python-version" ]; then

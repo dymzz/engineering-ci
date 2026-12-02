@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_hooks import _git_sh_env, git
+from test_hooks import _git_sh_env, git, make_directory_link
 from test_native_hooks import _clean_uv_env, _create_test_venv
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1055,3 +1055,48 @@ def test_entry_full_verify_requires_dagger(tmp_path, entry_env):
     assert result.returncode != 0
     assert "dagger is not available" in result.stderr
     assert not log.exists()
+
+
+def test_entry_accepts_symlinked_default_venv_and_rejects_different_env(
+    tmp_path, entry_env
+):
+    """Symlinked/junctioned default .venv matches explicit selection; distinct envs are rejected."""
+    repo = tmp_path / "symlink-repo"
+    _init_repo(repo, entry_env)
+    real_venv = tmp_path / "external-real-venv"
+    _create_test_venv(real_venv)
+    make_directory_link(repo / ".venv", real_venv)
+
+    default_res = _entry(repo, entry_env, "cli", "version", "--help")
+    assert default_res.returncode == 0, default_res.stdout + default_res.stderr
+    default_payload = _json_output(default_res)
+    assert Path(default_payload["prefix"]).resolve() == real_venv.resolve()
+
+    explicit_res = _entry(
+        repo, entry_env, "--environment", ".venv", "cli", "version", "--help"
+    )
+    assert explicit_res.returncode == 0, explicit_res.stdout + explicit_res.stderr
+    explicit_payload = _json_output(explicit_res)
+    assert Path(explicit_payload["prefix"]).resolve() == real_venv.resolve()
+
+    # A genuinely different environment whose launcher runs another venv's sys.prefix is refused.
+    mismatched = tmp_path / "mismatched-venv"
+    bin_dir = mismatched / "bin"
+    bin_dir.mkdir(parents=True)
+    real_python = (
+        real_venv / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else real_venv / "bin" / "python"
+    )
+    fake_launcher = bin_dir / "python"
+    fake_launcher.write_text(
+        f'#!/bin/sh\nexec "{real_python.as_posix()}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    fake_launcher.chmod(0o755)
+    refused = _entry(
+        repo, entry_env, "--environment", str(mismatched), "cli", "version", "--help"
+    )
+    assert refused.returncode != 0
+    assert "selected interpreter uses sys.prefix" in refused.stderr

@@ -8,9 +8,11 @@ import signal
 import subprocess
 import sys
 import time
+import venv
 from pathlib import Path
 
 import pytest
+from test_hooks import make_directory_link
 
 from engineering_ci import verify_report
 from engineering_ci.cli import main, verify
@@ -165,6 +167,80 @@ def test_verify_prefers_sibling_lefthook_over_global_path(
     monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(tmp_path / "missing-lefthook"))
     with pytest.raises(FileNotFoundError, match="bound lefthook executable not found"):
         verify._lefthook_binary()
+
+
+def test_verify_distinguishes_real_venvs_sharing_base_python_and_accepts_alias(
+    tmp_path,
+):
+    """R3-R: Two real venvs sharing one base Python stay distinct while same-venv aliases match."""
+    repo_root = Path(__file__).resolve().parents[1]
+    venv_a = tmp_path / "venv-a"
+    venv_b = tmp_path / "venv-b"
+    venv.create(venv_a, with_pip=False)
+    venv.create(venv_b, with_pip=False)
+    alias_b = tmp_path / "venv-b-alias"
+    make_directory_link(alias_b, venv_b)
+
+    bin_sub = "Scripts" if os.name == "nt" else "bin"
+    py_name = "python.exe" if os.name == "nt" else "python"
+    lh_name = "lefthook.exe" if os.name == "nt" else "lefthook"
+    py_a = venv_a / bin_sub / py_name
+    py_b = venv_b / bin_sub / py_name
+    py_alias_b = alias_b / bin_sub / py_name
+    lh_a = venv_a / bin_sub / lh_name
+    lh_b = venv_b / bin_sub / lh_name
+    lh_a.write_bytes(b"stub-a")
+    lh_b.write_bytes(b"stub-b")
+
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in {"ECI_BOUND_PYTHON", "ECI_BOUND_LEFTHOOK"}
+    }
+    base_env["PYTHONPATH"] = str(repo_root / "src")
+
+    def resolve_from(python_path, extra_env=None):
+        result = subprocess.run(
+            [
+                str(python_path),
+                "-P",
+                "-c",
+                "from engineering_ci.cli import verify; print(verify._lefthook_binary())",
+            ],
+            env={**base_env, **(extra_env or {})},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return Path(result.stdout.strip()).resolve()
+
+    # 1. Clean B selects B's lefthook.
+    assert resolve_from(py_b) == lh_b.resolve()
+    # 2. Inherited A binding must NOT be adopted by B even when A and B symlink the same base Python.
+    assert (
+        resolve_from(
+            py_b,
+            {"ECI_BOUND_PYTHON": str(py_a), "ECI_BOUND_LEFTHOOK": str(lh_a)},
+        )
+        == lh_b.resolve()
+    )
+    # 3. Same-venv B binding is accepted.
+    assert (
+        resolve_from(
+            py_b,
+            {"ECI_BOUND_PYTHON": str(py_b), "ECI_BOUND_LEFTHOOK": str(lh_b)},
+        )
+        == lh_b.resolve()
+    )
+    # 4. Directory-symlink alias of B is recognized as the same environment.
+    assert (
+        resolve_from(
+            py_b,
+            {"ECI_BOUND_PYTHON": str(py_alias_b), "ECI_BOUND_LEFTHOOK": str(lh_b)},
+        )
+        == lh_b.resolve()
+    )
 
 
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):

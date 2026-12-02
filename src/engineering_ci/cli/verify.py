@@ -31,12 +31,24 @@ _TIMING_BOUNDARIES = {
 }
 
 
+def _launcher_identity(path: str) -> tuple[Path, str]:
+    """Identify a Python launcher by its resolved bin directory and filename.
+
+    Resolves directory symlinks (so aliases of the same venv match) without
+    dereferencing the launcher binary itself (so distinct POSIX venvs that
+    symlink the same base Python interpreter remain distinct).
+    """
+    launcher = Path(os.path.abspath(path))
+    name = launcher.name.casefold() if os.name == "nt" else launcher.name
+    return launcher.parent.resolve(), name
+
+
 def _lefthook_binary():
     bound = os.environ.get("ECI_BOUND_LEFTHOOK")
     bound_python = os.environ.get("ECI_BOUND_PYTHON")
     use_bound = bool(bound) and (
         not bound_python
-        or Path(bound_python).resolve() == Path(sys.executable).resolve()
+        or _launcher_identity(bound_python) == _launcher_identity(sys.executable)
     )
     if use_bound:
         candidate = Path(bound)

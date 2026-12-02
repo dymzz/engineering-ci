@@ -1726,6 +1726,128 @@ def test_hook_python_version_compatibility_uses_native_uv_not_grep_equality(
     assert (consumer / "uv.lock").read_bytes() == lock_before
 
 
+def test_hook_managed_checkout_pins_project_root_against_parent_project(
+    tmp_path, hook_env
+):
+    """R2a-R: Managed ECI checkout never silently falls back to a parent project's lock."""
+    parent = tmp_path / "parent-project"
+    parent.mkdir()
+    (parent / "pyproject.toml").write_text(
+        '[project]\nname = "parent-project"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.12"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    (parent / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
+    _create_test_venv(parent / ".venv")
+    parent_marker = tmp_path / "parent-tool-ran.flag"
+    _install_stub_lefthook(parent / ".venv")
+    parent_lh = (
+        parent / ".venv" / ("Scripts" if os.name == "nt" else "bin") / "lefthook"
+    )
+    parent_lh.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = "version" ]; then printf "2.2.2\\n"; exit 0; fi\n'
+        + f'printf "parent\\n" > "{parent_marker.as_posix()}"\n'.encode()
+        + b'printf "PROJECT=%s\\n" "$ECI_PROJECT_ROOT"\n'
+        b'printf "TOOL=parent\\n"\n'
+    )
+    parent_lh.chmod(0o755)
+
+    child_eci = parent / "nested-eci"
+    _init(child_eci, hook_env)
+    (child_eci / "src/engineering_ci/cli").mkdir(parents=True)
+    (child_eci / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "child"\n')
+    (child_eci / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
+    child_pyproject = '[project]\nname = "engineering-ci"\nversion = "0.1.0"\n'
+    child_lock = 'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n'
+    (child_eci / "pyproject.toml").write_text(child_pyproject, encoding="utf-8")
+    (child_eci / "uv.lock").write_text(child_lock, encoding="utf-8")
+    _create_test_venv(child_eci / ".venv")
+    child_marker = tmp_path / "child-tool-ran.flag"
+    _install_stub_lefthook(child_eci / ".venv")
+    child_lh = (
+        child_eci / ".venv" / ("Scripts" if os.name == "nt" else "bin") / "lefthook"
+    )
+    child_lh.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = "version" ]; then printf "2.2.2\\n"; exit 0; fi\n'
+        + f'printf "child\\n" > "{child_marker.as_posix()}"\n'.encode()
+        + b'printf "TOOL=child\\n"\n'
+    )
+    child_lh.chmod(0o755)
+
+    child_consumer = parent / "nested-consumer"
+    _init(child_consumer, hook_env)
+    (child_consumer / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_bytes(
+        b"#!/bin/sh\n"
+        b'if [ "$1" = "cache" ] && [ "$2" = "dir" ]; then printf "/tmp/eci-stub-cache\\n"; exit 0; fi\n'
+        b'if [ "$1" = "sync" ]; then exit 0; fi\n'
+        b"exit 99\n"
+    )
+    uv_stub.chmod(0o755)
+    base_env = _clean_uv_env(hook_env, extra_path=bin_dir)
+    sh_bin = shutil.which("sh", path=base_env.get("PATH"))
+    assert sh_bin
+
+    def run_hook(cwd, extra_env=None):
+        parent_marker.unlink(missing_ok=True)
+        child_marker.unlink(missing_ok=True)
+        env = {**base_env, **(extra_env or {})}
+        return subprocess.run(
+            [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+
+    # 1. Managed ECI with both pyproject.toml and uv.lock succeeds using its own root.
+    ok = run_hook(child_eci)
+    assert ok.returncode == 0, _diagnostic(ok)
+    assert child_marker.exists() and not parent_marker.exists()
+
+    # 2-4. Missing manifest only, missing lock only, and missing both all refuse without
+    #      falling back to the parent project or launching any tool.
+    for remove_manifest, remove_lock in ((True, False), (False, True), (True, True)):
+        if remove_manifest:
+            (child_eci / "pyproject.toml").unlink(missing_ok=True)
+        if remove_lock:
+            (child_eci / "uv.lock").unlink(missing_ok=True)
+        refused = run_hook(child_eci)
+        assert refused.returncode == 1, (
+            remove_manifest,
+            remove_lock,
+            _diagnostic(refused),
+        )
+        assert (
+            "project metadata (pyproject.toml and uv.lock) is missing" in refused.stderr
+        )
+        assert not child_marker.exists() and not parent_marker.exists()
+        (child_eci / "pyproject.toml").write_text(child_pyproject, encoding="utf-8")
+        (child_eci / "uv.lock").write_text(child_lock, encoding="utf-8")
+
+    # 5. Explicit UV_PROJECT=parent still intentionally targets the parent project.
+    (child_eci / "pyproject.toml").unlink()
+    (child_eci / "uv.lock").unlink()
+    explicit_parent = run_hook(child_eci, {"UV_PROJECT": str(parent)})
+    assert explicit_parent.returncode == 0, _diagnostic(explicit_parent)
+    assert parent_marker.exists() and not child_marker.exists()
+
+    # 6. Independent consumer checkout preserves upward parent project discovery.
+    consumer_res = run_hook(child_consumer)
+    assert consumer_res.returncode == 0, _diagnostic(consumer_res)
+    assert parent_marker.exists() and not child_marker.exists()
+
+
 def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, hook_env):
     """Joint native uv acceptance: shared venv, candidate Hook & CLI/Verify, and dependency drift."""
     root = tmp_path / "primary"
