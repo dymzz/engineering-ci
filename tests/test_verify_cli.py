@@ -147,7 +147,18 @@ def test_verify_prefers_sibling_lefthook_over_global_path(
     global_lh.write_bytes(b"")
     monkeypatch.setattr(verify.sys, "executable", str(fake_python))
     monkeypatch.setenv("PATH", str(global_bin))
+    monkeypatch.delenv("ECI_BOUND_LEFTHOOK", raising=False)
     assert verify._lefthook_binary() == str(sibling)
+
+    bound = tmp_path / "bound" / ("lefthook.exe" if os.name == "nt" else "lefthook")
+    bound.parent.mkdir()
+    bound.write_bytes(b"")
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(bound))
+    assert verify._lefthook_binary() == str(bound)
+
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(tmp_path / "missing-lefthook"))
+    with pytest.raises(FileNotFoundError, match="bound lefthook executable not found"):
+        verify._lefthook_binary()
 
 
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):
@@ -273,8 +284,24 @@ def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
 
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir()
+    other_dir = tmp_path / "other project"
+    other_dir.mkdir()
     dagger_log = tmp_path / "dagger-path.txt"
-    gate_log = tmp_path / "gate-path.txt"
+    gate_log = tmp_path / "gate-info.json"
+    ci_gate_py = (
+        "import json, os, pathlib, sys\n"
+        "target = pathlib.Path(sys.argv[2])\n"
+        "assert sys.argv[1] == 'gate'\n"
+        "assert (target / 'report.json').is_file()\n"
+        f"pathlib.Path({gate_log.as_posix()!r}).write_text(json.dumps({{\n"
+        "    'target': str(target),\n"
+        "    'executable': str(pathlib.Path(sys.executable).resolve()),\n"
+        "    'prefix': str(pathlib.Path(sys.prefix).resolve()),\n"
+        "    'cwd': str(pathlib.Path.cwd().resolve()),\n"
+        "}), encoding='utf-8')\n"
+    )
+    ci_gate_src = tmp_path / "ci_gate_template.py"
+    ci_gate_src.write_text(ci_gate_py, encoding="utf-8", newline="\n")
     dagger_stub = bin_dir / "dagger"
     dagger_stub.write_text(
         "#!/bin/sh\n"
@@ -290,7 +317,7 @@ def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
         f'printf "%s" "$out" > "{dagger_log.as_posix()}"\n'
         'printf "0\\n" > "$out/exit-code.txt"\n'
         'printf \'{"schema_version":1,"exit_code":0,"counts":{"tests":1,"passed":1,"failures":0,"errors":0,"skipped":0}}\\n\' > "$out/report.json"\n'
-        'printf "pass\\n" > "$out/ci.py"\n',
+        f'cp "{ci_gate_src.as_posix()}" "$out/ci.py"\n',
         encoding="utf-8",
         newline="\n",
     )
@@ -298,10 +325,8 @@ def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
     uv_stub = bin_dir / "uv"
     uv_stub.write_text(
         "#!/bin/sh\n"
-        'last=""\n'
-        'for arg in "$@"; do last="$arg"; done\n'
-        f'printf "%s" "$last" > "{gate_log.as_posix()}"\n'
-        'test -f "$last/report.json"\n',
+        'printf "unexpected uv call in verify-core-tests.sh: %s\\n" "$*" >&2\n'
+        "exit 99\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -310,6 +335,7 @@ def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
     monkeypatch.setenv(
         "PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
     )
+    monkeypatch.setenv("UV_WORKING_DIR", str(other_dir))
     monkeypatch.chdir(repo)
 
     out = repo / ".artifacts" / "verify"
@@ -319,7 +345,12 @@ def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
     expected_core = (receipt_path.parent / "core-tests").resolve()
     assert " " in str(expected_core)
     assert Path(dagger_log.read_text(encoding="utf-8")).resolve() == expected_core
-    assert Path(gate_log.read_text(encoding="utf-8")).resolve() == expected_core
+    gate_info = json.loads(gate_log.read_text(encoding="utf-8"))
+    assert Path(gate_info["target"]).resolve() == expected_core
+    assert Path(gate_info["executable"]).resolve() == Path(sys.executable).resolve()
+    assert Path(gate_info["prefix"]).resolve() == Path(sys.prefix).resolve()
+    assert Path(gate_info["cwd"]).resolve() == repo.resolve()
+    assert not (other_dir / ".venv").exists()
     receipt = json.loads(receipt_path.read_bytes())
     assert receipt["native_exit_code"] == 0
     assert receipt["child_references"]["job"] == "core-tests"

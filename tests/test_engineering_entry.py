@@ -89,6 +89,7 @@ def main(argv):
 
 FAKE_CLI = """\
 import json
+import os
 import pathlib
 import sys
 
@@ -100,6 +101,9 @@ print(json.dumps({
     "marker": engineering_ci.MARKER,
     "cwd": str(pathlib.Path.cwd()),
     "argv": sys.argv[1:],
+    "bound_python": os.environ.get("ECI_BOUND_PYTHON"),
+    "bound_lefthook": os.environ.get("ECI_BOUND_LEFTHOOK"),
+    "uv_working_dir": os.environ.get("UV_WORKING_DIR"),
 }))
 """
 
@@ -425,6 +429,7 @@ def test_entry_ignores_inherited_binding_tool_and_cache_overrides(tmp_path, entr
             "PYTHONPATH": str(primary / "src"),
             "UV_CACHE_DIR": str(tmp_path / "inherited cache"),
             "UV_NO_CACHE": "1",
+            "UV_WORKING_DIR": str(tmp_path / "other working dir"),
             "UV_NO_DEV": "1",
             "UV_NO_GROUP": "dev",
             "UV_PYTHON": str(tmp_path / "missing-python"),
@@ -832,12 +837,29 @@ def test_entry_full_verify_requires_bound_lefthook(tmp_path, entry_env):
     assert not log.exists()
 
     _write_tools(primary / ".venv", lefthook=True)
-    ready = _entry(linked, env, "verify", "--out", ".artifacts/verify")
+    ready = _entry(
+        linked,
+        {**env, "UV_WORKING_DIR": str(tmp_path / "other working dir")},
+        "verify",
+        "--out",
+        ".artifacts/verify",
+    )
     assert ready.returncode == 0, ready.stdout + ready.stderr
-    assert _json_output(ready)["tool"] == "cli"
+    payload = _json_output(ready)
+    assert payload["tool"] == "cli"
+    assert (
+        Path(payload["bound_python"]).resolve().parent
+        == _venv_bin(primary / ".venv").resolve()
+    )
+    assert (
+        Path(payload["bound_lefthook"]).resolve()
+        == (_venv_bin(primary / ".venv") / "lefthook").resolve()
+    )
+    assert payload["uv_working_dir"] is None
     lines = _sync_lines(log)
     assert "--no-dev" in lines[0]
     assert "--group dev" not in lines[0]
+    assert "--directory " in lines[0]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell wrapper is Windows-only")

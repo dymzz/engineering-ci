@@ -9,7 +9,7 @@ _configure_worktree_uv_env
 
 case "$2" in
   pre-commit)
-    exec uv run --locked --no-sync lefthook run pre-commit --no-stage-fixed
+    exec "$ECI_BOUND_LEFTHOOK" run pre-commit --no-stage-fixed
     ;;
   pre-push)
     {
@@ -17,9 +17,9 @@ case "$2" in
       remote_location=$(printf '%s' "$4" | base64 | tr -d '[:space:]')
       printf 'ECI-PRE-PUSH:%s:%s:' "$remote_name" "$remote_location"
       cat
-    } | uv run --locked --no-sync lefthook run pre-push
+    } | "$ECI_BOUND_LEFTHOOK" run pre-push
     ;;
   *)
-    exec uv run --locked --no-sync lefthook "$@"
+    exec "$ECI_BOUND_LEFTHOOK" "$@"
     ;;
 esac

@@ -898,6 +898,108 @@ def test_pytest_runner_keeps_explicit_safe_path_without_cwd(
     assert _origin(root) == (site / "probe_mod.py").resolve()
 
 
+@pytest.mark.parametrize("mode", ["consumer", "source"])
+def test_pytest_runner_preserves_empty_pythonpath_segments_under_safe_path(
+    tmp_path, monkeypatch, mode
+):
+    """Non-empty PYTHONPATH empty segments resolve cwd/sub-cwd even under PYTHONSAFEPATH=1."""
+    root, site, python = _consumer_repo_with_venv(
+        tmp_path, ["pytest", "iniconfig", "packaging", "pygments"]
+    )
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    sub = root / "subcwd"
+    sub.mkdir()
+    _copy_distributions(root, ["pluggy"])
+    (root / "pytest.py").write_text(
+        "raise SystemExit('cwd pytest shadow must not run')\n", encoding="utf-8"
+    )
+    (extra / "pytest.py").write_text(
+        "raise SystemExit('extra pytest shadow must not run')\n", encoding="utf-8"
+    )
+    (root / "cwd_unique.py").write_text("VALUE = 'parent'\n", encoding="utf-8")
+    (sub / "cwd_unique.py").write_text("VALUE = 'subcwd'\n", encoding="utf-8")
+    (extra / "extra_only.py").write_text("VALUE = 'extra'\n", encoding="utf-8")
+    (root / "tests/test_empty_segment.py").write_text(
+        "import os\n"
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n\n"
+        "import cwd_unique\n"
+        "import extra_only\n"
+        "import pluggy\n"
+        "import pytest\n\n"
+        "def test_empty_segment_semantics():\n"
+        f"    assert Path(pluggy.__file__).resolve().is_relative_to(Path({str(root.resolve())!r}))\n"
+        f"    assert Path(pytest.__file__).resolve().is_relative_to(Path({str(site.resolve())!r}))\n"
+        "    assert cwd_unique.VALUE == 'parent'\n"
+        "    assert extra_only.VALUE == 'extra'\n"
+        "    assert '' in os.environ['PYTHONPATH'].split(os.pathsep)\n"
+        "    child = subprocess.check_output(\n"
+        "        [sys.executable, '-P', '-c',\n"
+        "         'import cwd_unique, extra_only; print(cwd_unique.VALUE, extra_only.VALUE)'],\n"
+        "        cwd='subcwd',\n"
+        "        text=True,\n"
+        "    )\n"
+        "    assert child.strip() == 'subcwd extra'\n",
+        encoding="utf-8",
+    )
+    (root / "tests/test_no_cwd.py").write_text(
+        "import importlib.util\n"
+        "import subprocess\n"
+        "import sys\n\n"
+        "def test_unset_or_empty_pythonpath_has_no_cwd():\n"
+        "    assert importlib.util.find_spec('cwd_unique') is None\n"
+        "    child = subprocess.check_output(\n"
+        "        [sys.executable, '-P', '-c',\n"
+        "         'import importlib.util; print(importlib.util.find_spec(\"cwd_unique\") is None)'],\n"
+        "        cwd='subcwd',\n"
+        "        text=True,\n"
+        "    )\n"
+        "    assert child.strip() == 'True'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--import-mode=importlib")
+    extra_kwargs = {}
+    if mode == "source":
+        (root / "uv.lock").write_text(
+            f'version = 1\n\n[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+        extra_kwargs = {"lock_path": root / "uv.lock", "source_checkout": root}
+
+    def launch(target, pythonpath):
+        env = dict(os.environ)
+        if pythonpath is None:
+            env.pop("PYTHONPATH", None)
+        else:
+            env["PYTHONPATH"] = pythonpath
+        capture = {}
+        code = pytest_tool.run_pytest(
+            ["-q", target],
+            python=python,
+            root=root,
+            candidate_source=root / "src",
+            environment=env,
+            capture=capture,
+            **extra_kwargs,
+        )
+        return code, capture
+
+    for pythonpath in (f"{extra}{os.pathsep}", f"{os.pathsep}{extra}"):
+        code, capture = launch("tests/test_empty_segment.py", pythonpath)
+        assert code == 0, (pythonpath, capture)
+        assert Path(capture["tool"]).is_relative_to(site.resolve())
+
+    # Contrast: unset and empty-string PYTHONPATH add no cwd under PYTHONSAFEPATH=1.
+    _copy_distributions(site, ["pluggy"])
+    for pythonpath in (None, ""):
+        code, capture = launch("tests/test_no_cwd.py", pythonpath)
+        assert code == 0, (pythonpath, capture)
+        assert Path(capture["tool"]).is_relative_to(site.resolve())
+
+
 def test_pytest_runner_refuses_same_version_startup_shadow(repo, installed_pytest):
     root, _ = repo
     python, site = installed_pytest

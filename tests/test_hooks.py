@@ -830,7 +830,7 @@ def _git_sh_env():
 
 def _copy_lefthook_command(root):
     source_root = Path(__file__).resolve().parents[1]
-    for name in ("lefthook-arguments.sh", "eci-env.sh"):
+    for name in ("lefthook-arguments.sh", "eci-env.sh", "eci-hook-exec.sh"):
         path = Path("scripts") / name
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1008,7 +1008,7 @@ def test_lefthook_installs_pre_push_and_frames_the_original_git_arguments(
     enabled_yml = (
         repo_yml.split("\npre-push:\n", 1)[0]
         + "\npre-push:\n  jobs:\n    - name: capture-push\n      use_stdin: true\n"
-        + "      run: uv run --locked --no-sync python -P -m engineering_ci.cli hooks capture pre-push --framed-stdin --json\n"
+        + "      run: sh scripts/eci-hook-exec.sh python -P -m engineering_ci.cli hooks capture pre-push --framed-stdin --json\n"
     )
     (push_repo / "lefthook.yml").write_text(enabled_yml, encoding="utf-8")
     _copy_lefthook_command(push_repo)

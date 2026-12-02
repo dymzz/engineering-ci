@@ -200,11 +200,7 @@ def _load_consumer_pytest(native_pythonpath: str, cwd_entry: str | None = None):
     # Preserve native sys.path so legitimate consumer dependencies (such as
     # pluggy on PYTHONPATH or in the cwd) load normally while scoped tool
     # loading bypasses only explicit consumer shadows of pytest/_pytest.
-    entries = (
-        [entry for entry in native_pythonpath.split(os.pathsep) if entry]
-        if native_pythonpath
-        else []
-    )
+    entries = native_pythonpath.split(os.pathsep) if native_pythonpath else []
     if cwd_entry is not None:
         entries.append(cwd_entry)
     if not entries:
@@ -226,7 +222,7 @@ def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
     stale_checkouts = {}
 
     def is_stale(entry: str) -> bool:
-        path = Path(entry).resolve()
+        path = Path(entry or ".").resolve()
         if path.is_relative_to(prefix) or path.is_relative_to(base_prefix):
             return False
         owner = git_source.enclosing_git_checkout(path)
@@ -248,9 +244,7 @@ def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
 
 
 def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: str):
-    paths = (
-        [entry for entry in inherited.split(os.pathsep) if entry] if inherited else []
-    )
+    paths = inherited.split(os.pathsep) if inherited else []
     if checkout:
         prefix = Path(sys.prefix).resolve()
         if _installed_distribution("engineering-ci", prefix) is not None:
@@ -275,7 +269,7 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
             )
     paths = [source, *paths]
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
-    return list(dict.fromkeys(str(Path(entry).resolve()) for entry in paths))
+    return list(dict.fromkeys(str(Path(entry or ".").resolve()) for entry in paths))
 
 
 def _launch(

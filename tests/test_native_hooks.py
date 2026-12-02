@@ -82,12 +82,40 @@ def test_lefthook_fallback_preserves_empty_and_extra_arguments(tmp_path, hook_en
         ),
     )
     _run(root, hook_env, *LEFTHOOK, "install", "post-checkout")
+    stub_venv = tmp_path / "bound venv"
+    site = _create_test_venv(stub_venv)
+    dist = site / "lefthook-2.2.2.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: lefthook\nVersion: 2.2.2\n",
+        encoding="utf-8",
+    )
+    venv_bin = stub_venv / ("Scripts" if os.name == "nt" else "bin")
+    bound_lh = venv_bin / "lefthook"
+    bound_lh.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = "version" ]; then printf "2.2.2\\n"; exit 0; fi\n'
+        b'printf "<%s>\\n" "$@" >&2\n'
+    )
+    bound_lh.chmod(0o755)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     uv = bin_dir / "uv"
-    uv.write_bytes(b'#!/bin/sh\nprintf "<%s>\\n" "$@"\n')
+    uv.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = "cache" ] && [ "$2" = "dir" ]; then printf "/tmp/eci-stub-cache\\n"; exit 0; fi\n'
+        b'if [ "$1" = "sync" ]; then exit 0; fi\n'
+        b'printf "unexpected uv invocation: %s\\n" "$*" >&2\nexit 99\n'
+    )
     uv.chmod(0o755)
-    env = {**hook_env, "PATH": os.pathsep.join([str(bin_dir), hook_env["PATH"]])}
+    rogue_lh = bin_dir / "lefthook"
+    rogue_lh.write_bytes(
+        b'#!/bin/sh\nprintf "rogue PATH lefthook executed\\n" >&2\nexit 98\n'
+    )
+    rogue_lh.chmod(0o755)
+    env = {
+        **hook_env,
+        "UV_PROJECT_ENVIRONMENT": str(stub_venv),
+        "PATH": os.pathsep.join([str(bin_dir), hook_env["PATH"]]),
+    }
     args = ("path with spaces *", "", "third", "fourth", "fifth")
     result = _run(
         root,
@@ -99,7 +127,7 @@ def test_lefthook_fallback_preserves_empty_and_extra_arguments(tmp_path, hook_en
         "--",
         *args,
     )
-    forwarded = ("run", "--locked", "--no-sync", "lefthook", "run", "post-checkout")
+    forwarded = ("run", "post-checkout")
     assert result.stderr.splitlines() == [f"<{arg}>" for arg in (*forwarded, *args)]
 
 
@@ -871,6 +899,43 @@ def _create_test_venv(path, *pth_entries):
     return site_packages
 
 
+def _install_stub_lefthook(venv_path, *, version="2.2.2"):
+    site_packages = (
+        venv_path / "Lib" / "site-packages"
+        if os.name == "nt"
+        else next((venv_path / "lib").glob("python*/site-packages"))
+    )
+    dist = site_packages / f"lefthook-{version}.dist-info"
+    dist.mkdir(exist_ok=True)
+    (dist / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: lefthook\nVersion: {version}\n",
+        encoding="utf-8",
+    )
+    bin_dir = venv_path / ("Scripts" if os.name == "nt" else "bin")
+    tool = bin_dir / "lefthook"
+    tool.write_bytes(
+        f'#!/bin/sh\nif [ "$1" = "version" ]; then printf "{version}\\n"; exit 0; fi\n'.encode()
+        + b'printf "LEFTHOOK_BIN=%s\\n" "$0"\n'
+        b'printf "CWD=%s\\n" "$(pwd -P)"\n'
+        b'printf "UV_PROJECT_ENVIRONMENT=%s\\n" "${UV_PROJECT_ENVIRONMENT:-}"\n'
+        b'printf "UV_PROJECT=%s\\n" "${UV_PROJECT:-}"\n'
+        b'printf "UV_WORKING_DIR=%s\\n" "${UV_WORKING_DIR:-}"\n'
+        b'printf "UV_CACHE_DIR=%s\\n" "${UV_CACHE_DIR:-}"\n'
+        b'printf "ECI_BOUND_PYTHON=%s\\n" "${ECI_BOUND_PYTHON:-}"\n'
+        b'printf "ECI_BOUND_LEFTHOOK=%s\\n" "${ECI_BOUND_LEFTHOOK:-}"\n'
+        b'printf "PYTHONPATH=%s\\n" "${PYTHONPATH:-}"\n'
+        b'if [ -n "${ECI_BOUND_PYTHON:-}" ] && [ -f "$ECI_BOUND_PYTHON" ]; then\n'
+        b'  marker=$("$ECI_BOUND_PYTHON" -P -c "import engineering_ci; print(engineering_ci.MARKER)" </dev/null)\n'
+        b'  printf "MARKER=%s\\n" "$marker"\n'
+        b"fi\n"
+        b'if [ "$2" = "pre-push" ]; then\n'
+        b'  printf "STDIN=%s\\n" "$(cat)"\n'
+        b"fi\n"
+    )
+    tool.chmod(0o755)
+    return tool
+
+
 def _clean_uv_env(hook_env, *, extra_path=None):
     env = {
         key: value
@@ -879,10 +944,21 @@ def _clean_uv_env(hook_env, *, extra_path=None):
         not in {
             "UV_PROJECT",
             "UV_PROJECT_ENVIRONMENT",
+            "UV_WORKING_DIR",
+            "UV_CACHE_DIR",
+            "UV_NO_CACHE",
+            "UV_CONFIG_FILE",
+            "UV_NO_CONFIG",
             "PYTHONPATH",
             "VIRTUAL_ENV",
             "UV_NO_SYNC",
             "UV_PYTHON_DOWNLOADS",
+            "ECI_BOUND_PYTHON",
+            "ECI_BOUND_LEFTHOOK",
+            "ECI_BOUND_ENV",
+            "ECI_BOUND_PROJECT",
+            "ECI_BOUND_WORKTREE",
+            "ECI_BOUND_WORKTREE_SH",
         }
     }
     if extra_path is not None:
@@ -905,6 +981,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     git(primary, "add", "--all", env=hook_env)
     git(primary, "commit", "-qm", "baseline", env=hook_env)
     primary_site = _create_test_venv(primary / ".venv")
+    _install_stub_lefthook(primary / ".venv")
 
     git(primary, "worktree", "add", "-qb", "linked", str(linked), "HEAD", env=hook_env)
     (linked / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "linked"\n')
@@ -914,6 +991,10 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     uv_stub = bin_dir / "uv"
     uv_stub.write_bytes(
         b"#!/bin/sh\n"
+        b'if [ "${1:-}" = "cache" ] && [ "${2:-}" = "dir" ]; then\n'
+        b'  printf "/tmp/eci-stub-cache\\n"\n'
+        b"  exit 0\n"
+        b"fi\n"
         b'if [ "${1:-}" = "sync" ]; then\n'
         b'  if [ "${UV_STUB_FAIL_SYNC_CHECK:-}" = "1" ]; then\n'
         b'    printf "stub sync check failed (UV_PROJECT=%s)\\n" "${UV_PROJECT:-}" >&2\n'
@@ -921,22 +1002,15 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         b"  fi\n"
         b"  exit 0\n"
         b"fi\n"
-        b'printf "UV_PROJECT_ENVIRONMENT=%s\\n" "${UV_PROJECT_ENVIRONMENT:-}"\n'
-        b'printf "PYTHONPATH=%s\\n" "${PYTHONPATH:-}"\n'
-        b'if [ -n "${UV_PROJECT_ENVIRONMENT:-}" ] && [ -d "$UV_PROJECT_ENVIRONMENT" ]; then\n'
-        b'  if [ -x "$UV_PROJECT_ENVIRONMENT/Scripts/python.exe" ]; then\n'
-        b'    py="$UV_PROJECT_ENVIRONMENT/Scripts/python.exe"\n'
-        b"  else\n"
-        b'    py="$UV_PROJECT_ENVIRONMENT/bin/python"\n'
-        b"  fi\n"
-        b'  marker=$("$py" -P -c "import engineering_ci; print(engineering_ci.MARKER)" </dev/null)\n'
-        b'  printf "MARKER=%s\\n" "$marker"\n'
-        b"fi\n"
-        b'if [ "$6" = "pre-push" ]; then\n'
-        b'  printf "STDIN=%s\\n" "$(cat)"\n'
-        b"fi\n"
+        b'printf "unexpected uv invocation in hook: %s\\n" "$*" >&2\n'
+        b"exit 99\n"
     )
     uv_stub.chmod(0o755)
+    rogue_lefthook = bin_dir / "lefthook"
+    rogue_lefthook.write_bytes(
+        b'#!/bin/sh\nprintf "rogue PATH lefthook executed\\n" >&2\nexit 98\n'
+    )
+    rogue_lefthook.chmod(0o755)
     base_env = _clean_uv_env(hook_env, extra_path=bin_dir)
 
     def invoke(cwd, env, *args, stdin_text=None):
@@ -980,6 +1054,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
 
     # 2. A leftover linked/.venv (even populated) is NOT silently preferred over the default unified primary/.venv.
     linked_site = _create_test_venv(linked / ".venv")
+    _install_stub_lefthook(linked / ".venv")
     stale_leftover = invoke(linked, base_env, "run", "pre-commit")
     assert (
         Path(stale_leftover["UV_PROJECT_ENVIRONMENT"]).resolve()
@@ -1005,6 +1080,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     # 4. Explicit non-primary shared UV_PROJECT_ENVIRONMENT still binds linked/src independently.
     external_venv = tmp_path / "external shared venv"
     _create_test_venv(external_venv)
+    _install_stub_lefthook(external_venv)
     explicit_external = invoke(
         linked,
         {**base_env, "UV_PROJECT_ENVIRONMENT": str(external_venv)},
@@ -1065,6 +1141,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     git(sep_primary, "add", "--all", env=hook_env)
     git(sep_primary, "commit", "-qm", "sep baseline", env=hook_env)
     _create_test_venv(sep_primary / ".venv")
+    _install_stub_lefthook(sep_primary / ".venv")
     git(
         sep_primary,
         "worktree",
@@ -1084,12 +1161,30 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert git_source.shared_git_common_dir(sep_primary.resolve(), sep_linked.resolve())
     assert git_source.registered_worktree(primary.resolve(), linked.resolve())
     # Without core.worktree, Git stores no back-pointer from sep.git to sep_primary,
-    # so the wrapper does not guess a wrong parent .venv while still binding sep_linked/src.
+    # so the wrapper refuses when no local .venv exists (never fabricating a parent .venv),
+    # and uses a local .venv once present without setting UV_PROJECT_ENVIRONMENT.
+    sh_bin_sep = shutil.which("sh", path=base_env.get("PATH"))
+    assert sh_bin_sep
+    sep_missing = subprocess.run(
+        [sh_bin_sep, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+        cwd=sep_linked,
+        env=base_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert sep_missing.returncode == 1
+    assert not (sep_linked / ".venv").exists()
+    _create_test_venv(sep_linked / ".venv")
+    _install_stub_lefthook(sep_linked / ".venv")
     sep_unconfigured = invoke(sep_linked, base_env, "run", "pre-commit")
     assert sep_unconfigured["UV_PROJECT_ENVIRONMENT"] == ""
     assert (
         Path(sep_unconfigured["PYTHONPATH"]).resolve() == (sep_linked / "src").resolve()
     )
+    shutil.rmtree(sep_linked / ".venv")
     # With core.worktree configured on sep.git, the primary checkout .venv resolves automatically.
     _run(
         tmp_path,
@@ -1123,6 +1218,20 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         "main",
         env=hook_env,
     )
+    bare_missing = subprocess.run(
+        [sh_bin_sep, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+        cwd=bare_wt,
+        env=base_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert bare_missing.returncode == 1
+    assert not (bare_wt / ".venv").exists()
+    _create_test_venv(bare_wt / ".venv")
+    _install_stub_lefthook(bare_wt / ".venv")
     bare_out = invoke(bare_wt, base_env, "run", "pre-commit")
     assert bare_out["UV_PROJECT_ENVIRONMENT"] == ""
     assert Path(bare_out["PYTHONPATH"]).resolve() == (bare_wt / "src").resolve()
@@ -1135,6 +1244,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     git(consumer, "add", "--all", env=hook_env)
     git(consumer, "commit", "-qm", "consumer baseline", env=hook_env)
     _create_test_venv(consumer / ".venv", primary / "src")
+    _install_stub_lefthook(consumer / ".venv")
     git(
         consumer,
         "worktree",
@@ -1157,13 +1267,19 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     (linked / "pyproject.toml").write_text(
         "[project]\nname='linked-cwd'\n", encoding="utf-8"
     )
-    (linked / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (linked / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
     managed_project = tmp_path / "explicit managed project"
     managed_project.mkdir()
     (managed_project / "pyproject.toml").write_text(
         "[project]\nname='managed-project'\n", encoding="utf-8"
     )
-    (managed_project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (managed_project / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
     sh_bin = shutil.which("sh", path=base_env.get("PATH"))
     assert sh_bin
     for env_override, expected_lock, expected_env in (
@@ -1439,6 +1555,53 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         assert expected_diag in invalid_res.stderr
         assert not invalid_res.stdout
 
+    # 14. F06/E2-R direct binding: ignores inherited UV_WORKING_DIR/UV_CACHE_DIR,
+    #     binds the exact venv lefthook binary, and refuses missing venv lefthook
+    #     without falling back to a rogue PATH lefthook.
+    other_working_dir = tmp_path / "other working dir"
+    other_working_dir.mkdir()
+    direct_out = invoke(
+        linked,
+        {
+            **base_env,
+            "UV_WORKING_DIR": str(other_working_dir),
+            "UV_CACHE_DIR": str(tmp_path / "inherited-cache"),
+        },
+        "run",
+        "pre-commit",
+    )
+    assert direct_out["UV_WORKING_DIR"] == ""
+    assert direct_out["UV_CACHE_DIR"] == ""
+    assert (
+        Path(direct_out["ECI_BOUND_LEFTHOOK"])
+        .resolve()
+        .is_relative_to((primary / ".venv").resolve())
+    )
+    assert (
+        Path(direct_out["ECI_BOUND_PYTHON"])
+        .resolve()
+        .is_relative_to((primary / ".venv").resolve())
+    )
+    assert direct_out["MARKER"] == "linked"
+    assert not (other_working_dir / ".venv").exists()
+
+    no_lh_venv = tmp_path / "no-lefthook-venv"
+    _create_test_venv(no_lh_venv)
+    missing_lh = subprocess.run(
+        [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+        cwd=linked,
+        env={**base_env, "UV_PROJECT_ENVIRONMENT": str(no_lh_venv)},
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert missing_lh.returncode == 1
+    assert "lefthook is not available" in missing_lh.stderr
+    assert "rogue PATH lefthook" not in missing_lh.stderr
+    assert not missing_lh.stdout
+
 
 def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, hook_env):
     """Joint native uv acceptance: shared venv, candidate Hook & CLI/Verify, and dependency drift."""
@@ -1690,11 +1853,23 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
     )
     assert "ModuleNotFoundError" in retired_missing.stderr
 
-    # F06/E2-R real uv post-migration positive check: relative UV_PROJECT_ENVIRONMENT
-    # and subdir UV_PROJECT both bind primary/.venv (sys.prefix), linked/src, and no retired helper.
+    # F06/E2-R real uv post-migration positive check: relative UV_PROJECT_ENVIRONMENT,
+    # subdir UV_PROJECT, and inherited UV_WORKING_DIR all bind primary/.venv (sys.prefix),
+    # linked/src, exact bound lefthook, linked cwd, and no retired helper.
+    other_working_dir = tmp_path / "other uv working dir"
+    other_working_dir.mkdir()
+    (other_working_dir / "pyproject.toml").write_text(
+        '[project]\nname = "other-project"\nversion = "0.0.0"\n', encoding="utf-8"
+    )
     for override_env in (
         {**clean_env, "UV_PROJECT": str(root), "UV_PROJECT_ENVIRONMENT": ".venv"},
         {**clean_env, "UV_PROJECT": str(root / "src")},
+        {
+            **clean_env,
+            "UV_WORKING_DIR": str(other_working_dir),
+            "UV_CACHE_DIR": str(tmp_path / "inherited-uv-cache"),
+            "UV_NO_CACHE": "1",
+        },
     ):
         hook_probe = _run(
             linked,
@@ -1703,22 +1878,35 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
             "-c",
             (
                 ". scripts/eci-env.sh && _configure_worktree_uv_env && "
-                "uv run --locked --no-sync python -P -c "
-                "'import importlib.util, json, pathlib, sys, engineering_ci; "
+                '"$ECI_BOUND_PYTHON" -P -c '
+                "'import importlib.util, json, os, pathlib, sys, engineering_ci; "
                 "print(json.dumps({"
                 '"prefix": str(pathlib.Path(sys.prefix).resolve()), '
+                '"cwd": str(pathlib.Path.cwd().resolve()), '
                 '"pkg": str(pathlib.Path(engineering_ci.__file__).resolve()), '
+                '"lefthook": str(pathlib.Path(os.environ["ECI_BOUND_LEFTHOOK"]).resolve()), '
+                '"uv_working_dir": os.environ.get("UV_WORKING_DIR"), '
+                '"uv_cache_dir": os.environ.get("UV_CACHE_DIR"), '
                 '"retired": importlib.util.find_spec("engineering_ci.retired_helper") is not None'
                 "}))'"
             ),
         )
         probe_data = json.loads(hook_probe.stdout.strip().splitlines()[-1])
         assert Path(probe_data["prefix"]).resolve() == (root / ".venv").resolve()
+        assert Path(probe_data["cwd"]).resolve() == linked.resolve()
         assert (
             Path(probe_data["pkg"]).resolve()
             == (linked / "src" / "engineering_ci" / "__init__.py").resolve()
         )
+        assert (
+            Path(probe_data["lefthook"])
+            .resolve()
+            .is_relative_to((root / ".venv").resolve())
+        )
+        assert probe_data["uv_working_dir"] is None
+        assert probe_data["uv_cache_dir"] is None
         assert probe_data["retired"] is False
+        assert not (other_working_dir / ".venv").exists()
 
     # 1. Real pre-commit & pre-push in linked worktree with NO local .venv and NO uv/PYTHONPATH overrides.
     expected_hook_source = str(hook_checks_py.resolve())
@@ -2160,4 +2348,171 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         ],
     )
     assert _artifact(drift_binding, ".receipt")["status"] == "matched"
+    assert not (linked / ".venv").exists()
+
+    # 5. F06/E2-R real native Hook counterexamples on the SAME migrated primary/.venv:
+    #    (a) Inherited UV_WORKING_DIR=B + UV_CACHE_DIR + UV_NO_CACHE still runs real commit in linked
+    #        against primary/.venv without creating B/.venv or linked/.venv;
+    #    (b) Project uv.toml with no-cache=true is refused by the shared persistent cache contract;
+    #    (c) Removing lefthook from primary/.venv while runtime deps stay satisfied (uv sync --check --no-dev exit 0)
+    #        refuses commit without executing a rogue PATH lefthook marker; restoring dev deps unblocks commit.
+    sample_note.write_bytes(sample_note.read_bytes() + b"Direct binding check.\n")
+    git(linked, "add", "README.md", env=clean_env)
+    override_commit = _run(
+        linked,
+        {
+            **clean_env,
+            "UV_WORKING_DIR": str(other_working_dir),
+            "UV_CACHE_DIR": str(tmp_path / "rogue-cache-dir"),
+            "UV_NO_CACHE": "1",
+        },
+        "git",
+        "commit",
+        "-m",
+        "commit ignores inherited UV_WORKING_DIR and UV_CACHE_DIR",
+    )
+    assert expected_hook_source in _diagnostic(override_commit)
+    override_binding = _new_invocation(
+        directory,
+        override_commit,
+        [
+            index.invocation_path,
+            binding.invocation_path,
+            readme_binding.invocation_path,
+            drift_binding.invocation_path,
+        ],
+    )
+    assert _artifact(override_binding, ".receipt")["status"] == "matched"
+    assert not (other_working_dir / ".venv").exists()
+    assert not (linked / ".venv").exists()
+
+    sample_note.write_bytes(sample_note.read_bytes() + b"Cache policy check.\n")
+    git(linked, "add", "README.md", env=clean_env)
+    (linked / "uv.toml").write_text("no-cache = true\n", encoding="utf-8")
+    try:
+        nocache_commit = _run(
+            linked,
+            clean_env,
+            "git",
+            "commit",
+            "-m",
+            "blocked by persistent cache contract",
+            exit_code=1,
+        )
+        assert "no stable cache directory" in nocache_commit.stderr
+    finally:
+        (linked / "uv.toml").unlink(missing_ok=True)
+
+    _run(
+        root,
+        clean_env,
+        "uv",
+        "pip",
+        "uninstall",
+        "--python",
+        str(primary_python),
+        "lefthook",
+    )
+    # Confirm runtime-only check still exits 0 even though lefthook is absent.
+    _run(
+        linked,
+        shared_only_env,
+        "uv",
+        "sync",
+        "--project",
+        str(linked),
+        "--directory",
+        str(linked),
+        "--python",
+        str(primary_python),
+        "--no-python-downloads",
+        "--locked",
+        "--check",
+        "--no-install-project",
+        "--no-dev",
+        "--inexact",
+        "--offline",
+    )
+    rogue_bin = tmp_path / "rogue-path-bin"
+    rogue_bin.mkdir()
+    rogue_marker = tmp_path / "rogue-lefthook-ran.flag"
+    rogue_lh = rogue_bin / "lefthook"
+    rogue_lh.write_text(
+        f'#!/bin/sh\nprintf "ran\\n" > "{rogue_marker.as_posix()}"\nexit 0\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    rogue_lh.chmod(0o755)
+    if os.name == "nt":
+        (rogue_bin / "lefthook.cmd").write_text(
+            f'@echo ran>"{rogue_marker}"\r\n@exit /b 0\r\n', encoding="utf-8"
+        )
+    blocked_no_lh = _run(
+        linked,
+        {
+            **clean_env,
+            "PATH": os.pathsep.join([str(rogue_bin), clean_env.get("PATH", "")]),
+        },
+        "git",
+        "commit",
+        "-m",
+        "must refuse missing bound lefthook",
+        exit_code=1,
+    )
+    assert "lefthook is not available" in blocked_no_lh.stderr
+    assert not rogue_marker.exists()
+
+    restore_lh = subprocess.run(
+        [
+            "uv",
+            "sync",
+            "--locked",
+            "--no-install-project",
+            "--inexact",
+            "--group",
+            "dev",
+            "--offline",
+        ],
+        cwd=linked,
+        env=shared_only_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=120,
+    )
+    if restore_lh.returncode != 0:
+        _run(
+            linked,
+            shared_only_env,
+            "uv",
+            "sync",
+            "--locked",
+            "--no-install-project",
+            "--inexact",
+            "--group",
+            "dev",
+            timeout=120,
+        )
+    restored_commit = _run(
+        linked,
+        clean_env,
+        "git",
+        "commit",
+        "-m",
+        "admitted after restoring bound lefthook",
+    )
+    assert expected_hook_source in _diagnostic(restored_commit)
+    restored_binding = _new_invocation(
+        directory,
+        restored_commit,
+        [
+            index.invocation_path,
+            binding.invocation_path,
+            readme_binding.invocation_path,
+            drift_binding.invocation_path,
+            override_binding.invocation_path,
+        ],
+    )
+    assert _artifact(restored_binding, ".receipt")["status"] == "matched"
     assert not (linked / ".venv").exists()

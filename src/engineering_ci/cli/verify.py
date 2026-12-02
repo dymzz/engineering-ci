@@ -32,6 +32,12 @@ _TIMING_BOUNDARIES = {
 
 
 def _lefthook_binary():
+    bound = os.environ.get("ECI_BOUND_LEFTHOOK")
+    if bound:
+        candidate = Path(bound)
+        if candidate.is_file():
+            return str(candidate)
+        raise FileNotFoundError(f"bound lefthook executable not found: {bound}")
     names = ("lefthook.exe", "lefthook") if os.name == "nt" else ("lefthook",)
     # A virtual environment can link its Python launcher to the base interpreter.
     sibling_dir = Path(sys.executable).parent
@@ -383,17 +389,18 @@ def _verify(out):
             started_at_ns = time_ns()
             spawn_attempted = True
             cmd = (lefthook, "run", "verify", "--no-auto-install")
+            verify_env = {
+                **os.environ,
+                "ECI_VERIFY_CORE_TESTS_OUT": str(invocation.resolve() / "core-tests"),
+            }
+            verify_env.setdefault("ECI_BOUND_PYTHON", sys.executable)
+            verify_env.setdefault("ECI_BOUND_LEFTHOOK", lefthook)
             try:
                 proc = subprocess.Popen(
                     cmd,
                     stdout=stdout,
                     stderr=stderr,
-                    env={
-                        **os.environ,
-                        "ECI_VERIFY_CORE_TESTS_OUT": str(
-                            invocation.resolve() / "core-tests"
-                        ),
-                    },
+                    env=verify_env,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 _write_status_best_effort(

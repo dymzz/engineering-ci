@@ -113,9 +113,7 @@ case "$operation" in
     ;;
 esac
 
-if [ -n "${UV_CACHE_DIR:-}" ] || [ -n "${UV_NO_CACHE:-}" ] || [ -n "${UV_CONFIG_FILE:-}" ] || [ -n "${UV_NO_CONFIG:-}" ]; then
-  _eci_warn "ignoring inherited uv cache/config overrides for the normal entry; use host configuration or maintenance commands"
-fi
+_eci_warn_uv_overrides "normal entry"
 
 eci_entry_resolve normal "$environment" || exit $?
 eci_entry_validate "$scope" || exit $?

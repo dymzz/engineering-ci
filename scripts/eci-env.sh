@@ -104,6 +104,13 @@ _eci_warn() {
   printf 'engineering-ci entry: %s\n' "$*" >&2
 }
 
+_eci_warn_uv_overrides() {
+  _eci_override_scope=$1
+  if [ -n "${UV_CACHE_DIR:-}" ] || [ -n "${UV_NO_CACHE:-}" ] || [ -n "${UV_CONFIG_FILE:-}" ] || [ -n "${UV_NO_CONFIG:-}" ] || [ -n "${UV_WORKING_DIR:-}" ]; then
+    _eci_warn "ignoring inherited uv cache/config/working-dir overrides for the $_eci_override_scope; use host configuration or maintenance commands"
+  fi
+}
+
 # -- Existing Hook binding helpers (#170 behavior preserved) -----------------
 
 _resolve_primary_root() {
@@ -158,24 +165,13 @@ _eci_hook_env_failure() {
   exit "$_eci_fail_rc"
 }
 
-# Hook bootstrap shares project/environment discovery with eci_entry_resolve,
-# preserves explicit UV_PROJECT / UV_PROJECT_ENVIRONMENT layout resolution and
-# runtime-only --no-dev readiness, and enforces the shared ECI source-development
-# environment composition check once against the exact environment uv will use.
+# Hook bootstrap shares project/environment discovery, interpreter validation,
+# source-environment composition, persistent cache, runtime readiness, and
+# exact Lefthook verification with the normal entry once per Hook invocation,
+# then exports the bound interpreter and Lefthook executables for direct reuse.
 _configure_worktree_uv_env() {
-  git rev-parse --path-format=absolute --show-toplevel </dev/null >/dev/null 2>&1 || return 0
+  _eci_warn_uv_overrides "Hook entry"
   eci_entry_resolve hook || exit $?
-
-  if [ "${ECI_HOOK_EXPORT_PROJECT:-0}" = 1 ]; then
-    UV_PROJECT=$(_eci_native_path "$ECI_PROJECT_ROOT")
-    export UV_PROJECT
-  fi
-  if [ "${ECI_HOOK_EXPORT_ENV:-0}" = 1 ]; then
-    UV_PROJECT_ENVIRONMENT=$(_eci_native_path "$ECI_ENV_DIR")
-    export UV_PROJECT_ENVIRONMENT
-  fi
-  # Prevent an unrelated active virtualenv from hijacking the validated project env.
-  unset UV_ACTIVE
 
   _eci_native_project=$(_eci_native_path "$ECI_PROJECT_ROOT")
   _eci_native_env=$(_eci_native_path "$ECI_ENV_DIR")
@@ -192,38 +188,39 @@ _configure_worktree_uv_env() {
   if [ -n "$ECI_ENV_DIR" ] && [ -d "$ECI_ENV_DIR" ]; then
     _hook_python=$(_eci_find_env_python "$ECI_ENV_DIR" || true)
   fi
-
-  # 1. Enforce shared source-environment composition once per Hook entry (before
-  #    uv checks and Lefthook) whenever this Hook runs in or targets an ECI
-  #    source checkout. Do not silently skip when a locked project's target
-  #    environment or explicitly requested environment is missing.
-  if [ "$_eci_is_eci_target" = 1 ]; then
-    if [ -n "$_hook_python" ]; then
-      _eci_check_source_env_composition "$ECI_ENV_DIR" "$_hook_python" || exit $?
-    elif [ "$_eci_has_lock" = 1 ]; then
+  if [ -z "$_hook_python" ]; then
+    if [ "$_eci_has_lock" = 1 ]; then
       _eci_hook_env_failure "$ECI_PROJECT_ROOT" "$ECI_ENV_DIR" 1
-    elif [ -n "${UV_PROJECT_ENVIRONMENT:-}" ] || [ -n "${UV_PROJECT:-}" ]; then
-      _eci_error "selected Hook environment is missing or has no Python interpreter: $ECI_ENV_DIR"
-      exit 1
     fi
+    _eci_error "selected Hook environment is missing or has no Python interpreter: $ECI_ENV_DIR"
+    exit 1
   fi
 
-  # 2. Verify runtime environment readiness natively via read-only
-  #    `uv sync --locked --check --no-install-project --no-dev --inexact --offline`
-  #    bound explicitly to the same resolved project, environment and interpreter
-  #    without gating Hook runs on inapplicable full dev tools (such as ruff/pytest).
+  # 1. Validate the selected interpreter prefix and project Python version.
+  _eci_validate_interpreter || exit $?
+
+  # 2. Enforce shared source-environment composition once per Hook entry (before
+  #    uv checks and Lefthook) whenever this Hook runs in or targets an ECI
+  #    source checkout.
+  if [ "$_eci_is_eci_target" = 1 ]; then
+    _eci_check_source_env_composition "$ECI_ENV_DIR" "$ECI_PYTHON" || exit $?
+  fi
+
+  # 3. For locked projects, enforce the shared persistent cache contract,
+  #    read-only runtime readiness (`--no-dev`), and exact locked Lefthook
+  #    executable/metadata/version inside the selected environment.
+  ECI_LEFTHOOK_BIN=""
   if [ "$_eci_has_lock" = 1 ]; then
-    if [ -z "$_hook_python" ]; then
-      _eci_hook_env_failure "$ECI_PROJECT_ROOT" "$ECI_ENV_DIR" 1
-    fi
-    _hook_native_python=$(_eci_native_path "$_hook_python")
+    _eci_require_persistent_cache || exit $?
+    _hook_native_python=$(_eci_native_path "$ECI_PYTHON")
     # shellcheck disable=SC2030
     check_output=$(
       (
+        unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG UV_WORKING_DIR
         unset UV_NO_DEV UV_NO_GROUP UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_SYNC UV_ACTIVE
         UV_PROJECT_ENVIRONMENT="$_eci_native_env" UV_PROJECT="$_eci_native_project" \
           UV_PYTHON_DOWNLOADS=never \
-          uv sync --project "$_eci_native_project" --python "$_hook_native_python" --no-python-downloads --locked --check --no-install-project --no-dev --inexact --offline </dev/null
+          uv sync --project "$_eci_native_project" --directory "$_eci_native_project" --python "$_hook_native_python" --no-python-downloads --locked --check --no-install-project --no-dev --inexact --offline </dev/null
       ) 2>&1
     )
     check_rc=$?
@@ -231,9 +228,37 @@ _configure_worktree_uv_env() {
       printf '%s\n' "$check_output" >&2
       _eci_hook_env_failure "$ECI_PROJECT_ROOT" "$ECI_ENV_DIR" "$check_rc"
     fi
+    _eci_require_lefthook || exit $?
+  else
+    if ! ECI_LEFTHOOK_BIN=$(_eci_find_env_tool lefthook); then
+      _eci_error "lefthook is not available in $(eci_entry_bin_dir); the selected environment is not ready"
+      exit 1
+    fi
   fi
 
-  # 3. Independently bind candidate ECI source whenever executing inside an ECI
+  # 4. Export the validated interpreter, Lefthook binary, and clean uv scope
+  #    once so lefthook-arguments.sh and all internal Hook jobs execute directly
+  #    without re-resolving through `uv run`.
+  ECI_BOUND_PYTHON=$(_eci_native_path "$ECI_PYTHON")
+  ECI_BOUND_LEFTHOOK=$(_eci_native_path "$ECI_LEFTHOOK_BIN")
+  ECI_BOUND_ENV=$_eci_native_env
+  ECI_BOUND_PROJECT=$_eci_native_project
+  ECI_BOUND_WORKTREE=$(_eci_native_path "$ECI_WORKTREE_ROOT")
+  ECI_BOUND_WORKTREE_SH=$(cd "$ECI_WORKTREE_ROOT" 2>/dev/null && pwd -P)
+  export ECI_BOUND_PYTHON ECI_BOUND_LEFTHOOK ECI_BOUND_ENV ECI_BOUND_PROJECT ECI_BOUND_WORKTREE ECI_BOUND_WORKTREE_SH
+
+  if [ "${ECI_HOOK_EXPORT_PROJECT:-0}" = 1 ]; then
+    UV_PROJECT="$_eci_native_project"
+    export UV_PROJECT
+  fi
+  if [ "${ECI_HOOK_EXPORT_ENV:-0}" = 1 ]; then
+    UV_PROJECT_ENVIRONMENT="$_eci_native_env"
+    export UV_PROJECT_ENVIRONMENT
+  fi
+  unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG UV_WORKING_DIR
+  unset UV_NO_DEV UV_NO_GROUP UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_SYNC UV_ACTIVE UV_PYTHON_DOWNLOADS
+
+  # 5. Independently bind candidate ECI source whenever executing inside an ECI
   #    checkout, regardless of whether the shared env is default or overridden.
   if [ "${ECI_IS_SOURCE_CHECKOUT:-0}" = 1 ]; then
     _prepend_pythonpath "$(_eci_native_path "$ECI_SRC_DIR")"
@@ -272,6 +297,7 @@ eci_entry_resolve() {
   ECI_PRIMARY_ROOT=""
   ECI_ENV_DIR=""
   ECI_PYTHON=""
+  ECI_LEFTHOOK_BIN=""
   ECI_HOOK_EXPORT_PROJECT=0
   ECI_HOOK_EXPORT_ENV=0
 
@@ -421,16 +447,38 @@ _eci_lock_version() {
   ' "$_eci_lock"
 }
 
+_eci_find_env_tool() {
+  _eci_find_bin=$(eci_entry_bin_dir)
+  for _eci_candidate in "$_eci_find_bin/$1.exe" "$_eci_find_bin/$1"; do
+    if [ -f "$_eci_candidate" ]; then
+      printf '%s\n' "$_eci_candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 _eci_require_metadata_distribution() {
   _eci_dist_name=$1
   _eci_lock_name=$2
   _eci_dist_result=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
 import importlib.metadata as metadata
 import pathlib
+import re
 import sys
 
+
+def norm(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).casefold()
+
+
+target = norm(sys.argv[1])
 distribution = next(
-    (item for item in metadata.distributions() if item.metadata.get("Name") == sys.argv[1]),
+    (
+        item
+        for item in metadata.distributions()
+        if norm(item.metadata.get("Name") or item.name or "") == target
+    ),
     None,
 )
 if distribution is None:
@@ -464,14 +512,7 @@ _eci_require_distribution_tool() {
   _eci_bin_name=$3
   _eci_version_cmd=$4
   _eci_bin=$(eci_entry_bin_dir)
-  _eci_tool=""
-  for _eci_candidate in "$_eci_bin/$_eci_bin_name.exe" "$_eci_bin/$_eci_bin_name"; do
-    if [ -f "$_eci_candidate" ]; then
-      _eci_tool=$_eci_candidate
-      break
-    fi
-  done
-  if [ -z "$_eci_tool" ]; then
+  if ! _eci_tool=$(_eci_find_env_tool "$_eci_bin_name"); then
     _eci_error "$_eci_bin_name is not available in $_eci_bin; the selected environment is not ready"
     return 1
   fi
@@ -495,7 +536,8 @@ _eci_require_ruff() {
 }
 
 _eci_require_lefthook() {
-  _eci_require_distribution_tool lefthook lefthook lefthook version
+  # shellcheck disable=SC2034
+  _eci_require_distribution_tool lefthook lefthook lefthook version && ECI_LEFTHOOK_BIN=$ECI_TOOL_BIN
 }
 
 _eci_require_dagger() {
@@ -594,8 +636,8 @@ _eci_require_persistent_cache() {
   # shellcheck disable=SC2030
   _eci_cache_first=$(
     (
-      unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG
-      uv cache dir --project "$_eci_native_project" </dev/null
+      unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG UV_WORKING_DIR
+      uv cache dir --project "$_eci_native_project" --directory "$_eci_native_project" </dev/null
     ) 2>&1
   ) || {
     _eci_error "cannot resolve the effective uv cache for $ECI_PROJECT_ROOT: $_eci_cache_first"
@@ -604,8 +646,8 @@ _eci_require_persistent_cache() {
   }
   _eci_cache_second=$(
     (
-      unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG
-      uv cache dir --project "$_eci_native_project" </dev/null
+      unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG UV_WORKING_DIR
+      uv cache dir --project "$_eci_native_project" --directory "$_eci_native_project" </dev/null
     ) 2>&1
   ) || {
     _eci_error "cannot recheck the effective uv cache for $ECI_PROJECT_ROOT: $_eci_cache_second"
@@ -641,11 +683,11 @@ _eci_sync_check() {
   # shellcheck disable=SC2086
   _eci_check_output=$(
     (
-      unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG
+      unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG UV_WORKING_DIR
       unset UV_NO_DEV UV_NO_GROUP UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_SYNC UV_ACTIVE
       UV_PROJECT_ENVIRONMENT="$_eci_native_env" UV_PROJECT="$_eci_native_project" \
         UV_PYTHON_DOWNLOADS=never \
-        uv sync --project "$_eci_native_project" --python "$_eci_native_python" --no-python-downloads --locked --check --no-install-project --inexact --offline $_eci_group_args </dev/null
+        uv sync --project "$_eci_native_project" --directory "$_eci_native_project" --python "$_eci_native_python" --no-python-downloads --locked --check --no-install-project --inexact --offline $_eci_group_args </dev/null
     ) 2>&1
   )
   _eci_check_rc=$?
@@ -701,6 +743,19 @@ eci_entry_export() {
   _eci_scope=$1
   _eci_native_env=$(_eci_native_path "$ECI_ENV_DIR")
   _eci_native_project=$(_eci_native_path "$ECI_PROJECT_ROOT")
+  _eci_native_python=$(_eci_native_path "$ECI_PYTHON")
+  ECI_BOUND_PYTHON=$_eci_native_python
+  ECI_BOUND_ENV=$_eci_native_env
+  ECI_BOUND_PROJECT=$_eci_native_project
+  ECI_BOUND_WORKTREE=$(_eci_native_path "$ECI_WORKTREE_ROOT")
+  ECI_BOUND_WORKTREE_SH=$(cd "$ECI_WORKTREE_ROOT" 2>/dev/null && pwd -P)
+  export ECI_BOUND_PYTHON ECI_BOUND_ENV ECI_BOUND_PROJECT ECI_BOUND_WORKTREE ECI_BOUND_WORKTREE_SH
+  if [ -n "${ECI_LEFTHOOK_BIN:-}" ]; then
+    ECI_BOUND_LEFTHOOK=$(_eci_native_path "$ECI_LEFTHOOK_BIN")
+    export ECI_BOUND_LEFTHOOK
+  else
+    unset ECI_BOUND_LEFTHOOK
+  fi
   # shellcheck disable=SC2031
   export UV_PROJECT_ENVIRONMENT="$_eci_native_env"
   # shellcheck disable=SC2031
@@ -721,7 +776,7 @@ eci_entry_export() {
   fi
   # Shell PATH uses colons under POSIX and MSYS. MSYS converts it for native children.
   export PATH="$_eci_bin:$PATH"
-  unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG
+  unset UV_CACHE_DIR UV_NO_CACHE UV_CONFIG_FILE UV_NO_CONFIG UV_WORKING_DIR
   unset UV_NO_DEV UV_NO_GROUP UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_SYNC UV_ACTIVE
   unset UV_PYTHON_DOWNLOADS
 }
