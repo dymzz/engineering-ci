@@ -154,8 +154,14 @@ def test_verify_prefers_sibling_lefthook_over_global_path(
     bound.parent.mkdir()
     bound.write_bytes(b"")
     monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(bound))
+    monkeypatch.delenv("ECI_BOUND_PYTHON", raising=False)
     assert verify._lefthook_binary() == str(bound)
 
+    # Stale ECI_BOUND_LEFTHOOK from a different parent interpreter A must not hijack Verify B.
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(tmp_path / "other-venv-a" / "python"))
+    assert verify._lefthook_binary() == str(sibling)
+
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(fake_python))
     monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(tmp_path / "missing-lefthook"))
     with pytest.raises(FileNotFoundError, match="bound lefthook executable not found"):
         verify._lefthook_binary()
@@ -336,6 +342,16 @@ def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
         "PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
     )
     monkeypatch.setenv("UV_WORKING_DIR", str(other_dir))
+    # R3: Stale ECI_BOUND_PYTHON / ECI_BOUND_LEFTHOOK from an unrelated parent session A
+    # must be overwritten by this Verify's own interpreter and sibling lefthook.
+    stale_dir = tmp_path / "stale-parent-venv"
+    stale_dir.mkdir()
+    stale_py = stale_dir / ("python.exe" if os.name == "nt" else "python")
+    stale_py.write_bytes(b"")
+    stale_lh = stale_dir / ("lefthook.exe" if os.name == "nt" else "lefthook")
+    stale_lh.write_bytes(b"")
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(stale_py))
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(stale_lh))
     monkeypatch.chdir(repo)
 
     out = repo / ".artifacts" / "verify"

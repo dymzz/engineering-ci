@@ -82,6 +82,7 @@ def main(argv):
         "env": {key: os.environ.get(key) for key in (
             "PYTHONPATH", "UV_NO_SYNC", "UV_PYTHON_DOWNLOADS",
             "UV_NO_DEV", "UV_NO_GROUP", "UV_PYTHON",
+            "ECI_BOUND_PYTHON", "ECI_BOUND_LEFTHOOK", "ECI_BOUND_WORKTREE_SH",
         )},
     }))
     return 0
@@ -389,6 +390,9 @@ def test_entry_binds_shared_environment_and_candidate_source(tmp_path, entry_env
     assert Path(output["env"]["PYTHONPATH"].split(os.pathsep)[-1]) == linked / "src"
     assert output["env"]["UV_NO_SYNC"] is None
     assert output["env"]["UV_PYTHON_DOWNLOADS"] is None
+    assert output["env"]["ECI_BOUND_PYTHON"] is None
+    assert output["env"]["ECI_BOUND_LEFTHOOK"] is None
+    assert output["env"]["ECI_BOUND_WORKTREE_SH"] is None
     assert not (linked / ".venv").exists()
     lines = _sync_lines(log)
     _assert_sync_binding(lines, primary / ".venv", "--no-dev")

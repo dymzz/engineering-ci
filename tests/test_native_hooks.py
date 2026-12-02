@@ -978,6 +978,10 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     (primary / "pyproject.toml").write_text(
         "[project]\nname='engineering-ci'\n", encoding="utf-8"
     )
+    (primary / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
     git(primary, "add", "--all", env=hook_env)
     git(primary, "commit", "-qm", "baseline", env=hook_env)
     primary_site = _create_test_venv(primary / ".venv")
@@ -1138,6 +1142,13 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         b'MARKER = "sep-primary"\n'
     )
     (sep_primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
+    (sep_primary / "pyproject.toml").write_text(
+        "[project]\nname='engineering-ci'\n", encoding="utf-8"
+    )
+    (sep_primary / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
     git(sep_primary, "add", "--all", env=hook_env)
     git(sep_primary, "commit", "-qm", "sep baseline", env=hook_env)
     _create_test_venv(sep_primary / ".venv")
@@ -1161,11 +1172,13 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert git_source.shared_git_common_dir(sep_primary.resolve(), sep_linked.resolve())
     assert git_source.registered_worktree(primary.resolve(), linked.resolve())
     # Without core.worktree, Git stores no back-pointer from sep.git to sep_primary,
-    # so the wrapper refuses when no local .venv exists (never fabricating a parent .venv),
-    # and uses a local .venv once present without setting UV_PROJECT_ENVIRONMENT.
+    # so managed ECI Hook refuses ambiguously unresolvable linked worktrees (even when
+    # a leftover local .venv exists) until UV_PROJECT_ENVIRONMENT or core.worktree is set.
     sh_bin_sep = shutil.which("sh", path=base_env.get("PATH"))
     assert sh_bin_sep
-    sep_missing = subprocess.run(
+    _create_test_venv(sep_linked / ".venv")
+    _install_stub_lefthook(sep_linked / ".venv")
+    sep_ambiguous = subprocess.run(
         [sh_bin_sep, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
         cwd=sep_linked,
         env=base_env,
@@ -1175,15 +1188,25 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         check=False,
         timeout=60,
     )
-    assert sep_missing.returncode == 1
-    assert not (sep_linked / ".venv").exists()
-    _create_test_venv(sep_linked / ".venv")
-    _install_stub_lefthook(sep_linked / ".venv")
-    sep_unconfigured = invoke(sep_linked, base_env, "run", "pre-commit")
-    assert sep_unconfigured["UV_PROJECT_ENVIRONMENT"] == ""
+    assert sep_ambiguous.returncode == 2
     assert (
-        Path(sep_unconfigured["PYTHONPATH"]).resolve() == (sep_linked / "src").resolve()
+        "cannot resolve the primary checkout for linked worktree"
+        in sep_ambiguous.stderr
     )
+    assert not sep_ambiguous.stdout
+    # Explicit UV_PROJECT_ENVIRONMENT succeeds cleanly on the unconfigured --separate-git-dir layout.
+    sep_explicit = invoke(
+        sep_linked,
+        {**base_env, "UV_PROJECT_ENVIRONMENT": str(sep_linked / ".venv")},
+        "run",
+        "pre-commit",
+    )
+    assert (
+        Path(sep_explicit["UV_PROJECT_ENVIRONMENT"]).resolve()
+        == (sep_linked / ".venv").resolve()
+    )
+    assert Path(sep_explicit["PYTHONPATH"]).resolve() == (sep_linked / "src").resolve()
+    assert sep_explicit["MARKER"] == "sep-linked"
     shutil.rmtree(sep_linked / ".venv")
     # With core.worktree configured on sep.git, the primary checkout .venv resolves automatically.
     _run(
@@ -1203,7 +1226,8 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert Path(sep_out["PYTHONPATH"]).resolve() == (sep_linked / "src").resolve()
     assert sep_out["MARKER"] == "sep-linked"
 
-    # 8. Bare repo linked worktree does not fabricate a parent .venv path.
+    # 8. Bare repo linked worktree refuses implicit local .venv in managed ECI checkouts
+    #    until UV_PROJECT_ENVIRONMENT is explicitly selected.
     bare_repo = tmp_path / "bare.git"
     bare_wt = tmp_path / "bare linked"
     git(tmp_path, "init", "--bare", "-q", "-b", "main", str(bare_repo), env=hook_env)
@@ -1218,7 +1242,9 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         "main",
         env=hook_env,
     )
-    bare_missing = subprocess.run(
+    _create_test_venv(bare_wt / ".venv")
+    _install_stub_lefthook(bare_wt / ".venv")
+    bare_ambiguous = subprocess.run(
         [sh_bin_sep, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
         cwd=bare_wt,
         env=base_env,
@@ -1228,13 +1254,23 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         check=False,
         timeout=60,
     )
-    assert bare_missing.returncode == 1
-    assert not (bare_wt / ".venv").exists()
-    _create_test_venv(bare_wt / ".venv")
-    _install_stub_lefthook(bare_wt / ".venv")
-    bare_out = invoke(bare_wt, base_env, "run", "pre-commit")
-    assert bare_out["UV_PROJECT_ENVIRONMENT"] == ""
-    assert Path(bare_out["PYTHONPATH"]).resolve() == (bare_wt / "src").resolve()
+    assert bare_ambiguous.returncode == 2
+    assert (
+        "cannot resolve the primary checkout for linked worktree"
+        in bare_ambiguous.stderr
+    )
+    assert not bare_ambiguous.stdout
+    bare_explicit = invoke(
+        bare_wt,
+        {**base_env, "UV_PROJECT_ENVIRONMENT": str(bare_wt / ".venv")},
+        "run",
+        "pre-commit",
+    )
+    assert (
+        Path(bare_explicit["UV_PROJECT_ENVIRONMENT"]).resolve()
+        == (bare_wt / ".venv").resolve()
+    )
+    assert Path(bare_explicit["PYTHONPATH"]).resolve() == (bare_wt / "src").resolve()
 
     # 9. Consumer linked worktree (no src/engineering_ci/cli) defaults to primary/.venv without setting PYTHONPATH.
     consumer = tmp_path / "consumer primary"
@@ -1602,6 +1638,93 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     assert "rogue PATH lefthook" not in missing_lh.stderr
     assert not missing_lh.stdout
 
+    # 15. R2a: Managed ECI checkout refuses missing uv.lock without launching lefthook,
+    #     while an independent unlocked consumer repository keeps its unlocked path.
+    saved_lock = (linked / "uv.lock").read_bytes()
+    (linked / "uv.lock").unlink()
+    try:
+        missing_lock_eci = subprocess.run(
+            [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+            cwd=linked,
+            env=base_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        assert missing_lock_eci.returncode == 1
+        assert (
+            "project metadata (pyproject.toml and uv.lock) is missing"
+            in missing_lock_eci.stderr
+        )
+        assert not missing_lock_eci.stdout
+    finally:
+        (linked / "uv.lock").write_bytes(saved_lock)
+    unlocked_consumer = invoke(consumer_linked, base_env, "run", "pre-commit")
+    assert unlocked_consumer["MARKER"] == "primary"
+
+
+def test_hook_python_version_compatibility_uses_native_uv_not_grep_equality(
+    tmp_path, hook_env
+):
+    """R1: Independent consumer requires-python ranges use native uv check, not grep equality."""
+    consumer = tmp_path / "consumer-range"
+    _init(consumer, hook_env)
+    (consumer / "pyproject.toml").write_text(
+        '[project]\nname = "consumer-range"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.12"\n'
+        "dependencies = []\n",
+        encoding="utf-8",
+    )
+    clean_env = _clean_uv_env(hook_env)
+    _run(consumer, clean_env, "uv", "lock", "--offline")
+    lock_before = (consumer / "uv.lock").read_bytes()
+    _create_test_venv(consumer / ".venv")
+    sh_bin = shutil.which("sh", path=clean_env.get("PATH"))
+    assert sh_bin, "POSIX sh executable not found"
+    compatible = _run(
+        consumer,
+        clean_env,
+        sh_bin,
+        "-c",
+        (
+            ". scripts/eci-env.sh && eci_entry_resolve hook && "
+            "_eci_validate_interpreter && _eci_sync_check hook && printf 'COMPAT_OK\\n'"
+        ),
+    )
+    assert "COMPAT_OK" in compatible.stdout
+    assert (consumer / "uv.lock").read_bytes() == lock_before
+
+    # Incompatible requires-python ("<3.13" on Python 3.14) is rejected natively by uv sync --check
+    # without altering uv.lock or creating another environment.
+    (consumer / "pyproject.toml").write_text(
+        '[project]\nname = "consumer-range"\nversion = "0.1.0"\n'
+        'requires-python = "<3.13"\n'
+        "dependencies = []\n",
+        encoding="utf-8",
+    )
+    incompatible = subprocess.run(
+        [
+            sh_bin,
+            "-c",
+            (
+                ". scripts/eci-env.sh && eci_entry_resolve hook && "
+                "_eci_validate_interpreter && _eci_sync_check hook && printf 'SHOULD_NOT_RUN\\n'"
+            ),
+        ],
+        cwd=consumer,
+        env=clean_env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert incompatible.returncode != 0
+    assert "SHOULD_NOT_RUN" not in incompatible.stdout
+    assert (consumer / "uv.lock").read_bytes() == lock_before
+
 
 def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, hook_env):
     """Joint native uv acceptance: shared venv, candidate Hook & CLI/Verify, and dependency drift."""
@@ -1964,6 +2087,13 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
     git(sep_primary, "config", "user.name", "Sep Guard Test", env=hook_env)
     (sep_primary / "src/engineering_ci/cli").mkdir(parents=True)
     (sep_primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
+    (sep_primary / "pyproject.toml").write_text(
+        "[project]\nname='engineering-ci'\n", encoding="utf-8"
+    )
+    (sep_primary / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
     git(sep_primary, "add", "--all", env=hook_env)
     git(sep_primary, "commit", "-qm", "sep", env=hook_env)
     git(

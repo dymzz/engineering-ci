@@ -33,7 +33,12 @@ _TIMING_BOUNDARIES = {
 
 def _lefthook_binary():
     bound = os.environ.get("ECI_BOUND_LEFTHOOK")
-    if bound:
+    bound_python = os.environ.get("ECI_BOUND_PYTHON")
+    use_bound = bool(bound) and (
+        not bound_python
+        or Path(bound_python).resolve() == Path(sys.executable).resolve()
+    )
+    if use_bound:
         candidate = Path(bound)
         if candidate.is_file():
             return str(candidate)
@@ -392,9 +397,9 @@ def _verify(out):
             verify_env = {
                 **os.environ,
                 "ECI_VERIFY_CORE_TESTS_OUT": str(invocation.resolve() / "core-tests"),
+                "ECI_BOUND_PYTHON": sys.executable,
+                "ECI_BOUND_LEFTHOOK": lefthook,
             }
-            verify_env.setdefault("ECI_BOUND_PYTHON", sys.executable)
-            verify_env.setdefault("ECI_BOUND_LEFTHOOK", lefthook)
             try:
                 proc = subprocess.Popen(
                     cmd,
