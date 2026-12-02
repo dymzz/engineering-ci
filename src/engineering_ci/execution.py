@@ -7606,6 +7606,7 @@ def execute(
             junit_path=junit_path,
             capture=native,
             full_suite=bool(chosen.get("full_tests")),
+            source_checkout=root.resolve(),
         )
         test_refused = _record_test_execution(report, native, exit_code)
     else:

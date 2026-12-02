@@ -1848,6 +1848,225 @@ def test_hook_managed_checkout_pins_project_root_against_parent_project(
     assert parent_marker.exists() and not child_marker.exists()
 
 
+def test_hook_exec_rebinds_on_same_worktree_env_switch_and_incomplete_binding(
+    tmp_path, hook_env
+):
+    """F01: Same-worktree env switch or incomplete binding never reuses stale Hook tools."""
+    repo = tmp_path / "repo"
+    _init(repo, hook_env)
+    (repo / "src/engineering_ci/cli").mkdir(parents=True)
+    (repo / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "repo"\n')
+    (repo / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (repo / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
+
+    venv_a = tmp_path / "venv-a"
+    venv_b = tmp_path / "venv-b"
+    venv_broken = tmp_path / "venv-broken"
+    _create_test_venv(venv_a)
+    _create_test_venv(venv_b)
+    _install_stub_lefthook(venv_a)
+    _install_stub_lefthook(venv_b)
+    venv_broken.mkdir()
+
+    sync_log = tmp_path / "uv-sync.log"
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_bytes(
+        b"#!/bin/sh\n"
+        b'if [ "$1" = "cache" ] && [ "$2" = "dir" ]; then printf "/tmp/eci-stub-cache\\n"; exit 0; fi\n'
+        + f'if [ "$1" = "sync" ]; then printf "sync\\n" >> "{sync_log.as_posix()}"; exit 0; fi\n'.encode()
+        + b"exit 99\n"
+    )
+    uv_stub.chmod(0o755)
+    base_env = _clean_uv_env(hook_env, extra_path=bin_dir)
+    sh_bin = shutil.which("sh", path=base_env.get("PATH"))
+    assert sh_bin
+
+    def run_sh(script, extra_env=None):
+        sync_log.unlink(missing_ok=True)
+        return subprocess.run(
+            [sh_bin, "-c", script],
+            cwd=repo,
+            env={**base_env, **(extra_env or {})},
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+
+    # 1. Normal internal Hook reuse: _configure_worktree_uv_env runs once; eci-hook-exec.sh
+    #    reuses venv-a directly with zero additional uv sync checks.
+    reused = run_sh(
+        ". scripts/eci-env.sh && _configure_worktree_uv_env && "
+        'sh scripts/eci-hook-exec.sh python -P -c "import pathlib, sys; print(pathlib.Path(sys.prefix).resolve())"',
+        {"UV_PROJECT_ENVIRONMENT": str(venv_a)},
+    )
+    assert reused.returncode == 0, _diagnostic(reused)
+    assert Path(reused.stdout.strip()).resolve() == venv_a.resolve()
+    assert len(sync_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # 2. Same worktree, inheriting A's full ECI_BOUND_* while explicitly selecting B:
+    #    must re-run preflight and execute with venv-b (never stale venv-a).
+    switched = run_sh(
+        ". scripts/eci-env.sh && _configure_worktree_uv_env && "
+        f'UV_PROJECT_ENVIRONMENT="{venv_b.as_posix()}" '
+        'sh scripts/eci-hook-exec.sh python -P -c "import pathlib, sys; print(pathlib.Path(sys.prefix).resolve())"',
+        {"UV_PROJECT_ENVIRONMENT": str(venv_a)},
+    )
+    assert switched.returncode == 0, _diagnostic(switched)
+    assert Path(switched.stdout.strip()).resolve() == venv_b.resolve()
+    assert len(sync_log.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 3. Same worktree, inheriting A while explicitly selecting broken/unready env:
+    #    preflight must fail before starting any tool.
+    marker = tmp_path / "broken-ran.flag"
+    broken = run_sh(
+        ". scripts/eci-env.sh && _configure_worktree_uv_env && "
+        f'UV_PROJECT_ENVIRONMENT="{venv_broken.as_posix()}" '
+        f'sh scripts/eci-hook-exec.sh python -P -c "from pathlib import Path; Path({str(marker)!r}).touch()"',
+        {"UV_PROJECT_ENVIRONMENT": str(venv_a)},
+    )
+    assert broken.returncode == 1, _diagnostic(broken)
+    assert not marker.exists()
+
+    # 4. Incomplete inherited binding (missing ECI_BOUND_HOOK_PREFLIGHT / ECI_BOUND_LEFTHOOK):
+    #    must re-bind to the actual selected environment B.
+    py_a = (
+        venv_a
+        / ("Scripts" if os.name == "nt" else "bin")
+        / ("python.exe" if os.name == "nt" else "python")
+    )
+    incomplete = run_sh(
+        'sh scripts/eci-hook-exec.sh python -P -c "import pathlib, sys; print(pathlib.Path(sys.prefix).resolve())"',
+        {
+            "ECI_BOUND_WORKTREE_SH": repo.resolve().as_posix(),
+            "ECI_BOUND_PYTHON": str(py_a),
+            "UV_PROJECT_ENVIRONMENT": str(venv_b),
+        },
+    )
+    assert incomplete.returncode == 0, _diagnostic(incomplete)
+    assert Path(incomplete.stdout.strip()).resolve() == venv_b.resolve()
+    assert len(sync_log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_hook_refuses_deleted_candidate_module_without_fallback_to_primary(
+    tmp_path, hook_env
+):
+    """F03 (Hook): Deleting candidate module files refuses preflight and strips stale primary src."""
+    primary = tmp_path / "primary"
+    linked = tmp_path / "linked"
+    _init(primary, hook_env)
+    (primary / "src/engineering_ci/cli").mkdir(parents=True)
+    (primary / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "primary"\n')
+    (primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
+    (primary / "src/engineering_ci/retired_helper.py").write_bytes(b"VALUE = 1\n")
+    (primary / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (primary / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
+        encoding="utf-8",
+    )
+    git(primary, "add", "--all", env=hook_env)
+    git(primary, "commit", "-qm", "baseline", env=hook_env)
+    git(
+        primary,
+        "worktree",
+        "add",
+        "-qb",
+        "candidate-branch",
+        str(linked),
+        "HEAD",
+        env=hook_env,
+    )
+    (linked / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "linked"\n')
+    (linked / "src/engineering_ci/retired_helper.py").unlink()
+
+    _create_test_venv(primary / ".venv")
+    _install_stub_lefthook(primary / ".venv")
+    launch_marker = tmp_path / "lefthook-launched.flag"
+    lh_path = primary / ".venv" / ("Scripts" if os.name == "nt" else "bin") / "lefthook"
+    lh_path.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = "version" ]; then printf "2.2.2\\n"; exit 0; fi\n'
+        + f'printf "ran\\n" > "{launch_marker.as_posix()}"\n'.encode()
+        + b'printf "PYTHONPATH=%s\\n" "${PYTHONPATH:-}"\n'
+        + b'"$ECI_BOUND_PYTHON" -P -c "import importlib.util, pathlib, engineering_ci; '
+        b"print('ORIGIN=' + str(pathlib.Path(engineering_ci.__file__).resolve())); "
+        b"print('RETIRED=' + str(importlib.util.find_spec('engineering_ci.retired_helper') is not None))\"\n"
+    )
+    lh_path.chmod(0o755)
+
+    extra_py = tmp_path / "extra-consumer-lib"
+    extra_py.mkdir()
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_bytes(
+        b"#!/bin/sh\n"
+        b'if [ "$1" = "cache" ] && [ "$2" = "dir" ]; then printf "/tmp/eci-stub-cache\\n"; exit 0; fi\n'
+        b'if [ "$1" = "sync" ]; then exit 0; fi\n'
+        b"exit 99\n"
+    )
+    uv_stub.chmod(0o755)
+    base_env = _clean_uv_env(hook_env, extra_path=bin_dir)
+    sh_bin = shutil.which("sh", path=base_env.get("PATH"))
+    assert sh_bin
+
+    stale_pypath = os.pathsep.join([str(primary / "src"), str(extra_py)])
+
+    def run_hook():
+        launch_marker.unlink(missing_ok=True)
+        return subprocess.run(
+            [sh_bin, "scripts/lefthook-arguments.sh", "run", "pre-commit"],
+            cwd=linked,
+            env={**base_env, "PYTHONPATH": stale_pypath},
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+
+    # 1. Healthy linked checkout strips stale primary/src, preserves extra_py,
+    #    imports linked/src, and cannot fall back to primary's retired_helper.
+    healthy = run_hook()
+    assert healthy.returncode == 0, _diagnostic(healthy)
+    assert launch_marker.exists()
+    out = dict(
+        line.split("=", 1) for line in healthy.stdout.splitlines() if "=" in line
+    )
+    assert (
+        Path(out["ORIGIN"]).resolve()
+        == (linked / "src/engineering_ci/__init__.py").resolve()
+    )
+    assert out["RETIRED"] == "False"
+    entries = [Path(item).resolve() for item in out["PYTHONPATH"].split(os.pathsep)]
+    assert entries == [(linked / "src").resolve(), extra_py.resolve()]
+
+    # 2. Deleting linked engineering_ci/__init__.py refuses before launching Lefthook.
+    (linked / "src/engineering_ci/__init__.py").unlink()
+    missing_pkg = run_hook()
+    assert missing_pkg.returncode == 1, _diagnostic(missing_pkg)
+    assert "candidate source binding" in missing_pkg.stderr
+    assert not launch_marker.exists()
+    (linked / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "linked"\n')
+
+    # 3. Deleting linked engineering_ci/cli/__init__.py refuses before launching Lefthook.
+    (linked / "src/engineering_ci/cli/__init__.py").unlink()
+    missing_cli = run_hook()
+    assert missing_cli.returncode == 1, _diagnostic(missing_cli)
+    assert "candidate source binding" in missing_cli.stderr
+    assert not launch_marker.exists()
+
+
 def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, hook_env):
     """Joint native uv acceptance: shared venv, candidate Hook & CLI/Verify, and dependency drift."""
     root = tmp_path / "primary"

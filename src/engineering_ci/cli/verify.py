@@ -46,9 +46,10 @@ def _launcher_identity(path: str) -> tuple[Path, str]:
 def _lefthook_binary():
     bound = os.environ.get("ECI_BOUND_LEFTHOOK")
     bound_python = os.environ.get("ECI_BOUND_PYTHON")
-    use_bound = bool(bound) and (
-        not bound_python
-        or _launcher_identity(bound_python) == _launcher_identity(sys.executable)
+    use_bound = (
+        bool(bound)
+        and bool(bound_python)
+        and _launcher_identity(bound_python) == _launcher_identity(sys.executable)
     )
     if use_bound:
         candidate = Path(bound)

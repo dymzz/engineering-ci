@@ -157,6 +157,11 @@ def test_verify_prefers_sibling_lefthook_over_global_path(
     bound.write_bytes(b"")
     monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(bound))
     monkeypatch.delenv("ECI_BOUND_PYTHON", raising=False)
+    # Unpaired ECI_BOUND_LEFTHOOK cannot prove environment ownership and must be ignored.
+    assert verify._lefthook_binary() == str(sibling)
+
+    # Matching paired ECI_BOUND_PYTHON + ECI_BOUND_LEFTHOOK is accepted.
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(fake_python))
     assert verify._lefthook_binary() == str(bound)
 
     # Stale ECI_BOUND_LEFTHOOK from a different parent interpreter A must not hijack Verify B.
@@ -241,6 +246,8 @@ def test_verify_distinguishes_real_venvs_sharing_base_python_and_accepts_alias(
         )
         == lh_b.resolve()
     )
+    # 5. Unpaired inherited A Lefthook without ECI_BOUND_PYTHON must NOT hijack B.
+    assert resolve_from(py_b, {"ECI_BOUND_LEFTHOOK": str(lh_a)}) == lh_b.resolve()
 
 
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):

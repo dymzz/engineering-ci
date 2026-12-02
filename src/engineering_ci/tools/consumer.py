@@ -94,7 +94,16 @@ def consumer_subprocess_env(
         else None
     )
 
-    for target in ("ECI_BOUND_PYTHON", "ECI_BOUND_LEFTHOOK", "ECI_BOUND_WORKTREE_SH"):
+    for target in (
+        "ECI_BOUND_PYTHON",
+        "ECI_BOUND_LEFTHOOK",
+        "ECI_BOUND_WORKTREE_SH",
+        "ECI_BOUND_ENV_SH",
+        "ECI_BOUND_PROJECT_SH",
+        "ECI_BOUND_UV_PROJECT",
+        "ECI_BOUND_UV_ENV",
+        "ECI_BOUND_HOOK_PREFLIGHT",
+    ):
         for key in _matching_env_keys(env, target):
             env.pop(key, None)
 

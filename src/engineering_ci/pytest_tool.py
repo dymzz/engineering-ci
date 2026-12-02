@@ -275,36 +275,47 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
 def _launch(
     source: str, lock_path: str, record_path: str, checkout: str, arguments: list[str]
 ) -> int:
-    inherited = os.environ.pop(_SESSION_PATH_ENV, "")
-    # Restore the native ``python -m pytest`` import roots before the tool and
-    # its dependencies load, instead of appending them after tool selection.
-    cwd_entry = _native_cwd_entry()
+    original_argv = list(sys.argv)
+    # Restore user argv before importing pytest or loading any plugins/tests so
+    # internal launcher parameters never leak into sys.argv.
+    sys.argv[:] = [original_argv[0] if original_argv else "", *arguments]
     try:
-        if lock_path:
-            # Startup bindings are validated against the interpreter's own
-            # sys.path before any session root is added.
-            paths = _bind_source_session(source, inherited, lock_path, checkout)
-            front = list(dict.fromkeys([*filter(None, [cwd_entry]), *paths]))
-            sys.path[:0] = front
-            pytest_main, record = _load_pytest(
-                lock_path, excluded_paths=_consumer_exclusions(front)
-            )
-        else:
-            if cwd_entry is not None:
-                sys.path.insert(0, cwd_entry)
-            pytest_main, record = _load_consumer_pytest(inherited, cwd_entry)
-    except Exception as exc:  # noqa: BLE001 - classify errors raised while importing pytest
-        reason = f"pytest startup refused: {exc}"
-        print(reason, file=sys.stderr)
-        if record_path:
-            Path(record_path).write_text(
-                json.dumps({"tool_refusal": reason}), encoding="utf-8"
-            )
-        return 4
+        inherited = os.environ.pop(_SESSION_PATH_ENV, "")
+        # Restore the native ``python -m pytest`` import roots before the tool and
+        # its dependencies load, instead of appending them after tool selection.
+        cwd_entry = _native_cwd_entry()
+        try:
+            if lock_path:
+                # Startup bindings are validated against the interpreter's own
+                # sys.path before any session root is added.
+                paths = _bind_source_session(source, inherited, lock_path, checkout)
+                front = list(dict.fromkeys([*filter(None, [cwd_entry]), *paths]))
+                sys.path[:0] = front
+                pytest_main, record = _load_pytest(
+                    lock_path, excluded_paths=_consumer_exclusions(front)
+                )
+            else:
+                if cwd_entry is not None:
+                    sys.path.insert(0, cwd_entry)
+                pytest_main, record = _load_consumer_pytest(inherited, cwd_entry)
+        except Exception as exc:  # noqa: BLE001 - classify errors raised while importing pytest
+            reason = f"pytest startup refused: {exc}"
+            print(reason, file=sys.stderr)
+            if record_path:
+                Path(record_path).write_text(
+                    json.dumps({"tool_refusal": reason}), encoding="utf-8"
+                )
+            return 4
 
-    if record_path:
-        Path(record_path).write_text(json.dumps(record), encoding="utf-8")
-    return pytest_main(arguments)
+        if record_path:
+            Path(record_path).write_text(json.dumps(record), encoding="utf-8")
+        pytest_main_file = Path(record["tool"]).with_name("__main__.py")
+        sys.argv[0] = (
+            str(pytest_main_file) if pytest_main_file.is_file() else record["tool"]
+        )
+        return pytest_main(arguments)
+    finally:
+        sys.argv[:] = original_argv
 
 
 def run_pytest(

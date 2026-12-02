@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1266,6 +1267,146 @@ def test_pytest_runner_requires_applicable_lock(repo, lock, diagnostic):
         assert diagnostic in capture["tool_refusal"]
         assert not (root / "test-started").exists()
         assert "tool_version" not in capture
+
+
+@pytest.mark.parametrize("managed_eci", [False, True], ids=["consumer", "eci-locked"])
+def test_pytest_runner_preserves_native_sys_argv(repo, managed_eci):
+    """F02: Public pytest launcher must preserve native sys.argv without internal args."""
+    root, _ = repo
+    if managed_eci:
+        (root / "src" / "engineering_ci").mkdir()
+        (root / "pyproject.toml").write_text(
+            '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+        )
+        (root / "uv.lock").write_text(
+            f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+    (root / "tests" / "conftest.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n\n"
+        "Path('conftest-argv.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_pkg.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n\n"
+        "def test_native_argv():\n"
+        "    Path('test-argv.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n"
+        "    assert sys.argv[1:] == ['-q', 'tests/test_pkg.py']\n",
+        encoding="utf-8",
+    )
+
+    native = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_pkg.py"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert native.returncode == 0, native.stdout + native.stderr
+    native_test_argv = json.loads((root / "test-argv.json").read_text(encoding="utf-8"))
+    (root / "conftest-argv.json").unlink()
+    (root / "test-argv.json").unlink()
+
+    capture = {}
+    exit_code = selection.run_tests(
+        ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+    )
+    assert exit_code == 0, capture
+    assert capture["tool_version"] == pytest.__version__
+    launcher_conftest_argv = json.loads(
+        (root / "conftest-argv.json").read_text(encoding="utf-8")
+    )
+    launcher_test_argv = json.loads(
+        (root / "test-argv.json").read_text(encoding="utf-8")
+    )
+    assert launcher_conftest_argv[1:] == native_test_argv[1:]
+    assert launcher_test_argv[1:] == native_test_argv[1:]
+    assert Path(launcher_test_argv[0]).resolve() == Path(native_test_argv[0]).resolve()
+
+
+def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(repo):
+    """F03 (Select/Execute): Missing or corrupt manifest never cancels ECI lock enforcement."""
+    root, base = repo
+    (root / "src" / "engineering_ci").mkdir()
+    (root / "uv.lock").write_text(
+        '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
+    )
+    (root / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_start():\n"
+        "    Path('test-started').touch()\n",
+        encoding="utf-8",
+    )
+
+    def run_select():
+        (root / "test-started").unlink(missing_ok=True)
+        capture = {}
+        rc = selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+        )
+        return rc, capture
+
+    # 1. Valid ECI manifest with wrong lock refuses before starting tests.
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    rc, capture = run_select()
+    assert rc == 4 and "version mismatch" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 2. Deleted manifest while ECI source & lock remain refuses instead of cancelling lock check.
+    (root / "pyproject.toml").unlink()
+    rc, capture = run_select()
+    assert rc == 4 and "missing required pyproject.toml" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 3. Manifest missing [project].name on ECI target also refuses before pytest starts.
+    (root / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\n", encoding="utf-8"
+    )
+    rc, capture = run_select()
+    assert rc == 4 and "missing [project].name" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 4. Corrupt TOML manifest refuses cleanly via tool_refusal before pytest starts.
+    (root / "pyproject.toml").write_text("[project\nname = broken\n", encoding="utf-8")
+    rc, capture = run_select()
+    assert rc == 4 and "cannot read pyproject.toml" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 5. Execute path propagates tool_refusal and blocks without starting tests.
+    (root / "pyproject.toml").unlink()
+    value = {
+        "schema_version": 1,
+        "kind": "engineering-ci-selection-plan",
+        "generator": {"name": "engineering-ci", "version": "0.7.0"},
+        "git": {"snapshot": "worktree", "base_commit": base, "head_commit": base},
+        "selection": {
+            "tests": ["tests/test_pkg.py"],
+            "framework": "pytest",
+            "src_root": "src",
+            "tests_dir": "tests",
+        },
+        "check_scope": [],
+    }
+    report = execution.execute(value, root=root)
+    assert report["status"] == "blocked", report
+    assert report["exit_code"] == 5, report
+    assert report["tests"]["status"] == "not_executed"
+    assert "missing required pyproject.toml" in report["tests"]["tool_refusal"]
+    assert "exit_code" not in report["tests"]
+    assert "observation" not in report["tests"]
+    assert not (root / "test-started").exists()
+
+    # 6. Genuine independent consumer (no ECI source, valid non-ECI manifest) still passes.
+    (root / "src" / "engineering_ci").rmdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "selection-fixture"\n', encoding="utf-8"
+    )
+    rc, capture = run_select()
+    assert rc == 0, capture
+    assert (root / "test-started").is_file()
 
 
 def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):

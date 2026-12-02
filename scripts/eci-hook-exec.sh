@@ -14,8 +14,16 @@ if [ -z "$tool" ]; then
 fi
 shift
 
-_eci_same_bound_worktree() {
-  [ -n "${ECI_BOUND_WORKTREE_SH:-}" ] && [ "$ECI_BOUND_WORKTREE_SH" = "$(pwd -P)" ]
+_eci_has_valid_hook_binding() {
+  [ "${ECI_BOUND_HOOK_PREFLIGHT:-}" = 1 ] \
+    && [ -n "${ECI_BOUND_WORKTREE_SH:-}" ] \
+    && [ "$ECI_BOUND_WORKTREE_SH" = "$(pwd -P)" ] \
+    && [ -n "${ECI_BOUND_ENV_SH:-}" ] \
+    && [ -n "${ECI_BOUND_PROJECT_SH:-}" ] \
+    && [ -n "${ECI_BOUND_PYTHON:-}" ] \
+    && [ -n "${ECI_BOUND_LEFTHOOK:-}" ] \
+    && [ "${UV_PROJECT:-}" = "${ECI_BOUND_UV_PROJECT:-}" ] \
+    && [ "${UV_PROJECT_ENVIRONMENT:-}" = "${ECI_BOUND_UV_ENV:-}" ]
 }
 
 _eci_ensure_hook_binding() {
@@ -28,7 +36,7 @@ _eci_ensure_hook_binding() {
 
 case "$tool" in
   python)
-    if ! _eci_same_bound_worktree || [ -z "${ECI_BOUND_PYTHON:-}" ]; then
+    if ! _eci_has_valid_hook_binding; then
       _eci_ensure_hook_binding
     fi
     if [ ! -f "$ECI_BOUND_PYTHON" ]; then
@@ -38,7 +46,7 @@ case "$tool" in
     exec "$ECI_BOUND_PYTHON" "$@"
     ;;
   lefthook)
-    if ! _eci_same_bound_worktree || [ -z "${ECI_BOUND_LEFTHOOK:-}" ]; then
+    if ! _eci_has_valid_hook_binding; then
       _eci_ensure_hook_binding
     fi
     if [ ! -f "$ECI_BOUND_LEFTHOOK" ]; then
