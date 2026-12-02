@@ -12,7 +12,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tomllib
@@ -35,6 +34,7 @@ from engineering_ci._paths import (
     read_source_entry,
     read_source_file,
 )
+from engineering_ci.git_source import eci_source_contract
 from engineering_ci.pytest_tool import run_pytest
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
@@ -4500,95 +4500,6 @@ def validate_post_completion_binding(plan, root):
     return result
 
 
-def _normalize_project_name(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    return re.sub(r"[-_.]+", "-", value).casefold()
-
-
-def _has_eci_source_layout(directory: Path, src_root: str = "src") -> bool:
-    return (directory / src_root / "engineering_ci").is_dir() or (
-        directory / "src" / "engineering_ci"
-    ).is_dir()
-
-
-def _manifest_state(directory: Path) -> tuple[str, str | None]:
-    manifest = directory / "pyproject.toml"
-    try:
-        with manifest.open("rb") as stream:
-            data = tomllib.load(stream)
-    except FileNotFoundError:
-        return "missing", None
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        return "invalid", f"cannot read pyproject.toml under {directory}: {exc}"
-    project = data.get("project")
-    name = (
-        _normalize_project_name(project.get("name"))
-        if isinstance(project, dict)
-        else None
-    )
-    return "ok", name
-
-
-def _resolve_pytest_contract(
-    root: Path,
-    *,
-    src_root: str = "src",
-    source_checkout: Path | None = None,
-) -> tuple[Path | None, str | None]:
-    """Resolve (lock_path, tool_refusal) without degrading managed ECI targets.
-
-    A managed engineering-ci target (identified by project.name, source layout
-    when project metadata is absent, or a bound ECI source_checkout) must have a
-    valid pyproject.toml declaring engineering-ci and always enforces uv.lock.
-    Missing or corrupt manifest metadata refuses execution instead of falling
-    back to an unlocked independent consumer.
-    """
-    resolved_root = root.resolve()
-    resolved_checkout = (
-        Path(source_checkout).resolve() if source_checkout is not None else None
-    )
-    state, name = _manifest_state(resolved_root)
-    if state == "invalid":
-        return None, f"managed project contract check refused: {name}"
-    if state == "ok" and name == "engineering-ci":
-        return resolved_root / "uv.lock", None
-
-    is_eci_by_checkout = False
-    if resolved_checkout is not None and resolved_checkout != resolved_root:
-        co_state, co_name = _manifest_state(resolved_checkout)
-        if co_state == "invalid":
-            return (
-                None,
-                f"managed project contract check refused for source checkout: {co_name}",
-            )
-        is_eci_by_checkout = (co_state == "ok" and co_name == "engineering-ci") or (
-            (co_state == "missing" or co_name is None)
-            and _has_eci_source_layout(resolved_checkout, src_root)
-        )
-
-    if state == "ok" and name is not None:
-        if is_eci_by_checkout:
-            return (
-                None,
-                f"managed engineering-ci target has mismatched project.name {name!r}: {resolved_root}",
-            )
-        return None, None
-
-    if _has_eci_source_layout(resolved_root, src_root) or is_eci_by_checkout:
-        if state == "missing":
-            return (
-                None,
-                f"managed engineering-ci target is missing required pyproject.toml: {resolved_root}",
-            )
-        return (
-            None,
-            f"managed engineering-ci target pyproject.toml is missing [project].name: {resolved_root}",
-        )
-
-    return None, None
-
-
 def run_tests(
     modules,
     *,
@@ -4635,14 +4546,15 @@ def run_tests(
         if junit_path is not None:
             arguments.append(f"--junitxml={Path(junit_path).resolve()}")
         arguments.extend(modules)
-        lock_path, contract_refusal = _resolve_pytest_contract(
-            root, src_root=src_root, source_checkout=source_checkout
+        managed, contract_refusal = eci_source_contract(
+            root, source_checkout=source_checkout
         )
         if contract_refusal is not None:
             if capture is not None:
                 capture["tool_refusal"] = contract_refusal
             print(f"pytest startup refused: {contract_refusal}", file=sys.stderr)
             return 4
+        lock_path = root.resolve() / "uv.lock" if managed else None
         return run_pytest(
             arguments,
             python=executable,

@@ -830,8 +830,12 @@ def _git_sh_env():
 
 def _copy_lefthook_command(root):
     source_root = Path(__file__).resolve().parents[1]
-    for name in ("lefthook-arguments.sh", "eci-env.sh", "eci-hook-exec.sh"):
-        path = Path("scripts") / name
+    for path in (
+        "scripts/lefthook-arguments.sh",
+        "scripts/eci-env.sh",
+        "scripts/eci-hook-exec.sh",
+        "src/engineering_ci/git_source.py",
+    ):
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_root / path, target)

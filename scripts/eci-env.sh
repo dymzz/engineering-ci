@@ -76,7 +76,7 @@ _eci_discover_project_root() {
   _eci_probe=$(_eci_abspath "$1")
   [ -d "$_eci_probe" ] || return 1
   while true; do
-    if [ -f "$_eci_probe/pyproject.toml" ]; then
+    if [ -f "$_eci_probe/pyproject.toml" ] || _eci_is_declared_checkout "$_eci_probe"; then
       printf '%s\n' "$_eci_probe"
       return 0
     fi
@@ -130,73 +130,38 @@ _resolve_primary_root() {
   return 1
 }
 
-_eci_pyproject_is_eci() {
-  _eci_manifest=$1
-  [ -f "$_eci_manifest" ] || return 1
-  awk '
-    { sub(/\r$/, "") }
-    /^[[:space:]]*\[/ {
-      in_project = ($0 ~ /^[[:space:]]*\[project\][[:space:]]*(#.*)?$/)
-      next
-    }
-    in_project && /^[[:space:]]*name[[:space:]]*=[[:space:]]*["\047][Ee][Nn][Gg][Ii][Nn][Ee][Ee][Rr][Ii][Nn][Gg][-_.]+[Cc][Ii]["\047][[:space:]]*(#.*)?$/ {
-      found = 1
-      exit 0
-    }
-    END { exit(found ? 0 : 1) }
-  ' "$_eci_manifest"
+# The checkout declaration lets the bootstrap pin the source root before
+# project discovery or Python startup, even if the working manifest is missing.
+_eci_is_declared_checkout() {
+  if [ -f "$1/.eci-source" ] && [ "$(tr -d '\r' < "$1/.eci-source")" = engineering-ci ]; then
+    return 0
+  fi
+  [ -e "$1/.git" ] || return 1
+  _eci_head_declaration=$(
+    (
+      unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
+      unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+      git -C "$1" show HEAD:.eci-source </dev/null 2>/dev/null
+    )
+  ) || return 1
+  [ "$_eci_head_declaration" = engineering-ci ]
 }
 
-_eci_is_managed_checkout() {
-  _eci_dir=$1
-  [ -d "$_eci_dir/src/engineering_ci" ] || _eci_pyproject_is_eci "$_eci_dir/pyproject.toml"
+_eci_source_policy() {
+  _eci_source_helper="${SCRIPT_DIR:-$ECI_WORKTREE_ROOT/scripts}/../src/engineering_ci/git_source.py"
+  "$ECI_PYTHON" -I -S -X utf8 "$(_eci_native_path "$_eci_source_helper")" "$@" </dev/null
+}
+
+_eci_check_source_contract() {
+  _eci_roles=$(_eci_source_policy identity \
+    "$(_eci_native_path "$ECI_WORKTREE_ROOT")" "$(_eci_native_path "$ECI_PROJECT_ROOT")") || return 1
+  ECI_IS_SOURCE_CHECKOUT=${_eci_roles%% *}
+  ECI_IS_SOURCE_PROJECT=${_eci_roles#* }
 }
 
 _eci_bind_hook_pythonpath() {
-  _eci_native_src=$(_eci_native_path "$ECI_SRC_DIR")
-  _eci_native_worktree=$(_eci_native_path "$ECI_WORKTREE_ROOT")
-  _eci_native_primary=""
-  if [ -n "${ECI_PRIMARY_ROOT:-}" ]; then
-    _eci_native_primary=$(_eci_native_path "$ECI_PRIMARY_ROOT")
-  fi
-  _eci_inherited_pypath=${PYTHONPATH:-}
-  _eci_filtered_pypath=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
-import os
-import pathlib
-import sys
-
-candidate_src = pathlib.Path(sys.argv[1]).resolve()
-candidate_root = pathlib.Path(sys.argv[2]).resolve()
-primary_root = pathlib.Path(sys.argv[3]).resolve() if sys.argv[3] else None
-primary_src = (
-    (primary_root / "src").resolve()
-    if primary_root is not None and primary_root != candidate_root
-    else None
-)
-inherited = sys.argv[4]
-
-
-def is_stale_eci_entry(raw: str) -> bool:
-    if not raw:
-        return False
-    try:
-        resolved = pathlib.Path(raw).resolve()
-    except OSError:
-        return False
-    if resolved == candidate_src:
-        return True
-    if primary_src is not None and resolved == primary_src:
-        return True
-    return (resolved / "engineering_ci").is_dir()
-
-
-kept = [sys.argv[1]]
-if inherited:
-    for item in inherited.split(os.pathsep):
-        if not is_stale_eci_entry(item):
-            kept.append(item)
-print(os.pathsep.join(kept))
-' "$_eci_native_src" "$_eci_native_worktree" "$_eci_native_primary" "$_eci_inherited_pypath" </dev/null) || return 1
+  _eci_filtered_pypath=$(_eci_source_policy hook-pythonpath \
+    "$(_eci_native_path "$ECI_SRC_DIR")" "$(_eci_native_path "$ECI_WORKTREE_ROOT")" "${PYTHONPATH:-}") || return 1
   PYTHONPATH="$_eci_filtered_pypath"
   export PYTHONPATH
   return 0
@@ -209,7 +174,7 @@ _eci_hook_env_failure() {
   printf 'engineering-ci hook: uv runtime environment is missing or does not satisfy %s/uv.lock: %s\n' "$_eci_fail_project" "$_eci_fail_env" >&2
   printf 'Note: runtime readiness uses --no-dev; Lefthook (lefthook==2.2.2) comes from --group dev in the prepared environment (inspect via: uv run --locked --no-sync lefthook version).\n' >&2
   _eci_install_opt=""
-  if _eci_is_managed_checkout "$1"; then
+  if [ "${ECI_IS_SOURCE_PROJECT:-0}" = 1 ]; then
     _eci_install_opt=" --no-install-project"
   fi
   printf 'Prepare or update the shared environment from its managing checkout (preserving compatible superset packages):\n  uv sync --locked%s --inexact --group dev\n' "$_eci_install_opt" >&2
@@ -263,18 +228,19 @@ _configure_worktree_uv_env() {
 
   _eci_native_project=$(_eci_native_path "$ECI_PROJECT_ROOT")
   _eci_native_env=$(_eci_native_path "$ECI_ENV_DIR")
-  _eci_is_eci_target=0
-  if [ "${ECI_IS_SOURCE_CHECKOUT:-0}" = 1 ] || _eci_is_managed_checkout "$ECI_PROJECT_ROOT"; then
-    _eci_is_eci_target=1
+  ECI_IS_SOURCE_PROJECT=$ECI_IS_SOURCE_CHECKOUT
+  if [ "$ECI_PROJECT_ROOT" != "$ECI_WORKTREE_ROOT" ]; then
+    ECI_IS_SOURCE_PROJECT=0
+    if _eci_is_declared_checkout "$ECI_PROJECT_ROOT"; then
+      ECI_IS_SOURCE_PROJECT=1
+    fi
   fi
   _eci_has_lock=0
   if [ -f "$ECI_PROJECT_ROOT/pyproject.toml" ] && [ -f "$ECI_PROJECT_ROOT/uv.lock" ]; then
     _eci_has_lock=1
   fi
 
-  # Managed ECI checkouts require pyproject.toml and uv.lock; never silently
-  # degrade to unlocked file-existence checks when lock metadata is missing.
-  if [ "$_eci_is_eci_target" = 1 ] && [ "$_eci_has_lock" != 1 ]; then
+  if [ "$ECI_IS_SOURCE_PROJECT" = 1 ] && [ "$_eci_has_lock" != 1 ]; then
     _eci_error "project metadata (pyproject.toml and uv.lock) is missing under $ECI_PROJECT_ROOT"
     exit 1
   fi
@@ -293,11 +259,17 @@ _configure_worktree_uv_env() {
 
   # 1. Validate the selected interpreter prefix and any explicit .python-version pin.
   _eci_validate_interpreter || exit $?
+  _eci_check_source_contract || exit $?
+
+  if [ "$ECI_IS_SOURCE_PROJECT" = 1 ] && [ "$_eci_has_lock" != 1 ]; then
+    _eci_error "project metadata (pyproject.toml and uv.lock) is missing under $ECI_PROJECT_ROOT"
+    exit 1
+  fi
 
   # 2. Enforce shared source-environment composition and actual candidate module
   #    binding once per Hook entry (before uv checks and Lefthook) whenever this
   #    Hook runs in or targets an ECI source checkout.
-  if [ "$_eci_is_eci_target" = 1 ]; then
+  if [ "$ECI_IS_SOURCE_CHECKOUT" = 1 ] || [ "$ECI_IS_SOURCE_PROJECT" = 1 ]; then
     _eci_check_source_env_composition "$ECI_ENV_DIR" "$ECI_PYTHON" || exit $?
   fi
   if [ "${ECI_IS_SOURCE_CHECKOUT:-0}" = 1 ]; then
@@ -360,12 +332,8 @@ eci_entry_resolve() {
   ECI_WORKTREE_ROOT=$_eci_worktree
   ECI_SRC_DIR="$ECI_WORKTREE_ROOT/src"
   ECI_IS_SOURCE_CHECKOUT=0
-  if _eci_is_managed_checkout "$ECI_WORKTREE_ROOT"; then
+  if _eci_is_declared_checkout "$ECI_WORKTREE_ROOT"; then
     ECI_IS_SOURCE_CHECKOUT=1
-  fi
-  if [ "$eci_mode" != hook ] && [ "$ECI_IS_SOURCE_CHECKOUT" != 1 ]; then
-    _eci_error "not an engineering-ci checkout: $ECI_WORKTREE_ROOT"
-    return 2
   fi
 
   ECI_PROJECT_ROOT=$ECI_WORKTREE_ROOT
@@ -722,7 +690,6 @@ print("OK" if actual_root == expected / "__init__.py" else f"MISMATCH {actual_ro
 }
 
 _eci_validate_environment() {
-  _eci_validate_interpreter || return 1
   case "$1" in
     runtime|verify)
       _eci_check_source_env_composition "$ECI_ENV_DIR" "$ECI_PYTHON" || return 1
@@ -815,15 +782,19 @@ _eci_maintenance_hint() {
 
 eci_entry_validate() {
   _eci_scope=$1
+  _eci_validate_interpreter || return 1
+  _eci_check_source_contract || return 1
+  if [ "$ECI_IS_SOURCE_CHECKOUT" != 1 ]; then
+    _eci_error "not an engineering-ci checkout: $ECI_WORKTREE_ROOT"
+    return 2
+  fi
   case "$_eci_scope" in
     ruff)
-      _eci_validate_interpreter || return 1
       _eci_require_ruff || return 1
       return 0
       ;;
     pytest-diagnostic)
-      _eci_validate_interpreter
-      return $?
+      return 0
       ;;
   esac
   _eci_validate_environment "$_eci_scope" || return 1

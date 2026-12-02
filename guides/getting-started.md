@@ -90,9 +90,13 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   作为诊断/只读入口只绑定环境、解释器与候选源码，不要求当前锁新鲜，也不要求 uv/cache；
   直接 `pytest`、`select --run` 和 `execute` 在所选解释器内验证并调用已安装的
   pytest。ECI 自测要求选定依赖环境完成迁移，检测到项目安装或旧检出启动路径时给出维护诊断。
-  自测为本次 pytest 绑定候选源码，过滤继承的同仓旧路径并保留合法外部路径的相对表示和顺序。
+  自测为本次 pytest 绑定候选源码。Hook 和 pytest 按实际 Git 归属过滤已确认的 ECI 旧检出路径，
+  保留合法外部路径的相对表示和顺序，包括碰巧含 `engineering_ci` 同名目录的路径。
   普通子进程继承父会话的源码绑定，也可通过自身 `cwd` 和 `PYTHONPATH` 选择其他目标。
-  Select 和 Execute 按被测项目的 `[project].name` 选择 ECI 自测合同。独立消费者保留
+  薄入口、Hook、Select 和 Execute 使用同一受管 Source 合同。仓库根的 `.eci-source`
+  声明记录受管身份，较早的检出也可从 Git 中已提交的项目元数据确认。Execute 的物化
+  Source 继承显式绑定的检出身份，再校验自己实际使用的 `pyproject.toml`。受管 Source
+  缺失 manifest、TOML 损坏或项目名不符时，在启动工具前报错。独立消费者保留
   原生启动配置、相对路径和显式参考路径。适用 ECI
   合同的调用要求 `uv.lock` 提供 pytest 版本，仓库的默认
   报告还要求锁定的 `pytest-reportlog` 已激活。可用 `--eci-no-auto-report`

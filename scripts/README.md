@@ -12,6 +12,9 @@
 | `release.py` | 贯穿本地交付、审查合并与人工请求的正式发布；统一查询停点 |
 | `download.py` | 查询、恢复和下载已有 Run，不能 Dispatch |
 
+薄入口和 Hook 通过 `src/engineering_ci/git_source.py` 读取 Source 身份与路径归属，所选解释器
+可直接执行该文件。仅复用这些入口的检出也需随脚本提供该文件。
+
 ## 导航
 
 - [入口维护约定](rules.md) — 用户 CLI、薄入口与 Workflow 内部调用的维护边界。

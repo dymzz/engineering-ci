@@ -112,9 +112,8 @@ def test_lefthook_fallback_preserves_empty_and_extra_arguments(tmp_path, hook_en
     )
     rogue_lh.chmod(0o755)
     env = {
-        **hook_env,
+        **_clean_uv_env(hook_env, extra_path=bin_dir),
         "UV_PROJECT_ENVIRONMENT": str(stub_venv),
-        "PATH": os.pathsep.join([str(bin_dir), hook_env["PATH"]]),
     }
     args = ("path with spaces *", "", "third", "fourth", "fifth")
     result = _run(
@@ -1757,6 +1756,7 @@ def test_hook_managed_checkout_pins_project_root_against_parent_project(
 
     child_eci = parent / "nested-eci"
     _init(child_eci, hook_env)
+    (child_eci / ".eci-source").write_text("engineering-ci\n", encoding="utf-8")
     (child_eci / "src/engineering_ci/cli").mkdir(parents=True)
     (child_eci / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "child"\n')
     (child_eci / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
@@ -1835,16 +1835,31 @@ def test_hook_managed_checkout_pins_project_root_against_parent_project(
         (child_eci / "pyproject.toml").write_text(child_pyproject, encoding="utf-8")
         (child_eci / "uv.lock").write_text(child_lock, encoding="utf-8")
 
-    # 5. Explicit UV_PROJECT=parent still intentionally targets the parent project.
-    (child_eci / "pyproject.toml").unlink()
-    (child_eci / "uv.lock").unlink()
+    # 5. An explicit dependency project keeps the candidate Source binding.
     explicit_parent = run_hook(child_eci, {"UV_PROJECT": str(parent)})
     assert explicit_parent.returncode == 0, _diagnostic(explicit_parent)
     assert parent_marker.exists() and not child_marker.exists()
+    (child_eci / "pyproject.toml").unlink()
+    broken_source = run_hook(child_eci, {"UV_PROJECT": str(parent)})
+    assert broken_source.returncode == 1, _diagnostic(broken_source)
+    assert "missing required pyproject.toml" in broken_source.stderr
+    assert not child_marker.exists() and not parent_marker.exists()
 
     # 6. Independent consumer checkout preserves upward parent project discovery.
     consumer_res = run_hook(child_consumer)
     assert consumer_res.returncode == 0, _diagnostic(consumer_res)
+    assert parent_marker.exists() and not child_marker.exists()
+
+    # 7. A real independent project can contain src/engineering_ci without
+    # requiring ECI's lock or composition checks.
+    (child_consumer / "pyproject.toml").write_text(
+        '[project]\nname = "independent-project"\n', encoding="utf-8"
+    )
+    (child_consumer / "src" / "engineering_ci" / "__init__.py").touch()
+    same_name = run_hook(
+        child_consumer, {"UV_PROJECT_ENVIRONMENT": str(parent / ".venv")}
+    )
+    assert same_name.returncode == 0, _diagnostic(same_name)
     assert parent_marker.exists() and not child_marker.exists()
 
 
@@ -1968,6 +1983,7 @@ def test_hook_refuses_deleted_candidate_module_without_fallback_to_primary(
     (primary / "src/engineering_ci/__init__.py").write_bytes(b'MARKER = "primary"\n')
     (primary / "src/engineering_ci/cli/__init__.py").write_bytes(b"")
     (primary / "src/engineering_ci/retired_helper.py").write_bytes(b"VALUE = 1\n")
+    (primary / ".eci-source").write_text("engineering-ci\n", encoding="utf-8")
     (primary / "pyproject.toml").write_text(
         '[project]\nname = "engineering-ci"\nversion = "0.1.0"\n', encoding="utf-8"
     )
@@ -1998,14 +2014,18 @@ def test_hook_refuses_deleted_candidate_module_without_fallback_to_primary(
         b'#!/bin/sh\nif [ "$1" = "version" ]; then printf "2.2.2\\n"; exit 0; fi\n'
         + f'printf "ran\\n" > "{launch_marker.as_posix()}"\n'.encode()
         + b'printf "PYTHONPATH=%s\\n" "${PYTHONPATH:-}"\n'
-        + b'"$ECI_BOUND_PYTHON" -P -c "import importlib.util, pathlib, engineering_ci; '
+        + b'"$ECI_BOUND_PYTHON" -P -c "import importlib.util, pathlib, engineering_ci, external_support; '
         b"print('ORIGIN=' + str(pathlib.Path(engineering_ci.__file__).resolve())); "
-        b"print('RETIRED=' + str(importlib.util.find_spec('engineering_ci.retired_helper') is not None))\"\n"
+        b"print('RETIRED=' + str(importlib.util.find_spec('engineering_ci.retired_helper') is not None)); "
+        b"print('EXTERNAL=' + external_support.VALUE)\"\n"
     )
     lh_path.chmod(0o755)
 
     extra_py = tmp_path / "extra-consumer-lib"
-    extra_py.mkdir()
+    (extra_py / "engineering_ci").mkdir(parents=True)
+    (extra_py / "external_support.py").write_text(
+        "VALUE = 'external'\n", encoding="utf-8"
+    )
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir()
     uv_stub = bin_dir / "uv"
@@ -2048,8 +2068,23 @@ def test_hook_refuses_deleted_candidate_module_without_fallback_to_primary(
         == (linked / "src/engineering_ci/__init__.py").resolve()
     )
     assert out["RETIRED"] == "False"
+    assert out["EXTERNAL"] == "external"
     entries = [Path(item).resolve() for item in out["PYTHONPATH"].split(os.pathsep)]
     assert entries == [(linked / "src").resolve(), extra_py.resolve()]
+
+    # The committed declaration still applies when the working copy loses it
+    # and the candidate declares a new name.
+    (linked / ".eci-source").unlink()
+    manifest = linked / "pyproject.toml"
+    original_manifest = manifest.read_bytes()
+    manifest.write_bytes(
+        original_manifest.replace(b'"engineering-ci"', b'"other-project"')
+    )
+    wrong_name = run_hook()
+    assert wrong_name.returncode == 1, _diagnostic(wrong_name)
+    assert "mismatched project.name" in wrong_name.stderr
+    assert not launch_marker.exists()
+    manifest.write_bytes(original_manifest)
 
     # 2. Deleting linked engineering_ci/__init__.py refuses before launching Lefthook.
     (linked / "src/engineering_ci/__init__.py").unlink()
@@ -2078,12 +2113,19 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         + "\nverify:\n  jobs:\n    - name: smoke\n      run: printf 'verify-ok\\n'\n"
     )
     _init(root, hook_env, config=fast_verify_yml)
-    for relative in ("pyproject.toml", "uv.lock", ".python-version", "README.md"):
+    for relative in (
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        ".eci-source",
+        "README.md",
+    ):
         (root / relative).write_bytes((ROOT / relative).read_bytes())
     shutil.copytree(
         ROOT / "src" / "engineering_ci",
         root / "src" / "engineering_ci",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        dirs_exist_ok=True,
     )
     (root / "src" / "engineering_ci" / "retired_helper.py").write_bytes(
         b'VALUE = "primary"\n'

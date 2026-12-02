@@ -272,6 +272,7 @@ def _init_repo(root: Path, env: dict[str, str]) -> None:
         encoding="utf-8",
     )
     (root / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
+    (root / ".eci-source").write_text("engineering-ci\n", encoding="utf-8")
     (root / ".python-version").write_text("3.14\n", encoding="utf-8")
     package = root / "src" / "engineering_ci"
     (package / "cli").mkdir(parents=True)
@@ -408,6 +409,22 @@ def test_entry_default_ignores_linked_leftover_venv(tmp_path, entry_env):
     output = _json_output(result)
     assert Path(output["prefix"]).resolve() == (primary / ".venv").resolve()
     _assert_sync_binding(_sync_lines(log), primary / ".venv", "--no-dev")
+
+
+def test_entry_refuses_wrong_project_name_for_bound_source(tmp_path, entry_env):
+    _, linked, env, log = _fixture(tmp_path, entry_env)
+    (linked / ".eci-source").unlink()
+    manifest = linked / "pyproject.toml"
+    manifest.write_bytes(
+        manifest.read_bytes().replace(b'"engineering-ci"', b'"other-project"')
+    )
+
+    result = _entry(linked, env, "pytest", "-q", "tests/example.py")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "mismatched project.name" in result.stderr
+    assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_entry_explicit_environment_selection(tmp_path, entry_env):

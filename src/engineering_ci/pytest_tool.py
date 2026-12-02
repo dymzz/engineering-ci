@@ -217,30 +217,16 @@ def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
     git_source = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(git_source)
 
-    prefix = Path(sys.prefix).resolve()
-    base_prefix = Path(sys.base_prefix).resolve()
-    stale_checkouts = {}
-
-    def is_stale(entry: str) -> bool:
-        path = Path(entry or ".").resolve()
-        if path.is_relative_to(prefix) or path.is_relative_to(base_prefix):
-            return False
-        owner = git_source.enclosing_git_checkout(path)
-        if owner is None or owner == project_root:
-            return False
-        if owner not in stale_checkouts:
-            stale_checkouts[owner] = (
-                owner == checkout or git_source.shared_git_common_dir(checkout, owner)
-            )
-        return stale_checkouts[owner]
-
-    stale_startup_paths = sorted({entry for entry in sys.path if is_stale(entry)})
+    stale = git_source.stale_source_paths(
+        [*sys.path, *paths], project_root=project_root, checkout=checkout
+    )
+    stale_startup_paths = sorted(stale.intersection(sys.path))
     if stale_startup_paths:
         raise PytestToolError(
             f"selected environment adds another checkout at startup: {', '.join(stale_startup_paths)}; "
             "remove the obsolete editable or startup binding through explicit environment maintenance"
         )
-    return [entry for entry in paths if not is_stale(entry)]
+    return [entry for entry in paths if entry not in stale]
 
 
 def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: str):

@@ -1325,10 +1325,18 @@ def test_pytest_runner_preserves_native_sys_argv(repo, managed_eci):
     assert Path(launcher_test_argv[0]).resolve() == Path(native_test_argv[0]).resolve()
 
 
-def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(repo):
+def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(
+    repo, tmp_path, capsys
+):
     """F03 (Select/Execute): Missing or corrupt manifest never cancels ECI lock enforcement."""
-    root, base = repo
+    root, _ = repo
     (root / "src" / "engineering_ci").mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    run(root, "add", "pyproject.toml")
+    run(root, "commit", "-qm", "managed checkout")
+    base = run(root, "rev-parse", "HEAD").strip()
     (root / "uv.lock").write_text(
         '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
     )
@@ -1348,9 +1356,6 @@ def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(rep
         return rc, capture
 
     # 1. Valid ECI manifest with wrong lock refuses before starting tests.
-    (root / "pyproject.toml").write_text(
-        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
-    )
     rc, capture = run_select()
     assert rc == 4 and "version mismatch" in capture["tool_refusal"]
     assert not (root / "test-started").exists()
@@ -1375,8 +1380,44 @@ def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(rep
     assert rc == 4 and "cannot read pyproject.toml" in capture["tool_refusal"]
     assert not (root / "test-started").exists()
 
-    # 5. Execute path propagates tool_refusal and blocks without starting tests.
-    (root / "pyproject.toml").unlink()
+    # 5. The committed identity remains bound when the candidate name changes.
+    renamed = '[project]\nname = "selection-fixture"\n'
+    (root / "pyproject.toml").write_text(renamed, encoding="utf-8")
+    rc, capture = run_select()
+    assert rc == 4 and "mismatched project.name" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    (root / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\nstrict_modules = false\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert selection.main(["--root", str(root), "--base", base, "--full", "--run"]) == 4
+    assert "mismatched project.name" in capsys.readouterr().err
+    assert not (root / "test-started").exists()
+
+    # A materialized view validates the view's manifest with the bound identity.
+    materialized = tmp_path / "materialized source"
+    (materialized / "tests").mkdir(parents=True)
+    shutil.copyfile(
+        root / "tests" / "test_pkg.py", materialized / "tests" / "test_pkg.py"
+    )
+    (materialized / "pyproject.toml").write_text(renamed, encoding="utf-8")
+    staged = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=materialized,
+            framework="pytest",
+            capture=staged,
+            source_checkout=root,
+        )
+        == 4
+    )
+    assert "mismatched project.name" in staged["tool_refusal"]
+    assert not (materialized / "test-started").exists()
+
+    # Execute propagates either metadata error without starting tests.
     value = {
         "schema_version": 1,
         "kind": "engineering-ci-selection-plan",
@@ -1390,23 +1431,16 @@ def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(rep
         },
         "check_scope": [],
     }
-    report = execution.execute(value, root=root)
-    assert report["status"] == "blocked", report
-    assert report["exit_code"] == 5, report
-    assert report["tests"]["status"] == "not_executed"
-    assert "missing required pyproject.toml" in report["tests"]["tool_refusal"]
-    assert "exit_code" not in report["tests"]
-    assert "observation" not in report["tests"]
-    assert not (root / "test-started").exists()
-
-    # 6. Genuine independent consumer (no ECI source, valid non-ECI manifest) still passes.
-    (root / "src" / "engineering_ci").rmdir()
-    (root / "pyproject.toml").write_text(
-        '[project]\nname = "selection-fixture"\n', encoding="utf-8"
-    )
-    rc, capture = run_select()
-    assert rc == 0, capture
-    assert (root / "test-started").is_file()
+    for refusal in ("mismatched project.name", "missing required pyproject.toml"):
+        report = execution.execute(value, root=root)
+        assert report["status"] == "blocked", report
+        assert report["exit_code"] == 5, report
+        assert report["tests"]["status"] == "not_executed"
+        assert refusal in report["tests"]["tool_refusal"]
+        assert "exit_code" not in report["tests"]
+        assert "observation" not in report["tests"]
+        assert not (root / "test-started").exists()
+        (root / "pyproject.toml").unlink(missing_ok=True)
 
 
 def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):

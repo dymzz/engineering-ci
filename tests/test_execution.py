@@ -2577,7 +2577,11 @@ def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
 
 
 def test_execute_fingerprints_the_pytest_git_path_filter(repo, tmp_path, monkeypatch):
-    primary, base = repo
+    primary, _ = repo
+    (primary / ".eci-source").write_text("engineering-ci\n", encoding="utf-8")
+    run(primary, "add", ".eci-source")
+    run(primary, "commit", "-qm", "declare managed source")
+    base = run(primary, "rev-parse", "HEAD").strip()
     linked = tmp_path / "linked"
     run(primary, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
     (primary / "src" / "retired_test_helper.py").write_text(

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -85,6 +86,106 @@ def shared_git_common_dir(checkout, candidate):
         return common is not None and _git_common_dir(candidate_root, env=env) == common
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+def _source_declaration(root: Path) -> bool:
+    marker = ".eci-source"
+    try:
+        if (root / marker).read_bytes().rstrip(b"\r\n") == b"engineering-ci":
+            return True
+    except FileNotFoundError:
+        pass
+    if not (root / ".git").exists():
+        return False
+    declared = _run(root, "show", f"HEAD:{marker}", env=_clean_git_env())
+    return (
+        declared.returncode == 0
+        and declared.stdout.rstrip(b"\r\n") == b"engineering-ci"
+    )
+
+
+def _project_name(content: bytes) -> str | None:
+    import tomllib
+
+    project = tomllib.loads(content.decode("utf-8")).get("project")
+    name = project.get("name") if isinstance(project, dict) else None
+    return re.sub(r"[-_.]+", "-", name).casefold() if isinstance(name, str) else None
+
+
+def _source_project_name(root: Path) -> tuple[str | None, str | None]:
+    try:
+        name = _project_name((root / "pyproject.toml").read_bytes())
+    except FileNotFoundError:
+        return None, f"missing required pyproject.toml: {root}"
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read pyproject.toml under {root}: {exc}"
+    if name is None:
+        return None, f"pyproject.toml is missing [project].name: {root}"
+    return name, None
+
+
+def _declared_or_committed_eci_source(root: Path) -> bool:
+    if _source_declaration(root):
+        return True
+    # Existing checkouts can predate the declaration. Read identity from their
+    # own committed manifest, independently of edits to the selected Source.
+    if not (root / ".git").exists():
+        return False
+    baseline = _run(root, "show", "HEAD:pyproject.toml", env=_clean_git_env())
+    if baseline.returncode:
+        return False
+    try:
+        return _project_name(baseline.stdout) == "engineering-ci"
+    except ValueError:
+        return False
+
+
+def eci_source_contract(
+    root: Path, *, source_checkout: Path | None = None
+) -> tuple[bool, str | None]:
+    """Resolve managed identity and validate the selected Source's own manifest."""
+    root = root.resolve()
+    name, error = _source_project_name(root)
+    checkout = Path(source_checkout).resolve() if source_checkout is not None else root
+    managed = (
+        name == "engineering-ci"
+        or _declared_or_committed_eci_source(root)
+        or (
+            checkout != root
+            and (
+                _source_project_name(checkout)[0] == "engineering-ci"
+                or _declared_or_committed_eci_source(checkout)
+            )
+        )
+    )
+    if not managed or name == "engineering-ci":
+        return managed, None
+    return True, (
+        f"managed engineering-ci target {error}"
+        if error
+        else f"managed engineering-ci target has mismatched project.name {name!r}: {root}"
+    )
+
+
+def stale_source_paths(entries, *, project_root: Path, checkout: Path):
+    """Attribute inherited paths to other ECI worktrees of the bound checkout."""
+    runtime_roots = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
+    stale_owners = {}
+    stale = set()
+    for entry in entries:
+        path = Path(entry or ".").resolve()
+        if any(path.is_relative_to(runtime) for runtime in runtime_roots):
+            continue
+        owner = enclosing_git_checkout(path)
+        if owner is None or owner == project_root:
+            continue
+        if owner not in stale_owners:
+            stale_owners[owner] = owner == checkout or (
+                shared_git_common_dir(checkout, owner) and eci_source_contract(owner)[0]
+            )
+        if stale_owners[owner]:
+            stale.add(entry)
+    return stale
 
 
 def registered_worktree(checkout, candidate):
@@ -499,3 +600,44 @@ def run_exported_index_whitespace(source, git, paths):
             }
     except (GitSourceError, OSError) as error:
         return {"exit_code": None, "stderr": str(error)}
+
+
+def _source_entry(arguments):
+    operation, *args = arguments
+    if operation == "identity":
+        worktree, project = map(Path, args)
+        roles = {}
+        for directory in (worktree, project):
+            if directory in roles:
+                continue
+            managed, error = eci_source_contract(directory)
+            if error:
+                print(error, file=sys.stderr)
+                return 1
+            roles[directory] = int(managed)
+        print(roles[worktree], roles[project])
+    elif operation == "hook-pythonpath":
+        source, checkout, inherited = args
+        checkout = Path(checkout).resolve()
+        candidate = Path(source).resolve()
+        entries = inherited.split(os.pathsep) if inherited else []
+        stale = stale_source_paths(entries, project_root=checkout, checkout=checkout)
+        print(
+            os.pathsep.join(
+                [
+                    source,
+                    *(
+                        entry
+                        for entry in entries
+                        if entry not in stale
+                        and Path(entry or ".").resolve() != candidate
+                    ),
+                ]
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(newline="\n")
+    raise SystemExit(_source_entry(sys.argv[1:]))
