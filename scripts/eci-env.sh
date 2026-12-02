@@ -441,6 +441,7 @@ _eci_lock_version() {
   _eci_pkg=$2
   [ -f "$_eci_lock" ] || return 1
   awk -v pkg="$_eci_pkg" '
+    { sub(/\r$/, "") }
     /^\[\[package\]\]/ { in_pkg=1; name=""; version=""; next }
     in_pkg && /^name = "/ { line=$0; sub(/^name = "/, "", line); sub(/"$/, "", line); name=line; next }
     in_pkg && /^version = "/ { line=$0; sub(/^version = "/, "", line); sub(/"$/, "", line); version=line; if (name == pkg) { print version; exit } next }
@@ -521,7 +522,7 @@ _eci_require_distribution_tool() {
     _eci_error "$_eci_bin_name version check failed for $_eci_tool"
     return 1
   }
-  _eci_actual_version=$(printf '%s\n' "$_eci_version_output" | awk 'NF { value=$NF } END { print value }')
+  _eci_actual_version=$(printf '%s\n' "$_eci_version_output" | tr -d '\r' | awk 'NF { value=$NF } END { print value }')
   if [ "$_eci_actual_version" != "$_eci_expected_version" ]; then
     _eci_error "$_eci_bin_name version mismatch: $_eci_tool reports $_eci_actual_version, uv.lock requires $_eci_expected_version"
     return 1

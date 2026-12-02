@@ -837,6 +837,8 @@ def test_entry_full_verify_requires_bound_lefthook(tmp_path, entry_env):
     assert not log.exists()
 
     _write_tools(primary / ".venv", lefthook=True)
+    # Windows checkouts uploaded into Linux Dagger containers carry CRLF uv.lock.
+    (linked / "uv.lock").write_bytes(UV_LOCK.replace("\n", "\r\n").encode("utf-8"))
     ready = _entry(
         linked,
         {**env, "UV_WORKING_DIR": str(tmp_path / "other working dir")},
