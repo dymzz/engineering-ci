@@ -148,7 +148,13 @@ _eci_is_declared_checkout() {
 }
 
 _eci_source_policy() {
-  _eci_source_helper="${SCRIPT_DIR:-$ECI_WORKTREE_ROOT/scripts}/../src/engineering_ci/git_source.py"
+  _eci_entry_dir=${SCRIPT_DIR:-$ECI_WORKTREE_ROOT/scripts}
+  _eci_source_helper="$_eci_entry_dir/../src/engineering_ci/git_source.py"
+  if [ -f "$_eci_entry_dir/eci-source.py" ]; then
+    if [ ! -f "$_eci_source_helper" ] || ! _eci_is_declared_checkout "$_eci_entry_dir/.."; then
+      _eci_source_helper="$_eci_entry_dir/eci-source.py"
+    fi
+  fi
   "$ECI_PYTHON" -I -S -X utf8 "$(_eci_native_path "$_eci_source_helper")" "$@" </dev/null
 }
 
@@ -260,6 +266,10 @@ _configure_worktree_uv_env() {
   # 1. Validate the selected interpreter prefix and any explicit .python-version pin.
   _eci_validate_interpreter || exit $?
   _eci_check_source_contract || exit $?
+  if [ "$ECI_IS_SOURCE_CHECKOUT" = 1 ] && [ "$ECI_HOOK_AMBIGUOUS_DEFAULT" = 1 ]; then
+    _eci_error "cannot resolve the primary checkout for linked worktree $ECI_WORKTREE_ROOT; set UV_PROJECT_ENVIRONMENT explicitly"
+    exit 2
+  fi
 
   if [ "$ECI_IS_SOURCE_PROJECT" = 1 ] && [ "$_eci_has_lock" != 1 ]; then
     _eci_error "project metadata (pyproject.toml and uv.lock) is missing under $ECI_PROJECT_ROOT"
@@ -343,6 +353,7 @@ eci_entry_resolve() {
   ECI_LEFTHOOK_BIN=""
   ECI_HOOK_EXPORT_PROJECT=0
   ECI_HOOK_EXPORT_ENV=0
+  ECI_HOOK_AMBIGUOUS_DEFAULT=0
 
   if [ "$_eci_git_dir" != "$_eci_common_dir" ]; then
     ECI_PRIMARY_ROOT=$(_resolve_primary_root "$_eci_common_dir" 2>/dev/null || true)
@@ -389,6 +400,7 @@ eci_entry_resolve() {
       else
         ECI_ENV_DIR="$ECI_PROJECT_ROOT/.venv"
         ECI_HOOK_EXPORT_ENV=0
+        ECI_HOOK_AMBIGUOUS_DEFAULT=1
       fi
     else
       ECI_ENV_DIR="$ECI_PROJECT_ROOT/.venv"

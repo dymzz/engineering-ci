@@ -1300,7 +1300,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
 
     # 10. Runtime check & diagnostic report the active project's uv.lock (respecting explicit UV_PROJECT).
     (linked / "pyproject.toml").write_text(
-        "[project]\nname='linked-cwd'\n", encoding="utf-8"
+        "[project]\nname='engineering-ci'\n", encoding="utf-8"
     )
     (linked / "uv.lock").write_text(
         'version = 1\n\n[[package]]\nname = "lefthook"\nversion = "2.2.2"\n',
@@ -1317,12 +1317,13 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
     )
     sh_bin = shutil.which("sh", path=base_env.get("PATH"))
     assert sh_bin
-    for env_override, expected_lock, expected_env in (
-        ({}, linked / "uv.lock", primary / ".venv"),
+    for env_override, expected_lock, expected_env, expected_no_install in (
+        ({}, linked / "uv.lock", primary / ".venv", True),
         (
             {"UV_PROJECT": str(managed_project)},
             managed_project / "uv.lock",
             managed_project / ".venv",
+            False,
         ),
         (
             {
@@ -1331,6 +1332,7 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
             },
             managed_project / "uv.lock",
             external_venv,
+            False,
         ),
     ):
         failed = subprocess.run(
@@ -1353,9 +1355,6 @@ def test_lefthook_arguments_reuses_primary_venv_and_binds_linked_worktree_src(
         reported_lock, reported_env = lock_and_env.rsplit(": ", 1)
         assert Path(reported_lock).resolve() == expected_lock.resolve()
         assert Path(reported_env).resolve() == expected_env.resolve()
-        expected_no_install = (
-            expected_lock.parent / "src/engineering_ci/cli/__init__.py"
-        ).is_file()
         failed_lines = failed.stderr.splitlines()
         assert (
             "  uv sync --locked --no-install-project --inexact --group dev"
@@ -1855,7 +1854,9 @@ def test_hook_managed_checkout_pins_project_root_against_parent_project(
     (child_consumer / "pyproject.toml").write_text(
         '[project]\nname = "independent-project"\n', encoding="utf-8"
     )
-    (child_consumer / "src" / "engineering_ci" / "__init__.py").touch()
+    same_name_source = child_consumer / "src" / "engineering_ci"
+    same_name_source.mkdir(parents=True)
+    (same_name_source / "__init__.py").touch()
     same_name = run_hook(
         child_consumer, {"UV_PROJECT_ENVIRONMENT": str(parent / ".venv")}
     )
@@ -2125,7 +2126,6 @@ def test_linked_worktree_hooks_succeed_without_local_venv_or_uv_env(tmp_path, ho
         ROOT / "src" / "engineering_ci",
         root / "src" / "engineering_ci",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        dirs_exist_ok=True,
     )
     (root / "src" / "engineering_ci" / "retired_helper.py").write_bytes(
         b'VALUE = "primary"\n'
