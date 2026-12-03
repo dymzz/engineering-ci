@@ -17,7 +17,7 @@
 
 ### 执行前的环境与对象绑定
 
-按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization)使用薄入口或手工绑定原生命令。环境准备和特殊绑定见[开始使用](getting-started.md)。实际受检对象、适用配置和候选实现必须一致；不把未合并的环境能力当作现行能力。验证错误行为的定向探针可以使用不同入口，但须明确目的和隔离范围。
+按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization)绑定解释器和候选 Source，再使用 Python 入口或原生命令。环境准备和特殊绑定见[开始使用](getting-started.md)。实际受检对象、适用配置和候选实现必须一致；不把未合并的环境能力当作现行能力。验证错误行为的定向探针可以使用不同入口，但须明确目的和隔离范围。
 
 ### 原生结果与验证义务对账
 
@@ -90,24 +90,24 @@ env -u UV_PROJECT_ENVIRONMENT -u UV_PROJECT -u VIRTUAL_ENV \
 查看状态并核对或准备版本。手工通过 uv 消费共享依赖环境时始终携带 `--no-sync`。
 以下以 v0.7.0 为例：
 
-```powershell
+```text
 git status --short --branch
 git diff
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version show
+python -P -m engineering_ci.cli version show
 # 仅在本轮需要准备该版本时执行。
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version set v0.7.0
+python -P -m engineering_ci.cli version set v0.7.0
 ```
 
 开发中的检查按上方[工程验证入口与选择](#工程验证入口与选择)执行。
 
 ### 本仓 pytest 调用报告
 
-普通开发明确指定测试文件、节点或 `tests/` 下的子目录；经薄入口绑定共享环境与已安装工具：
+按 [AGENTS.md](../AGENTS.md#environment-initialization) 绑定共享环境。定向 pytest 使用现有启动器，明确测试文件、节点或子目录；Select 查询使用现有 CLI：
 
-```powershell
-pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest tests/test_selection.py -q
-pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest tests/test_selection.py -k explicit
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli select --base origin/main --mode worktree --list
+```text
+python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . tests/test_selection.py -q
+python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . tests/test_selection.py -k explicit
+python -P -m engineering_ci.cli select --base origin/main --mode worktree --list
 ```
 
 维护或原生调试时可按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization) 手工绑定，再调用锁定解释器上的 `pytest` 或 `python -P -m engineering_ci.cli`。
@@ -282,11 +282,11 @@ Receipt，缺失最终对账时阻断。
 本仓的两条 Live Collector E2E（`tests/test_github_receiver.py`、
 `tests/test_issue52_githubreceiver_e2e.py`）默认不运行，只在显式 opt-in 时执行；该开关
 只约束这两条测试，不承诺其他测试或原生工具调用不使用 Docker / Dagger。
+在本次命令环境设置 `ECI_RUN_LIVE_COLLECTOR_TESTS=1` 后再按下列入口定向执行。
 
-```powershell
-$env:ECI_RUN_LIVE_COLLECTOR_TESTS = "1"
-pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest -q tests/test_github_receiver.py::test_live_collector_to_otlp_to_weaver_v1_45_0_e2e
-pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest -q tests/test_issue52_githubreceiver_e2e.py::test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e
+```text
+python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . -q tests/test_github_receiver.py::test_live_collector_to_otlp_to_weaver_v1_45_0_e2e
+python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . -q tests/test_issue52_githubreceiver_e2e.py::test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e
 ```
 
 需要本机 `docker` / `dagger` 在 PATH、已拉取 `otelcol-contrib` 固定镜像，以及 Issue #52
@@ -300,20 +300,13 @@ pwsh -NoProfile -File scripts/engineering-ci.ps1 pytest -q tests/test_issue52_gi
 
 ### 显式本地综合验证
 
-本仓在确实需要一次完整本地综合验证时，默认使用薄入口：
+两种宿主都按 [AGENTS.md](../AGENTS.md#environment-initialization) 绑定后，使用同一入口：
 
-```powershell
-pwsh -NoProfile -File scripts/engineering-ci.ps1 verify --out .artifacts/verify
+```text
+python -P -m engineering_ci.cli verify --out .artifacts/verify
 ```
 
-```sh
-scripts/engineering-ci.sh verify --out .artifacts/verify
-```
-
-入口检查共享依赖环境、候选 `src/`、实际解释器、固定版本的 Lefthook 与 Dagger。
-metadata 工作组使用容器内的 Python 核对版本，并用 uv 检查候选锁，失败记录在本次 Verify 输出中。直接调试时可按
-[手工初始化](../AGENTS.md#environment-initialization)绑定环境和 Source，再运行
-`uv run --locked --no-sync python -P -m engineering_ci.cli verify --out .artifacts/verify`。
+Verify 使用已绑定的解释器、候选源码、Lefthook 与原生 Dagger。metadata 工作组使用容器内的 Python 核对版本，并用 uv 检查候选锁，失败记录在本次 Verify 输出中。
 
 若 Dagger 因候选模块的锁过期而无法加载 Check，metadata 工作组会保留 Dagger 的退出码，
 再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
@@ -368,17 +361,8 @@ Dagger 和查询共用标准库 pytest/JUnit 计数规则。`--pytest-invocation
 缺少阶段事实的旧报告仍可查询。查阅 Invocation 外的文件时，显式传 `--junit-xml` 或
 `--pytest-reportlog`。查询保留原始文件，完整性冲突或输出路径覆盖输入时退出 2。
 
-```powershell
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli verify report `
-  --verify-dir .artifacts/verify/<verify-invocation> `
-  --hook-root . `
-  --invocation-ref invocation:<32hex> `
-  --execution-report <bundle-dir-or-report.json> `
-  --pytest-invocation <pytest-invocation-dir> `
-  --junit-xml <junit.xml> `
-  --pytest-reportlog <pytest-reportlog.jsonl> `
-  --dagger-telemetry <dagger-trace-receipt.json> `
-  --ci-performance <ci-performance-report.json>
+```text
+python -P -m engineering_ci.cli verify report --verify-dir .artifacts/verify/<verify-invocation> --hook-root . --invocation-ref invocation:<32hex> --execution-report <bundle-dir-or-report.json> --pytest-invocation <pytest-invocation-dir> --junit-xml <junit.xml> --pytest-reportlog <pytest-reportlog.jsonl> --dagger-telemetry <dagger-trace-receipt.json> --ci-performance <ci-performance-report.json>
 ```
 
 验证范围、证据复用和各入口的区别见[工程验证入口与选择](#工程验证入口与选择)。
@@ -389,11 +373,8 @@ pwsh -NoProfile -File scripts/engineering-ci.ps1 cli verify report `
 重复实例的观察顺序、阶段结果及未知耗时。ReportLog 用 pytest node ID 和模块路径，
 JUnit 用 `classname::name` 和 `case_total`。模块/阶段的统计为实际可见记录累计。
 
-```powershell
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli verify report `
-  --pytest-invocation <baseline-invocation-dir> `
-  --pytest-invocation <candidate-invocation-dir> `
-  --test-node 'tests/test_sample.py::test_case' --test-phase call --compare-tests
+```text
+python -P -m engineering_ci.cli verify report --pytest-invocation <baseline-invocation-dir> --pytest-invocation <candidate-invocation-dir> --test-node 'tests/test_sample.py::test_case' --test-phase call --compare-tests
 ```
 
 `--compare-tests` 以第一份 ReportLog 样本为基线。比较要求每份样本各有一个边界完整的
@@ -403,32 +384,31 @@ Session，并要求不同 Invocation、相同的经对账选中实例范围和�
 
 Windows 终端下若遇到 Dagger 非交互调用无输出挂起（历史观察与诊断见
 [上游观察](../.agent/upstream-observations.md#dagger-beta-windows-非交互版本探测挂起)），
-可仅在当前命令进程作用域设置 `$env:FORCE_DARK_MODE = "1"` 后执行，不改动全局环境变量
+可仅在当前命令进程作用域设置 `FORCE_DARK_MODE=1` 后执行，不改动全局环境变量
 （非所有 Windows 调用都会触发该现象，例如当前 `dagger version` 捕获输出测试可在不设置时正常返回）。
 
 ### 审查与合并
 
 独立工程审阅使用 [ECI Review Requirements](../docs/architecture/eci-review-requirements.md)；本节仅描述 GitHub PR 操作，不替代审阅合同。
 
-在当前分支执行以下命令，取得当前 PR 的身份和真实检查：
+在当前分支用原生 gh 读取 PR 的编号与 head。用输出中的实际值替换下文的 `PR_NUMBER` 和 `HEAD_SHA`：
 
-```powershell
-$pr = gh pr view --json number,url,headRefOid | ConvertFrom-Json
-$pr.url
-gh pr checks $pr.number --watch
+```text
+gh pr view --json number,url,headRefOid
+gh pr checks PR_NUMBER --watch
 ```
 
 按当前候选、实际 Workflow 和适用 Required 规则核对检查。现有 `ci.yml` 含 `change-applicability / candidate scope`、`python-ci / checks`、`sync-tool-tests`、`version-metadata`、`dagger-native-telemetry / a1-gate` 五个 Job；范围决策不等于实际 Check 通过。完成独立审阅和适用检查后再 Ready 和合并。合并权限遵循 [AGENTS.md](../AGENTS.md#delivery)。
 如果检查尚未完成或失败，在此停止；修复并提交到同一分支，再查同一 PR。
 
-```powershell
-gh pr ready $pr.number
-gh pr merge $pr.number --squash --delete-branch --match-head-commit $pr.headRefOid
+```text
+gh pr ready PR_NUMBER
+gh pr merge PR_NUMBER --squash --delete-branch --match-head-commit HEAD_SHA
 # 以下在主管理 checkout 切回 main 同步共享依赖（保留 --inexact 超集）
 git switch main
 git pull --ff-only
 uv sync --locked --no-install-project --inexact --group dev
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version check
+python -P -m engineering_ci.cli version check
 ```
 
 若合并后仍有未交付改动，保留它们并另行交付，不能认为已合并 PR 的 CI 已验证这些内容。
@@ -437,10 +417,10 @@ pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version check
 ## 默认发布流程
 
 main 已包含相应版本且完成 Release Readiness 后，由获授权的操作者请求一次正式发布。
-下面命令通过当前 checkout 的薄入口触发真正的 Release Workflow，无需额外提交、Push 或 PR 操作：
+下面命令通过当前 checkout 的 Python CLI 触发真正的 Release Workflow，无需额外提交、Push 或 PR 操作：
 
-```powershell
-pwsh -NoProfile -File scripts/engineering-ci.ps1 cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
+```text
+python -P -m engineering_ci.cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
 ```
 
 GitHub 在同一 Run 完成完整验收、生成 Manifest、准备 Draft、读回验证 Asset，再正式发布。

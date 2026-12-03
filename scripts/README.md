@@ -4,7 +4,7 @@
 
 | 脚本 | 职责 |
 | --- | --- |
-| `engineering-ci.sh` / `engineering-ci.ps1` | 本地薄入口：解析共享环境/候选源码、按实际操作执行就绪检查后分派 verify / cli / pytest / ruff；Windows PowerShell 调用 Git Bash |
+| `engineering-ci.sh` | POSIX 辅助入口：解析共享环境和候选源码，执行操作所需的就绪检查；Windows 和 Linux 的标准入口见 [AGENTS.md](../AGENTS.md#3-engineering-commands) |
 | `eci-env.sh` | 薄入口与 Git Hook 共享的宿主环境解析、组成检查（拒绝未迁移 ECI 安装/隐式绑定）、候选源码绑定与操作级就绪合同 |
 | `verify-metadata.sh` | 运行 Verify 的 Dagger version、lock 检查。失败时在同一工作组记录独立版本和锁诊断，保留 Dagger 退出码 |
 | `lefthook-arguments.sh` | Git Hook 原生参数交接与单次公共组成/cache/runtime/Lefthook 绑定前置（调用 `eci-env.sh`，直接执行已绑定原生 Lefthook，不再通过 `uv run` 重选环境；调度/高频优化归 #152/#66） |
@@ -20,3 +20,5 @@ Hook 脚本到独立项目时，可将同一助手文件复制为脚本旁的 `e
 
 - [入口维护约定](rules.md) — 用户 CLI、薄入口与 Workflow 内部调用的维护边界。
 - [项目入口](../README.md) — 用户指南与技术文档入口。
+
+[#173 ENV-05/07](https://github.com/dymzz/engineering-ci/issues/173) 和 [#167 AC11](https://github.com/dymzz/engineering-ci/issues/167) 的交接：撤销本地包装入口到 Git Bash 的边，Windows 和 Linux 的标准调用改为共用现有 Python CLI 与 pytest 启动器。原生 Git Hook、Lefthook 与 Dagger 执行关系、公共 Source 绑定及同次报告合同不变；旧入口证据保留其历史范围，不能替代当前 Windows 原生 Verify 回执。

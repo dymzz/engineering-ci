@@ -2,9 +2,10 @@
 
 本页说明实际保留的用户入口。准备环境见[开始使用](getting-started.md)，连续操作见[常用操作](common-tasks.md)。
 
-## 本地薄入口
+## 本地入口
 
-`scripts/engineering-ci.sh`（Windows 可直接 `pwsh -NoProfile -File scripts/engineering-ci.ps1 ...`）
+Windows 和 Linux 的标准命令见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。
+保留的 POSIX 辅助入口 `scripts/engineering-ci.sh`
 在操作前解析宿主环境与候选 `src/`，按实际操作执行相应就绪检查，失败即停止；它不创建或同步环境。
 `--environment <path>` 可选择已准备的显式隔离环境。
 
@@ -81,7 +82,7 @@ PowerShell 查看 `$LASTEXITCODE`，Linux 查看 `$?`。fine-grained PAT 不支�
 
 在复用主管理 checkout 共享 `.venv` 的 linked worktree 中直接执行下述命令或 `scripts/` 入口时，
 应在开发会话或命令作用域设置 `UV_PROJECT_ENVIRONMENT=<共享 .venv 绝对路径>` 且始终携带 `--no-sync`；
-普通入口见上节 `scripts/engineering-ci.sh`。在共享依赖环境手工调用
+标准入口见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。在共享依赖环境调用
 `python -P -m engineering_ci...` 时同时设置 `PYTHONPATH=<当前检出>/src`。
 `engineering-ci ...` 控制台命令由独立安装环境中的发行版提供。
 `scripts/release.py` 与 `scripts/download.py` 已内置绑定所在检出的 `src/`。
@@ -90,9 +91,9 @@ PowerShell 查看 `$LASTEXITCODE`，Linux 查看 `$?`。fine-grained PAT 不支�
 
 | 功能 | 调用 |
 | --- | --- |
-| 本仓综合验证 | `scripts/engineering-ci.sh verify --out .artifacts/verify`。用 `cli verify report --verify-dir <Invocation>` 核验核心测试产物。用 `--test-records`、`--test-node`、`--test-module`、`--test-phase` 查询记录，或用 `--compare-tests` 比较兼容的历史 Invocation。见[显式本地综合验证](common-tasks.md#显式本地综合验证)。 |
+| 本仓综合验证 | `python -P -m engineering_ci.cli verify --out .artifacts/verify`。用同一 Python CLI 的 `verify report --verify-dir <Invocation>` 核验核心测试产物。用 `--test-records`、`--test-node`、`--test-module`、`--test-phase` 查询记录，或用 `--compare-tests` 比较兼容的历史 Invocation。见[显式本地综合验证](common-tasks.md#显式本地综合验证)。 |
 | 原生定向检查 | `dagger check` / `dagger check --engineering-ci --check=...`；选择与报告见[本地检查](../docs/architecture/local-checks.md) |
-| 版本 | `scripts/engineering-ci.sh cli version show` / `check` / `set v0.7.0` |
+| 版本 | `python -P -m engineering_ci.cli version show` / `check` / `set v0.7.0` |
 | Actions 内部发布/证据 | `python -m engineering_ci.workflow_actions release ...` / `manifest ...` |
 | 依赖安全 | `uv run --locked --no-sync python -P -m engineering_ci.tools.security ...` |
 | 性能采样 | `uv run --locked --no-sync python -P -m engineering_ci.tools.performance ...` |

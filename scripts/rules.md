@@ -1,6 +1,6 @@
 # 入口维护约定
 
-- scripts 保留 release.py、download.py 两个业务 CLI，加一个薄本地入口（engineering-ci.sh / engineering-ci.ps1）和其可复用的宿主环境前置（eci-env.sh）；检查、Actions 内部助手不放 scripts。
+- scripts 保留 release.py、download.py 两个业务 CLI，保留 POSIX 辅助入口（engineering-ci.sh）及与 Hook 共用的宿主环境前置（eci-env.sh）；标准工程命令遵循 [AGENTS.md](../AGENTS.md#3-engineering-commands)；检查、Actions 内部助手不放 scripts。
 - 薄本地入口只做环境解析、就绪检查与原生分派（verify / cli / pytest / ruff），不创建或同步环境，不复制业务逻辑；Git Hook 继续走 `lefthook-arguments.sh` 及其自动绑定，二者共用 `eci-env.sh`。
 - 普通入口失败必须在实际操作前给出目标、原因和维护命令；禁止回退到临时 .venv、系统工具或隐式 `uv sync`。显式隔离环境经 `--environment` 选择。
 - release.py 请求、查询或等待既有 Release Workflow，不执行 Git add/commit/push/PR；download.py 只操作已有 Run，不能 Dispatch。
