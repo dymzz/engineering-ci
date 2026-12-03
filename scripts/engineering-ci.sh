@@ -82,23 +82,37 @@ case "$operation" in
   cli)
     case "${1:-}" in
       ''|-h|--help|version) scope=diagnostic ;;
-      ci-applicability) scope=source ;;
+      ci-applicability|sources|hygiene|policy|release|download) scope=source ;;
+      dagger-telemetry)
+        case "${2:-}" in
+          capabilities|correlate|verify-a1|a1-scope) scope=source ;;
+          *) scope=runtime ;;
+        esac
+        ;;
       select)
         scope=source
         for argument in "$@"; do
           # argparse also accepts --ru as the unambiguous form of --run.
-          case "$argument" in --run|--ru) scope=runtime; break ;; esac
+          case "$argument" in
+            --) break ;;
+            --run|--ru) scope=runtime; break ;;
+          esac
         done
         ;;
       verify)
-        case "${2:-}:${3:-}" in
-          report:*|run:-h|run:--help) scope=diagnostic ;;
+        case "${2:-}" in
+          report) scope=diagnostic ;;
           *) scope=verify ;;
         esac
         ;;
       *) scope=runtime ;;
     esac
-    case "${2:-}" in -h|--help) scope=diagnostic ;; esac
+    for argument in "$@"; do
+      case "$argument" in
+        --) break ;;
+        -h|--help) scope=diagnostic; break ;;
+      esac
+    done
     ;;
   pytest)
     scope=pytest

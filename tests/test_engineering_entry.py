@@ -748,6 +748,14 @@ def test_read_only_cli_uses_the_candidate_without_uv(tmp_path, entry_env):
         ("cli",),
         ("cli", "--help"),
         ("cli", "ci-applicability", "--event", "pull_request", "--json"),
+        ("cli", "policy", "digest", "--policy", "policy.json"),
+        ("cli", "sources", "--json"),
+        ("cli", "hygiene", "--json"),
+        ("cli", "release", "status"),
+        ("cli", "download"),
+        ("cli", "dagger-telemetry", "capabilities"),
+        ("cli", "dagger-telemetry", "receive", "--help"),
+        ("cli", "execute", "--plan", "unused.json", "--help"),
         ("cli", "select", "--list"),
         ("cli", "select", "--json"),
         ("verify", "--help"),
@@ -1064,6 +1072,13 @@ def test_entry_uv_dependent_operation_still_requires_uv(tmp_path, entry_env):
     _hide_tool(env, "uv")
     result = _entry(linked, env, "pytest", "-q")
     assert result.returncode != 0
+    for arguments in (
+        ("cli", "execute", "--plan", "unused.json"),
+        ("cli", "dagger-telemetry", "receive"),
+        ("cli", "cicd-telemetry", "--otlp-endpoint", "localhost:4317"),
+    ):
+        result = _entry(linked, env, *arguments)
+        assert result.returncode != 0 and not result.stdout
     assert not log.exists()
 
 

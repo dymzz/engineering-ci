@@ -73,8 +73,8 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   运行时环境就绪，不在每次 Hook 调度前强加不适用的全开发依赖（如 `ruff`/`pytest`）门禁，
   也不在 Hook 内自动 `uv sync`。在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到
   `PYTHONPATH`。
-- **Hook 之外的本地入口（推荐）**：使用仓库自带的薄入口，入口在任何操作前解析共享环境、
-  候选 `src/`、解释器与所需工具，并执行一次只读锁定就绪检查：
+- **Hook 之外的本地入口**使用仓库自带的薄入口。它解析共享环境、候选 `src/` 和解释器，
+  根据实际操作检查所需工具及锁定依赖。
   ```powershell
   bash scripts/engineering-ci.sh verify --out .artifacts/verify
   pwsh -NoProfile -File scripts/engineering-ci.ps1 cli version show
@@ -86,8 +86,8 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   操作类型为 `verify` / `cli` / `pytest` / `ruff`。普通 entry 使用确定性默认：linked
   worktree 复用主管理 checkout 的 `.venv`，候选源码固定为当前检出 `src/`；也可用
   `--environment <已准备路径>` 选择显式隔离环境。CLI 帮助、`cli version`、
-  `verify report`、`cli ci-applicability` 和 Select 生成或列出计划使用绑定的解释器与候选源码，
-  可以在宿主没有 uv 时运行。执行 `select --run` 时仍检查所需的运行时依赖。
+  `verify report`、策略摘要、源码与卫生检查、CI 适用性和 Select 计划查询都可在宿主没有 uv 时运行。
+  Release 和下载使用各自的原生工具。执行 `select --run` 时仍检查所需的运行时依赖。
   直接 `pytest`、`select --run` 和 `execute` 在所选解释器内验证并调用已安装的
   pytest。ECI 自测要求选定依赖环境完成迁移，检测到项目安装或旧检出启动路径时给出维护诊断。
   自测为本次 pytest 绑定候选源码。Hook 和 pytest 按实际 Git 归属过滤已确认的 ECI 旧检出路径，

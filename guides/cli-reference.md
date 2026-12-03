@@ -11,7 +11,7 @@
 | 操作 | 用途 |
 | --- | --- |
 | `verify ...` | 通过绑定的 Python、固定版本的 Lefthook 和 Dagger 执行 Verify，metadata 工作组检查候选版本和锁 |
-| `cli ...` | 分派现有 CLI。帮助、`version`、`verify report`、`ci-applicability` 和 Select 的计划查询可在宿主没有 uv 时运行 |
+| `cli ...` | 分派现有 CLI。帮助、版本、报告、策略、源码清单、仓库卫生和 Select 计划使用绑定的解释器及各命令自己的原生工具。Release、下载和 Dagger 遥测查询也可在宿主没有 uv 时运行。OTLP 接收、Execute 和 `select --run` 校验运行时依赖 |
 | `pytest ...` | 分派绑定解释器的 `pytest`；默认报告要求 `pytest-reportlog`，`--version`/`--help` 与显式关闭报告不要求 |
 | `ruff ...` | 分派绑定解释器实际安装的 Ruff（版本与 `uv.lock` 一致）；不要求 ECI runtime、cache 或候选导入 |
 
