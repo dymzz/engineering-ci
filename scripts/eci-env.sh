@@ -560,13 +560,38 @@ print(distribution.version)
     _eci_error "$_eci_dist_name is not installed from $ECI_ENV_DIR: $_eci_dist_result"
     return 1
   }
-  _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name")
+  _eci_pin_file=uv.lock
+  _eci_expected_version=""
+  if [ "${3:-}" = verify ]; then
+    # Verify diagnoses the candidate lock. Its host tool has an independent
+    # exact pin in the project's dev group. A ranged declaration still needs
+    # the resolved lock entry before that tool can be used.
+    _eci_expected_version=$("$ECI_PYTHON" -I -S -c '
+import re
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as manifest:
+    dev = tomllib.load(manifest).get("dependency-groups", {}).get("dev", [])
+pattern = re.compile(r"lefthook\s*==\s*([\w.+!-]+)", re.IGNORECASE)
+pins = set()
+for requirement in dev:
+    if isinstance(requirement, str) and (match := pattern.fullmatch(requirement.strip())):
+        pins.add(match.group(1))
+if len(pins) == 1:
+    print(pins.pop())
+' "$(_eci_native_path "$ECI_PROJECT_ROOT/pyproject.toml")") || return 1
+    if [ -n "$_eci_expected_version" ]; then _eci_pin_file=pyproject.toml; fi
+  fi
+  if [ -z "$_eci_expected_version" ]; then
+    _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name")
+  fi
   if [ -z "$_eci_expected_version" ]; then
     _eci_error "cannot read the locked $_eci_lock_name version from $ECI_PROJECT_ROOT/uv.lock"
     return 1
   fi
   if [ "$_eci_dist_result" != "$_eci_expected_version" ]; then
-    _eci_error "$_eci_dist_name distribution version mismatch: environment has $_eci_dist_result, uv.lock requires $_eci_expected_version"
+    _eci_error "$_eci_dist_name distribution version mismatch: environment has $_eci_dist_result, $_eci_pin_file requires $_eci_expected_version"
     return 1
   fi
   return 0
@@ -582,14 +607,14 @@ _eci_require_distribution_tool() {
     _eci_error "$_eci_bin_name is not available in $_eci_bin; the selected environment is not ready"
     return 1
   fi
-  _eci_require_metadata_distribution "$_eci_dist_name" "$_eci_lock_name" || return 1
+  _eci_require_metadata_distribution "$_eci_dist_name" "$_eci_lock_name" "${5:-}" || return 1
   _eci_version_output=$(PYTHONPATH='' "$_eci_tool" "$_eci_version_cmd" </dev/null 2>&1) || {
     _eci_error "$_eci_bin_name version check failed for $_eci_tool"
     return 1
   }
   _eci_actual_version=$(printf '%s\n' "$_eci_version_output" | tr -d '\r' | awk 'NF { value=$NF } END { print value }')
   if [ "$_eci_actual_version" != "$_eci_expected_version" ]; then
-    _eci_error "$_eci_bin_name version mismatch: $_eci_tool reports $_eci_actual_version, uv.lock requires $_eci_expected_version"
+    _eci_error "$_eci_bin_name version mismatch: $_eci_tool reports $_eci_actual_version, $_eci_pin_file requires $_eci_expected_version"
     return 1
   fi
   ECI_TOOL_BIN=$_eci_tool
@@ -603,7 +628,7 @@ _eci_require_ruff() {
 
 _eci_require_lefthook() {
   # shellcheck disable=SC2034
-  _eci_require_distribution_tool lefthook lefthook lefthook version && ECI_LEFTHOOK_BIN=$ECI_TOOL_BIN
+  _eci_require_distribution_tool lefthook lefthook lefthook version "${1:-}" && ECI_LEFTHOOK_BIN=$ECI_TOOL_BIN
 }
 
 _eci_require_dagger() {
@@ -703,7 +728,7 @@ print("OK" if actual_root == expected / "__init__.py" else f"MISMATCH {actual_ro
 
 _eci_validate_environment() {
   case "$1" in
-    runtime|verify)
+    runtime|source|verify)
       _eci_check_source_env_composition "$ECI_ENV_DIR" "$ECI_PYTHON" || return 1
       ;;
   esac
@@ -811,17 +836,16 @@ eci_entry_validate() {
   esac
   _eci_validate_environment "$_eci_scope" || return 1
   case "$_eci_scope" in
-    report|version)
+    diagnostic|source)
       return 0
+      ;;
+    verify)
+      _eci_require_lefthook verify || return 1
+      _eci_require_dagger
+      return $?
       ;;
   esac
   _eci_require_persistent_cache || return 1
-  case "$_eci_scope" in
-    verify)
-      _eci_require_lefthook || return 1
-      _eci_require_dagger || return 1
-      ;;
-  esac
   _eci_sync_check "$_eci_scope" || return $?
   return 0
 }

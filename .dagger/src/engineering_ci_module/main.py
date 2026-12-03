@@ -666,17 +666,9 @@ class EngineeringCi:
     ) -> None:
         """Verify the four version fields without mirroring Workflow YAML."""
         print(
-            await repository.environment(source)
+            await repository.environment(source, install_dependencies=False)
             .with_exec(
-                [
-                    "uv",
-                    "run",
-                    "--no-sync",
-                    "python",
-                    "-m",
-                    "engineering_ci.release.version",
-                    "check",
-                ]
+                ["python", "-P", "-m", "engineering_ci.release.version", "check"]
             )
             .stdout()
         )
@@ -690,7 +682,9 @@ class EngineeringCi:
         ],
     ) -> None:
         """Let uv validate both project lockfiles."""
-        result = repository.environment(source).with_exec(["uv", "lock", "--check"])
+        result = repository.environment(source, install_dependencies=False).with_exec(
+            ["uv", "lock", "--check"]
+        )
         print(
             await result.with_exec(
                 ["uv", "lock", "--project", ".dagger", "--check"]

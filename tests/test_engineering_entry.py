@@ -738,16 +738,37 @@ def test_entry_direct_ruff_still_requires_installed_tool(tmp_path, entry_env):
     assert not _cache_log(env).exists()
 
 
-def test_entry_verify_help_does_not_require_dev_tools(tmp_path, entry_env):
+def test_read_only_cli_uses_the_candidate_without_uv(tmp_path, entry_env):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
     _remove_tool(primary / ".venv", "pytest")
     _remove_tool(primary / ".venv", "ruff")
-    result = _entry(linked, env, "verify", "--help")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert _json_output(result)["tool"] == "cli"
-    lines = _sync_lines(log)
-    assert "--no-dev" in lines[0]
-    assert "--group dev" not in lines[0]
+    _remove_stub_tool(env, "uv")
+    _hide_tool(env, "uv")
+    for arguments in (
+        ("cli",),
+        ("cli", "--help"),
+        ("cli", "ci-applicability", "--event", "pull_request", "--json"),
+        ("cli", "select", "--list"),
+        ("cli", "select", "--json"),
+        ("verify", "--help"),
+        ("cli", "verify", "run", "--help"),
+    ):
+        result = _entry(linked, env, *arguments)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _json_output(result)["marker"] == "linked"
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+
+def test_select_run_keeps_runtime_readiness(tmp_path, entry_env):
+    _primary, linked, env, log = _fixture(tmp_path, entry_env)
+    env["UV_STUB_FAIL"] = "1"
+    for run in ("--run", "--ru"):
+        result = _entry(linked, env, "cli", "select", "--base", "HEAD", run)
+        assert result.returncode != 0
+        assert "locked environment readiness failed" in result.stderr
+        assert not result.stdout
+    assert "--no-dev" in _sync_lines(log)[0]
 
 
 def test_entry_read_only_verify_report_does_not_require_dev_tools(tmp_path, entry_env):
@@ -879,10 +900,8 @@ def test_entry_full_verify_requires_bound_lefthook(tmp_path, entry_env):
         == (_venv_bin(primary / ".venv") / "lefthook").resolve()
     )
     assert payload["uv_working_dir"] is None
-    lines = _sync_lines(log)
-    assert "--no-dev" in lines[0]
-    assert "--group dev" not in lines[0]
-    assert "--directory " in lines[0]
+    assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell wrapper is Windows-only")
@@ -1048,19 +1067,66 @@ def test_entry_uv_dependent_operation_still_requires_uv(tmp_path, entry_env):
     assert not log.exists()
 
 
-def test_entry_full_verify_does_not_require_host_pytest_or_ruff(tmp_path, entry_env):
+def test_verify_can_diagnose_a_broken_candidate_lock(tmp_path, entry_env):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
     _remove_tool(primary / ".venv", "pytest")
     _remove_tool(primary / ".venv", "ruff")
     _remove_tool(primary / ".venv", "pytest-reportlog")
     _write_tools(primary / ".venv", lefthook=True)
+    _remove_stub_tool(env, "uv")
+    _hide_tool(env, "uv")
+    (linked / "uv.lock").write_text("broken = [", encoding="utf-8")
     result = _entry(linked, env, "verify", "--out", ".artifacts/verify")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert _json_output(result)["tool"] == "cli"
-    lines = _sync_lines(log)
-    assert "--no-dev" in lines[0]
-    assert "--group dev" not in lines[0]
-    assert _cache_log(env).exists()
+    assert _json_output(result)["argv"] == ["verify", "--out", ".artifacts/verify"]
+    assert not log.exists()
+    assert not _cache_log(env).exists()
+
+    manifest = linked / "pyproject.toml"
+    manifest.write_bytes(
+        manifest.read_bytes().replace(b"lefthook==2.2.2", b"lefthook==9.9.9")
+    )
+    refused = _entry(linked, env, "cli", "verify", "--out", ".artifacts/verify")
+    assert refused.returncode != 0
+    assert "pyproject.toml requires 9.9.9" in refused.stderr
+    assert not refused.stdout
+
+
+def test_metadata_job_preserves_dagger_exit_and_diagnoses_candidate(
+    tmp_path, entry_env
+):
+    _, linked, env, log = _fixture(tmp_path, entry_env)
+    scripts = linked / "scripts"
+    scripts.mkdir()
+    for name in ("verify-metadata.sh", "eci-env.sh"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    helper = Path("src/engineering_ci/git_source.py")
+    shutil.copyfile(ROOT / helper, linked / helper)
+    (linked / ".dagger").mkdir()
+    env["ECI_BOUND_PYTHON"] = str(tmp_path / "unrelated-interpreter")
+    sh = shutil.which("sh", path=env["PATH"])
+    assert sh
+    args = [sh, str(scripts / "verify-metadata.sh")]
+    success = subprocess.run(
+        args, cwd=linked, env=env, capture_output=True, text=True, check=True
+    )
+    assert not success.stdout and not log.exists() and not _cache_log(env).exists()
+
+    dagger = Path(env["PATH"].split(os.pathsep)[0]) / "dagger"
+    dagger.write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+    env["UV_STUB_FAIL"] = "1"
+    result = subprocess.run(
+        args, cwd=linked, env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 17, result.stderr
+    output = _json_output(result)
+    assert output["marker"] == "linked" and output["argv"] == ["version", "check"]
+    assert output["bound_python"] is None
+    locks = [line for line in _sync_lines(log) if line.startswith("args=")]
+    assert locks == [
+        f"args=lock --project {path} --directory {path} --check --offline --no-python-downloads"
+        for path in (linked, linked / ".dagger")
+    ]
 
 
 def test_entry_full_verify_requires_dagger(tmp_path, entry_env):

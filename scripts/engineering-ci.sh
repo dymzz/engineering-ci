@@ -73,26 +73,32 @@ fi
 operation=$1
 shift
 
+if [ "$operation" = verify ]; then
+  operation=cli
+  set -- verify "$@"
+fi
+
 case "$operation" in
-  verify)
-    case "${1:-}" in
-      -h|--help) scope=runtime ;;
-      report) scope=report ;;
-      *) scope=verify ;;
-    esac
-    ;;
   cli)
-    if [ "${1:-}" = "verify" ]; then
-      case "${2:-}" in
-        report) scope=report ;;
-        -h|--help) scope=runtime ;;
-        *) scope=verify ;;
-      esac
-    elif [ "${1:-}" = "version" ]; then
-      scope=version
-    else
-      scope=runtime
-    fi
+    case "${1:-}" in
+      ''|-h|--help|version) scope=diagnostic ;;
+      ci-applicability) scope=source ;;
+      select)
+        scope=source
+        for argument in "$@"; do
+          # argparse also accepts --ru as the unambiguous form of --run.
+          case "$argument" in --run|--ru) scope=runtime; break ;; esac
+        done
+        ;;
+      verify)
+        case "${2:-}:${3:-}" in
+          report:*|run:-h|run:--help) scope=diagnostic ;;
+          *) scope=verify ;;
+        esac
+        ;;
+      *) scope=runtime ;;
+    esac
+    case "${2:-}" in -h|--help) scope=diagnostic ;; esac
     ;;
   pytest)
     scope=pytest
@@ -122,9 +128,6 @@ pytest_pythonpath=${PYTHONPATH-}
 eci_entry_export "$scope"
 
 case "$operation" in
-  verify)
-    exec "$ECI_PYTHON" -P -m engineering_ci.cli verify "$@"
-    ;;
   cli)
     case "${1:-}" in
       select|execute) export ECI_PYTEST_SESSION_PYTHONPATH="$pytest_pythonpath" ;;

@@ -132,6 +132,6 @@ verify:
     - name: format
       run: dagger check --engineering-ci --check=format-check
     - name: metadata
-      run: dagger check --engineering-ci --check=version --check=lock
+      run: sh scripts/verify-metadata.sh
     - name: core-tests
       run: sh scripts/verify-core-tests.sh

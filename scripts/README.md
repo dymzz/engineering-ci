@@ -6,6 +6,7 @@
 | --- | --- |
 | `engineering-ci.sh` / `engineering-ci.ps1` | 本地薄入口：解析共享环境/候选源码、按实际操作执行就绪检查后分派 verify / cli / pytest / ruff；Windows PowerShell 调用 Git Bash |
 | `eci-env.sh` | 薄入口与 Git Hook 共享的宿主环境解析、组成检查（拒绝未迁移 ECI 安装/隐式绑定）、候选源码绑定与操作级就绪合同 |
+| `verify-metadata.sh` | 运行 Verify 的 Dagger version、lock 检查。失败时在同一工作组记录独立版本和锁诊断，保留 Dagger 退出码 |
 | `lefthook-arguments.sh` | Git Hook 原生参数交接与单次公共组成/cache/runtime/Lefthook 绑定前置（调用 `eci-env.sh`，直接执行已绑定原生 Lefthook，不再通过 `uv run` 重选环境；调度/高频优化归 #152/#66） |
 | `eci-hook-exec.sh` | `lefthook.yml` 内部 Hook Job 的直接执行桥接：复用同次前置绑定的 `python` / `lefthook` 可执行文件，零 `uv run` 重解析，并避免 Windows Lefthook v2.2.2 剥离含空格路径双引号 |
 | `verify-core-tests.sh` | `lefthook.yml` `verify -> core-tests` 的最小 Shell 辅助脚本：直接消费同次已绑定 Python 解释器执行导出 `ci.py gate`，并避免 Windows Lefthook v2.2.2 剥离内联 `run:` 双引号导致含空格路径失败 |

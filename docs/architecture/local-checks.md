@@ -25,8 +25,10 @@ Dagger 自行管理依赖图、并发、目录输入和执行缓存，不在宿�
 执行过程中继续编辑时，应在编辑完成后重新调用检查；先前快照的成功不证明后续内容通过。
 正式发布始终要求真实 Workflow 的 Commit SHA、Run Attempt 和发布证据，不使用本地历史记录放行。
 
-根 `pyproject.toml` 保存标准 Ruff 配置和锁定开发依赖。先复制清单与 uv.lock、准备依赖，
-再加入源码；`.git`、虚拟环境、机器下载配置、认证目录和本地输出不进入检查容器。
+根 `pyproject.toml` 保存标准 Ruff 配置和锁定开发依赖。Ruff 和 pytest 先按候选锁准备依赖，
+再加入源码。version 和 lock 在基础镜像中直接读取候选文件。如果过期的模块锁让 Dagger
+在发现 Check 前就退出，Verify 的 metadata 工作组会保留 Dagger 失败并补充版本和锁诊断。
+`.git`、虚拟环境、机器下载配置、认证目录和本地输出不进入检查容器。
 只有 pytest 分支安装 Git 与 gh，用于原生命令及本地模拟 Release API 测试；
 测试不会触发真实 Workflow。其他检查分支不安装这些工具，下载不再依赖 aria2。
 

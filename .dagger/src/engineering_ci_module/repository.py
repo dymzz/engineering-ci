@@ -21,8 +21,10 @@ __all__ = [
 ]
 
 
-def environment(source: dagger.Directory, *, tests: bool = False) -> dagger.Container:
-    """Install from manifest/lock before adding source; test-only OS tools stay separate."""
+def environment(
+    source: dagger.Directory, *, tests: bool = False, install_dependencies: bool = True
+) -> dagger.Container:
+    """Prepare the tools the Check consumes, then expose its candidate Source."""
     base = dag.container().from_("ghcr.io/astral-sh/uv:python3.14-trixie-slim")
     if tests:
         base = base.with_exec(["apt-get", "update", "-qq"]).with_exec(
@@ -36,20 +38,22 @@ def environment(source: dagger.Directory, *, tests: bool = False) -> dagger.Cont
                 "gh",
             ]
         )
-    manifests = (
-        dag.directory()
-        .with_file("pyproject.toml", source.file("pyproject.toml"))
-        .with_file("uv.lock", source.file("uv.lock"))
-    )
-    return (
+    base = (
         base.with_mounted_cache(
             "/root/.cache/uv", dag.cache_volume("engineering-ci-uv-python3.14")
         )
         .with_env_variable("UV_LINK_MODE", "copy")
         .with_env_variable("UV_PYTHON_DOWNLOADS", "never")
         .with_env_variable("PYTHONPATH", "/workspace/src")
-        .with_directory("/workspace", manifests)
         .with_workdir("/workspace")
-        .with_exec(["uv", "sync", "--locked", "--no-install-project", "--group", "dev"])
-        .with_directory("/workspace", source, exclude=SOURCE_EXCLUDES)
     )
+    if install_dependencies:
+        manifests = (
+            dag.directory()
+            .with_file("pyproject.toml", source.file("pyproject.toml"))
+            .with_file("uv.lock", source.file("uv.lock"))
+        )
+        base = base.with_directory("/workspace", manifests).with_exec(
+            ["uv", "sync", "--locked", "--no-install-project", "--group", "dev"]
+        )
+    return base.with_directory("/workspace", source, exclude=SOURCE_EXCLUDES)

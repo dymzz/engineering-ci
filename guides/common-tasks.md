@@ -310,10 +310,13 @@ pwsh -NoProfile -File scripts/engineering-ci.ps1 verify --out .artifacts/verify
 scripts/engineering-ci.sh verify --out .artifacts/verify
 ```
 
-入口绑定共享依赖环境、候选 `src/`、解释器、Lefthook 与 Dagger，在 Verify 启动前完成
-适用的只读 runtime 锁定检查。宿主 pytest/Ruff 不参与此前置。直接调试时可按
+入口检查共享依赖环境、候选 `src/`、实际解释器、固定版本的 Lefthook 与 Dagger。
+metadata 工作组使用容器内的 Python 核对版本，并用 uv 检查候选锁，失败记录在本次 Verify 输出中。直接调试时可按
 [手工初始化](../AGENTS.md#environment-initialization)绑定环境和 Source，再运行
 `uv run --locked --no-sync python -P -m engineering_ci.cli verify --out .artifacts/verify`。
+
+若 Dagger 因候选模块的锁过期而无法加载 Check，metadata 工作组会保留 Dagger 的退出码，
+再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
 format、version/lock、核心测试四组。前三组运行原生 Dagger Check。核心测试组调用

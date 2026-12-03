@@ -10,8 +10,8 @@
 
 | 操作 | 用途 |
 | --- | --- |
-| `verify ...` | 分派 `engineering-ci verify`，要求 runtime 依赖、绑定的 Lefthook 与 Dagger；容器内 pytest/Ruff 不由宿主前置 |
-| `cli ...` | 分派现有 `engineering-ci` CLI；`version`/`verify report` 为诊断/只读范围，不要求当前锁、uv 或 cache |
+| `verify ...` | 通过绑定的 Python、固定版本的 Lefthook 和 Dagger 执行 Verify，metadata 工作组检查候选版本和锁 |
+| `cli ...` | 分派现有 CLI。帮助、`version`、`verify report`、`ci-applicability` 和 Select 的计划查询可在宿主没有 uv 时运行 |
 | `pytest ...` | 分派绑定解释器的 `pytest`；默认报告要求 `pytest-reportlog`，`--version`/`--help` 与显式关闭报告不要求 |
 | `ruff ...` | 分派绑定解释器实际安装的 Ruff（版本与 `uv.lock` 一致）；不要求 ECI runtime、cache 或候选导入 |
 
