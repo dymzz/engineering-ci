@@ -70,7 +70,9 @@ attestation format.
   Test imports, installed dependencies, and plugins can add runtime inputs
   beyond those members. Strict Expected matching and Admission reuse require
   a Check input closure. Data Overlay producer refs remain individual native
-  inputs.
+  inputs. For a Hook profile that requires a strict Expected test witness,
+  the Receipt retains the observed native verdict and leaves qualification
+  unresolved until the Check input closure is proven.
 - Weaver Registry/Live/Terminal map only command records that actually have
   an integer native exit. Each declared stage receives its actual access,
   verified ECI-pinned asset, rule/config digest, original stdio artifact refs

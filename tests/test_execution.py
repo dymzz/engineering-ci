@@ -2155,14 +2155,25 @@ def test_index_plan_checks_read_staged_bytes_across_check_families(
         assert hook_checks.prepare(path, binding)["exit_code"] == 0
         report = hook_checks.run_checks(path, binding)
         assert report["exit_code"] == 0, report
+        test_result = report["tests"]["native_result"]
+        assert test_result["source_ref"]["scope_kind"] == "source_members"
+        assert "src/initial.py" in test_result["source_ref"]["verified_input_scope"]
         outcome = hook_checks.reconcile(path, binding)
-        assert outcome["exit_code"] == 0, outcome
+        assert outcome["exit_code"] == 1, outcome
+        receipt = outcome["receipt"]
+        assert receipt["status"] == "partial"
+        assert receipt["trusted"] is False
+        entries = {entry["name"]: entry for entry in receipt["entries"]}
         assert {
-            entry["name"]: entry["binding_status"]
-            for entry in outcome["receipt"]["entries"]
-        } == dict.fromkeys(all_checks, "matched")
-        assert outcome["receipt"]["trusted"] is False
-        assert hook_checks.consume_index_result(path, binding)["exit_code"] == 0
+            name: entries[name]["binding_status"] for name in names
+        } == dict.fromkeys(names, "matched")
+        strict_tests = entries["unittest"]
+        assert strict_tests["native_status"] == "passed"
+        assert strict_tests["binding_status"] == "unknown"
+        assert strict_tests["reason"] == "expected_source_unproven"
+        assert strict_tests["observed_result_ids"] == [test_result["result_id"]]
+        assert strict_tests["selected_result_ids"] == []
+        assert hook_checks.consume_index_result(path, binding)["exit_code"] == 1
     with git_source.materialized_tree(
         path, test_event["index"]["tree"], head=test_event["head_commit"]
     ) as (materialized, _):
@@ -4083,21 +4094,10 @@ def test_a2_index_and_commit_produce_full_input_closure_byte_tree(repo):
         },
     )
     closed_checks = {"whitespace", "forwarding", "docs", "tach"}
+    index_members_verified = (
+        selection.directory_content_id(path) == idx_plan["git"]["source_tree_id"]
+    )
     idx_report = execution.execute(idx_plan, root=path, runner=FakeRunner())
-    assert idx_report["checks"]
-    for check in idx_report["checks"]:
-        assert check["status"] in {"passed", "not_applicable"}, check
-        if not check.get("native_result"):
-            continue
-        sr = check["native_result"]["source_ref"]
-        if check["name"] in closed_checks:
-            assert sr["scope_kind"] == "full_input_closure"
-            assert sr["binding_status"] == "byte_tree"
-            assert sr["materialization_ref"].startswith("sha256:")
-            assert "src/pkg/mod.py" in sr["verified_input_scope"]
-        else:
-            assert sr["scope_kind"] == "changed_paths"
-            assert sr["binding_status"] != "byte_tree"
 
     run(path, "commit", "-q", "-m", "commit mod change")
     head = run(path, "rev-parse", "HEAD").strip()
@@ -4116,21 +4116,33 @@ def test_a2_index_and_commit_produce_full_input_closure_byte_tree(repo):
             "source_tree": cmt_sel.changeset.execution_tree or cmt_sel.changeset.tree,
         },
     )
+    commit_members_verified = (
+        selection.directory_content_id(path) == cmt_plan["git"]["source_tree_id"]
+    )
     cmt_report = execution.execute(cmt_plan, root=path, runner=FakeRunner())
-    assert cmt_report["checks"]
-    for check in cmt_report["checks"]:
-        assert check["status"] in {"passed", "not_applicable"}, check
-        if not check.get("native_result"):
-            continue
-        sr = check["native_result"]["source_ref"]
-        if check["name"] in closed_checks:
-            assert sr["scope_kind"] == "full_input_closure"
-            assert sr["binding_status"] == "byte_tree"
-            assert sr["declared_target_tree"] == idx_cs.index_tree
-            assert sr["materialization_ref"].startswith("sha256:")
-        else:
-            assert sr["scope_kind"] == "changed_paths"
-            assert sr["binding_status"] != "byte_tree"
+    for report, members_verified in (
+        (idx_report, index_members_verified),
+        (cmt_report, commit_members_verified),
+    ):
+        assert report["checks"]
+        for check in report["checks"]:
+            assert check["status"] in {"passed", "not_applicable"}, check
+            if not check.get("native_result"):
+                continue
+            sr = check["native_result"]["source_ref"]
+            if check["name"] in closed_checks:
+                assert sr["scope_kind"] == "full_input_closure"
+                assert sr["binding_status"] == "byte_tree"
+                assert sr["declared_target_tree"] == idx_cs.index_tree
+                assert sr["materialization_ref"].startswith("sha256:")
+                assert "src/pkg/mod.py" in sr["verified_input_scope"]
+            elif check["name"] == "unittest" and members_verified:
+                assert sr["scope_kind"] == "source_members"
+                assert sr["binding_status"] == "content_digest"
+                assert "src/pkg/mod.py" in sr["verified_input_scope"]
+            else:
+                assert sr["scope_kind"] == "changed_paths"
+                assert sr["binding_status"] != "byte_tree"
 
 
 def test_a1_profile_reference_fail_closed_converged_contract(repo):
