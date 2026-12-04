@@ -73,8 +73,9 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   运行时环境就绪，不在每次 Hook 调度前强加不适用的全开发依赖（如 `ruff`/`pytest`）门禁，
   也不在 Hook 内自动 `uv sync`。在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到
   `PYTHONPATH`。
-- **Hook 之外的本地入口**：Windows 和 Linux 均按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization)
-  选定共享依赖环境与候选 Source，再用现有 Python CLI、pytest 启动器或原生工具。
+- **Hook 之外的本地入口**。在实际检出目录运行 `python -I -S src/engineering_ci/cli <操作>`。
+  Windows 和 Linux 都经同一宿主前置自动选定共享依赖环境、绑定候选 Source 并检查操作所需依赖。
+  准备好的独立环境可用 `--environment <路径>` 显式选择。命令见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。
   CLI 帮助、版本、报告、策略摘要、源码与卫生检查、CI 适用性和 Select 计划查询
   可直接使用已绑定的解释器，不要求宿主有 uv。
   Release 和下载使用各自的原生工具。执行 `select --run` 时仍检查所需的运行时依赖。
@@ -82,7 +83,7 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   pytest。ECI 自测要求选定依赖环境完成迁移，检测到项目安装或旧检出启动路径时给出维护诊断。
   自测为本次 pytest 绑定候选源码。Hook 和 pytest 按实际 Git 归属过滤已确认的 ECI 旧检出路径，
   保留合法外部路径的相对表示和顺序，包括碰巧含 `engineering_ci` 同名目录的路径。
-  普通子进程继承父会话的源码绑定，也可通过自身 `cwd` 和 `PYTHONPATH` 选择其他目标。
+  pytest 将候选源码的绝对路径传给普通子进程。调用方提供的其他相对导入路径仍按子进程自身的 `cwd` 解析。显式切换目标时可用子进程自己的 `PYTHONPATH`。
   Python 工具入口、Hook、Select 和 Execute 按适用路径使用同一受管 Source 合同。仓库根的 `.eci-source`
   声明记录受管身份，较早的检出也可从 Git 中已提交的项目元数据确认。Execute 的物化
   Source 继承显式绑定的检出身份，再校验自己实际使用的 `pyproject.toml`。受管 Source
@@ -93,8 +94,7 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   或 `ECI_PYTEST_NO_AUTO_REPORT=1` 关闭，`--version` 和 `--help` 同样跳过报告检查。
   完整 Verify 使用所选解释器、Lefthook 和宿主 Dagger；候选版本和锁由 metadata
   工作组检查，错配保留在本次原生输出中。Ruff 直接使用所选环境的原生工具。
-  本地检查不自动创建或同步环境。保留的 POSIX 辅助入口 `scripts/engineering-ci.sh`
-  仍支持通过 `--environment <已准备路径>` 显式绑定并做对应就绪检查。
+  Python 入口通过 `scripts/engineering-ci.sh` 执行前置，失败时停止本次操作。
   Hook 仍自动走 [`scripts/lefthook-arguments.sh`](../scripts/lefthook-arguments.sh)。
 - 维护或使用未受管原生命令时仍可手工会话绑定：设置
   `UV_PROJECT_ENVIRONMENT=<共享环境路径>`，执行 ECI 自身 CLI / `verify` 时同时设置

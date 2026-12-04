@@ -56,6 +56,7 @@ def test_verify_preserves_native_output_and_completion(
 ):
     ticks = iter((30, end))
     monkeypatch.setattr(verify, "time_ns", lambda: next(ticks))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     config = b'{"verify":{}}\n'
     outputs = {
@@ -98,6 +99,7 @@ def test_verify_preserves_native_output_and_completion(
 
 
 def test_interrupted_verify_has_no_completed_receipt(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
@@ -250,7 +252,69 @@ def test_verify_distinguishes_real_venvs_sharing_base_python_and_accepts_alias(
     assert resolve_from(py_b, {"ECI_BOUND_LEFTHOOK": str(lh_a)}) == lh_b.resolve()
 
 
+@pytest.mark.parametrize("paired_binding", [False, True])
+def test_managed_verify_refuses_foreign_lefthook(tmp_path, monkeypatch, paired_binding):
+    repo = tmp_path / "managed"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(
+        verify, "__file__", str(repo / "src/engineering_ci/cli/verify.py")
+    )
+
+    prefix = tmp_path / "selected"
+    bin_dir = prefix / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    (prefix / "pyvenv.cfg").touch()
+    interpreter = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(prefix))
+
+    foreign_bin = tmp_path / "foreign"
+    foreign_bin.mkdir()
+    foreign_lefthook = foreign_bin / ("lefthook.exe" if os.name == "nt" else "lefthook")
+    foreign_lefthook.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(foreign_bin))
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(foreign_lefthook))
+    if paired_binding:
+        monkeypatch.setenv("ECI_BOUND_PYTHON", str(interpreter))
+    else:
+        monkeypatch.delenv("ECI_BOUND_PYTHON", raising=False)
+
+    def refuse_tool_probe(*args, **kwargs):
+        pytest.fail(f"Verify tried to execute a tool: {args!r}")
+
+    monkeypatch.setattr(verify.subprocess, "check_output", refuse_tool_probe)
+    out = tmp_path / "output"
+    assert main(["verify", "--out", str(out)]) == 1
+    (receipt,) = out.glob("*/verify-status.json")
+    status = json.loads(receipt.read_bytes())
+    assert status["status"] == "preflight_failed"
+    assert status["native_started"] is False
+    assert "lefthook is not available" in status["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("lock", "expected"),
+    [
+        ('[[package]]\nname = "lefthook"\nversion = "2.2.1"\n', ("2.2.1", "uv.lock")),
+        ("broken = [", ("2.2.2", "pyproject.toml")),
+    ],
+)
+def test_verify_uses_locked_lefthook_unless_lock_cannot_parse(tmp_path, lock, expected):
+    (tmp_path / "pyproject.toml").write_text(
+        '[dependency-groups]\ndev = ["lefthook==2.2.2"]\n', encoding="utf-8"
+    )
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+
+    assert verify._required_lefthook(tmp_path) == expected
+
+
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
@@ -558,6 +622,7 @@ time.sleep(30)
 def test_verify_monotonic_stages_boundaries_and_clock_backward_jump(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -616,6 +681,7 @@ def test_verify_seal_failure_records_status_without_timing_receipt(
 ):
     from test_pytest_report import report as producer
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -825,6 +891,7 @@ def test_verify_real_lefthook_parses_parallel_nested_groups_skips_and_failures(
 def test_verify_output_open_and_spawn_failures_never_mark_native_started(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -881,6 +948,7 @@ def test_verify_output_open_and_spawn_failures_never_mark_native_started(
 def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
     tmp_path, monkeypatch, capsys
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -957,6 +1025,7 @@ def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
 def test_verify_unconfirmed_spawn_interrupt_reports_unknown_started(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -995,6 +1064,7 @@ def test_verify_unconfirmed_spawn_interrupt_reports_unknown_started(
 def test_verify_post_spawn_wait_failure_marks_native_started_and_wait_failed(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(verify, "time_ns", lambda: 777)
     monkeypatch.setattr(
@@ -1065,6 +1135,7 @@ def test_verify_post_spawn_wait_failure_marks_native_started_and_wait_failed(
 def test_verify_post_spawn_interrupt_reaps_timeout_without_losing_interrupted_status(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(verify, "time_ns", lambda: 888)
     monkeypatch.setattr(
@@ -1123,6 +1194,7 @@ def test_verify_post_spawn_interrupt_reaps_timeout_without_losing_interrupted_st
 def test_verify_interrupt_preserves_observed_exit_before_and_after_terminate(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(verify, "time_ns", lambda: 999)
     monkeypatch.setattr(
@@ -1320,6 +1392,7 @@ def test_verify_report_projects_native_exit_source_and_started(tmp_path):
 def test_verify_records_explicit_native_exit_fields_and_non_emission_child_refs(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -1370,6 +1443,7 @@ def test_verify_consumes_its_core_artifact_and_checks_the_original_exit(
 ):
     from test_pytest_report import report as producer
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,

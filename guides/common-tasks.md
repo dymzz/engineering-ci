@@ -17,7 +17,7 @@
 
 ### 执行前的环境与对象绑定
 
-按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization)绑定解释器和候选 Source，再使用 Python 入口或原生命令。环境准备和特殊绑定见[开始使用](getting-started.md)。实际受检对象、适用配置和候选实现必须一致；不把未合并的环境能力当作现行能力。验证错误行为的定向探针可以使用不同入口，但须明确目的和隔离范围。
+在实际检出目录使用 [AGENTS.md 标准入口](../AGENTS.md#3-engineering-commands)。Python 入口自动绑定解释器和候选 Source。环境准备及维护时的手工绑定见[开始使用](getting-started.md)。实际受检对象、适用配置和候选实现必须一致；不把未合并的环境能力当作现行能力。验证错误行为的定向探针可以使用不同入口，但须明确目的和隔离范围。
 
 ### 原生结果与验证义务对账
 
@@ -41,7 +41,7 @@ gh run download RUN_ID --repo dymzz/engineering-ci -n ci-applicability
 本地只读复算同一决策（不执行 Check）：
 
 ```sh
-scripts/engineering-ci.sh cli ci-applicability \
+python -I -S src/engineering_ci/cli ci-applicability \
   --event pull_request --base origin/main --head HEAD --json
 ```
 
@@ -93,24 +93,24 @@ env -u UV_PROJECT_ENVIRONMENT -u UV_PROJECT -u VIRTUAL_ENV \
 ```text
 git status --short --branch
 git diff
-python -P -m engineering_ci.cli version show
+python -I -S src/engineering_ci/cli version show
 # 仅在本轮需要准备该版本时执行。
-python -P -m engineering_ci.cli version set v0.7.0
+python -I -S src/engineering_ci/cli version set v0.7.0
 ```
 
 开发中的检查按上方[工程验证入口与选择](#工程验证入口与选择)执行。
 
 ### 本仓 pytest 调用报告
 
-按 [AGENTS.md](../AGENTS.md#environment-initialization) 绑定共享环境。定向 pytest 使用现有启动器，明确测试文件、节点或子目录；Select 查询使用现有 CLI：
+标准入口绑定共享环境，再调用现有 pytest 启动器或 Select。定向 pytest 显式传入测试文件、节点或子目录。
 
 ```text
-python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . tests/test_selection.py -q
-python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . tests/test_selection.py -k explicit
-python -P -m engineering_ci.cli select --base origin/main --mode worktree --list
+python -I -S src/engineering_ci/cli pytest tests/test_selection.py -q
+python -I -S src/engineering_ci/cli pytest tests/test_selection.py -k explicit
+python -I -S src/engineering_ci/cli select --base origin/main --mode worktree --list
 ```
 
-维护或原生调试时可按 [AGENTS.md 环境初始化](../AGENTS.md#environment-initialization) 手工绑定，再调用锁定解释器上的 `pytest` 或 `python -P -m engineering_ci.cli`。
+维护或原生调试可按[运行时与 Hook 绑定](getting-started.md#运行时与-hook-绑定)显式绑定，再调用所选解释器上的 `pytest` 或 `python -P -m engineering_ci.cli`。
 裸 `pytest`、仓库根、`tests/` 及等价路径在执行用例前核验范围。`-k`、`-m`、`--lf`
 必须实际缩小范围，`--ff` 只调顺序。没有匹配项时保留 pytest 原生退出。合法 `--collect-only`
 可查看清册，显式完整运行用 `pytest --full-suite`。`select --run` 使用既有 Selection，必要时报告
@@ -159,17 +159,17 @@ Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 也可将下载后已知报告目录显式传入查询。公开产物的参数别名用于本次产物内的查询与统计，
 跨次节点比较使用适用的原始 Invocation。Live Collector 专项沿用其 opt-in 入口。
 
-已保存的本地 pytest Invocation 可用 `scripts/engineering-ci.sh cli verify report --pytest-invocation <dir>` 查询。
+已保存的本地 pytest Invocation 可用 `python -I -S src/engineering_ci/cli verify report --pytest-invocation <dir>` 查询。
 该入口读取最终生产合同并进行独立对账。节点、阶段及历史查询参数见[显式本地综合验证](#显式本地综合验证)。
 
 ### 本地 pytest 试验
 
 `pytest-experiments` 是显式依赖组；按[共享环境规则](getting-started.md#统一环境的管理与更新边界)选择独立环境，不混入共享 `.venv`：
 
-- **源码开发试验（依赖-only，不安装 `engineering-ci`）**：先显式准备独立环境 `UV_PROJECT_ENVIRONMENT=<独立试验环境路径> uv sync --locked --no-install-project --group dev --group pytest-experiments`，随后通过 `scripts/engineering-ci.sh --environment <独立试验环境路径> pytest ...`（或绑定候选 `PYTHONPATH` 的 `UV_PROJECT_ENVIRONMENT=<独立试验环境路径> uv run --locked --no-sync pytest ...`）消费；**不要**直接执行不带 `--no-sync` 的 `uv run --locked --group pytest-experiments`（否则会隐式同步并重新安装 `engineering-ci`）。
+- **源码开发试验（依赖-only）**。先显式准备独立环境 `UV_PROJECT_ENVIRONMENT=<独立试验环境路径> uv sync --locked --no-install-project --group dev --group pytest-experiments`，随后通过 `python -I -S src/engineering_ci/cli --environment <独立试验环境路径> pytest ...` 执行指定测试。
 - **独立安装包试验**：仅在明确验证已安装发行版行为时使用专门的安装环境，并与受管源码开发路径隔离。
 
-xdist 从隔离的明确文件开始，例如 `scripts/engineering-ci.sh --environment <独立试验环境路径> pytest tests/test_eci_pytest_scope.py -n 2`。使用 testmon 时将 `TESTMON_DATAFILE` 指向本工作区 `.artifacts/` 下的数据库，先通过 `tests/<file>.py --testmon-noselect` 在已知范围内采集。
+xdist 从隔离的明确文件开始，例如 `python -I -S src/engineering_ci/cli --environment <独立试验环境路径> pytest tests/test_eci_pytest_scope.py -n 2`。使用 testmon 时将 `TESTMON_DATAFILE` 指向本工作区 `.artifacts/` 下的数据库，先通过 `tests/<file>.py --testmon-noselect` 在已知范围内采集。
 空库或过期库不能让隐式全套执行生效。CI、Verify 和发布验证继续由原适用义务决定范围。
 
 ### 提交与交付
@@ -239,14 +239,14 @@ Invocation 的全部适用结果。失败、缺失、过滤及异源结果都会
 目录字节、原始退出和本次 Invocation。
 
 复验固定修订的跨仓调用时，将 `ECI_TEST_DAGGER_MODULE` 设为已发布的 ECI 模块引用，
-然后运行 `scripts/engineering-ci.sh pytest -q tests/test_native_hooks.py::test_installed_lefthook_uses_pinned_dagger_module`。
+然后运行 `python -I -S src/engineering_ci/cli pytest -q tests/test_native_hooks.py::test_installed_lefthook_uses_pinned_dagger_module`。
 测试使用已有的 Dagger CLI、Engine 和 Tach，在隔离 Git 仓库中运行 Lefthook，核对能通过的首次提交和因暂存空白失败被拒绝的提交（未设置 `ECI_TEST_DAGGER_MODULE` 时在默认 PR CI 中跳过；消费者仓库的长期接入配置由 [新仓库接入](new-repository.md) 在后续阶段承接）。
 
 需要 Git 比较的 Dagger Plan 会携带受检 Tree 与基线所需的 Git 对象和 Index，
 由隔离检出生成 Git 配置。该输入不包含调用方的 Git 配置、其他引用或完整历史。
 Git 须支持 `--attr-source` 和 `show-ref --exists`。
 要单独采集新一次 Invocation、运行暂存空白检查并输出原生结果，运行
-`scripts/engineering-ci.sh cli hooks check pre-commit --json`。
+`python -I -S src/engineering_ci/cli hooks check pre-commit --json`。
 
 本仓的 `lefthook install` 安装 `pre-commit` 和 `pre-push`。同次推送的每个 Ref
 在自己的目标树内读取 `ci-selection.toml`、`ci-hygiene.toml` 和对应动作的
@@ -285,8 +285,8 @@ Receipt，缺失最终对账时阻断。
 在本次命令环境设置 `ECI_RUN_LIVE_COLLECTOR_TESTS=1` 后再按下列入口定向执行。
 
 ```text
-python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . -q tests/test_github_receiver.py::test_live_collector_to_otlp_to_weaver_v1_45_0_e2e
-python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . -q tests/test_issue52_githubreceiver_e2e.py::test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e
+python -I -S src/engineering_ci/cli pytest -q tests/test_github_receiver.py::test_live_collector_to_otlp_to_weaver_v1_45_0_e2e
+python -I -S src/engineering_ci/cli pytest -q tests/test_issue52_githubreceiver_e2e.py::test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e
 ```
 
 需要本机 `docker` / `dagger` 在 PATH、已拉取 `otelcol-contrib` 固定镜像，以及 Issue #52
@@ -300,13 +300,13 @@ python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . -q tests/te
 
 ### 显式本地综合验证
 
-两种宿主都按 [AGENTS.md](../AGENTS.md#environment-initialization) 绑定后，使用同一入口：
+Windows 和 Linux 在实际检出目录使用同一入口。入口在启动 Verify 前自动绑定依赖环境和候选 Source。
 
 ```text
-python -P -m engineering_ci.cli verify --out .artifacts/verify
+python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 ```
 
-Verify 使用已绑定的解释器、候选源码、Lefthook 与原生 Dagger。metadata 工作组使用容器内的 Python 核对版本，并用 uv 检查候选锁，失败记录在本次 Verify 输出中。
+执行前，Verify 核对候选源码、已选依赖环境和环境内的 Lefthook，按 `uv.lock` 验证其发行版与可执行文件版本，并确认 PATH 上有 Dagger。预检失败时记录 `preflight_failed`，原生 Job 尚未启动。缺锁或锁无法解析时，Verify 使用 Lefthook 的精确项目声明完成工具预检，metadata 工作组仍记录原生版本和锁检查结果。
 
 若 Dagger 因候选模块的锁过期而无法加载 Check，metadata 工作组会保留 Dagger 的退出码，
 再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
@@ -362,7 +362,7 @@ Dagger 和查询共用标准库 pytest/JUnit 计数规则。`--pytest-invocation
 `--pytest-reportlog`。查询保留原始文件，完整性冲突或输出路径覆盖输入时退出 2。
 
 ```text
-python -P -m engineering_ci.cli verify report --verify-dir .artifacts/verify/<verify-invocation> --hook-root . --invocation-ref invocation:<32hex> --execution-report <bundle-dir-or-report.json> --pytest-invocation <pytest-invocation-dir> --junit-xml <junit.xml> --pytest-reportlog <pytest-reportlog.jsonl> --dagger-telemetry <dagger-trace-receipt.json> --ci-performance <ci-performance-report.json>
+python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/verify/<verify-invocation> --hook-root . --invocation-ref invocation:<32hex> --execution-report <bundle-dir-or-report.json> --pytest-invocation <pytest-invocation-dir> --junit-xml <junit.xml> --pytest-reportlog <pytest-reportlog.jsonl> --dagger-telemetry <dagger-trace-receipt.json> --ci-performance <ci-performance-report.json>
 ```
 
 验证范围、证据复用和各入口的区别见[工程验证入口与选择](#工程验证入口与选择)。
@@ -374,7 +374,7 @@ python -P -m engineering_ci.cli verify report --verify-dir .artifacts/verify/<ve
 JUnit 用 `classname::name` 和 `case_total`。模块/阶段的统计为实际可见记录累计。
 
 ```text
-python -P -m engineering_ci.cli verify report --pytest-invocation <baseline-invocation-dir> --pytest-invocation <candidate-invocation-dir> --test-node 'tests/test_sample.py::test_case' --test-phase call --compare-tests
+python -I -S src/engineering_ci/cli verify report --pytest-invocation <baseline-invocation-dir> --pytest-invocation <candidate-invocation-dir> --test-node 'tests/test_sample.py::test_case' --test-phase call --compare-tests
 ```
 
 `--compare-tests` 以第一份 ReportLog 样本为基线。比较要求每份样本各有一个边界完整的
@@ -408,7 +408,7 @@ gh pr merge PR_NUMBER --squash --delete-branch --match-head-commit HEAD_SHA
 git switch main
 git pull --ff-only
 uv sync --locked --no-install-project --inexact --group dev
-python -P -m engineering_ci.cli version check
+python -I -S src/engineering_ci/cli version check
 ```
 
 若合并后仍有未交付改动，保留它们并另行交付，不能认为已合并 PR 的 CI 已验证这些内容。
@@ -420,7 +420,7 @@ main 已包含相应版本且完成 Release Readiness 后，由获授权的操�
 下面命令通过当前 checkout 的 Python CLI 触发真正的 Release Workflow，无需额外提交、Push 或 PR 操作：
 
 ```text
-python -P -m engineering_ci.cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
+python -I -S src/engineering_ci/cli release publish --repo dymzz/engineering-ci --version v0.7.0 --wait
 ```
 
 GitHub 在同一 Run 完成完整验收、生成 Manifest、准备 Draft、读回验证 Asset，再正式发布。
@@ -437,7 +437,7 @@ GitHub 在同一 Run 完成完整验收、生成 Manifest、准备 Draft、读�
 只有需要单独验证候选分支时使用；BRANCH 必须替换为确实包含该版本的远端分支：
 
 ```sh
-scripts/engineering-ci.sh cli release validate --repo dymzz/engineering-ci --version v0.7.0 --ref BRANCH --wait
+python -I -S src/engineering_ci/cli release validate --repo dymzz/engineering-ci --version v0.7.0 --ref BRANCH --wait
 ```
 
 它只运行非发布模式；`validated` 与 `published` 分别表示验证通过和正式发布通过。
@@ -488,9 +488,9 @@ fine-grained PAT 不支持 `gh run watch` 时，status 仍只查同一 Run API�
 通过当前 checkout 的薄入口调用下载，并将输出中的真实 Run ID 传入 `--run`。下例 RUN_ID 表示该明确 ID：
 
 ```sh
-scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --run RUN_ID --save-log
-scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --run RUN_ID --artifact core-tests --out .test-tools/run-evidence
-scripts/engineering-ci.sh cli download --repo dymzz/engineering-ci --interactive
+python -I -S src/engineering_ci/cli download --repo dymzz/engineering-ci --run RUN_ID --save-log
+python -I -S src/engineering_ci/cli download --repo dymzz/engineering-ci --run RUN_ID --artifact core-tests --out .test-tools/run-evidence
+python -I -S src/engineering_ci/cli download --repo dymzz/engineering-ci --interactive
 ```
 
 下载不会 Dispatch。日志为选定 attempt 的 `run.log`，Artifact 由 gh 按 Run 下载；

@@ -9,7 +9,7 @@ Engineering CI provides reusable Python CI/CD capabilities through Dagger and Gi
 Before implementation or engineering execution:
 
 1. Identify the actual task, checkout, current revision and applicable authority. For local work run `git rev-parse --show-toplevel`, `git status --short --branch` and `git rev-parse HEAD` in the task checkout; for connector-only work identify the actual remote subject and revision. Resolve applicable local instructions, task history, dependencies and evidence through [task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse). Re-establish affected bindings when resuming or switching subjects.
-2. Bind the local environment and candidate as described below. Use the same Python entry on Windows and Linux. Read-only connector work does not require a local Python environment; do not claim local verification from it.
+2. Use the standard Python entry below to bind the local environment and candidate. Read-only connector work does not require a local Python environment and does not establish local verification.
 3. Open the applicable documents in the following table before the corresponding work. A link is navigation, not evidence that its target has been read.
 
 | Work | Required entry |
@@ -25,7 +25,7 @@ Use the [documentation index](docs/README.md) for other topics. The [authorizati
 
 <a name="environment-initialization"></a>
 
-## 2. Initialize the execution environment
+## 2. Use the prepared execution environment
 
 Do not create or run PowerShell scripts, including `.ps1` files and inline script blocks, for repository work. Use the existing Python entry points for verification, diagnostics, and automation on Windows and Linux. Invoke native Git, uv, Ruff, Docker, and Dagger commands directly for the operations they own.
 
@@ -39,13 +39,11 @@ uv sync --locked --no-install-project --inexact --group dev
 
 Follow [environment management](guides/getting-started.md#统一环境的管理与更新边界) to migrate an older shared environment with an ECI installation. The distribution's `engineering-ci` console entry is available in an independent installation environment.
 
-1. Use `git worktree list --porcelain` to identify the managing checkout. Select its prepared environment or an explicitly chosen compatible environment. Start from the task checkout with stale `UV_PROJECT`, `VIRTUAL_ENV`, and PATH activation cleared.
-2. Set `UV_PROJECT_ENVIRONMENT` to the selected absolute environment path. Select the interpreter from that environment's `Scripts/python.exe` on Windows or `bin/python` on Linux. Verify that the environment has `pyvenv.cfg` and that the interpreter's `sys.prefix` identifies it. For CLI commands, put the task checkout's absolute `src` first on `PYTHONPATH` and verify that `engineering_ci.__file__` resolves there. For direct pytest, leave `PYTHONPATH` unset at launcher startup. Pass any applicable inherited test import paths through `ECI_PYTEST_SESSION_PYTHONPATH`. The launcher binds the candidate source for the pytest session.
-3. Where the operation requires locked dependencies, use the applicable [readiness check](guides/getting-started.md#统一环境的管理与更新边界). For development dependencies use `uv sync --locked --check --no-install-project --inexact --offline`. Use the applicable groups for runtime-only work. Stop the operation if its identity or readiness check fails. Verify uses the selected interpreter and its required tools directly so metadata diagnostics still run when the candidate lock is stale.
+Run the standard commands from the task checkout. The source entry selects the primary checkout's prepared `.venv`, binds the current candidate, runs the operation's preflight, and starts the existing Python CLI or native tool only after the checks pass. Use `--environment <path>` before the command for an explicitly prepared compatible environment. The entry accepts Python on PATH for startup and selects the project interpreter itself.
 
-- Reuse established bindings; if tool calls start separate shells, supply the verified binding in each applicable command environment. Directory changes alone do not rebind inherited variables.
+- Use the standard entry again after changing checkouts. It resolves the environment and candidate for each invocation, including when shells have old environment variables.
 - For direct host commands through uv, use `uv run --locked --no-sync` with explicit Source binding when applicable. For missing compatible dependencies or incompatible locks, follow [environment management](guides/getting-started.md#统一环境的管理与更新边界).
-- Native Git Hooks already bind their environment and candidate Source via the existing [Lefthook entry](guides/common-tasks.md#lefthook-本地入口); they do not replace direct-command initialization.
+- Native Git Hooks bind their environment and candidate Source through the existing [Lefthook entry](guides/common-tasks.md#lefthook-本地入口).
 - For consumer repositories, follow [consumer environment handling](guides/common-tasks.md#consumer-environment). Host and consumer bindings must not leak into one another.
 - Verify uses the existing Dagger/Docker environment. Follow [Dagger configuration](docs/configuration/dagger.md) and [Windows noninteractive diagnostics](guides/common-tasks.md#显式本地综合验证) when applicable. When Docker or Dagger fails, read the repository entry and relevant upstream documentation before running a targeted diagnostic. Test the endpoint from the process or container where the failure occurred.
 
@@ -53,15 +51,16 @@ Follow [environment management](guides/getting-started.md#统一环境的管理�
 
 Choose the entry by actual change, affected contracts and acceptance obligations. The [verification guide](guides/common-tasks.md#engineering-verification-entry-and-selection) defines selection and evidence reconciliation; the following are alternatives, not a mandatory command sequence.
 
-In these commands, `python` is the interpreter selected above. Apply the source binding for the selected operation.
+The same source entry runs on Windows and Linux and delegates the shared preflight to `scripts/engineering-ci.sh`. On Windows it uses the shell already bundled with Git for Windows.
 
 | Purpose | Standard command |
 | --- | --- |
-| Targeted pytest | `python -X utf8 -P src/engineering_ci/pytest_tool.py src uv.lock "" . tests/<file>.py -q --tb=short` (or an explicit node/directory/filter) |
-| Inspect selected targets | `python -P -m engineering_ci.cli select --base origin/main --mode worktree --list` |
+| Targeted pytest | `python -I -S src/engineering_ci/cli pytest tests/<file>.py -q --tb=short` (or an explicit node/directory/filter) |
+| Ruff | `python -I -S src/engineering_ci/cli ruff check src` |
+| Inspect selected targets | `python -I -S src/engineering_ci/cli select --base origin/main --mode worktree --list` |
 | Single Dagger Check | `dagger check --engineering-ci --check=lint` (select the actual Check) |
-| Full local Verify when applicable | `python -P -m engineering_ci.cli verify --out .artifacts/verify` |
-| Read a previous Verify | `python -P -m engineering_ci.cli verify report --verify-dir <invocation-dir>` |
+| Full local Verify when applicable | `python -I -S src/engineering_ci/cli verify --out .artifacts/verify` |
+| Read a previous Verify | `python -I -S src/engineering_ci/cli verify report --verify-dir <invocation-dir>` |
 | Index / Ref validation | Native `git commit` / `git push` through Lefthook |
 
 Do not run unscoped pytest by default; intentional full-suite runs use the existing explicit guard option `--full-suite`. Read [pytest invocation reports](guides/common-tasks.md#本仓-pytest-调用报告) for actual selected nodes, native exit and report delivery. Direct native tools are legitimate; do not invent a common Runner. Reuse applicable evidence; only repeat verification for changed inputs, contradictions, unresolved obligations or explicit requests.

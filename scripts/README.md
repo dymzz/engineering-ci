@@ -4,8 +4,8 @@
 
 | 脚本 | 职责 |
 | --- | --- |
-| `engineering-ci.sh` | POSIX 辅助入口：解析共享环境和候选源码，执行操作所需的就绪检查；Windows 和 Linux 的标准入口见 [AGENTS.md](../AGENTS.md#3-engineering-commands) |
-| `eci-env.sh` | 薄入口与 Git Hook 共享的宿主环境解析、组成检查（拒绝未迁移 ECI 安装/隐式绑定）、候选源码绑定与操作级就绪合同 |
+| `engineering-ci.sh` | 供 Windows 和 Linux 的 [Python 标准入口](../AGENTS.md#3-engineering-commands) 调用，解析共享环境、绑定候选源码并执行就绪检查 |
+| `eci-env.sh` | 薄入口与 Git Hook 共享的宿主环境解析、组成检查、候选源码绑定与操作级就绪合同。锁定版本由所选 Python 的 TOML 解析器读取 |
 | `verify-metadata.sh` | 运行 Verify 的 Dagger version、lock 检查。失败时在同一工作组记录独立版本和锁诊断，保留 Dagger 退出码 |
 | `lefthook-arguments.sh` | Git Hook 原生参数交接与单次公共组成/cache/runtime/Lefthook 绑定前置（调用 `eci-env.sh`，直接执行已绑定原生 Lefthook，不再通过 `uv run` 重选环境；调度/高频优化归 #152/#66） |
 | `eci-hook-exec.sh` | `lefthook.yml` 内部 Hook Job 的直接执行桥接：复用同次前置绑定的 `python` / `lefthook` 可执行文件，零 `uv run` 重解析，并避免 Windows Lefthook v2.2.2 剥离含空格路径双引号 |
@@ -21,4 +21,4 @@ Hook 脚本到独立项目时，可将同一助手文件复制为脚本旁的 `e
 - [入口维护约定](rules.md) — 用户 CLI、薄入口与 Workflow 内部调用的维护边界。
 - [项目入口](../README.md) — 用户指南与技术文档入口。
 
-[#173 ENV-05/07](https://github.com/dymzz/engineering-ci/issues/173) 和 [#167 AC11](https://github.com/dymzz/engineering-ci/issues/167) 的交接：撤销本地包装入口到 Git Bash 的边，Windows 和 Linux 的标准调用改为共用现有 Python CLI 与 pytest 启动器。原生 Git Hook、Lefthook 与 Dagger 执行关系、公共 Source 绑定及同次报告合同不变；旧入口证据保留其历史范围，不能替代当前 Windows 原生 Verify 回执。
+Windows 和 Linux 通过 `src/engineering_ci/cli` 进入同一宿主前置，再使用绑定的解释器调用 `engineering_ci.cli` 或现有 pytest 启动器，也可直接调用所选环境的 Ruff。该接线落实 [#173 ENV-05/07](https://github.com/dymzz/engineering-ci/issues/173) 和 [#167 AC11](https://github.com/dymzz/engineering-ci/issues/167) 的本地入口关系。

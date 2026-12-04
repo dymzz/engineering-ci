@@ -253,7 +253,7 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
                 "Remove the obsolete editable or .pth binding, then ensure dependencies with "
                 "uv sync --locked --no-install-project --inexact --group dev."
             )
-    paths = [source, *paths]
+    paths = [str(Path(source).resolve()), *paths]
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     return list(dict.fromkeys(str(Path(entry or ".").resolve()) for entry in paths))
 

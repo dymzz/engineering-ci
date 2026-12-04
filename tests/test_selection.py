@@ -1126,6 +1126,55 @@ def test_pytest_runner_preserves_relative_pythonpath_for_explicit_child_cwd(
     ), capture
 
 
+def test_pytest_binds_relative_candidate_source_when_child_changes_directory(
+    tmp_path, installed_pytest
+):
+    _, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
+    python, _ = installed_pytest
+    env.pop("PYTHONPATH", None)
+    env["ECI_PYTEST_SESSION_PYTHONPATH"] = "fixtures"
+    fixtures = linked / "child/fixtures"
+    fixtures.mkdir(parents=True)
+    (fixtures / "cwd_reference.py").write_text("VALUE = 'child'\n", encoding="utf-8")
+    wrong_package = linked / "child/src/engineering_ci"
+    wrong_package.mkdir(parents=True)
+    (wrong_package / "__init__.py").write_text(
+        'MARKER = "wrong child"\n', encoding="utf-8"
+    )
+    (linked / "test_source.py").write_text(
+        "import subprocess\nimport sys\nimport engineering_ci\n\n"
+        "def test_source():\n"
+        "    assert engineering_ci.MARKER == 'linked'\n"
+        "    output = subprocess.check_output([sys.executable, '-P', '-c',\n"
+        "        'import engineering_ci, cwd_reference; "
+        "print(engineering_ci.MARKER, cwd_reference.VALUE)'], cwd='child', text=True)\n"
+        "    assert output.strip() == 'linked child'\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            str(python),
+            "-X",
+            "utf8",
+            "-P",
+            str(ROOT / "src/engineering_ci/pytest_tool.py"),
+            "src",
+            "uv.lock",
+            "",
+            ".",
+            "test_source.py",
+            "-q",
+        ],
+        cwd=linked,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
     tmp_path, installed_pytest
 ):

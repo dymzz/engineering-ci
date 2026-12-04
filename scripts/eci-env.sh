@@ -502,15 +502,29 @@ eci_entry_bin_dir() {
 }
 
 _eci_lock_version() {
-  _eci_lock=$1
-  _eci_pkg=$2
-  [ -f "$_eci_lock" ] || return 1
-  awk -v pkg="$_eci_pkg" '
-    { sub(/\r$/, "") }
-    /^\[\[package\]\]/ { in_pkg=1; name=""; version=""; next }
-    in_pkg && /^name = "/ { line=$0; sub(/^name = "/, "", line); sub(/"$/, "", line); name=line; next }
-    in_pkg && /^version = "/ { line=$0; sub(/^version = "/, "", line); sub(/"$/, "", line); version=line; if (name == pkg) { print version; exit } next }
-  ' "$_eci_lock"
+  "$ECI_PYTHON" -I -S -c '
+import sys
+import tomllib
+
+try:
+    with open(sys.argv[1], "rb") as lock:
+        packages = tomllib.load(lock).get("package")
+except (FileNotFoundError, tomllib.TOMLDecodeError):
+    raise SystemExit(2)
+
+if not isinstance(packages, list):
+    raise SystemExit(1)
+versions = {
+    package["version"]
+    for package in packages
+    if isinstance(package, dict)
+    and package.get("name") == sys.argv[2]
+    and isinstance(package.get("version"), str)
+}
+if len(versions) != 1:
+    raise SystemExit(1)
+print(versions.pop())
+' "$(_eci_native_path "$1")" "$2" </dev/null
 }
 
 _eci_find_env_tool() {
@@ -561,11 +575,11 @@ print(distribution.version)
     return 1
   }
   _eci_pin_file=uv.lock
-  _eci_expected_version=""
-  if [ "${3:-}" = verify ]; then
-    # Verify diagnoses the candidate lock. Its host tool has an independent
-    # exact pin in the project's dev group. A ranged declaration still needs
-    # the resolved lock entry before that tool can be used.
+  _eci_lock_status=0
+  _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name") || _eci_lock_status=$?
+  if [ "$_eci_lock_status" = 2 ] && [ "${3:-}" = verify ]; then
+    # A missing or malformed lock is diagnosed by the native metadata job.
+    # Its host tool can still be checked against an exact manifest pin.
     _eci_expected_version=$("$ECI_PYTHON" -I -S -c '
 import re
 import sys
@@ -582,9 +596,6 @@ if len(pins) == 1:
     print(pins.pop())
 ' "$(_eci_native_path "$ECI_PROJECT_ROOT/pyproject.toml")") || return 1
     if [ -n "$_eci_expected_version" ]; then _eci_pin_file=pyproject.toml; fi
-  fi
-  if [ -z "$_eci_expected_version" ]; then
-    _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name")
   fi
   if [ -z "$_eci_expected_version" ]; then
     _eci_error "cannot read the locked $_eci_lock_name version from $ECI_PROJECT_ROOT/uv.lock"

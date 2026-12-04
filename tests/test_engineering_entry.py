@@ -14,7 +14,7 @@ from test_hooks import _git_sh_env, git, make_directory_link
 from test_native_hooks import _clean_uv_env, _create_test_venv
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = ROOT / "scripts" / "engineering-ci.sh"
+ENTRY = ROOT / "src/engineering_ci/cli"
 
 UV_LOCK = """\
 version = 1
@@ -287,10 +287,8 @@ def _init_repo(root: Path, env: dict[str, str]) -> None:
 
 
 def _entry(root: Path, env: dict[str, str], *args: str):
-    sh_bin = shutil.which("sh", path=env.get("PATH"))
-    assert sh_bin, "POSIX sh executable not found"
     return subprocess.run(
-        [sh_bin, str(ENTRY), *args],
+        [sys.executable, "-I", "-S", str(ENTRY), *args],
         cwd=root,
         env=env,
         capture_output=True,
@@ -681,7 +679,7 @@ def test_entry_runtime_cli_does_not_require_dev_tools(tmp_path, entry_env):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
     _remove_tool(primary / ".venv", "pytest")
     _remove_tool(primary / ".venv", "ruff")
-    result = _entry(linked, env, "cli", "version", "show")
+    result = _entry(linked, env, "version", "show")
     assert result.returncode == 0, result.stdout + result.stderr
     output = _json_output(result)
     assert output["marker"] == "linked"
@@ -704,6 +702,13 @@ def test_entry_pytest_scope_does_not_require_ruff(tmp_path, entry_env):
 def test_entry_ruff_scope_does_not_require_pytest(tmp_path, entry_env):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
     _remove_tool(primary / ".venv", "pytest")
+    (linked / "uv.lock").write_text(
+        UV_LOCK.replace(
+            'name = "ruff"\nversion = "0.16.10"',
+            'version = "0.16.10" # pinned Ruff\nname = "ruff"',
+        ),
+        encoding="utf-8",
+    )
     result = _entry(linked, env, "ruff", "check", "src")
     assert result.returncode == 0, result.stdout + result.stderr
     assert _json_output(result)["tool"] == "ruff"
@@ -772,7 +777,7 @@ def test_select_run_keeps_runtime_readiness(tmp_path, entry_env):
     _primary, linked, env, log = _fixture(tmp_path, entry_env)
     env["UV_STUB_FAIL"] = "1"
     for run in ("--run", "--ru"):
-        result = _entry(linked, env, "cli", "select", "--base", "HEAD", run)
+        result = _entry(linked, env, "select", "--base", "HEAD", run)
         assert result.returncode != 0
         assert "locked environment readiness failed" in result.stderr
         assert not result.stdout
@@ -1074,6 +1079,11 @@ def test_verify_can_diagnose_a_broken_candidate_lock(tmp_path, entry_env):
     assert refused.returncode != 0
     assert "pyproject.toml requires 9.9.9" in refused.stderr
     assert not refused.stdout
+
+    (linked / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
+    locked = _entry(linked, env, "verify", "--out", ".artifacts/verify")
+    assert locked.returncode == 0, locked.stdout + locked.stderr
+    assert not log.exists()
 
 
 def test_metadata_job_preserves_dagger_exit_and_diagnoses_candidate(

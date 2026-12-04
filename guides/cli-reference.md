@@ -4,15 +4,14 @@
 
 ## 本地入口
 
-Windows 和 Linux 的标准命令见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。
-保留的 POSIX 辅助入口 `scripts/engineering-ci.sh`
-在操作前解析宿主环境与候选 `src/`，按实际操作执行相应就绪检查，失败即停止；它不创建或同步环境。
-`--environment <path>` 可选择已准备的显式隔离环境。
+Windows 和 Linux 标准命令为 `python -I -S src/engineering_ci/cli [--environment <path>] <操作>`。
+入口经 `scripts/engineering-ci.sh` 自动解析共享环境、绑定候选 `src/` 并执行适用的就绪检查，失败即停止。
+`--environment <path>` 可选择已准备的独立环境。命令见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。
 
 | 操作 | 用途 |
 | --- | --- |
 | `verify ...` | 通过绑定的 Python、固定版本的 Lefthook 和 Dagger 执行 Verify，metadata 工作组检查候选版本和锁 |
-| `cli ...` | 分派现有 CLI。帮助、版本、报告、策略、源码清单、仓库卫生和 Select 计划使用绑定的解释器及各命令自己的原生工具。Release、下载和 Dagger 遥测查询也可在宿主没有 uv 时运行。OTLP 接收、Execute 和 `select --run` 校验运行时依赖 |
+| `version`、`select` 等 | 分派现有 CLI。帮助、版本、报告、策略、源码清单、仓库卫生和 Select 计划使用绑定的解释器及各命令自己的原生工具。Release、下载和 Dagger 遥测查询也可在宿主没有 uv 时运行。OTLP 接收、Execute 和 `select --run` 校验运行时依赖 |
 | `pytest ...` | 分派绑定解释器的 `pytest`；默认报告要求 `pytest-reportlog`，`--version`/`--help` 与显式关闭报告不要求 |
 | `ruff ...` | 分派绑定解释器实际安装的 Ruff（版本与 `uv.lock` 一致）；不要求 ECI runtime、cache 或候选导入 |
 
@@ -91,9 +90,9 @@ PowerShell 查看 `$LASTEXITCODE`，Linux 查看 `$?`。fine-grained PAT 不支�
 
 | 功能 | 调用 |
 | --- | --- |
-| 本仓综合验证 | `python -P -m engineering_ci.cli verify --out .artifacts/verify`。用同一 Python CLI 的 `verify report --verify-dir <Invocation>` 核验核心测试产物。用 `--test-records`、`--test-node`、`--test-module`、`--test-phase` 查询记录，或用 `--compare-tests` 比较兼容的历史 Invocation。见[显式本地综合验证](common-tasks.md#显式本地综合验证)。 |
+| 本仓综合验证 | `python -I -S src/engineering_ci/cli verify --out .artifacts/verify`。用同一 Python 入口的 `verify report --verify-dir <Invocation>` 核验核心测试产物。用 `--test-records`、`--test-node`、`--test-module`、`--test-phase` 查询记录，或用 `--compare-tests` 比较兼容的历史 Invocation。见[显式本地综合验证](common-tasks.md#显式本地综合验证)。 |
 | 原生定向检查 | `dagger check` / `dagger check --engineering-ci --check=...`；选择与报告见[本地检查](../docs/architecture/local-checks.md) |
-| 版本 | `python -P -m engineering_ci.cli version show` / `check` / `set v0.7.0` |
+| 版本 | `python -I -S src/engineering_ci/cli version show` / `check` / `set v0.7.0` |
 | Actions 内部发布/证据 | `python -m engineering_ci.workflow_actions release ...` / `manifest ...` |
 | 依赖安全 | `uv run --locked --no-sync python -P -m engineering_ci.tools.security ...` |
 | 性能采样 | `uv run --locked --no-sync python -P -m engineering_ci.tools.performance ...` |
