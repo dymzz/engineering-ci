@@ -73,7 +73,7 @@ Do not run unscoped pytest by default; intentional full-suite runs use the exist
 - ECI owns CI/CD quality policy, release evidence and delivery. Agent Harness, mining and generic Workflow execution are outside this repository; do not add forwarding or compatibility layers for them.
 - ECI may depend on vesryn-log for CI event recording and vesryn-tool-runtime for actual CI tool contracts/invocation. ECI must not depend directly or transitively on vesryn or vesryn-workflow, including through Log or Tool Runtime. Those components may consume ECI. Generic log storage, archiving and querying belong to Log; keep ECI instrumentation minimal.
 - Native Dagger Checks define repository checks; standard Ruff settings and locked tools live in pyproject.toml. Dagger owns internal execution graphs, containers and caching; Lefthook owns native local Hook dispatch; GitHub Actions owns remote orchestration, permissions and release gates.
-- Use native Git/gh for Git/PR operations and selected Run downloads. Release CLI requests, inspects and waits for the Workflow. Do not recreate a generic scheduler, input-hash receipt, check registry, FSM, StateStore, download backend or host delivery lifecycle. Preserve concrete dispatch uncertainty and release evidence safeguards.
+- Use native Git/gh for Git/PR operations and selected Run downloads. Release CLI requests, inspects and waits for the Workflow. Preserve concrete dispatch uncertainty and release evidence safeguards.
 - Installed Python packages expose reusable APIs directly; cross-repository tool execution uses Dagger interfaces and declared observation boundaries. If a forbidden dependency appears necessary, reassess responsibility rather than adding a compatibility layer.
 
 <a name="delivery"></a>
