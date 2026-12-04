@@ -3,13 +3,16 @@
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
+import venv
 from pathlib import Path
 
 import pytest
+from test_hooks import make_directory_link
 
 from engineering_ci import verify_report
 from engineering_ci.cli import main, verify
@@ -53,6 +56,7 @@ def test_verify_preserves_native_output_and_completion(
 ):
     ticks = iter((30, end))
     monkeypatch.setattr(verify, "time_ns", lambda: next(ticks))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     config = b'{"verify":{}}\n'
     outputs = {
@@ -95,6 +99,7 @@ def test_verify_preserves_native_output_and_completion(
 
 
 def test_interrupted_verify_has_no_completed_receipt(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
@@ -146,10 +151,172 @@ def test_verify_prefers_sibling_lefthook_over_global_path(
     global_lh.write_bytes(b"")
     monkeypatch.setattr(verify.sys, "executable", str(fake_python))
     monkeypatch.setenv("PATH", str(global_bin))
+    monkeypatch.delenv("ECI_BOUND_LEFTHOOK", raising=False)
     assert verify._lefthook_binary() == str(sibling)
+
+    bound = tmp_path / "bound" / ("lefthook.exe" if os.name == "nt" else "lefthook")
+    bound.parent.mkdir()
+    bound.write_bytes(b"")
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(bound))
+    monkeypatch.delenv("ECI_BOUND_PYTHON", raising=False)
+    # Unpaired ECI_BOUND_LEFTHOOK cannot prove environment ownership and must be ignored.
+    assert verify._lefthook_binary() == str(sibling)
+
+    # Matching paired ECI_BOUND_PYTHON + ECI_BOUND_LEFTHOOK is accepted.
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(fake_python))
+    assert verify._lefthook_binary() == str(bound)
+
+    # Stale ECI_BOUND_LEFTHOOK from a different parent interpreter A must not hijack Verify B.
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(tmp_path / "other-venv-a" / "python"))
+    assert verify._lefthook_binary() == str(sibling)
+
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(fake_python))
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(tmp_path / "missing-lefthook"))
+    with pytest.raises(FileNotFoundError, match="bound lefthook executable not found"):
+        verify._lefthook_binary()
+
+
+def test_verify_distinguishes_real_venvs_sharing_base_python_and_accepts_alias(
+    tmp_path,
+):
+    """R3-R: Two real venvs sharing one base Python stay distinct while same-venv aliases match."""
+    repo_root = Path(__file__).resolve().parents[1]
+    venv_a = tmp_path / "venv-a"
+    venv_b = tmp_path / "venv-b"
+    venv.create(venv_a, with_pip=False)
+    venv.create(venv_b, with_pip=False)
+    alias_b = tmp_path / "venv-b-alias"
+    make_directory_link(alias_b, venv_b)
+
+    bin_sub = "Scripts" if os.name == "nt" else "bin"
+    py_name = "python.exe" if os.name == "nt" else "python"
+    lh_name = "lefthook.exe" if os.name == "nt" else "lefthook"
+    py_a = venv_a / bin_sub / py_name
+    py_b = venv_b / bin_sub / py_name
+    py_alias_b = alias_b / bin_sub / py_name
+    lh_a = venv_a / bin_sub / lh_name
+    lh_b = venv_b / bin_sub / lh_name
+    lh_a.write_bytes(b"stub-a")
+    lh_b.write_bytes(b"stub-b")
+
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in {"ECI_BOUND_PYTHON", "ECI_BOUND_LEFTHOOK"}
+    }
+    base_env["PYTHONPATH"] = str(repo_root / "src")
+
+    def resolve_from(python_path, extra_env=None):
+        result = subprocess.run(
+            [
+                str(python_path),
+                "-P",
+                "-c",
+                "from engineering_ci.cli import verify; print(verify._lefthook_binary())",
+            ],
+            env={**base_env, **(extra_env or {})},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return Path(result.stdout.strip()).resolve()
+
+    # 1. Clean B selects B's lefthook.
+    assert resolve_from(py_b) == lh_b.resolve()
+    # 2. Inherited A binding must NOT be adopted by B even when A and B symlink the same base Python.
+    assert (
+        resolve_from(
+            py_b,
+            {"ECI_BOUND_PYTHON": str(py_a), "ECI_BOUND_LEFTHOOK": str(lh_a)},
+        )
+        == lh_b.resolve()
+    )
+    # 3. Same-venv B binding is accepted.
+    assert (
+        resolve_from(
+            py_b,
+            {"ECI_BOUND_PYTHON": str(py_b), "ECI_BOUND_LEFTHOOK": str(lh_b)},
+        )
+        == lh_b.resolve()
+    )
+    # 4. Directory-symlink alias of B is recognized as the same environment.
+    assert (
+        resolve_from(
+            py_b,
+            {"ECI_BOUND_PYTHON": str(py_alias_b), "ECI_BOUND_LEFTHOOK": str(lh_b)},
+        )
+        == lh_b.resolve()
+    )
+    # 5. Unpaired inherited A Lefthook without ECI_BOUND_PYTHON must NOT hijack B.
+    assert resolve_from(py_b, {"ECI_BOUND_LEFTHOOK": str(lh_a)}) == lh_b.resolve()
+
+
+@pytest.mark.parametrize("paired_binding", [False, True])
+def test_managed_verify_refuses_foreign_lefthook(tmp_path, monkeypatch, paired_binding):
+    repo = tmp_path / "managed"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(
+        verify, "__file__", str(repo / "src/engineering_ci/cli/verify.py")
+    )
+
+    prefix = tmp_path / "selected"
+    bin_dir = prefix / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    (prefix / "pyvenv.cfg").touch()
+    interpreter = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(prefix))
+
+    foreign_bin = tmp_path / "foreign"
+    foreign_bin.mkdir()
+    foreign_lefthook = foreign_bin / ("lefthook.exe" if os.name == "nt" else "lefthook")
+    foreign_lefthook.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(foreign_bin))
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(foreign_lefthook))
+    if paired_binding:
+        monkeypatch.setenv("ECI_BOUND_PYTHON", str(interpreter))
+    else:
+        monkeypatch.delenv("ECI_BOUND_PYTHON", raising=False)
+
+    def refuse_tool_probe(command, **kwargs):
+        if command[0] == str(interpreter) and command[-1] == "check-environment":
+            return b""
+        pytest.fail(f"Verify tried to execute a tool: {command!r}")
+
+    monkeypatch.setattr(verify.subprocess, "check_output", refuse_tool_probe)
+    out = tmp_path / "output"
+    assert main(["verify", "--out", str(out)]) == 1
+    (receipt,) = out.glob("*/verify-status.json")
+    status = json.loads(receipt.read_bytes())
+    assert status["status"] == "preflight_failed"
+    assert status["native_started"] is False
+    assert "lefthook is not available" in status["error"]["message"]
+
+
+def test_verify_uses_lock_without_an_exact_manifest_pin(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[dependency-groups]\ndev = ["lefthook>=2"]\n', encoding="utf-8"
+    )
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        '[[package]]\nversion = "2.2.1"\nname = "lefthook"\n', encoding="utf-8"
+    )
+
+    assert verify._required_lefthook(tmp_path) == ("2.2.1", "uv.lock")
+
+    lock.write_text("broken = [", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot read the Lefthook pin"):
+        verify._required_lefthook(tmp_path)
 
 
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
@@ -235,6 +402,123 @@ def test_verify_runs_real_lefthook_in_isolated_repo(tmp_path, monkeypatch, job_e
     ).read_bytes()
     assert b"sample-out" in combined
     assert b"sample-err" in combined
+
+
+def test_verify_core_tests_script_handles_spaced_output_path_in_real_lefthook(
+    tmp_path, monkeypatch
+):
+    """Real Lefthook verify -> core-tests preserves spaced output paths on Windows/POSIX."""
+    repo_root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "linked worktree"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "verify@example.invalid"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Verify Test"], cwd=repo, check=True)
+    (repo / "scripts").mkdir()
+    shutil.copyfile(
+        repo_root / "scripts" / "verify-core-tests.sh",
+        repo / "scripts" / "verify-core-tests.sh",
+    )
+    (repo / "lefthook.yml").write_text(
+        'min_version: "2.2.2"\n'
+        "verify:\n"
+        "  jobs:\n"
+        "    - name: core-tests\n"
+        "      run: sh scripts/verify-core-tests.sh\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    subprocess.run(
+        ["git", "add", "lefthook.yml", "scripts/verify-core-tests.sh"],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    other_dir = tmp_path / "other project"
+    other_dir.mkdir()
+    dagger_log = tmp_path / "dagger-path.txt"
+    gate_log = tmp_path / "gate-info.json"
+    ci_gate_py = (
+        "import json, os, pathlib, sys\n"
+        "target = pathlib.Path(sys.argv[2])\n"
+        "assert sys.argv[1] == 'gate'\n"
+        "assert (target / 'report.json').is_file()\n"
+        f"pathlib.Path({gate_log.as_posix()!r}).write_text(json.dumps({{\n"
+        "    'target': str(target),\n"
+        "    'executable': str(pathlib.Path(sys.executable).resolve()),\n"
+        "    'prefix': str(pathlib.Path(sys.prefix).resolve()),\n"
+        "    'cwd': str(pathlib.Path.cwd().resolve()),\n"
+        "}), encoding='utf-8')\n"
+    )
+    ci_gate_src = tmp_path / "ci_gate_template.py"
+    ci_gate_src.write_text(ci_gate_py, encoding="utf-8", newline="\n")
+    dagger_stub = bin_dir / "dagger"
+    dagger_stub.write_text(
+        "#!/bin/sh\n"
+        'out=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "--path" ]; then\n'
+        '    out="$2"\n'
+        "    break\n"
+        "  fi\n"
+        "  shift\n"
+        "done\n"
+        'mkdir -p "$out"\n'
+        f'printf "%s" "$out" > "{dagger_log.as_posix()}"\n'
+        'printf "0\\n" > "$out/exit-code.txt"\n'
+        'printf \'{"schema_version":1,"exit_code":0,"counts":{"tests":1,"passed":1,"failures":0,"errors":0,"skipped":0}}\\n\' > "$out/report.json"\n'
+        f'cp "{ci_gate_src.as_posix()}" "$out/ci.py"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    dagger_stub.chmod(0o755)
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        "#!/bin/sh\n"
+        'printf "unexpected uv call in verify-core-tests.sh: %s\\n" "$*" >&2\n'
+        "exit 99\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    uv_stub.chmod(0o755)
+
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    )
+    monkeypatch.setenv("UV_WORKING_DIR", str(other_dir))
+    # R3: Stale ECI_BOUND_PYTHON / ECI_BOUND_LEFTHOOK from an unrelated parent session A
+    # must be overwritten by this Verify's own interpreter and sibling lefthook.
+    stale_dir = tmp_path / "stale-parent-venv"
+    stale_dir.mkdir()
+    stale_py = stale_dir / ("python.exe" if os.name == "nt" else "python")
+    stale_py.write_bytes(b"")
+    stale_lh = stale_dir / ("lefthook.exe" if os.name == "nt" else "lefthook")
+    stale_lh.write_bytes(b"")
+    monkeypatch.setenv("ECI_BOUND_PYTHON", str(stale_py))
+    monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(stale_lh))
+    monkeypatch.chdir(repo)
+
+    out = repo / ".artifacts" / "verify"
+    rc = main(["verify", "--out", str(out)])
+    assert rc == 0
+    (receipt_path,) = out.glob("*/verify-timing.json")
+    expected_core = (receipt_path.parent / "core-tests").resolve()
+    assert " " in str(expected_core)
+    assert Path(dagger_log.read_text(encoding="utf-8")).resolve() == expected_core
+    gate_info = json.loads(gate_log.read_text(encoding="utf-8"))
+    assert Path(gate_info["target"]).resolve() == expected_core
+    assert Path(gate_info["executable"]).resolve() == Path(sys.executable).resolve()
+    assert Path(gate_info["prefix"]).resolve() == Path(sys.prefix).resolve()
+    assert Path(gate_info["cwd"]).resolve() == repo.resolve()
+    assert not (other_dir / ".venv").exists()
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["native_exit_code"] == 0
+    assert receipt["child_references"]["job"] == "core-tests"
 
 
 def test_real_subprocess_signal_interrupts_verify_without_receipt(tmp_path):
@@ -340,6 +624,7 @@ time.sleep(30)
 def test_verify_monotonic_stages_boundaries_and_clock_backward_jump(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -398,6 +683,7 @@ def test_verify_seal_failure_records_status_without_timing_receipt(
 ):
     from test_pytest_report import report as producer
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -607,6 +893,7 @@ def test_verify_real_lefthook_parses_parallel_nested_groups_skips_and_failures(
 def test_verify_output_open_and_spawn_failures_never_mark_native_started(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -663,6 +950,7 @@ def test_verify_output_open_and_spawn_failures_never_mark_native_started(
 def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
     tmp_path, monkeypatch, capsys
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -739,6 +1027,7 @@ def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
 def test_verify_unconfirmed_spawn_interrupt_reports_unknown_started(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -777,6 +1066,7 @@ def test_verify_unconfirmed_spawn_interrupt_reports_unknown_started(
 def test_verify_post_spawn_wait_failure_marks_native_started_and_wait_failed(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(verify, "time_ns", lambda: 777)
     monkeypatch.setattr(
@@ -847,6 +1137,7 @@ def test_verify_post_spawn_wait_failure_marks_native_started_and_wait_failed(
 def test_verify_post_spawn_interrupt_reaps_timeout_without_losing_interrupted_status(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(verify, "time_ns", lambda: 888)
     monkeypatch.setattr(
@@ -905,6 +1196,7 @@ def test_verify_post_spawn_interrupt_reaps_timeout_without_losing_interrupted_st
 def test_verify_interrupt_preserves_observed_exit_before_and_after_terminate(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(verify, "time_ns", lambda: 999)
     monkeypatch.setattr(
@@ -1102,6 +1394,7 @@ def test_verify_report_projects_native_exit_source_and_started(tmp_path):
 def test_verify_records_explicit_native_exit_fields_and_non_emission_child_refs(
     tmp_path, monkeypatch
 ):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,
@@ -1152,6 +1445,7 @@ def test_verify_consumes_its_core_artifact_and_checks_the_original_exit(
 ):
     from test_pytest_report import report as producer
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
     monkeypatch.setattr(
         verify.subprocess,

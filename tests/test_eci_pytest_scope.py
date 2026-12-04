@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from importlib import metadata
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -19,8 +20,15 @@ def checkout(tmp_path):
     tests = root / "tests"
     tests.mkdir()
     (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n'
         '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
         'markers = ["quick: one selected test"]\n',
+        encoding="utf-8",
+    )
+    (root / "uv.lock").write_text(
+        f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n'
+        f'[[package]]\nname = "pytest-reportlog"\n'
+        f'version = "{metadata.version("pytest-reportlog")}"\n',
         encoding="utf-8",
     )
     plugin_dir = Path(__file__).parent

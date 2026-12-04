@@ -294,6 +294,8 @@ class VersionSyncTests(unittest.TestCase):
             targeted_env["UV_PROJECT"] = str(consumer)
             targeted_env["UV_PROJECT_ENVIRONMENT"] = str(custom_venv)
             targeted_env["VIRTUAL_ENV"] = str(eci_venv)
+            targeted_env["UV_NO_SYNC"] = "1"
+            targeted_env["UV_PYTHON_DOWNLOADS"] = "never"
             targeted_env["PYTHONPATH"] = os.pathsep.join(
                 [str(eci_linked / "src"), str(custom_lib)]
             )
@@ -308,6 +310,8 @@ class VersionSyncTests(unittest.TestCase):
                 custom_venv.resolve(),
             )
             self.assertNotIn("VIRTUAL_ENV", sanitized_target)
+            self.assertEqual(sanitized_target["UV_NO_SYNC"], "1")
+            self.assertEqual(sanitized_target["UV_PYTHON_DOWNLOADS"], "never")
             self.assertEqual(
                 Path(sanitized_target["PYTHONPATH"]).resolve(), custom_lib.resolve()
             )
@@ -360,6 +364,11 @@ class VersionSyncTests(unittest.TestCase):
                 host_env = clean_git_env()
                 host_env["UV_PROJECT_ENVIRONMENT"] = str(shared_host)
                 host_env["VIRTUAL_ENV"] = str(shared_host)
+                host_env["ECI_BOUND_PYTHON"] = str(shared_host / "Scripts" / "python")
+                host_env["ECI_BOUND_LEFTHOOK"] = str(
+                    shared_host / "Scripts" / "lefthook"
+                )
+                host_env["ECI_BOUND_WORKTREE_SH"] = str(eci_linked)
                 host_env["PATH"] = os.pathsep.join(
                     [str(shared_host / "Scripts"), host_env.get("PATH", "")]
                 )
@@ -371,6 +380,9 @@ class VersionSyncTests(unittest.TestCase):
                 sys.base_prefix = orig_base_prefix
             self.assertNotIn("UV_PROJECT_ENVIRONMENT", sanitized_host)
             self.assertNotIn("VIRTUAL_ENV", sanitized_host)
+            self.assertNotIn("ECI_BOUND_PYTHON", sanitized_host)
+            self.assertNotIn("ECI_BOUND_LEFTHOOK", sanitized_host)
+            self.assertNotIn("ECI_BOUND_WORKTREE_SH", sanitized_host)
             host_path_parts = {
                 Path(p).resolve()
                 for p in sanitized_host.get("PATH", "").split(os.pathsep)

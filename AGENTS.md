@@ -9,7 +9,7 @@ Engineering CI provides reusable Python CI/CD capabilities through Dagger and Gi
 Before implementation or engineering execution:
 
 1. Identify the actual task, checkout, current revision and applicable authority. For local work run `git rev-parse --show-toplevel`, `git status --short --branch` and `git rev-parse HEAD` in the task checkout; for connector-only work identify the actual remote subject and revision. Resolve applicable local instructions, task history, dependencies and evidence through [task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse). Re-establish affected bindings when resuming or switching subjects.
-2. For local engineering commands, initialize the environment below before the first execution. Read-only connector work does not require a local Python environment; do not claim local verification from it.
+2. Use the standard Python entry below to bind the local environment and candidate. Read-only connector work does not require a local Python environment and does not establish local verification.
 3. Open the applicable documents in the following table before the corresponding work. A link is navigation, not evidence that its target has been read.
 
 | Work | Required entry |
@@ -25,66 +25,42 @@ Use the [documentation index](docs/README.md) for other topics. The [authorizati
 
 <a name="environment-initialization"></a>
 
-## 2. Initialize the execution environment
+## 2. Use the prepared execution environment
 
-ECI requires Python 3.14 and uv. Use one prepared uv environment managed by the designated primary checkout (normally main); linked worktrees consume it. The environment and the candidate Source are separate identities.
+Do not create or run PowerShell scripts, including `.ps1` files and inline script blocks, for repository work. Use the existing Python entry points for verification, diagnostics, and automation on Windows and Linux. Invoke native Git, uv, Ruff, Docker, and Dagger commands directly for the operations they own.
+
+ECI requires Python 3.14 and uv. Use one prepared dependency environment managed by the designated primary checkout (normally main). Linked worktrees share its interpreter and locked dependencies. Each operation binds the actual candidate Source.
 
 **Prepare only when needed**, from the designated managing checkout:
 
 ```sh
-uv sync --locked --inexact --group dev
+uv sync --locked --no-install-project --inexact --group dev
 ```
 
-For normal work use a clean shell in the task checkout. Inspect `git worktree list --porcelain` to identify the managing checkout; select its absolute `.venv` path (or the explicitly selected compatible independent environment). Do not infer permission to access another directory. Remove stale ECI/consumer `UV_PROJECT`, `VIRTUAL_ENV` and PATH activation before rebinding; if previously activated, deactivate or use a fresh shell. Do not reuse another checkout's `src`.
+Follow [environment management](guides/getting-started.md#统一环境的管理与更新边界) to migrate an older shared environment with an ECI installation. The distribution's `engineering-ci` console entry is available in an independent installation environment.
 
-PowerShell (substitute the verified absolute environment path; run in the actual task checkout):
+Run the standard commands from the task checkout. The source entry selects the primary checkout's prepared `.venv`, binds the current candidate, runs the operation's preflight, and starts the existing Python CLI or native tool only after the checks pass. Use `--environment <path>` before the command for an explicitly prepared compatible environment. The entry accepts Python on PATH for startup and selects the project interpreter itself.
 
-```powershell
-$root = git rev-parse --show-toplevel
-if ($LASTEXITCODE -ne 0) { throw "Cannot identify task checkout" }
-Set-Location -LiteralPath $root -ErrorAction Stop
-Remove-Item Env:UV_PROJECT, Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
-$env:UV_PROJECT_ENVIRONMENT = "<absolute managed .venv>"
-$env:PYTHONPATH = Join-Path $root "src"
-if (-not (Test-Path -LiteralPath (Join-Path $env:UV_PROJECT_ENVIRONMENT "pyvenv.cfg"))) { throw "Prepare the selected environment first" }
-uv sync --locked --check --no-install-project --inexact --offline
-if ($LASTEXITCODE -ne 0) { throw "Environment not ready" }
-uv run --locked --no-sync python -P -c "import os, sys, engineering_ci; from pathlib import Path; print(sys.executable, sys.prefix, engineering_ci.__file__, sep='\n'); sys.exit(0 if Path(sys.prefix).samefile(os.environ['UV_PROJECT_ENVIRONMENT']) and Path(engineering_ci.__file__).resolve().is_relative_to((Path.cwd() / 'src').resolve()) else 'Wrong environment or candidate source')"
-if ($LASTEXITCODE -ne 0) { throw "Environment or source binding failed" }
-```
-
-sh/bash:
-
-```sh
-root="$(git rev-parse --show-toplevel)" || exit 1
-cd "$root" || exit 1
-unset UV_PROJECT VIRTUAL_ENV
-export UV_PROJECT_ENVIRONMENT="<absolute managed .venv>"
-export PYTHONPATH="$root/src"
-test -f "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg" || exit 1
-uv sync --locked --check --no-install-project --inexact --offline || exit 1
-uv run --locked --no-sync python -P -c "import os, sys, engineering_ci; from pathlib import Path; print(sys.executable, sys.prefix, engineering_ci.__file__, sep='\n'); sys.exit(0 if Path(sys.prefix).samefile(os.environ['UV_PROJECT_ENVIRONMENT']) and Path(engineering_ci.__file__).resolve().is_relative_to((Path.cwd() / 'src').resolve()) else 'Wrong environment or candidate source')" || exit 1
-```
-
-The commands verify environment readiness before invoking Python and check the selected prefix and candidate package path, rather than relying on the displayed interpreter name. Stop on failure. For runtime-only work, use the applicable readiness check in [Getting started](guides/getting-started.md); do not require all dev tools for unrelated operations. If the shell already has legitimate additional import paths, retain them after the intended candidate `src` only after checking their applicability.
-
-- Reuse established bindings; if tool calls start separate shells, supply the verified binding in each applicable command environment. Directory changes alone do not rebind inherited variables.
-- Use `uv run --locked --no-sync` for normal host invocations. Do not create empty worktree environments or implicitly sync shared dependencies. For missing compatible dependencies or incompatible locks, follow [environment management](guides/getting-started.md#统一环境的管理与更新边界).
-- Native Git Hooks already bind their environment and candidate Source via the existing [Lefthook entry](guides/common-tasks.md#lefthook-本地入口); they do not replace direct-command initialization.
+- Use the standard entry again after changing checkouts. It resolves the environment and candidate for each invocation, including when shells have old environment variables.
+- For direct host commands through uv, use `uv run --locked --no-sync` with explicit Source binding when applicable. For missing compatible dependencies or incompatible locks, follow [environment management](guides/getting-started.md#统一环境的管理与更新边界).
+- Native Git Hooks bind their environment and candidate Source through the existing [Lefthook entry](guides/common-tasks.md#lefthook-本地入口).
 - For consumer repositories, follow [consumer environment handling](guides/common-tasks.md#consumer-environment). Host and consumer bindings must not leak into one another.
-- Verify uses the existing Dagger/Docker environment; follow [Dagger configuration](docs/configuration/dagger.md) and [Windows noninteractive diagnostics](guides/common-tasks.md#显式本地综合验证) when applicable.
+- Verify uses the existing Dagger/Docker environment. Follow [Dagger configuration](docs/configuration/dagger.md) and [Windows noninteractive diagnostics](guides/common-tasks.md#显式本地综合验证) when applicable. When Docker or Dagger fails, read the repository entry and relevant upstream documentation before running a targeted diagnostic. Test the endpoint from the process or container where the failure occurred.
 
 ## 3. Engineering commands
 
 Choose the entry by actual change, affected contracts and acceptance obligations. The [verification guide](guides/common-tasks.md#engineering-verification-entry-and-selection) defines selection and evidence reconciliation; the following are alternatives, not a mandatory command sequence.
 
+The same source entry runs on Windows and Linux and delegates the shared preflight to `scripts/engineering-ci.sh`. On Windows it uses the shell already bundled with Git for Windows.
+
 | Purpose | Standard command |
 | --- | --- |
-| Targeted pytest | `uv run --locked --no-sync pytest tests/<file>.py -q --tb=short` (or an explicit node/directory/filter) |
-| Inspect selected targets | `uv run --locked --no-sync engineering-ci select --base origin/main --mode worktree --list` |
+| Targeted pytest | `python -I -S src/engineering_ci/cli pytest tests/<file>.py -q --tb=short` (or an explicit node/directory/filter) |
+| Ruff | `python -I -S src/engineering_ci/cli ruff check src` |
+| Inspect selected targets | `python -I -S src/engineering_ci/cli select --base origin/main --mode worktree --list` |
 | Single Dagger Check | `dagger check --engineering-ci --check=lint` (select the actual Check) |
-| Full local Verify when applicable | `uv run --locked --no-sync engineering-ci verify --out .artifacts/verify` |
-| Read a previous Verify | `uv run --locked --no-sync engineering-ci verify report --verify-dir <invocation-dir>` |
+| Full local Verify when applicable | `python -I -S src/engineering_ci/cli verify --out .artifacts/verify` |
+| Read a previous Verify | `python -I -S src/engineering_ci/cli verify report --verify-dir <invocation-dir>` |
 | Index / Ref validation | Native `git commit` / `git push` through Lefthook |
 
 Do not run unscoped pytest by default; intentional full-suite runs use the existing explicit guard option `--full-suite`. Read [pytest invocation reports](guides/common-tasks.md#本仓-pytest-调用报告) for actual selected nodes, native exit and report delivery. Direct native tools are legitimate; do not invent a common Runner. Reuse applicable evidence; only repeat verification for changed inputs, contradictions, unresolved obligations or explicit requests.

@@ -1,15 +1,19 @@
 """Generic Git impact selection, plan identity and native unittest execution."""
 
 import dataclasses
+import importlib.metadata
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from test_engineering_entry import _clean_entry_env, _entry, _fixture
+from test_native_hooks import _create_test_venv
 
-from engineering_ci import execution, plan_contract, selection, weaver_tool
+from engineering_ci import execution, plan_contract, pytest_tool, selection, weaver_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
@@ -496,6 +500,1095 @@ def test_pytest_runner_accepts_multiple_targets_in_one_execution(repo):
         framework="pytest",
     )
     assert result == 0
+
+
+def test_pytest_runner_uses_installed_console_script_not_candidate_module(repo):
+    path, _ = repo
+    marker = path / "real-pytest-ran"
+    (path / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_ok():\n"
+        "    Path('real-pytest-ran').write_text('ok', encoding='utf-8')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    (path / "src" / "pytest.py").write_text(
+        "raise SystemExit('candidate pytest module must not run')\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=path,
+        framework="pytest",
+        capture=capture,
+    )
+    assert result == 0, capture
+    assert marker.is_file()
+    assert "-X" in capture["argv"] and "utf8" in capture["argv"]
+    assert Path(capture["argv"][4]).name == "pytest_tool.py"
+    assert Path(capture["tool"]) == Path(pytest.__file__).resolve()
+    assert capture["tool_version"] == pytest.__version__
+
+
+def test_pytest_runner_ignores_shadowing_pythonpath_for_tool_identity(repo, tmp_path):
+    path, _ = repo
+    marker = path / "real-pytest-ran"
+    (path / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_ok():\n"
+        "    Path('real-pytest-ran').write_text('ok', encoding='utf-8')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    (shadow / "pytest.py").write_text(
+        "raise SystemExit('external pytest module must not run')\n",
+        encoding="utf-8",
+    )
+    relative = path / "relative-src"
+    relative.mkdir()
+    (relative / "pytest.py").write_text(
+        "raise SystemExit('relative pytest module must not run')\n",
+        encoding="utf-8",
+    )
+    env_pythonpath = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        [str(shadow), "relative-src", str(path / "src")]
+    )
+    try:
+        # Different process cwd than pytest cwd so relative PYTHONPATH would
+        # otherwise resolve against the wrong tree for tool import.
+        capture = {}
+        result = selection.run_tests(
+            ("tests/test_pkg.py",),
+            root=path,
+            framework="pytest",
+            capture=capture,
+        )
+    finally:
+        if env_pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = env_pythonpath
+    assert result == 0, capture
+    assert marker.is_file()
+
+
+def _copy_distributions(site: Path, names: list[str]) -> None:
+    for name in names:
+        dist = importlib.metadata.distribution(name)
+        for package_file in dist.files:
+            if ".." in package_file.parts or package_file.suffix == ".pyc":
+                continue
+            destination = site / package_file
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(dist.locate_file(package_file), destination)
+
+
+@pytest.fixture
+def installed_pytest(tmp_path):
+    venv = tmp_path / "selected environment"
+    site = _create_test_venv(venv)
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    projects = ["pytest", "iniconfig", "packaging", "pluggy", "pygments"]
+    if os.name == "nt":
+        projects.append("colorama")
+    _copy_distributions(site, projects)
+    return python, site
+
+
+def test_pytest_runner_refuses_preloaded_tool_in_sys_modules(repo, installed_pytest):
+    root, _ = repo
+    python, site = installed_pytest
+    marker = root / "real-pytest-started"
+    shadow = root / "outside-preloaded"
+    shadow.mkdir()
+    (shadow / "pytest.py").write_text(
+        f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+        encoding="utf-8",
+    )
+    (site / "sitecustomize.py").write_text(
+        f"import sys\nsys.path.insert(0, {str(shadow)!r})\nimport pytest\n",
+        encoding="utf-8",
+    )
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_ok():\n"
+        "    Path('real-pytest-started').touch()\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=capture,
+        )
+        == 4
+    ), capture
+    assert "preloaded from outside" in capture["tool_refusal"]
+    assert not marker.exists()
+
+
+def test_pytest_runner_preserves_external_dependencies_with_scoped_tool_loading(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "consumer repo"
+    shutil.copytree(FIXTURE, root)
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "selection@example.invalid")
+    run(root, "config", "user.name", "Selection Test")
+    run(root, "add", "-A")
+    run(root, "commit", "-q", "-m", "base")
+
+    venv = tmp_path / "consumer venv"
+    site = _create_test_venv(venv)
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    base_projects = ["pytest", "iniconfig", "packaging", "pygments"]
+    if os.name == "nt":
+        base_projects.append("colorama")
+    _copy_distributions(site, base_projects)
+
+    external = tmp_path / "external deps"
+    _copy_distributions(external, ["pluggy"])
+    marker = root / "external-dep-ok"
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n"
+        "import pluggy\n\n"
+        "def test_external_pluggy():\n"
+        "    Path('external-dep-ok').write_text(pluggy.__file__, encoding='utf-8')\n"
+        f"    assert Path(pluggy.__file__).resolve().is_relative_to(Path({str(external)!r}).resolve())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(external))
+
+    # 1. External PYTHONPATH as the sole pluggy source (pluggy absent from venv).
+    sole = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=sole,
+        )
+        == 0
+    ), sole
+    assert (
+        Path(marker.read_text(encoding="utf-8"))
+        .resolve()
+        .is_relative_to(external.resolve())
+    )
+    marker.unlink()
+
+    # 2. Same-version pluggy installed in venv too: external PYTHONPATH wins natively.
+    _copy_distributions(site, ["pluggy"])
+    precedence = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=precedence,
+        )
+        == 0
+    ), precedence
+    marker.unlink()
+
+    # 3. Explicit consumer pytest/_pytest name shadows alongside legitimate external pluggy.
+    (external / "pytest.py").write_text(
+        "raise SystemExit('consumer shadow pytest must not run')\n",
+        encoding="utf-8",
+    )
+    (external / "_pytest.py").write_text(
+        "raise SystemExit('consumer shadow _pytest must not run')\n",
+        encoding="utf-8",
+    )
+    shadowed = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=shadowed,
+        )
+        == 0
+    ), shadowed
+    marker.unlink()
+
+    # 4. Native test failures still exit 1 cleanly when using external dependencies.
+    (root / "tests/test_fail.py").write_text(
+        "def test_failure():\n    assert False\n", encoding="utf-8"
+    )
+    failed = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_fail.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=failed,
+        )
+        == 1
+    ), failed
+
+    # 5. Startup-only .pth shadow is still refused even when legitimate external PYTHONPATH is set.
+    pth_shadow = tmp_path / "startup pth shadow"
+    pth_shadow.mkdir()
+    (pth_shadow / "pytest.py").write_text(
+        f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+        encoding="utf-8",
+    )
+    (site / "shadow.pth").write_text(
+        f"import sys; sys.path.insert(0, {str(pth_shadow)!r})\n", encoding="utf-8"
+    )
+    refused = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=refused,
+        )
+        == 4
+    ), refused
+    assert "not owned by the selected pytest distribution" in refused["tool_refusal"]
+    assert not marker.exists()
+
+
+def _consumer_repo_with_venv(tmp_path, projects):
+    root = tmp_path / "consumer repo"
+    shutil.copytree(FIXTURE, root)
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "selection@example.invalid")
+    run(root, "config", "user.name", "Selection Test")
+    run(root, "add", "-A")
+    run(root, "commit", "-q", "-m", "base")
+    venv = tmp_path / "consumer venv"
+    site = _create_test_venv(venv)
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    if os.name == "nt":
+        projects = [*projects, "colorama"]
+    _copy_distributions(site, projects)
+    return root, site, python
+
+
+_ORIGIN_PROBE = (
+    "from pathlib import Path\n"
+    "import {module}\n\n"
+    "def test_origin():\n"
+    "    Path('origin.txt').write_text(str(Path({module}.__file__).resolve()), "
+    "encoding='utf-8')\n"
+)
+
+
+def _origin(root: Path) -> Path:
+    origin = root / "origin.txt"
+    try:
+        return Path(origin.read_text(encoding="utf-8"))
+    finally:
+        origin.unlink()
+
+
+@pytest.mark.parametrize("mode", ["consumer", "source"])
+def test_pytest_runner_restores_native_cwd_before_tool_load(
+    tmp_path, monkeypatch, mode
+):
+    """Native ``python -m pytest`` puts the cwd first before pytest imports."""
+    root, site, python = _consumer_repo_with_venv(
+        tmp_path, ["pytest", "iniconfig", "packaging", "pygments"]
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    (root / "tests/test_pkg.py").write_text(
+        _ORIGIN_PROBE.format(module="pluggy"), encoding="utf-8"
+    )
+    # A cwd shadow of the tool itself must not choose pytest.
+    (root / "pytest.py").write_text(
+        "raise SystemExit('cwd pytest shadow must not run')\n", encoding="utf-8"
+    )
+    extra = {}
+    if mode == "source":
+        (root / "uv.lock").write_text(
+            f'version = 1\n\n[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+        extra = {"lock_path": root / "uv.lock", "source_checkout": root}
+
+    def launch():
+        capture = {}
+        code = pytest_tool.run_pytest(
+            ["-q", "tests/test_pkg.py"],
+            python=python,
+            root=root,
+            candidate_source=root / "src",
+            environment=dict(os.environ),
+            capture=capture,
+            **extra,
+        )
+        return code, capture
+
+    # 1. The cwd is the only pluggy provider.
+    _copy_distributions(root, ["pluggy"])
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root).is_relative_to(root.resolve())
+    assert Path(capture["tool"]).is_relative_to(site.resolve())
+
+    # 2. A same-version installed pluggy does not displace the native cwd entry.
+    _copy_distributions(site, ["pluggy"])
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root).is_relative_to(root.resolve())
+
+
+@pytest.mark.parametrize("mode", ["consumer", "source"])
+def test_pytest_runner_keeps_explicit_safe_path_without_cwd(
+    tmp_path, monkeypatch, mode
+):
+    root, site, python = _consumer_repo_with_venv(
+        tmp_path, ["pytest", "iniconfig", "packaging", "pluggy", "pygments"]
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    (site / "probe_mod.py").write_text("SOURCE = 'installed'\n", encoding="utf-8")
+    (root / "probe_mod.py").write_text("SOURCE = 'cwd'\n", encoding="utf-8")
+    (root / "tests/test_pkg.py").write_text(
+        _ORIGIN_PROBE.format(module="probe_mod"), encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--import-mode=importlib")
+    extra = {}
+    if mode == "source":
+        (root / "uv.lock").write_text(
+            f'version = 1\n\n[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+        extra = {"lock_path": root / "uv.lock", "source_checkout": root}
+
+    def launch():
+        capture = {}
+        code = pytest_tool.run_pytest(
+            ["-q", "tests/test_pkg.py"],
+            python=python,
+            root=root,
+            candidate_source=root / "src",
+            environment=dict(os.environ),
+            capture=capture,
+            **extra,
+        )
+        return code, capture
+
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root) == (root / "probe_mod.py").resolve()
+
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    code, capture = launch()
+    assert code == 0, capture
+    assert _origin(root) == (site / "probe_mod.py").resolve()
+
+
+@pytest.mark.parametrize("mode", ["consumer", "source"])
+def test_pytest_runner_preserves_empty_pythonpath_segments_under_safe_path(
+    tmp_path, monkeypatch, mode
+):
+    """Non-empty PYTHONPATH empty segments resolve cwd/sub-cwd even under PYTHONSAFEPATH=1."""
+    root, site, python = _consumer_repo_with_venv(
+        tmp_path, ["pytest", "iniconfig", "packaging", "pygments"]
+    )
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    sub = root / "subcwd"
+    sub.mkdir()
+    _copy_distributions(root, ["pluggy"])
+    (root / "pytest.py").write_text(
+        "raise SystemExit('cwd pytest shadow must not run')\n", encoding="utf-8"
+    )
+    (extra / "pytest.py").write_text(
+        "raise SystemExit('extra pytest shadow must not run')\n", encoding="utf-8"
+    )
+    (root / "cwd_unique.py").write_text("VALUE = 'parent'\n", encoding="utf-8")
+    (sub / "cwd_unique.py").write_text("VALUE = 'subcwd'\n", encoding="utf-8")
+    (extra / "extra_only.py").write_text("VALUE = 'extra'\n", encoding="utf-8")
+    (root / "tests/test_empty_segment.py").write_text(
+        "import os\n"
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n\n"
+        "import cwd_unique\n"
+        "import extra_only\n"
+        "import pluggy\n"
+        "import pytest\n\n"
+        "def test_empty_segment_semantics():\n"
+        f"    assert Path(pluggy.__file__).resolve().is_relative_to(Path({str(root.resolve())!r}))\n"
+        f"    assert Path(pytest.__file__).resolve().is_relative_to(Path({str(site.resolve())!r}))\n"
+        "    assert cwd_unique.VALUE == 'parent'\n"
+        "    assert extra_only.VALUE == 'extra'\n"
+        "    assert '' in os.environ['PYTHONPATH'].split(os.pathsep)\n"
+        "    child = subprocess.check_output(\n"
+        "        [sys.executable, '-P', '-c',\n"
+        "         'import cwd_unique, extra_only; print(cwd_unique.VALUE, extra_only.VALUE)'],\n"
+        "        cwd='subcwd',\n"
+        "        text=True,\n"
+        "    )\n"
+        "    assert child.strip() == 'subcwd extra'\n",
+        encoding="utf-8",
+    )
+    (root / "tests/test_no_cwd.py").write_text(
+        "import importlib.util\n"
+        "import subprocess\n"
+        "import sys\n\n"
+        "def test_unset_or_empty_pythonpath_has_no_cwd():\n"
+        "    assert importlib.util.find_spec('cwd_unique') is None\n"
+        "    child = subprocess.check_output(\n"
+        "        [sys.executable, '-P', '-c',\n"
+        "         'import importlib.util; print(importlib.util.find_spec(\"cwd_unique\") is None)'],\n"
+        "        cwd='subcwd',\n"
+        "        text=True,\n"
+        "    )\n"
+        "    assert child.strip() == 'True'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--import-mode=importlib")
+    extra_kwargs = {}
+    if mode == "source":
+        (root / "uv.lock").write_text(
+            f'version = 1\n\n[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+        extra_kwargs = {"lock_path": root / "uv.lock", "source_checkout": root}
+
+    def launch(target, pythonpath):
+        env = dict(os.environ)
+        if pythonpath is None:
+            env.pop("PYTHONPATH", None)
+        else:
+            env["PYTHONPATH"] = pythonpath
+        capture = {}
+        code = pytest_tool.run_pytest(
+            ["-q", target],
+            python=python,
+            root=root,
+            candidate_source=root / "src",
+            environment=env,
+            capture=capture,
+            **extra_kwargs,
+        )
+        return code, capture
+
+    for pythonpath in (f"{extra}{os.pathsep}", f"{os.pathsep}{extra}"):
+        code, capture = launch("tests/test_empty_segment.py", pythonpath)
+        assert code == 0, (pythonpath, capture)
+        assert Path(capture["tool"]).is_relative_to(site.resolve())
+
+    # Contrast: unset and empty-string PYTHONPATH add no cwd under PYTHONSAFEPATH=1.
+    _copy_distributions(site, ["pluggy"])
+    for pythonpath in (None, ""):
+        code, capture = launch("tests/test_no_cwd.py", pythonpath)
+        assert code == 0, (pythonpath, capture)
+        assert Path(capture["tool"]).is_relative_to(site.resolve())
+
+
+def test_pytest_runner_refuses_same_version_startup_shadow(repo, installed_pytest):
+    root, _ = repo
+    python, site = installed_pytest
+    marker = root / "real-pytest-started"
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_fails():\n"
+        "    Path('real-pytest-started').touch()\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+    kwargs = {"root": root, "framework": "pytest", "python": python}
+    targets = ["tests/test_pkg.py"]
+    assert selection.run_tests(targets, **kwargs) == 1
+    assert marker.is_file()
+    marker.unlink()
+    shadow = root / "outside-venv"
+    shadow.mkdir()
+    (shadow / "pytest.py").write_text(
+        f"__version__ = {pytest.__version__!r}\ndef main(args): return 0\n",
+        encoding="utf-8",
+    )
+    (site / "shadow.pth").write_text(
+        f"import sys; sys.path.insert(0, {str(shadow)!r})\n", encoding="utf-8"
+    )
+    capture = {}
+    assert selection.run_tests(targets, capture=capture, **kwargs) == 4, capture
+    assert capture["tool_refusal"]
+    assert not marker.exists()
+
+
+def test_pytest_runner_external_input_precedes_same_named_installed_module(
+    repo, installed_pytest, monkeypatch
+):
+    root, _ = repo
+    python, site = installed_pytest
+    external = root / "external support"
+    external.mkdir()
+    (external / "consumer_support.py").write_text("VALUE = '外部'\n", encoding="utf-8")
+    (site / "consumer_support.py").write_text("VALUE = 'installed'\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", external.name)
+    (root / "tests/test_pkg.py").write_text(
+        "import subprocess\nimport sys\nimport consumer_support\n\n"
+        "def test_external_precedence():\n"
+        "    assert consumer_support.VALUE == '外部'\n"
+        "    result = subprocess.check_output([sys.executable, '-X', 'utf8', '-c',\n"
+        "        'import consumer_support; print(consumer_support.VALUE)'],\n"
+        "        encoding='utf-8')\n"
+        "    assert result.strip() == '外部'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=root,
+            framework="pytest",
+            python=python,
+            capture=capture,
+        )
+        == 0
+    ), capture
+
+
+def test_pytest_runner_preserves_consumer_sitecustomize(repo, monkeypatch):
+    root, _ = repo
+    startup = root / "startup support"
+    startup.mkdir()
+    (root / "src" / "consumer_startup_value.py").write_text(
+        "VALUE = 'native-startup'\n", encoding="utf-8"
+    )
+    (startup / "sitecustomize.py").write_text(
+        "import os\n"
+        "from consumer_startup_value import VALUE\n"
+        "os.environ['CONSUMER_STARTUP_MARKER'] = VALUE\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CONSUMER_STARTUP_MARKER", raising=False)
+    monkeypatch.setenv("PYTHONPATH", startup.name)
+    (root / "tests" / "test_pkg.py").write_text(
+        "import os\n\n"
+        "def test_native_startup():\n"
+        "    assert os.environ['CONSUMER_STARTUP_MARKER'] == 'native-startup'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+        )
+        == 0
+    ), capture
+
+
+def test_pytest_runner_preserves_relative_pythonpath_for_explicit_child_cwd(
+    repo, monkeypatch
+):
+    root, _ = repo
+    for cwd, value in ((root, "parent"), (root / "child", "child")):
+        fixtures = cwd / "fixtures"
+        fixtures.mkdir(parents=True)
+        (fixtures / "cwd_reference.py").write_text(
+            f"VALUE = {value!r}\n", encoding="utf-8"
+        )
+    monkeypatch.setenv("PYTHONPATH", "fixtures")
+    (root / "tests" / "test_pkg.py").write_text(
+        "import os\nimport subprocess\nimport sys\n\nimport cwd_reference\n\n"
+        "def test_native_relative_path():\n"
+        "    assert cwd_reference.VALUE == 'parent'\n"
+        "    child = subprocess.check_output([sys.executable, '-c',\n"
+        "        'import cwd_reference; print(cwd_reference.VALUE)'],\n"
+        "        cwd='child', text=True)\n"
+        "    assert child.strip() == 'child'\n"
+        "    assert os.environ['PYTHONPATH'].split(os.pathsep)[-1] == 'fixtures'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+        )
+        == 0
+    ), capture
+
+
+def test_pytest_binds_relative_candidate_source_when_child_changes_directory(
+    tmp_path, installed_pytest
+):
+    _, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
+    python, _ = installed_pytest
+    env.pop("PYTHONPATH", None)
+    env["ECI_PYTEST_SESSION_PYTHONPATH"] = "fixtures"
+    fixtures = linked / "child/fixtures"
+    fixtures.mkdir(parents=True)
+    (fixtures / "cwd_reference.py").write_text("VALUE = 'child'\n", encoding="utf-8")
+    wrong_package = linked / "child/src/engineering_ci"
+    wrong_package.mkdir(parents=True)
+    (wrong_package / "__init__.py").write_text(
+        'MARKER = "wrong child"\n', encoding="utf-8"
+    )
+    (linked / "test_source.py").write_text(
+        "import subprocess\nimport sys\nimport engineering_ci\n\n"
+        "def test_source():\n"
+        "    assert engineering_ci.MARKER == 'linked'\n"
+        "    output = subprocess.check_output([sys.executable, '-P', '-c',\n"
+        "        'import engineering_ci, cwd_reference; "
+        "print(engineering_ci.MARKER, cwd_reference.VALUE)'], cwd='child', text=True)\n"
+        "    assert output.strip() == 'linked child'\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            str(python),
+            "-X",
+            "utf8",
+            "-P",
+            str(ROOT / "src/engineering_ci/pytest_tool.py"),
+            "src",
+            "uv.lock",
+            "",
+            ".",
+            "test_source.py",
+            "-q",
+        ],
+        cwd=linked,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_direct_entry_filters_stale_paths_and_binds_child_to_linked_source(
+    tmp_path, installed_pytest
+):
+    primary, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
+    python, site = installed_pytest
+    editable = site / "primary_editable.pth"
+    original_pth = f"{primary / 'src'}\n"
+    editable.write_text(original_pth, encoding="utf-8")
+    (site / "sitecustomize.py").write_text("SITE_MARKER = 'native'\n", encoding="utf-8")
+    (linked / "src" / "eci_retired_helper.py").unlink()
+    stale = primary / "old test helpers"
+    first = tmp_path / "preferred external"
+    second = tmp_path / "second external"
+    for directory, value in ((stale, "stale"), (first, "first"), (second, "second")):
+        directory.mkdir()
+        (directory / "consumer_support.py").write_text(
+            f"VALUE = {value!r}\n", encoding="utf-8"
+        )
+    env["PYTHONPATH"] = os.pathsep.join(map(str, (stale, first, second)))
+    (linked / "test_source.py").write_text(
+        "import importlib.util\nimport os\nimport subprocess\nimport sys\n"
+        "from pathlib import Path\n\n"
+        "import consumer_support\nimport engineering_ci\n\n"
+        "def test_linked_source():\n"
+        "    assert engineering_ci.MARKER == 'linked'\n"
+        "    assert consumer_support.VALUE == 'first'\n"
+        "    assert importlib.util.find_spec('eci_retired_helper') is None\n"
+        "    paths = os.environ['PYTHONPATH'].split(os.pathsep)\n"
+        "    assert [Path(path).name for path in paths] == "
+        "['src', 'preferred external', 'second external']\n"
+        "    actual = subprocess.check_output([sys.executable, '-c',\n"
+        "        'import consumer_support, engineering_ci; "
+        "import importlib.util, sitecustomize; "
+        "print(engineering_ci.MARKER, consumer_support.VALUE, "
+        'sitecustomize.SITE_MARKER, importlib.util.find_spec("eci_retired_helper"))\'], '
+        "text=True)\n"
+        "    assert actual.strip() == 'linked first native None'\n"
+        "    missing = subprocess.run([sys.executable, '-c', 'import eci_retired_helper'], "
+        "capture_output=True, text=True)\n"
+        "    assert missing.returncode == 1, missing\n"
+        "    assert 'ModuleNotFoundError' in missing.stderr\n"
+        f"    primary = Path({str(primary)!r})\n"
+        "    child_env = {**os.environ, 'PYTHONPATH': os.pathsep.join([\n"
+        "        str(primary / 'src'), os.environ['PYTHONPATH']])}\n"
+        "    explicit = subprocess.run([sys.executable, '-c',\n"
+        "        'import eci_retired_helper, engineering_ci; print(engineering_ci.MARKER)'],\n"
+        "        cwd=primary, env=child_env, capture_output=True, text=True)\n"
+        "    assert explicit.returncode == 0, explicit.stderr\n"
+        "    assert explicit.stdout.strip() == 'primary'\n",
+        encoding="utf-8",
+    )
+    arguments = (
+        "--environment",
+        str(python.parent.parent),
+        "pytest",
+        "-q",
+        "test_source.py",
+    )
+    refused = _entry(linked, env, *arguments)
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    assert "selected environment adds another checkout at startup" in refused.stderr
+    assert editable.read_text(encoding="utf-8") == original_pth
+    editable.unlink()
+    result = _entry(
+        linked,
+        env,
+        *arguments,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not editable.exists()
+
+
+def test_pytest_runner_keeps_independent_consumer_worktree_input(
+    repo, tmp_path, monkeypatch
+):
+    primary, _ = repo
+    linked = tmp_path / "consumer worktree"
+    run(primary, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+    reference = primary / "references"
+    reference.mkdir()
+    (reference / "comparison.py").write_text("VALUE = 'primary'\n", encoding="utf-8")
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "comparison.py").write_text("VALUE = 'external'\n", encoding="utf-8")
+    (external / "support.py").write_text("VALUE = 'external'\n", encoding="utf-8")
+    (linked / "src" / "engineering_ci").mkdir()
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, (reference, external))))
+    (linked / "tests" / "test_pkg.py").write_text(
+        "import comparison\nimport support\n\n"
+        "def test_consumer():\n"
+        "    assert comparison.VALUE == 'primary'\n"
+        "    assert support.VALUE == 'external'\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"], root=linked, framework="pytest", capture=capture
+        )
+        == 0
+    ), capture
+    assert not (linked / "uv.lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("lock", "diagnostic"),
+    [
+        (None, "cannot read required uv.lock"),
+        ("version = 1\n", "required pytest version is missing"),
+        ('[[package]]\nname = "pytest"\nversion = "0.0.0"\n', "version mismatch"),
+        (f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n', None),
+    ],
+    ids=["missing-lock", "missing-package", "wrong-version", "locked-version"],
+)
+def test_pytest_runner_requires_applicable_lock(repo, lock, diagnostic):
+    root, _ = repo
+    (root / "src" / "engineering_ci").mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    if lock is not None:
+        (root / "uv.lock").write_text(lock, encoding="utf-8")
+    (root / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_start():\n"
+        "    Path('test-started').touch()\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    exit_code = selection.run_tests(
+        ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+    )
+    if diagnostic is None:
+        assert exit_code == 0, capture
+        assert (root / "test-started").is_file()
+        assert capture["tool_version"] == pytest.__version__
+    else:
+        assert exit_code == 4, capture
+        assert diagnostic in capture["tool_refusal"]
+        assert not (root / "test-started").exists()
+        assert "tool_version" not in capture
+
+
+@pytest.mark.parametrize("managed_eci", [False, True], ids=["consumer", "eci-locked"])
+def test_pytest_runner_preserves_native_sys_argv(repo, managed_eci):
+    """F02: Public pytest launcher must preserve native sys.argv without internal args."""
+    root, _ = repo
+    if managed_eci:
+        (root / "src" / "engineering_ci").mkdir()
+        (root / "pyproject.toml").write_text(
+            '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+        )
+        (root / "uv.lock").write_text(
+            f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n',
+            encoding="utf-8",
+        )
+    (root / "tests" / "conftest.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n\n"
+        "Path('conftest-argv.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_pkg.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n\n"
+        "def test_native_argv():\n"
+        "    Path('test-argv.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n"
+        "    assert sys.argv[1:] == ['-q', 'tests/test_pkg.py']\n",
+        encoding="utf-8",
+    )
+
+    native = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_pkg.py"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert native.returncode == 0, native.stdout + native.stderr
+    native_test_argv = json.loads((root / "test-argv.json").read_text(encoding="utf-8"))
+    (root / "conftest-argv.json").unlink()
+    (root / "test-argv.json").unlink()
+
+    capture = {}
+    exit_code = selection.run_tests(
+        ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+    )
+    assert exit_code == 0, capture
+    assert capture["tool_version"] == pytest.__version__
+    launcher_conftest_argv = json.loads(
+        (root / "conftest-argv.json").read_text(encoding="utf-8")
+    )
+    launcher_test_argv = json.loads(
+        (root / "test-argv.json").read_text(encoding="utf-8")
+    )
+    assert launcher_conftest_argv[1:] == native_test_argv[1:]
+    assert launcher_test_argv[1:] == native_test_argv[1:]
+    assert Path(launcher_test_argv[0]).resolve() == Path(native_test_argv[0]).resolve()
+
+
+def test_pytest_runner_refuses_missing_or_corrupt_manifest_on_managed_target(
+    repo, tmp_path, capsys
+):
+    """F03 (Select/Execute): Missing or corrupt manifest never cancels ECI lock enforcement."""
+    root, _ = repo
+    (root / "src" / "engineering_ci").mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    run(root, "add", "pyproject.toml")
+    run(root, "commit", "-qm", "managed checkout")
+    base = run(root, "rev-parse", "HEAD").strip()
+    (root / "uv.lock").write_text(
+        '[[package]]\nname = "pytest"\nversion = "0.0.0"\n', encoding="utf-8"
+    )
+    (root / "tests" / "test_pkg.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_start():\n"
+        "    Path('test-started').touch()\n",
+        encoding="utf-8",
+    )
+
+    def run_select():
+        (root / "test-started").unlink(missing_ok=True)
+        capture = {}
+        rc = selection.run_tests(
+            ["tests/test_pkg.py"], root=root, framework="pytest", capture=capture
+        )
+        return rc, capture
+
+    # 1. Valid ECI manifest with wrong lock refuses before starting tests.
+    rc, capture = run_select()
+    assert rc == 4 and "version mismatch" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 2. Deleted manifest while ECI source & lock remain refuses instead of cancelling lock check.
+    (root / "pyproject.toml").unlink()
+    rc, capture = run_select()
+    assert rc == 4 and "missing required pyproject.toml" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 3. Manifest missing [project].name on ECI target also refuses before pytest starts.
+    (root / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\n", encoding="utf-8"
+    )
+    rc, capture = run_select()
+    assert rc == 4 and "missing [project].name" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 4. Corrupt TOML manifest refuses cleanly via tool_refusal before pytest starts.
+    (root / "pyproject.toml").write_text("[project\nname = broken\n", encoding="utf-8")
+    rc, capture = run_select()
+    assert rc == 4 and "cannot read pyproject.toml" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    # 5. The committed identity remains bound when the candidate name changes.
+    renamed = '[project]\nname = "selection-fixture"\n'
+    (root / "pyproject.toml").write_text(renamed, encoding="utf-8")
+    rc, capture = run_select()
+    assert rc == 4 and "mismatched project.name" in capture["tool_refusal"]
+    assert not (root / "test-started").exists()
+
+    (root / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\nstrict_modules = false\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert selection.main(["--root", str(root), "--base", base, "--full", "--run"]) == 4
+    assert "mismatched project.name" in capsys.readouterr().err
+    assert not (root / "test-started").exists()
+
+    # A materialized view validates the view's manifest with the bound identity.
+    materialized = tmp_path / "materialized source"
+    (materialized / "tests").mkdir(parents=True)
+    shutil.copyfile(
+        root / "tests" / "test_pkg.py", materialized / "tests" / "test_pkg.py"
+    )
+    (materialized / "pyproject.toml").write_text(renamed, encoding="utf-8")
+    staged = {}
+    assert (
+        selection.run_tests(
+            ["tests/test_pkg.py"],
+            root=materialized,
+            framework="pytest",
+            capture=staged,
+            source_checkout=root,
+        )
+        == 4
+    )
+    assert "mismatched project.name" in staged["tool_refusal"]
+    assert not (materialized / "test-started").exists()
+
+    # Execute propagates either metadata error without starting tests.
+    value = {
+        "schema_version": 1,
+        "kind": "engineering-ci-selection-plan",
+        "generator": {"name": "engineering-ci", "version": "0.7.0"},
+        "git": {"snapshot": "worktree", "base_commit": base, "head_commit": base},
+        "selection": {
+            "tests": ["tests/test_pkg.py"],
+            "framework": "pytest",
+            "src_root": "src",
+            "tests_dir": "tests",
+        },
+        "check_scope": [],
+    }
+    for refusal in ("mismatched project.name", "missing required pyproject.toml"):
+        report = execution.execute(value, root=root)
+        assert report["status"] == "blocked", report
+        assert report["exit_code"] == 5, report
+        assert report["tests"]["status"] == "not_executed"
+        assert refusal in report["tests"]["tool_refusal"]
+        assert "exit_code" not in report["tests"]
+        assert "observation" not in report["tests"]
+        assert not (root / "test-started").exists()
+        (root / "pyproject.toml").unlink(missing_ok=True)
+
+
+def test_pytest_runner_preserves_external_pythonpath_and_native_roots(repo, tmp_path):
+    path, _ = repo
+    support = path / "support"
+    support.mkdir()
+    (support / "support_lib.py").write_text("VALUE = 7\n", encoding="utf-8")
+    external = tmp_path / "consumer_lib"
+    external.mkdir()
+    (external / "consumer_lib.py").write_text("VALUE = 11\n", encoding="utf-8")
+    (path / "pyproject.toml").write_text(
+        (path / "pyproject.toml").read_text(encoding="utf-8")
+        + "\n[tool.pytest.ini_options]\n"
+        'pythonpath = ["src", "support"]\n',
+        encoding="utf-8",
+    )
+    (path / "tests" / "test_pkg.py").write_text(
+        "import consumer_lib\nimport support_lib\nimport subprocess\n"
+        "import sys\n\n"
+        "def test_ok():\n"
+        "    assert support_lib.VALUE == 7\n"
+        "    assert consumer_lib.VALUE == 11\n"
+        "    child = subprocess.run(\n"
+        "        [sys.executable, '-c', 'import pkg; print(pkg.__file__)'],\n"
+        "        capture_output=True, text=True, check=False,\n"
+        "    )\n"
+        "    assert child.returncode == 0, child.stderr\n"
+        "    assert 'pkg' in child.stdout\n",
+        encoding="utf-8",
+    )
+    env_pythonpath = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = str(external)
+    try:
+        result = selection.run_tests(
+            ("tests/test_pkg.py",),
+            root=path,
+            framework="pytest",
+        )
+    finally:
+        if env_pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = env_pythonpath
+    assert result == 0
+
+
+def test_pytest_runner_accepts_source_path_with_spaces(tmp_path):
+    root = tmp_path / "repo with spaces"
+    shutil.copytree(FIXTURE, root)
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "selection@example.invalid")
+    run(root, "config", "user.name", "Selection Test")
+    (root / "tests" / "test_pkg.py").write_text(
+        "def test_ok():\n    assert True\n",
+        encoding="utf-8",
+    )
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=root,
+        framework="pytest",
+        capture=capture,
+    )
+    assert result == 0, capture
+    assert Path(capture["execution_source"]) == root.resolve()
+    assert str(root / "src") in capture["argv"]
+
+
+def test_pytest_runner_tool_refusal_for_missing_tool(repo, tmp_path):
+    path, _ = repo
+    venv = tmp_path / "empty environment"
+    _create_test_venv(venv)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=path,
+        framework="pytest",
+        python=python,
+        capture=capture,
+    )
+    assert result == 4
+    assert "pytest is not installed" in capture["tool_refusal"]
+    assert "tool" not in capture
+
+
+def test_pytest_runner_tool_refusal_for_unlaunchable_python(repo, tmp_path):
+    path, _ = repo
+    capture = {}
+    result = selection.run_tests(
+        ("tests/test_pkg.py",),
+        root=path,
+        framework="pytest",
+        python=tmp_path / "missing-python",
+        capture=capture,
+    )
+    assert result == 4
+    assert "not launchable" in capture["tool_refusal"]
+    assert "tool" not in capture
 
 
 def test_pytest_runner_propagates_failure_from_one_target(repo):

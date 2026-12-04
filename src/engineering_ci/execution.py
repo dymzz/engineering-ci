@@ -6621,6 +6621,21 @@ def _blocked_consumer_entry(name, selected_status, reason, blocked_by):
     }
 
 
+def _record_test_execution(report, native, exit_code):
+    for kind in ("source_refusal", "tool_refusal"):
+        if reason := native.get(kind):
+            report["tests"] = {"status": "not_executed", "reason": reason, kind: reason}
+            return True
+    report["native_stdout"] = native.get("stdout", "")
+    report["native_stderr"] = native.get("stderr", "")
+    report["tests"] = {
+        "status": "passed" if exit_code == 0 else "failed",
+        "exit_code": exit_code,
+        "observation": native,
+    }
+    return False
+
+
 def _execute_with_dependencies(
     plan,
     *,
@@ -6943,6 +6958,7 @@ def _execute_with_dependencies(
                         }
                     )
 
+        test_refused = False
         gate = target_test_gate(plan)
         test_block_reason, test_blocked_by, test_files = resolve_incoming("tests")
         if not tests:
@@ -6995,6 +7011,7 @@ def _execute_with_dependencies(
                     junit_path=junit_path,
                     capture=native,
                     full_suite=bool(chosen.get("full_tests")),
+                    source_checkout=root.resolve(),
                 )
             finally:
                 if previous_env is None:
@@ -7003,24 +7020,7 @@ def _execute_with_dependencies(
                     os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = previous_env
                 if temporary is not None:
                     temporary.cleanup()
-            if native.get("source_refusal"):
-                report["status"] = "not_executed"
-                report["exit_code"] = 4
-                report["reason"] = native["source_refusal"]
-                report["tests"] = {
-                    "status": "not_executed",
-                    "exit_code": 4,
-                    "source_refusal": native["source_refusal"],
-                }
-                return report
-            report["native_stdout"] = native.get("stdout", "")
-            report["native_stderr"] = native.get("stderr", "")
-            tests_status = "passed" if exit_code == 0 else "failed"
-            report["tests"] = {
-                "status": tests_status,
-                "exit_code": exit_code,
-                "observation": native,
-            }
+            test_refused = _record_test_execution(report, native, exit_code)
 
     checks_out = [check_cache[item.get("name")] for item in selected]
     omitted = omitted_hygiene_checks(
@@ -7057,6 +7057,7 @@ def _execute_with_dependencies(
             execution_context=execution_context,
         )
         for name in prerequisites
+        if not test_refused or name in prereq_cache
     ]
     if closure_records:
         report["artifact_closure"] = closure_records
@@ -7085,7 +7086,6 @@ def _execute_with_dependencies(
             execution_context=execution_context,
             retention_metadata=retention_metadata,
         )
-    return None
 
 
 def _decorated_blocked_check(
@@ -7164,11 +7164,18 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
     tests = report.get("tests") or {}
     if tests.get("observation") and not tests.get("check_contract"):
         origin, _, parent = _result_origin_and_runner(report["execution_context"])
+        from engineering_ci import pytest_tool
+
         impl, hashes = native_producer.implementation(
             "engineering-ci/host/tests",
             {
                 "engineering_ci/execution.py": Path(__file__),
                 "engineering_ci/selection.py": Path(selection.__file__),
+                **(
+                    pytest_tool.implementation_sources()
+                    if report["framework"] == "pytest"
+                    else {"engineering_ci/pytest_tool.py": Path(pytest_tool.__file__)}
+                ),
             },
         )
         native_producer.test_check(
@@ -7491,7 +7498,7 @@ def execute(
         return report
     actions = _prerequisite_actions(plan, prerequisite_actions)
     if pre_execution_edges(plan):
-        early = _execute_with_dependencies(
+        _execute_with_dependencies(
             plan,
             root=root,
             junit_path=junit_path,
@@ -7510,8 +7517,6 @@ def execute(
             workflow_source_authority=workflow_source_authority,
             produced_artifacts_dir=produced_artifacts_dir,
         )
-        if early is not None:
-            return early
         return _finalize_report(report, plan=plan, root=root)
 
     gate = target_test_gate(plan) if tests else None
@@ -7577,7 +7582,7 @@ def execute(
         sources_config=sources_config,
     )
 
-    exit_code = 0
+    test_refused = False
     if tests:
         native = {}
         test_expected_tree = (
@@ -7601,26 +7606,9 @@ def execute(
             junit_path=junit_path,
             capture=native,
             full_suite=bool(chosen.get("full_tests")),
+            source_checkout=root.resolve(),
         )
-        if native.get("source_refusal"):
-            report["status"] = "not_executed"
-            report["exit_code"] = 4
-            report["reason"] = native["source_refusal"]
-            report["tests"] = {
-                "status": "not_executed",
-                "exit_code": 4,
-                "source_refusal": native["source_refusal"],
-            }
-            return report
-        report["exit_code"] = exit_code
-        report["native_stdout"] = native.get("stdout", "")
-        report["native_stderr"] = native.get("stderr", "")
-        tests_status = "passed" if exit_code == 0 else "failed"
-        report["tests"] = {
-            "status": tests_status,
-            "exit_code": exit_code,
-            "observation": native,
-        }
+        test_refused = _record_test_execution(report, native, exit_code)
     else:
         report["tests"] = {"status": "not_executed", "exit_code": 3}
 
@@ -7655,14 +7643,15 @@ def execute(
         else []
     )
     report["checks"] = decorated_native + decorated_remaining
-    prereq_results, _ = _run_prerequisites(
-        prerequisites,
-        actions,
-        root=root,
-        runner=runner,
-        execution_context=execution_context,
-    )
-    report["prerequisites"] = prereq_results
+    report["prerequisites"] = []
+    if not test_refused:
+        report["prerequisites"], _ = _run_prerequisites(
+            prerequisites,
+            actions,
+            root=root,
+            runner=runner,
+            execution_context=execution_context,
+        )
     return _finalize_report(
         report, plan=plan, root=root, source_snapshots=source_snapshots
     )

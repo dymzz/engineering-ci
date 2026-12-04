@@ -16,21 +16,26 @@ Agent 复用；不因创建 worktree 就重复安装同一组工具依赖。实�
 
 ### 统一环境的管理与更新边界
 
-由**一个指定的主管理 checkout**（通常为主 checkout 的 `main`）负责维护共享
-`.venv` 的基础同步与 editable 项目绑定；其余 linked worktree 仅复用该共享环境，
-不要直接在其他 worktree 运行带项目安装的 `uv sync`，以免将共享环境的 editable
-`.pth` 静默改指某个临时 worktree，也不要不加 `--inexact` 误删其他分支需要的兼容超集包。
+由**一个指定的主管理 checkout**（通常为主 checkout 的 `main`）维护共享
+`.venv`。该环境提供解释器和锁定依赖，执行入口按当前候选检出的 `src/` 绑定 ECI。
+使用发行版提供的 `engineering-ci` 控制台入口时，选择安装了发行版的独立环境。
 
 在主管理 checkout 准备或更新共享环境，安装 GitHub CLI 并确认权限：
 
 ```sh
-uv sync --locked --inexact --group dev
+uv sync --locked --no-install-project --inexact --group dev
 gh auth status
 ```
 
+迁移曾安装 ECI 项目的共享环境时，在主管理 checkout 的维护时段先确认目标解释器，
+再执行一次 `uv pip uninstall --python <共享环境的实际 Python> engineering-ci`。
+默认路径在 Windows 为 `.venv/Scripts/python.exe`，在 POSIX 为 `.venv/bin/python`。
+`--no-install-project --inexact` 会保留已安装的项目，迁移需要这次显式卸载。
+随后按上文同步并核对锁定依赖。
+
 开发组包含本仓 pytest、Coverage、Ruff、Lefthook 等工具。基础运行可使用
-`uv sync --locked --inexact --no-dev`。若某个开发分支在 `uv.lock` 新增了兼容的
-锁定依赖，可直接在共享环境补装且**不改写主管理 checkout 的 editable 绑定**：
+`uv sync --locked --no-install-project --inexact --no-dev`。若某个开发分支在 `uv.lock`
+新增了兼容的锁定依赖，可在共享环境增量补装并保留兼容超集包：
 
 ```sh
 UV_PROJECT_ENVIRONMENT=<共享环境路径> uv sync --locked --no-install-project --inexact --group dev
@@ -42,9 +47,17 @@ UV_PROJECT_ENVIRONMENT=<共享环境路径> uv sync --locked --no-install-projec
 UV_PROJECT_ENVIRONMENT=<共享环境路径> uv sync --locked --check --no-install-project --inexact --offline
 ```
 
+普通薄入口会在调用上述只读校验前先核实环境目录、实际解释器 `sys.prefix`、候选源码及
+所需工具的实际安装来源（发行版元数据、控制台脚本与 `uv.lock` 版本）；`uv sync --check`
+的退出 0 单独不构成“环境存在且就绪”。入口使用 uv 原生有效 cache 配置，保留合法宿主
+自定义 `cache-dir`；若项目/用户配置实际禁用 cache（包括带引号键或 `uv.toml` 覆盖），
+入口明确拒绝，而不 grep 猜测。它不把继承的 `UV_CACHE_DIR` / `UV_NO_CACHE` / 调用方
+config 覆盖当作宿主权威，也不自动创建、同步或清理环境。维护操作仍显式执行上述
+`uv sync` 命令，并按实际需要选择 `--group dev`；不要为普通操作重新指定临时 cache。
+
 若分支引入与共享环境不兼容的锁定版本冲突，通过显式独立的
-`UV_PROJECT_ENVIRONMENT=<独立环境路径> uv sync --locked --group dev` 隔离管理，
-不把单个分支冲突强行混入共享环境。
+`UV_PROJECT_ENVIRONMENT=<独立环境路径> uv sync --locked --no-install-project --group dev` 隔离管理，
+不把单个分支冲突强行混入共享环境；普通入口用 `--environment <独立环境路径>` 选择它。
 
 ### 运行时与 Hook 绑定
 
@@ -55,12 +68,43 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   在 linked worktree 中默认将 `UV_PROJECT_ENVIRONMENT` 指向主 checkout 的 `.venv`
   （支持标准 `.git` 及配置了 `core.worktree` 的 `--separate-git-dir` 布局；bare 仓
   或未配置 `core.worktree` 的 `--separate-git-dir` 须显式传入 `UV_PROJECT_ENVIRONMENT`；
-  不把任意遗留 `worktree/.venv` 当作显式授权）。Hook 启动前仅执行只读
+  不把任意遗留 `worktree/.venv` 当作显式授权）。Hook 入口执行一次共同的受管源码环境组成检查（拒绝仍安装 `engineering-ci` 或残留隐式绑定的共享 `.venv`，不逐 Job 重复校验）与只读
   `uv sync --locked --check --no-install-project --no-dev --inexact --offline` 校验
   运行时环境就绪，不在每次 Hook 调度前强加不适用的全开发依赖（如 `ruff`/`pytest`）门禁，
   也不在 Hook 内自动 `uv sync`。在 ECI 自身 checkout 中独立将当前检出的 `src/` 前置到
   `PYTHONPATH`。
-- **Hook 之外的直接命令**：按 [AGENTS.md 初始化](../AGENTS.md#environment-initialization)绑定共享环境和当前候选源码。新版 CLI 的 editable 源码错配诊断不替代该绑定；旧版或非 editable 安装可能没有守卫。跨仓操作按[消费者环境处理](common-tasks.md#consumer-environment)，不把 ECI 的宿主环境传给独立消费者。
+- **Hook 之外的本地入口**。在实际检出目录运行 `python -I -S src/engineering_ci/cli <操作>`。
+  Windows 和 Linux 都经同一宿主前置自动选定共享依赖环境、绑定候选 Source 并检查操作所需依赖。
+  准备好的独立环境可用 `--environment <路径>` 显式选择。命令见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。
+  CLI 帮助、版本、报告、策略摘要、源码与卫生检查、CI 适用性和 Select 计划查询
+  可直接使用已绑定的解释器，不要求宿主有 uv。
+  Release 和下载使用各自的原生工具。执行 `select --run` 时仍检查所需的运行时依赖。
+  直接 `pytest`、`select --run` 和 `execute` 在所选解释器内验证并调用已安装的
+  pytest。ECI 自测要求选定依赖环境完成迁移，检测到项目安装或旧检出启动路径时给出维护诊断。
+  自测为本次 pytest 绑定候选源码。Hook 和 pytest 按实际 Git 归属过滤已确认的 ECI 旧检出路径，
+  保留合法外部路径的相对表示和顺序，包括碰巧含 `engineering_ci` 同名目录的路径。
+  pytest 将候选源码的绝对路径传给普通子进程。调用方提供的其他相对导入路径仍按子进程自身的 `cwd` 解析。显式切换目标时可用子进程自己的 `PYTHONPATH`。
+  Python 工具入口、Hook、Select 和 Execute 按适用路径使用同一受管 Source 合同。仓库根的 `.eci-source`
+  声明记录受管身份，较早的检出也可从 Git 中已提交的项目元数据确认。Execute 的物化
+  Source 继承显式绑定的检出身份，再校验自己实际使用的 `pyproject.toml`。受管 Source
+  缺失 manifest、TOML 损坏或项目名不符时，在启动工具前报错。独立消费者保留
+  原生启动配置、相对路径和显式参考路径。适用 ECI
+  合同的调用要求 `uv.lock` 提供 pytest 版本，仓库的默认
+  报告还要求锁定的 `pytest-reportlog` 已激活。可用 `--eci-no-auto-report`
+  或 `ECI_PYTEST_NO_AUTO_REPORT=1` 关闭，`--version` 和 `--help` 同样跳过报告检查。
+  完整 Verify 使用所选解释器、Lefthook 和宿主 Dagger；候选版本和锁由 metadata
+  工作组检查，错配保留在本次原生输出中。Ruff 直接使用所选环境的原生工具。
+  Python 入口通过 `scripts/engineering-ci.sh` 执行前置，失败时停止本次操作。
+  Hook 仍自动走 [`scripts/lefthook-arguments.sh`](../scripts/lefthook-arguments.sh)。
+- 维护或使用未受管原生命令时仍可手工会话绑定：设置
+  `UV_PROJECT_ENVIRONMENT=<共享环境路径>`，执行 ECI 自身 CLI / `verify` 时同时设置
+  `PYTHONPATH=<当前检出>/src`。同一 Shell 切换目录不会重置环境变量，切换到任何 ECI
+  checkout 都需重绑 `PYTHONPATH`，进入独立消费者项目前
+  须清除 ECI 特定 `UV_PROJECT_ENVIRONMENT` / `UV_PROJECT` / `VIRTUAL_ENV` / `PYTHONPATH`
+  或在同一命令作用域重设为消费者自己的环境（`tools.consumer` 跨仓调用时剥离 ECI 检出绑定，
+  并把等于当前解释器前缀的共享环境视为宿主环境；另一路径的
+  `UV_PROJECT_ENVIRONMENT` 仍作为消费者目标保留）。本仓不新建总 Runner，也不强迫原生
+  `git` / `ruff` / `pytest` / `dagger` 经过 Python CLI。
 
 Git Hook 安装及运行见[常用操作](common-tasks.md#lefthook-本地入口)。
 Run 等待、日志和 Artifact 下载使用原生 gh，无额外下载器。

@@ -1,5 +1,13 @@
 # 上游库使用观察
 
+## Windows ProcessContainer：原生 Lefthook 的 MSYS 子进程启动失败
+
+- 在 Windows 执行 #175 的原生 `git commit` 时，Lefthook 已进入 `pre-commit`，其
+  `capture-index` 子 shell 在 MSYS 初始化时以 `NtCreateDirectoryObject`、`0xC0000022`
+  退出。薄入口的完整 Verify 复验也出现相同签名。独立运行的候选身份和原生 pytest 用例可通过。
+- 已有公开上游报告记录了相同初始化签名。本次观察限于当前受限的 Windows 执行环境。
+  [Microsoft MXC #1061](https://github.com/microsoft/mxc/issues/1061) · [Codex #54449](https://github.com/openai/codex/issues/54449)
+
 ## Dagger beta.16：Windows linked worktree 的 Git 扩展警告
 
 - 调用 `dagger --progress=plain api call repository-test-artifacts --help` 时，Windows 客户端报告 `core.repositoryformatversion does not support extension: worktreeconfig`。
