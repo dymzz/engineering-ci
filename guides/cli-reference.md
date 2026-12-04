@@ -79,10 +79,12 @@ PowerShell 查看 `$LASTEXITCODE`，Linux 查看 `$?`。fine-grained PAT 不支�
 
 ## 其他操作
 
-在复用主管理 checkout 共享 `.venv` 的 linked worktree 中直接执行下述命令或 `scripts/` 入口时，
-应在开发会话或命令作用域设置 `UV_PROJECT_ENVIRONMENT=<共享 .venv 绝对路径>` 且始终携带 `--no-sync`；
-标准入口见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。在共享依赖环境调用
-`python -P -m engineering_ci...` 时同时设置 `PYTHONPATH=<当前检出>/src`。
+本仓普通工程操作使用 [AGENTS.md](../AGENTS.md#3-engineering-commands) 的标准 Python 入口，
+自动绑定共享环境和当前候选源码，无须手动设置环境变量或传入 uv 参数。
+仅在 linked worktree 中直接通过 `uv run` 调用下表专项模块或其他原生操作时，
+按需在本次调用作用域设置 `UV_PROJECT_ENVIRONMENT=<共享 .venv 绝对路径>` 并使用 `--locked --no-sync`。
+在共享依赖环境直接调用 `python -P -m engineering_ci...` 时，同时绑定 `PYTHONPATH=<当前检出>/src`；
+独立 Git/gh/Dagger 和 Actions 内部命令保持各自原生环境合同。
 `engineering-ci ...` 控制台命令由独立安装环境中的发行版提供。
 `scripts/release.py` 与 `scripts/download.py` 已内置绑定所在检出的 `src/`。
 会话切换及清理 ECI 变量的约定见[常用操作](common-tasks.md)。
