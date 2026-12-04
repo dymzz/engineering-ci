@@ -372,6 +372,7 @@ async def _tests(
     generated_inputs=(),
     binding_root=None,
     consumed_source=None,
+    target_source=None,
 ):
     """Use the existing pytest computation, or native unittest, exactly once."""
     from . import native_results, tooling
@@ -433,10 +434,7 @@ async def _tests(
         else {}
     )
 
-    if not delivery_ok:
-        reason = (pre_execution_proof or {}).get(
-            "source_equivalence_status"
-        ) or "bound_source_delivery_failed"
+    async def refuse_tests(reason):
         refused_item = {
             "status": "not_executed",
             "exit_code": None,
@@ -465,28 +463,38 @@ async def _tests(
         )
         return {"tests": tests_result, "stdout": "", "stderr": ""}, files
 
+    if not delivery_ok:
+        reason = (pre_execution_proof or {}).get(
+            "source_equivalence_status"
+        ) or "bound_source_delivery_failed"
+        return await refuse_tests(reason)
+
     if framework == "pytest":
+        from engineering_ci.selection import SelectionError
+
         pytest_scope = {}
         if (plan or {}).get("selection", {}).get("full_tests") is True and (
             _accepts_bound_source_kwarg(module._run_pytest, "_plan_full_suite")
         ):
             pytest_scope["_plan_full_suite"] = True
+        if target_source is not None and _accepts_bound_source_kwarg(
+            module._run_pytest, "_target_source"
+        ):
+            pytest_scope["_target_source"] = target_source
+        run_source = consumed_source if consumed_source is not None else source
         if consumed_source is not None and _accepts_bound_source_kwarg(
             module._run_pytest
         ):
-            execution = await module._run_pytest(
-                source,
-                python_version,
-                targets[0],
-                _targets=targets,
-                _bound_source=consumed_source,
-                **pytest_scope,
-            )
-        else:
-            run_source = consumed_source if consumed_source is not None else source
+            pytest_scope["_bound_source"] = consumed_source
+            run_source = source
+        try:
             execution = await module._run_pytest(
                 run_source, python_version, targets[0], _targets=targets, **pytest_scope
             )
+        except SelectionError as error:
+            if error.code != "pytest_target_source_mismatch":
+                raise
+            return await refuse_tests(error.code)
         code = execution.exit_code
         container = execution.container
         stdout = execution.output
@@ -1547,13 +1555,16 @@ async def _execute_dag(
                 ):
                     # Ordinary consumers get tree members plus Data Overlay,
                     # never the root Git Context reserved for Git-native checks.
-                    consumed_source = _overlay_files(
-                        _git_tree_members(source), dag_objects
-                    )
+                    base_source = _git_tree_members(source)
                 elif hasattr(module, "_bound_public_source"):
-                    consumed_source = _overlay_bound_source(module, source, dag_objects)
+                    base_source = module._bound_public_source(source)
                 else:
-                    consumed_source = None
+                    base_source = None
+                consumed_source = (
+                    _overlay_files(base_source, dag_objects)
+                    if base_source is not None
+                    else None
+                )
                 payload, test_files = await _tests(
                     module,
                     consumer_source,
@@ -1567,6 +1578,7 @@ async def _execute_dag(
                     if report.get("tree_verified") is True
                     else None,
                     consumed_source=consumed_source,
+                    target_source=base_source if dag_objects else None,
                 )
                 return payload, test_files
             if kind == "report_artifacts":

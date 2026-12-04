@@ -48,7 +48,7 @@ depends_on = ["engineering_ci.release.version", "engineering_ci.release", "engin
 
 [[modules]]
 path = "engineering_ci.cli.verify"
-depends_on = ["engineering_ci.verify_report"]
+depends_on = ["engineering_ci.verify_report", "engineering_ci.git_source"]
 
 [[modules]]
 path = "engineering_ci.dagger_plan"
@@ -64,7 +64,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.execution"
-depends_on = ["engineering_ci.native_producer", "engineering_ci.workflow_analysis", "engineering_ci.plan_contract", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci._paths", "engineering_ci.git_source", "engineering_ci.sources", "engineering_ci.selection", "engineering_ci.security_policy", "engineering_ci.hygiene"]
+depends_on = ["engineering_ci.native_producer", "engineering_ci.workflow_analysis", "engineering_ci.plan_contract", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci._paths", "engineering_ci.git_source", "engineering_ci.sources", "engineering_ci.selection", "engineering_ci.security_policy", "engineering_ci.hygiene", "engineering_ci"]
 
 [[modules]]
 path = "engineering_ci.expected_checks"
@@ -176,7 +176,7 @@ depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "e
 
 [[modules]]
 path = "engineering_ci.selection"
-depends_on = ["engineering_ci.semconv_registry", "engineering_ci.check_contract", "engineering_ci.plan_contract", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci._paths", "engineering_ci.expected_checks", "engineering_ci.sources", "engineering_ci.git_source", "engineering_ci.hygiene"]
+depends_on = ["engineering_ci.semconv_registry", "engineering_ci.check_contract", "engineering_ci.plan_contract", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci._paths", "engineering_ci.expected_checks", "engineering_ci.sources", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci"]
 
 [[modules]]
 path = "engineering_ci.semconv_registry"

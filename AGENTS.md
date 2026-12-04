@@ -1,48 +1,85 @@
 # Engineering CI — Agent Instructions
 
-所有访问其他目录的行为都需要手动批准
+Engineering CI provides reusable Python CI/CD capabilities through Dagger and GitHub Actions. All access to other directories requires manual approval.
 
-Engineering CI provides reusable Python CI/CD capabilities through Dagger and GitHub Actions, including checks, delivery, release evidence and workflow artifacts.
+<a name="project-navigation"></a>
 
-## Project Navigation
+## 1. Start or resume work
 
-- [Documentation index](docs/README.md): technical documentation and maintenance conventions.
-- [Repository overview](docs/architecture/repository-overview.md): architecture, responsibilities and module boundaries.
-- [Technology inventory](docs/architecture/technology.md): adopted, experimental, planned and removed technologies.
-- [Common tasks](guides/common-tasks.md): development, CI/CD and recovery procedures. Use [Engineering verification](guides/common-tasks.md#工程验证入口与选择) as the mandatory guide for obligation selection, environment binding, native execution and evidence reconciliation.
-- [Agent task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse): resolve applicable instructions, current engineering facts, existing work and evidence before starting or resuming implementation or review.
-- [Engineering Review](docs/architecture/eci-review-requirements.md): read and follow this direct review contract, including its result schema and actual validation.
-- [Authorization dependency review](docs/verification/authorization-closure/README.md): pinned dependency and evidence coverage snapshots, not current execution or authorization state.
+Before implementation or engineering execution:
 
-Consult relevant documentation and interfaces when working across module boundaries. Before starting or resuming work, follow the task continuity procedure: locate the existing owner and applicable evidence, inspect the actual revision delta, and resume from the authoritative task record. Do not duplicate task, defect, dependency or evidence records for relationships already represented by their authoritative resources.
+1. Identify the actual task, checkout, current revision and applicable authority. For local work run `git rev-parse --show-toplevel`, `git status --short --branch` and `git rev-parse HEAD` in the task checkout; for connector-only work identify the actual remote subject and revision. Resolve applicable local instructions, task history, dependencies and evidence through [task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse). Re-establish affected bindings when resuming or switching subjects.
+2. Use the standard Python entry below to bind the local environment and candidate. Read-only connector work does not require a local Python environment and does not establish local verification.
+3. Open the applicable documents in the following table before the corresponding work. A link is navigation, not evidence that its target has been read.
 
-## Architecture and Ownership
+| Work | Required entry |
+| --- | --- |
+| Environment preparation, shared uv or worktree changes | [Getting started](guides/getting-started.md) |
+| Any engineering verification, including targeted tests and CI evidence | [Engineering verification](guides/common-tasks.md#engineering-verification-entry-and-selection) |
+| Design, implementation across modules, ownership or dependency changes | [Repository overview](docs/architecture/repository-overview.md), then the actual interface/design in [architecture](docs/architecture/README.md) |
+| Tool selection, adoption or version changes | [Technology inventory](docs/architecture/technology.md) |
+| Task start/resume and submission | [Task continuity](docs/architecture/agent-instructions.md#task-continuity-and-evidence-reuse); [graph maintenance](docs/architecture/agent-instructions.md#graph-maintenance-on-every-submission) |
+| Formal Release preparation | [Release Readiness](docs/delivery/release-readiness.md) |
 
-- engineering-ci owns CI/CD quality policy, release evidence and delivery.
-- Agent Harness, mining and generic Workflow execution are outside this repository. Do not add forwarding or compatibility layers for them.
-- Native Dagger Checks define repository checks; standard Ruff settings and locked tools live in pyproject.toml. Do not recreate a host scheduler, input-hash receipt or check registry.
-- Dagger manages internal execution graphs, containers and caching.
-- GitHub Actions manages remote workflow orchestration, permissions and release gates.
-- Release CLI requests, inspects and waits for that Workflow; Git/PR operations use native Git/gh. Downloads use native gh for explicitly selected Runs.
-- Do not recreate a generic execution FSM, StateStore, download backend or host delivery lifecycle. Preserve only concrete dispatch uncertainty and release evidence safeguards.
-- engineering-ci may depend on vesryn-log for CI event recording and vesryn-tool-runtime for actual CI tool contracts and invocation.
-- engineering-ci must not depend directly or transitively on vesryn or vesryn-workflow, including through Log or Tool Runtime.
-- Keep any CI instrumentation minimal; generic log storage, archiving and querying belong to the logging component.
-- Vesryn and Workflow may consume engineering-ci capabilities;
-  reverse dependencies are forbidden.
-- If a forbidden dependency appears necessary, reassess ownership
-  and component boundaries instead of adding compatibility layers.
+Use the [documentation index](docs/README.md) for other topics. The [authorization dependency review](docs/verification/authorization-closure/README.md) is pinned historical evidence, not current execution or authorization state. Read applicable policy at its authoritative revision and examine source/evidence at the actual subject revision.
 
-## Delivery
+<a name="environment-initialization"></a>
 
-- **Maintain engineering knowledge graph relations and task handoff with every submission** (commit, PR update, Review, or acceptance). Before submitting, reconcile affected relations and evidence against the actual change; update their authoritative records in the same submission or a linked companion update. Record the scope and outcome, including why no relation changed when applicable. Follow [graph maintenance on every submission](docs/architecture/agent-instructions.md#graph-maintenance-on-every-submission). Preserve pinned historical graphs; update original authorities and refresh applicable projections using adopted tools. Derive mechanical facts from Git/GitHub and native tool outputs instead of transcribing them. Tool adoption and projection automation belong to [#162 C](https://github.com/dymzz/engineering-ci/issues/162); use existing sources until those capabilities are available, without duplicating ledgers or unrelated revalidation.
-- PR merging is authorized for this repository after task acceptance, code review and required CI checks on the current head.
-- Before preparing a formal Release, review
-  [Release Readiness](docs/delivery/release-readiness.md)
-  and verify the applicable acceptance criteria.
-  Readiness assessment does not authorize publication.
+## 2. Use the prepared execution environment
 
-## Package APIs and cross-repository execution
+Do not create or run PowerShell scripts, including `.ps1` files and inline script blocks, for repository work. Use the existing Python entry points for verification, diagnostics, and automation on Windows and Linux. Invoke native Git, uv, Ruff, Docker, and Dagger commands directly for the operations they own.
 
-- Installed Python packages expose reusable APIs directly. Cross-repository tool execution uses Dagger interfaces.
-- Tool execution must not bypass its declared observation boundary.
+ECI requires Python 3.14 and uv. Use one prepared dependency environment managed by the designated primary checkout (normally main). Linked worktrees share its interpreter and locked dependencies. Each operation binds the actual candidate Source.
+
+**Prepare only when needed**, from the designated managing checkout:
+
+```sh
+uv sync --locked --no-install-project --inexact --group dev
+```
+
+Follow [environment management](guides/getting-started.md#统一环境的管理与更新边界) to migrate an older shared environment with an ECI installation. The distribution's `engineering-ci` console entry is available in an independent installation environment.
+
+Run the standard commands from the task checkout. The source entry selects the primary checkout's prepared `.venv`, binds the current candidate, runs the operation's preflight, and starts the existing Python CLI or native tool only after the checks pass. Use `--environment <path>` before the command for an explicitly prepared compatible environment. The entry accepts Python on PATH for startup and selects the project interpreter itself.
+
+- Use the standard entry again after changing checkouts. It resolves the environment and candidate for each invocation, including when shells have old environment variables.
+- For direct host commands through uv, use `uv run --locked --no-sync` with explicit Source binding when applicable. For missing compatible dependencies or incompatible locks, follow [environment management](guides/getting-started.md#统一环境的管理与更新边界).
+- Native Git Hooks bind their environment and candidate Source through the existing [Lefthook entry](guides/common-tasks.md#lefthook-本地入口).
+- For consumer repositories, follow [consumer environment handling](guides/common-tasks.md#consumer-environment). Host and consumer bindings must not leak into one another.
+- Verify uses the existing Dagger/Docker environment. Follow [Dagger configuration](docs/configuration/dagger.md) and [Windows noninteractive diagnostics](guides/common-tasks.md#显式本地综合验证) when applicable. When Docker or Dagger fails, read the repository entry and relevant upstream documentation before running a targeted diagnostic. Test the endpoint from the process or container where the failure occurred.
+
+## 3. Engineering commands
+
+Choose the entry by actual change, affected contracts and acceptance obligations. The [verification guide](guides/common-tasks.md#engineering-verification-entry-and-selection) defines selection and evidence reconciliation; the following are alternatives, not a mandatory command sequence.
+
+The same source entry runs on Windows and Linux and delegates the shared preflight to `scripts/engineering-ci.sh`. On Windows it uses the shell already bundled with Git for Windows.
+
+| Purpose | Standard command |
+| --- | --- |
+| Targeted pytest | `python -I -S src/engineering_ci/cli pytest tests/<file>.py -q --tb=short` (or an explicit node/directory/filter) |
+| Ruff | `python -I -S src/engineering_ci/cli ruff check src` |
+| Inspect selected targets | `python -I -S src/engineering_ci/cli select --base origin/main --mode worktree --list` |
+| Single Dagger Check | `dagger check --engineering-ci --check=lint` (select the actual Check) |
+| Full local Verify when applicable | `python -I -S src/engineering_ci/cli verify --out .artifacts/verify` |
+| Read a previous Verify | `python -I -S src/engineering_ci/cli verify report --verify-dir <invocation-dir>` |
+| Index / Ref validation | Native `git commit` / `git push` through Lefthook |
+
+Do not run unscoped pytest by default; intentional full-suite runs use the existing explicit guard option `--full-suite`. Read [pytest invocation reports](guides/common-tasks.md#本仓-pytest-调用报告) for actual selected nodes, native exit and report delivery. Direct native tools are legitimate; do not invent a common Runner. Reuse applicable evidence; only repeat verification for changed inputs, contradictions, unresolved obligations or explicit requests.
+
+<a name="architecture-and-ownership"></a>
+<a name="package-apis-and-cross-repository-execution"></a>
+
+## 4. Architecture and ownership
+
+- ECI owns CI/CD quality policy, release evidence and delivery. Agent Harness, mining and generic Workflow execution are outside this repository; do not add forwarding or compatibility layers for them.
+- ECI may depend on vesryn-log for CI event recording and vesryn-tool-runtime for actual CI tool contracts/invocation. ECI must not depend directly or transitively on vesryn or vesryn-workflow, including through Log or Tool Runtime. Those components may consume ECI. Generic log storage, archiving and querying belong to Log; keep ECI instrumentation minimal.
+- Native Dagger Checks define repository checks; standard Ruff settings and locked tools live in pyproject.toml. Dagger owns internal execution graphs, containers and caching; Lefthook owns native local Hook dispatch; GitHub Actions owns remote orchestration, permissions and release gates.
+- Use native Git/gh for Git/PR operations and selected Run downloads. Release CLI requests, inspects and waits for the Workflow. Do not recreate a generic scheduler, input-hash receipt, check registry, FSM, StateStore, download backend or host delivery lifecycle. Preserve concrete dispatch uncertainty and release evidence safeguards.
+- Installed Python packages expose reusable APIs directly; cross-repository tool execution uses Dagger interfaces and declared observation boundaries. If a forbidden dependency appears necessary, reassess responsibility rather than adding a compatibility layer.
+
+<a name="delivery"></a>
+
+## 5. Submission and delivery
+
+- Maintain affected engineering knowledge graph relationships and task handoff on **every submission** (commit, PR update, Review or acceptance), in the original authorities or a linked companion update. Follow [graph maintenance](docs/architecture/agent-instructions.md#graph-maintenance-on-every-submission); preserve pinned history and reuse original evidence.
+- PR merging is authorized for this repository after task acceptance, code review and required CI checks on the current head. Follow [review and merge operations](guides/common-tasks.md#审查与合并). Formal Release requires an explicit human request; readiness assessment is not publication authorization.
+- Use the applicable [verification entry](guides/common-tasks.md#engineering-verification-entry-and-selection) and [delivery procedure](guides/common-tasks.md#提交与交付). Report actual results, remaining obligations and original references; do not treat plans or candidate claims as delivered capabilities.

@@ -12,9 +12,12 @@ import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
 from engineering_ci.selection import (
+    SelectionError,
     pytest_native_target,
+    pytest_package_candidate,
     pytest_target_arguments,
     pytest_target_candidates,
+    pytest_target_source_path,
 )
 
 from . import link_check, repository, tooling
@@ -672,17 +675,9 @@ class EngineeringCi:
     ) -> None:
         """Verify the four version fields without mirroring Workflow YAML."""
         print(
-            await repository.environment(source)
+            await repository.environment(source, install_dependencies=False)
             .with_exec(
-                [
-                    "uv",
-                    "run",
-                    "--no-sync",
-                    "python",
-                    "-m",
-                    "engineering_ci.release.version",
-                    "check",
-                ]
+                ["python", "-P", "-m", "engineering_ci.release.version", "check"]
             )
             .stdout()
         )
@@ -696,7 +691,9 @@ class EngineeringCi:
         ],
     ) -> None:
         """Let uv validate both project lockfiles."""
-        result = repository.environment(source).with_exec(["uv", "lock", "--check"])
+        result = repository.environment(source, install_dependencies=False).with_exec(
+            ["uv", "lock", "--check"]
+        )
         print(
             await result.with_exec(
                 ["uv", "lock", "--project", ".dagger", "--check"]
@@ -1442,6 +1439,7 @@ class EngineeringCi:
         dependency_packages: dagger.Directory | None = None,
         _targets: list[str] | None = None,
         _bound_source: dagger.Directory | None = None,
+        _target_source: dagger.Directory | None = None,
         _repository_suite: bool = False,
         _plan_full_suite: bool = False,
     ) -> _PytestExecution:
@@ -1479,38 +1477,47 @@ class EngineeringCi:
         if _targets is not None:
             if not _targets:
                 raise ValueError("selected pytest targets must not be empty")
+            target_source = _target_source if _target_source is not None else delivered
 
             async def native_target(target: str) -> tuple[str, bool]:
                 test_policy(target)
                 literal_path, candidate = pytest_target_candidates(target)
-                literal = literal_path is not None and await delivered.exists(
+                literal = literal_path is not None and await target_source.exists(
                     literal_path, do_not_follow_symlinks=True
                 )
                 if (
                     candidate is not None
                     and not literal
-                    and not await delivered.exists(
+                    and not await target_source.exists(
                         candidate,
                         expected_type=dagger.ExistsType.REGULAR_TYPE,
                         do_not_follow_symlinks=True,
                     )
                 ):
                     candidate = None
-                return pytest_native_target(
-                    target, literal=literal, mapped_file=candidate
+                package = None
+                if not literal and candidate is None:
+                    path = pytest_package_candidate(target)
+                    if path and await target_source.exists(
+                        f"{path}/__init__.py",
+                        expected_type=dagger.ExistsType.REGULAR_TYPE,
+                        do_not_follow_symlinks=True,
+                    ):
+                        package = path
+                argument, is_module = pytest_native_target(
+                    target,
+                    literal=literal,
+                    mapped_file=candidate,
+                    mapped_package=package,
                 )
+                if not is_module and pytest_target_source_path(argument) is None:
+                    raise SelectionError("pytest_target_source_mismatch")
+                return argument, is_module
 
             resolved = await asyncio.gather(
                 *(native_target(target) for target in _targets)
             )
-            arguments = [
-                "uv",
-                "run",
-                "--no-sync",
-                "python",
-                "-m",
-                "pytest",
-            ] + arguments[4:-1]
+            arguments.pop()
         if _matrix_runtime:
             prepared = prepared.with_new_file(
                 "/tmp/engineering-ci-matrix-runtime.py",

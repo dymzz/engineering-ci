@@ -2,11 +2,24 @@
 
 本页说明实际保留的用户入口。准备环境见[开始使用](getting-started.md)，连续操作见[常用操作](common-tasks.md)。
 
+## 本地入口
+
+Windows 和 Linux 标准命令为 `python -I -S src/engineering_ci/cli [--environment <path>] <操作>`。
+入口经 `scripts/engineering-ci.sh` 自动解析共享环境、绑定候选 `src/` 并执行适用的就绪检查，失败即停止。
+`--environment <path>` 可选择已准备的独立环境。命令见 [AGENTS.md](../AGENTS.md#3-engineering-commands)。
+
+| 操作 | 用途 |
+| --- | --- |
+| `verify ...` | 通过绑定的 Python、固定版本的 Lefthook 和 Dagger 执行 Verify，metadata 工作组检查候选版本和锁 |
+| `version`、`select` 等 | 分派现有 CLI。帮助、版本、报告、策略、源码清单、仓库卫生和 Select 计划使用绑定的解释器及各命令自己的原生工具。Release、下载和 Dagger 遥测查询也可在宿主没有 uv 时运行。OTLP 接收、Execute 和 `select --run` 校验运行时依赖 |
+| `pytest ...` | 分派绑定解释器的 `pytest`；默认报告要求 `pytest-reportlog`，`--version`/`--help` 与显式关闭报告不要求 |
+| `ruff ...` | 分派绑定解释器实际安装的 Ruff（版本与 `uv.lock` 一致）；不要求 ECI runtime、cache 或候选导入 |
+
 ## 用户入口
 
-`engineering-ci` 提供 `version / release / download`。`scripts/` 只保留 `release.py` 与 `download.py`；
-它们加载当前 checkout 的 `src/`。无参数或 `--help` 只显示帮助，不访问 GitHub。
-模块内部文件不作为直接运行的脚本。检查使用原生 `dagger check`。
+`engineering-ci` 提供 `version / release / download`。`scripts/` 保留 `release.py` 与 `download.py`
+两个业务 CLI，以及上述薄入口/环境前置；业务脚本加载当前 checkout 的 `src/`。无参数或
+`--help` 只显示帮助，不访问 GitHub。模块内部文件不作为直接运行的脚本。检查使用原生 `dagger check`。
 
 | 命令 | 用途 | 远端修改 |
 | --- | --- | --- |
@@ -66,17 +79,22 @@ PowerShell 查看 `$LASTEXITCODE`，Linux 查看 `$?`。fine-grained PAT 不支�
 
 ## 其他操作
 
-在复用主管理 checkout 共享 `.venv` 的 linked worktree 中直接执行下述命令或 `scripts/` 入口时，
-应在开发会话或命令作用域设置 `UV_PROJECT_ENVIRONMENT=<共享 .venv 绝对路径>` 且始终携带 `--no-sync`；
-调用 `engineering-ci ...` 或 `python -P -m engineering_ci...` 时同时设置 `PYTHONPATH=<当前检出>/src`
-（`scripts/release.py` 与 `scripts/download.py` 已内置注入所在检出 `src/`，会话切换、离开到独立消费者仓前清理 ECI 变量与更新约定见[常用操作](common-tasks.md)）。
+本仓普通工程操作使用 [AGENTS.md](../AGENTS.md#3-engineering-commands) 的标准 Python 入口，
+自动绑定共享环境和当前候选源码，无须手动设置环境变量或传入 uv 参数。
+仅在 linked worktree 中直接通过 `uv run` 调用下表专项模块或其他原生操作时，
+按需在本次调用作用域设置 `UV_PROJECT_ENVIRONMENT=<共享 .venv 绝对路径>` 并使用 `--locked --no-sync`。
+在共享依赖环境直接调用 `python -P -m engineering_ci...` 时，同时绑定 `PYTHONPATH=<当前检出>/src`；
+独立 Git/gh/Dagger 和 Actions 内部命令保持各自原生环境合同。
+`engineering-ci ...` 控制台命令由独立安装环境中的发行版提供。
+`scripts/release.py` 与 `scripts/download.py` 已内置绑定所在检出的 `src/`。
+会话切换及清理 ECI 变量的约定见[常用操作](common-tasks.md)。
 `engineering_ci.tools.consumer` 跨仓操作独立消费者时会过滤继承自 ECI 检出的 `UV_PROJECT*` / `VIRTUAL_ENV` / `PYTHONPATH`。等于当前解释器前缀的共享环境是宿主环境，不传给消费者子进程；显式指向其他路径的 `UV_PROJECT_ENVIRONMENT` 仍保留。调用方式见[常用操作](common-tasks.md)。
 
 | 功能 | 调用 |
 | --- | --- |
-| 本仓综合验证 | `uv run --locked --no-sync engineering-ci verify --out .artifacts/verify`。用 `verify report --verify-dir <Invocation>` 核验核心测试产物。用 `--test-records`、`--test-node`、`--test-module`、`--test-phase` 查询记录，或用 `--compare-tests` 比较兼容的历史 Invocation。见[显式本地综合验证](common-tasks.md#显式本地综合验证)。 |
+| 本仓综合验证 | `python -I -S src/engineering_ci/cli verify --out .artifacts/verify`。用同一 Python 入口的 `verify report --verify-dir <Invocation>` 核验核心测试产物。用 `--test-records`、`--test-node`、`--test-module`、`--test-phase` 查询记录，或用 `--compare-tests` 比较兼容的历史 Invocation。见[显式本地综合验证](common-tasks.md#显式本地综合验证)。 |
 | 原生定向检查 | `dagger check` / `dagger check --engineering-ci --check=...`；选择与报告见[本地检查](../docs/architecture/local-checks.md) |
-| 版本 | `uv run --locked --no-sync engineering-ci version show` / `check` / `set v0.7.0` |
+| 版本 | `python -I -S src/engineering_ci/cli version show` / `check` / `set v0.7.0` |
 | Actions 内部发布/证据 | `python -m engineering_ci.workflow_actions release ...` / `manifest ...` |
 | 依赖安全 | `uv run --locked --no-sync python -P -m engineering_ci.tools.security ...` |
 | 性能采样 | `uv run --locked --no-sync python -P -m engineering_ci.tools.performance ...` |

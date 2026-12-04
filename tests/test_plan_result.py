@@ -3950,6 +3950,7 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
             self.weaver_bound = None
             self.weaver_excludes = None
             self.git_sources = []
+            self.pytest_target_source = None
 
         def _bound_public_source(self, source):
             return _filter_source_with_patterns(source, tooling.SOURCE_NOISE)
@@ -3965,8 +3966,16 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
             return _make_runtime_unittest_container_class(ws_root)()
 
         async def _run_pytest(
-            self, source, version, target, *, _targets, _bound_source=None
+            self,
+            source,
+            version,
+            target,
+            *,
+            _targets,
+            _bound_source=None,
+            _target_source=None,
         ):
+            self.pytest_target_source = _target_source
             mounted = (
                 _bound_source
                 if _bound_source is not None
@@ -4084,6 +4093,8 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
     assert not any(rel.startswith(".git/") for rel in native.test_source.files)
     assert native.test_source.files[".ruff_cache/fixture.txt"] == b"fixture-bound=ok\n"
     assert native.test_source.files["config/generated.local.toml"] == local_bytes
+    if framework == "pytest":
+        assert native.pytest_target_source.files == tree_files
     test_obs = report["tests"]["native_result"]["evidence"]["observation"]
     assert test_obs["container_source_excludes"] == [".git"]
     assert test_obs["consumer_view_closure_verified"] is True

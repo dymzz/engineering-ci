@@ -829,10 +829,19 @@ def _git_sh_env():
 
 
 def _copy_lefthook_command(root):
-    path = Path("scripts/lefthook-arguments.sh")
-    target = root / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / path, target)
+    source_root = Path(__file__).resolve().parents[1]
+    for path in (
+        "scripts/lefthook-arguments.sh",
+        "scripts/eci-env.sh",
+        "scripts/eci-hook-exec.sh",
+    ):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source_root / path, target)
+    shutil.copyfile(
+        source_root / "src/engineering_ci/git_source.py",
+        root / "scripts/eci-source.py",
+    )
 
 
 def test_lefthook_installed_pre_commit_passes_no_stage_fixed_and_isolates_index(
@@ -1006,7 +1015,7 @@ def test_lefthook_installs_pre_push_and_frames_the_original_git_arguments(
     enabled_yml = (
         repo_yml.split("\npre-push:\n", 1)[0]
         + "\npre-push:\n  jobs:\n    - name: capture-push\n      use_stdin: true\n"
-        + "      run: uv run --locked --no-sync python -P -m engineering_ci.cli hooks capture pre-push --framed-stdin --json\n"
+        + "      run: sh scripts/eci-hook-exec.sh python -P -m engineering_ci.cli hooks capture pre-push --framed-stdin --json\n"
     )
     (push_repo / "lefthook.yml").write_text(enabled_yml, encoding="utf-8")
     _copy_lefthook_command(push_repo)

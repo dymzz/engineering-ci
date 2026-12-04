@@ -2080,24 +2080,42 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
     assert raised_tampered_export.value.code == "expected_per_ref_source_unverifiable"
 
 
-def test_pytest_collision_plan_verifies_with_odb_and_materialized_source(
-    repo, tmp_path
+@pytest.mark.parametrize("package_scope", [False, True], ids=["file", "package"])
+def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
+    repo, tmp_path, package_scope
 ):
     path, _ = repo
     policy = path / "ci-selection.toml"
-    policy.write_text(
-        policy.read_text(encoding="utf-8").replace(
-            'framework = "unittest"', 'framework = "pytest"'
+    source = policy.read_text(encoding="utf-8")
+    if package_scope:
+        package = path / "tests/pkg"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "test_example.py").write_text(
+            "def test_package(): pass\n", encoding="utf-8"
         )
+        source = source.replace(
+            'identity_commit = ["tests.test_sub"]',
+            'identity_commit = ["tests/pkg/test_example.py"]',
+        )
+        target = "tests.pkg"
+        expected = "./tests/pkg"
+        inventory = "tests.pkg.test_example"
+    else:
+        target = "tests.test_pkg::PackageTests::test_ok"
+        expected = "tests/test_pkg.py::PackageTests::test_ok"
+        inventory = "tests/test_pkg.py"
+        collision = path / "tests.test_pkg"
+        collision.mkdir()
+        (collision / "test_wrong.py").write_text(
+            "def test_wrong(): pass\n", encoding="utf-8"
+        )
+    policy.write_text(
+        source.replace('framework = "unittest"', 'framework = "pytest"')
         + "\n[push]\nselect_tests = true\n"
         + '\n[[non_code_rules]]\nexact = "data/trigger.txt"\n'
-        + 'tests = ["tests.test_pkg::PackageTests::test_ok"]\nreason = "bound dependency"\n',
+        + f'tests = {json.dumps([target])}\nreason = "bound dependency"\n',
         encoding="utf-8",
-    )
-    collision = path / "tests.test_pkg"
-    collision.mkdir()
-    (collision / "test_wrong.py").write_text(
-        "def test_wrong(): pass\n", encoding="utf-8"
     )
     run(path, "add", "-A")
     run(path, "commit", "-qm", "bind configuration and alternate literal")
@@ -2116,8 +2134,10 @@ def test_pytest_collision_plan_verifies_with_odb_and_materialized_source(
     chosen = selection.select(changes, cfg, root=path)
     plan = selection.plan(chosen, config=cfg, config_path=policy, root=path)
     ref = plan["selection"]["per_ref"][0]
-    assert ref["tests"] == ["tests/test_pkg.py::PackageTests::test_ok"]
-    assert "tests/test_pkg.py" in ref["source_snapshot_ref"]["tests_modules"]
+    assert ref["tests"] == [expected]
+    assert inventory in ref["source_snapshot_ref"]["tests_modules"]
+    if package_scope:
+        assert ref["prerequisites"] == ["identity_commit"]
     assert (
         expected_checks.verify_per_ref_source_handoff(plan, root=path)["origin"]
         == "git_odb"

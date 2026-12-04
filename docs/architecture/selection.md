@@ -226,21 +226,24 @@ literal `tests.foo` also exists, Selection writes the file path into the Plan.
 Spell a literal path `./tests.foo` to select it explicitly. When a configured
 dotted target has only a conflicting literal, Selection reports the ambiguity.
 Discovered files keep their path when a dotted alias would lose information.
+A dotted Source package with a regular `__init__.py` is recorded as an explicit
+directory scope when there is no corresponding mapped file.
 
-Prerequisites compare Source identities. A file covers its node selections,
+Prerequisites compare Source identities. A package directory covers its files,
+a file covers its node selections,
 and distinct nodes, modules and literal paths keep separate identities. Per-ref
 inventory validation recognizes equivalent file, module and node labels within
 the discovered Source inventory. A bare legacy label does not prove membership
 when that inventory records the conflicting file by its explicit path.
 
 Host and Dagger keep the Plan labels and node selectors in their results.
-Existing unqualified Plan targets retain literal-path precedence within the
-execution Source. Host uses Git Tree membership and a byte-verified temporary
-checkout for immutable pytest Plans. It excludes ignored local inputs from that
-checkout and refuses an explicit local target outside the Git Tree. Dagger uses
-the delivered Source. Verified prerequisite outputs are mounted over the Host
-checkout after it is materialized. Native pytest imports the remaining module
-targets from the execution environment.
+Unqualified Plan targets use literal-path precedence in the bound base Source,
+then a mapped file or a Source-backed package. Host uses Git Tree membership and
+a byte-verified temporary checkout for immutable pytest Plans. Dagger resolves
+the same aliases against its base Directory. Verified prerequisite outputs are
+applied to the execution Source on both paths. Explicit generated file targets
+are passed to native pytest in that prepared view. Native pytest imports the
+remaining module targets from the execution environment.
 
 ### Tach graph validation
 
