@@ -3,9 +3,9 @@
 **状态：目标设计；未声称统一执行图已经交付。** [总览](README.md) · [实施](plan.md)
 
 ## 1. 图的权威与依赖种类
-- **Engineering Verification Graph**：Expected Check、Subject、Applicability、Input Closure、真实前置条件、Required；由 ECI 决定需要什么，不调度内部计算。
+- **Engineering Verification Graph**：Expected Check、Subject、Applicability、Input Closure、真实前置条件、Required；由 ECI 决定需要什么。
 - **Dagger Computation DAG**：函数、Container、Directory、File、Prepared Result 的实际计算依赖；由 Dagger 构建、调度、缓存、并行和观测。
-- **Execution Evidence Graph**：Native Result、Run、Artifact、Trace、Assessment 与来源的可核验关系；由 ECI 消费原生结果，不作第二套任务队列。
+- **Execution Evidence Graph**：Native Result、Run、Artifact、Trace、Assessment 与来源的可核验关系；由 ECI 消费原生结果。
 
 | 关系 | 处理 |
 |---|---|
@@ -33,7 +33,7 @@
 
 **A 阶段首项交付：逐真实配置实例填充映射矩阵** `prerequisite_name → source_config/ref → action_spec/version → selected_by → consumer_check(s) → edge_kind → requires_pass / output_ref → execution_phase → failure_scope`。`selected_by` 必须区别 **targeted: selected_tests ∩ config.prerequisites[name].tests** 与 **full/escalated: 全部 config.prerequisites 名称**，并保留具体升级理由；现有 `tests[]` 关联仅提供候选消费关系，不得直接上升为“所有 selected Check 的全局前置”。尚未核实的实际消费者标注 unresolved；不能猜测为 Pre-execution 或在计划里静默删除该要求。
 
-**B 阶段执行不变量：** 真正的前置成功条件必须在其消费者启动前判定；失败时消费者记录 blocked/not_executed 且不会启动其原生工具，独立 Check 仍能实际执行。共享准备和数据生产优先表达为 Dagger 原生函数/产物依赖；Host 前置保持真实来源，不能为表达依赖而实现 ECI 调度器。B 仅核对本次原生执行、严格 Check/Enforce 与报告结果；#61 最终 Required/Release 聚合归 [F 阶段](provider-and-gates.md)，不作为 B 的独立验收前置。
+**B 阶段执行不变量：** 真正的前置成功条件必须在其消费者启动前判定；失败时消费者记录 blocked/not_executed 且不会启动其原生工具，独立 Check 仍能实际执行。共享准备和数据生产优先表达为 Dagger 原生函数/产物依赖；Host 前置保持真实来源。B 仅核对本次原生执行、严格 Check/Enforce 与报告结果；#61 最终 Required/Release 聚合归 [F 阶段](provider-and-gates.md)，不作为 B 的独立验收前置。
 
 ## 3. Plan 驱动执行编译
 1. 先独立建立并对账当前 Expected Requirements；不能只凭选中列表确定 Required。
@@ -43,7 +43,6 @@
 5. 具有宿主/OS/外部副作用约束的检查和动作保留 Host/Provider 原生入口，输出同构结果但不伪装成 Dagger 节点。
 6. 在同一次共享计算节点/Bundle 范围内，严格 `@check`/Enforce、Report 和 Artifact 消费同一原生结果；其严格失败传播属于 B。#61 的最终 Required/Release Gate 在 F 阶段消费已核验结果，不能在 B 阶段被声明为已交付；未执行、取消及基础设施错误不得冒充 PASS。
 
-**不实现：** 自研 Graph Executor、拓扑调度器、统一 Node FSM、Dagger Cache Key 或镜像计算图。
 
 ## 4. 两种入口与增量影响
 - **原生入口** `dagger check --engineering-ci --check=tests` 等：遵守 Dagger 原生 DAG、缓存和 `@check`；**不会因为本设计自动获得 #63 提前证据短路**。

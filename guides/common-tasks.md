@@ -148,7 +148,7 @@ reportlog/JUnit 选项不会提交，显式路径仍由原生 writer 使用。`-
 Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 共享出口遵循 [#48](https://github.com/dymzz/engineering-ci/issues/48)。
 
-实际消费：从本次 pytest 输出的 `dir=` 完整路径（包括空格）或已核实的显式 Invocation 引用定位目录，保留外层实际进程退出；读取该目录的 `metadata.json`、`summary.json` 及所需原生报告，按实际义务对账目标、收集、选中/未执行、已启动/结束、失败、封存及归属。已有可用的同次报告直接复用，不按最新目录、相同 HEAD、时间接近或文件名猜测归属，不自动跟随未获授权的外部路径。未取得实际目录或报告时保留已观察退出及缺失/未知，不为补造报告再次运行 pytest。已有只读查询能力时使用其显式输入；尚未采用时直接读取上述文件，不新建解析服务。报告的有限检查和进程内观察不替代独立解析、实际退出及证据接纳。
+实际消费：从本次 pytest 输出的 `dir=` 完整路径（包括空格）或已核实的显式 Invocation 引用定位目录，保留外层实际进程退出；读取该目录的 `metadata.json`、`summary.json` 及所需原生报告，按实际义务对账目标、收集、选中/未执行、已启动/结束、失败、封存及归属。已有可用的同次报告直接复用，不按最新目录、相同 HEAD、时间接近或文件名猜测归属，不自动跟随未获授权的外部路径。未取得实际目录或报告时保留已观察退出及缺失/未知，不为补造报告再次运行 pytest。已有只读查询能力时使用其显式输入；尚未采用时直接读取上述文件。报告的有限检查和进程内观察不替代独立解析、实际退出及证据接纳。
 
 综合 Verify 的 `--verify-dir` 在 `child_references.files` 逐项列出声明引用的摘要核验结果。
 `pytest_invocation_delivery.reference_verification` 仅在 metadata、summary、ReportLog 和 JUnit 四个引用均核验通过时为

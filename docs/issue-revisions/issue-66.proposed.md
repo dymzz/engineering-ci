@@ -13,13 +13,13 @@
 
 - **剩余生产方缺口：** 修复 Index/Worktree/PR/Push Source 选择与实际执行内容的身份一致性；`eci_core/execution.py` 目前在无选中业务测试时提前返回，适用原生 Checks/前置条件仍可能未运行；Dagger `execute_plan` 的 `tree_verified: false` / `trusted: false` 不证明执行输入受信。完成原生 Check/前置条件、Agent 可定位诊断和实际 Dagger/Actions 调用。不得用成功的选择计划、Check 名称或业务测试 PASS 代替覆盖完成。
 
-- **后续职责：** #66 继续交付原生执行生产方；#52 工具 Report/Enforce 与 Actions 传递；#63 受信历史执行接纳与复用；#61 负责最终 Required 完备/聚合及 Release/服务端连接——**复用既有 Release/Manifest/Run/Artifact 机制，不新建平行 Gate、聚合器、Runner 或证据账本**。
+- **后续职责：** #66 继续交付原生执行生产方；#52 工具 Report/Enforce 与 Actions 传递；#63 受信历史执行接纳与复用；#61 负责最终 Required 完备/聚合及 Release/服务端连接——**复用既有 Release/Manifest/Run/Artifact 机制**。
 
 - **历史段落读法：** 下文「已核实的 ECI 现状」与 §1/§2 中的 Knowledge 脚本路径是**迁移前行为基线与契约清单**，用来对照验收；**不得解释为还要从这些脚本重新实现一遍**。2026-11-09 `main`（含 PR #67）已交付的能力只核实缺口并补齐，不重迁。
 
 ## 已核实的 ECI 现状与复用边界
 
-- 现有 `.dagger/src/engineering_ci_module/main.py` 有 `python_vulture`、`python_test`（pytest）、`python_test_artifacts`、核心 `@check`，`python_static.py` 提供 Vulture 的原生退出码/诊断分类。**复用**这些能力，不重写执行器或将 Vulture findings 误判为工具故障。
+- 现有 `.dagger/src/engineering_ci_module/main.py` 有 `python_vulture`、`python_test`（pytest）、`python_test_artifacts`、核心 `@check`，`python_static.py` 提供 Vulture 的原生退出码/诊断分类。**复用**这些能力；不将 Vulture findings 误判为工具故障。
 - `.github/workflows/reusable-python-ci.yml` 已承载公共 Dagger Checks、报告与 Artifact；新增入口应与其实际调用和现有报告契约对接。
 - **PR #67 之后（以当前 `main` 为准）：** 公共 `src/eci_core/hygiene.py` 已包含 Lychee/Vulture/Tach 配置和执行路径，`selection.py` / `execution.py` / `sources.py` 与 `engineering-ci select`/`execute` 已在仓内。本地 `hygiene.run()` 在 `tach.external = true` 且有代码变更时**已**以独立结果名 `tach_external` 调用 `tach check-external`（`_tach()` 仍只跑 `tach check`）。**具体未完成部分：** 缺少 `tach_external` 的定向回归测试；选中原生 Check（含 Hygiene/Tach）到 Dagger/Actions 的完整执行交接与失败传播尚未完成——配置开启不等于 CI 路径已验收。本 Issue **不再**把已有通用 Lychee/Tach/Hygiene/选择算法当作「缺失、从零接入」的任务；只补这些确认缺口并核对相对 Knowledge 基线的行为差异。[ECI #47](https://github.com/dymzz/engineering-ci/issues/47) 的历史表述仅作背景，不能覆盖上述已交付事实。不为已交付能力另开零散 Issue。
 - [ECI #52](https://github.com/dymzz/engineering-ci/issues/52) 管已有工具资产/选择/门禁/Actions 连接（不是本 Issue 的 Git→测试影响选择算法）；[ECI #63](https://github.com/dymzz/engineering-ci/issues/63) 管 Required Checks、可信证据、Release 与门禁传播。本 Issue 交付可用的检查/选择**生产方接口与结果**，并与两者衔接，不重建其治理/证据机制。
@@ -34,7 +34,7 @@
 - 对已有 `python_vulture` 衔接消费者的扫描路径、置信度、advisory/required 策略及原生结果；不能为摘要/门禁重复扫描。
 - 来源文件的路径合法性、文件存在、摘要/大小、Git attributes 等**可通用校验机制**。Manifest 的字段投影、来源身份、豁免语义、适用目录/文件集、来源契约判定仍由消费者配置/扩展定义；不要把 Knowledge 的 RDF/Catalog 特定规则硬编码进 ECI。
 
-调用方能指定根目录、Git 基线、实际检查集合、项目配置和规则；通用代码不依赖 Knowledge 作为运行时模块。允许调整已有 ECI API 和 Dagger Functions，不通过新增宿主 Runner/包装注册表解决组合问题。
+调用方能指定根目录、Git 基线、实际检查集合、项目配置和规则；通用代码不依赖 Knowledge 作为运行时模块。允许调整已有 ECI API 和 Dagger Functions。
 
 ### 公共实现、领域规则与 Hygiene 输入的交接
 
@@ -67,7 +67,7 @@
 - 复用原生 Dagger Checks/Functions、输入依赖图与缓存，适用的隔离扫描仍在 Dagger 执行；Actions 经由 ECI 公共接口调用同一规则和结果表达。不得维护第二份选择器。
 - Git Hooks 仅在消费者仓库按 Git 事件触发 ECI CLI（项目可配置 pre-commit / pre-push 等适用事件）；Hook 不复制影响算法，Agent/AGENTS.md 不承担固定执行编排。
 - PR/main 以正确对象与实际 Git Tree 为准。按 #63 的可信原始运行/覆盖/配置/环境证据决定执行、复用或补验；失败、跳过、未执行、证据不足不能被伪装成 Required PASS。
-- 延续既有 `reusable-python-ci.yml`、原生报告、Artifacts、#52 执行/门禁能力。允许必要的接口和消费者迁移，不增建通用调度器、FSM、Runner、工具注册表、证据数据库。
+- 延续既有 `reusable-python-ci.yml`、原生报告、Artifacts、#52 执行/门禁能力。允许必要的接口和消费者迁移。
 
 ### Git 变更上下文与执行端交接契约（本 Issue 交付）
 
@@ -102,7 +102,7 @@
 - [ ] Knowledge #70 中已验证的 Git/Tach/内容消费者/资源/删除文件/前置条件/动态发现测试场景迁移并保持覆盖，无已知静默漏测；未改变的现有证据复用。
 - [ ] 非 Knowledge Python 项目实际消费 Tach 依赖图、Git 变更和测试影响选择；消费者规则不写死在 ECI 源码。
 - [ ] unittest 与 pytest 两种原生结果可执行、区分通过与失败；本地调用无需默认启动 Dagger，适用隔离任务可复用 Dagger 的原生缓存。
-- [ ] 基于 PR #67 真实完成一条 Git 对象/工作区变更 → 机器选择结果 → **选中原生 Check/必要前置条件确实执行** → Dagger/Actions 真实结果路径。验证无业务测试但存在适用 Hygiene/Tach/Lychee/来源检查，不能因 `no_selected_tests` 跳过检查；对选择后 Worktree 改动及 Dagger Source Tree 尚未核验的情况正确拒绝或重新核验。#63 的本地受信接纳/PR→main 历史复用与 #61 最终 Required/Release 判定（复用既有 Release/Manifest/Run，不新建 Gate）各归原责任，不作为本 Issue 公共生产方完成前置。
+- [ ] 基于 PR #67 真实完成一条 Git 对象/工作区变更 → 机器选择结果 → **选中原生 Check/必要前置条件确实执行** → Dagger/Actions 真实结果路径。验证无业务测试但存在适用 Hygiene/Tach/Lychee/来源检查，不能因 `no_selected_tests` 跳过检查；对选择后 Worktree 改动及 Dagger Source Tree 尚未核验的情况正确拒绝或重新核验。#63 的本地受信接纳/PR→main 历史复用与 #61 最终 Required/Release 判定（复用既有 Release/Manifest/Run）各归原责任，不作为本 Issue 公共生产方完成前置。
 - [ ] **Agent 可定位诊断（P2）：** 一次真实失败的原生 Check/前置条件在 Preflight/本地反馈中给出可导航的源/检查定位，并支持定向复检通过；仅有 Plan JSON 或外层 Job 成功不得冒充已诊断。
 - [ ] ECI 通用实现与消费者配置边界明确，Knowledge 可据此移除旧脚本；交付公共 API、CLI、Dagger/Workflow 必要修订及消费者迁移说明。Knowledge 实际删除重复入口由 Knowledge #68 验收。
 - [ ] 在**全新、非 ECI checkout** 的 Python 环境安装固定且具备已验收 Source/Check 能力的 ECI 公共版本并实际调用 CLI；Dagger/Actions 从同一公共实现消费（无需复制算法）。固定旧 SHA 本身不能证明能力完备，工具、来源 Commit/包版本及消费者规则版本仍可追踪。
@@ -114,7 +114,7 @@
 
 ## 不属于本 Issue 的工作
 
-不实现独立质量平台、全局状态机、通用 Runner/下载器、工具 Registry、第二套检查证据账本；不重写 #52、#63 的资产接纳/Required Check/Release 语义；不在本任务新增工程检查器或规定新的 Knowledge 领域语义；**不重新迁移 PR #67 已交付的通用选择/Hygiene/CLI**；不为 #61 新建平行 Gate/聚合器。不以先修改 AGENTS.md 作为迁移前置。
+不重写 #52、#63 的资产接纳/Required Check/Release 语义；不在本任务新增工程检查器或规定新的 Knowledge 领域语义；**不重新迁移 PR #67 已交付的通用选择/Hygiene/CLI**。不以先修改 AGENTS.md 作为迁移前置。
 ---
 
 ## Review 修订：可执行契约与定向验收（2026-11-08 复审）

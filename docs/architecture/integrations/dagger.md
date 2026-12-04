@@ -9,8 +9,7 @@ Dagger 1.0.0-beta.16 is pinned by `dagger-module.toml`; the reusable Workflow in
 same CLI/Engine. Native `dagger.toml` configures modules, environments and fixture selection.
 `main.py` declares root Checks and reusable Python Functions; `repository.py` composes native
 containers with manifest-first dependency preparation and a uv package cache.
-Dagger owns graph scheduling, concurrency, input invalidation and execution cache. There is
-no host Runner, pass receipt store or independent task registry.
+Dagger owns graph scheduling, concurrency, input invalidation and execution cache.
 
 Contracts: [configuration](../../configuration/dagger.md), [local checks](../local-checks.md),
 [pytest results](../testing/pytest-reporting.md).

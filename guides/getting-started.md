@@ -103,8 +103,7 @@ uv 通过绝对路径 `UV_PROJECT_ENVIRONMENT` 指定共享项目环境，通过
   须清除 ECI 特定 `UV_PROJECT_ENVIRONMENT` / `UV_PROJECT` / `VIRTUAL_ENV` / `PYTHONPATH`
   或在同一命令作用域重设为消费者自己的环境（`tools.consumer` 跨仓调用时剥离 ECI 检出绑定，
   并把等于当前解释器前缀的共享环境视为宿主环境；另一路径的
-  `UV_PROJECT_ENVIRONMENT` 仍作为消费者目标保留）。本仓不新建总 Runner，也不强迫原生
-  `git` / `ruff` / `pytest` / `dagger` 经过 Python CLI。
+  `UV_PROJECT_ENVIRONMENT` 仍作为消费者目标保留）。原生 `git` / `ruff` / `pytest` / `dagger` 保留各自适用入口。
 
 Git Hook 安装及运行见[常用操作](common-tasks.md#lefthook-本地入口)。
 Run 等待、日志和 Artifact 下载使用原生 gh，无额外下载器。

@@ -4,8 +4,8 @@
 
 **核心路径：** 有效项目 Profile + 实际 Source/Context → 独立 Expected Requirements → ECI Selection/Plan 对账 → 受信 Evidence Reuse → Remaining Work + Artifact/Prerequisite Closure → Dagger 原生计算 DAG / 必要 Host Checks → 同一原生结果 → ECI Coverage/Policy Assessment → Provider Publication。终态补验为独立后置阶段。
 
-**不可改变的裁决：**
-1. Dagger 拥有函数/数据 DAG、并发、容器与计算缓存；ECI 不开发第二套调度器。
+**当前职责：**
+1. Dagger 拥有函数/数据 DAG、并发、容器与计算缓存。
 2. ECI 拥有验证选择、输入绑定、检查/证据复用及 Coverage 核验；受信 Required 集合来自项目/组织当前有效 Profile，不能由 Selector 或 RDF 空结果缩小。
 3. `Dagger Cache Hit ≠ ECI Trusted Evidence`；复用 Verdict 不得切断尚需执行的下游数据产物。
 4. Native Check、Artifact、Report 与 Gate 消费**同一原生结果引用**，不重复扫描。

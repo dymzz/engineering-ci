@@ -17,7 +17,6 @@ Assessment has two scopes:
 - **Preparation:** Verify the release candidate and delivery requirements before publication.
 - **Publication:** Verify actual published identifiers, artifacts, and metadata against the approved candidate.
 
-These scopes do not introduce a new release state machine.
 
 ## 2. Acceptance Criteria
 

@@ -132,7 +132,7 @@ Check 所用的同次 Dagger computation，普通报告交付随后进行。
 - 不新增自动触发，不改分支保护或治理策略；手动 Dispatch 仍是显式全量入口。
 - GitHub API 实查（2026-11-27）：`branches/main` 返回 `protected=false`、protection
   `enabled=false` 且 required checks 为空；`/rulesets` 为 `[]`。Required/接纳配置因此为
-  **未知/缺失**，交维护者与 #61，本切片不新建聚合器。
+  **未知/缺失**，交维护者与 #61。
 - 文档链接检查（Lychee）当前未在本仓 CI 采用，纯指南候选如实显示全部 `not_applicable`。
 
 ## 验证
@@ -151,7 +151,7 @@ Schema、根 Markdown、Notebook、嵌套 Ruff 配置与 `.gitignore`、Python/v
 ## 后续边界
 
 1. #165 合并后，`tests` 义务改为消费实际 Selection Plan 的
-   `selection.status`/`check_scope`，替换当前保守的 Source 级判断；不新增第二个测试选择器。
+   `selection.status`/`check_scope`，替换当前保守的 Source 级判断。
 2. 相对既有有效证据的实际增量复用仍依赖 #63 接纳；在此之前不跳过当前 Required 义务。
 3. Required Check/Ruleset 配置缺失状态由具有权限的维护者核实；真实失败/跳过 Workflow
    反例与正式 Release 适用合同需在获授权后以定向 Run 验证。

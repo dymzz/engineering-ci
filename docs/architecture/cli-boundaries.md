@@ -11,7 +11,6 @@ dagger check → 原生 Checks → Dagger 执行图、容器与缓存
 
 用户 CLI 为 `engineering-ci version / release / download`；两个脚本只是对应入口。
 Git add、commit、push、PR 创建、审查与合并由原生 Git / gh 完成。
-不维护本地交付 FSM、通用 Coordinator、StateStore、阶段收据或第二套检查调度。
 GitHub Actions 定义发布 Job DAG、权限和门禁；内部 Actions 操作不是用户发布请求。
 
 ## Release 请求与查询

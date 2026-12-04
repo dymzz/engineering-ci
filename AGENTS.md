@@ -63,7 +63,7 @@ The same source entry runs on Windows and Linux and delegates the shared preflig
 | Read a previous Verify | `python -I -S src/engineering_ci/cli verify report --verify-dir <invocation-dir>` |
 | Index / Ref validation | Native `git commit` / `git push` through Lefthook |
 
-Do not run unscoped pytest by default; intentional full-suite runs use the existing explicit guard option `--full-suite`. Read [pytest invocation reports](guides/common-tasks.md#本仓-pytest-调用报告) for actual selected nodes, native exit and report delivery. Direct native tools are legitimate; do not invent a common Runner. Reuse applicable evidence; only repeat verification for changed inputs, contradictions, unresolved obligations or explicit requests.
+Do not run unscoped pytest by default; intentional full-suite runs use the existing explicit guard option `--full-suite`. Read [pytest invocation reports](guides/common-tasks.md#本仓-pytest-调用报告) for actual selected nodes, native exit and report delivery. Reuse applicable evidence; only repeat verification for changed inputs, contradictions, unresolved obligations or explicit requests.
 
 <a name="architecture-and-ownership"></a>
 <a name="package-apis-and-cross-repository-execution"></a>
@@ -73,7 +73,7 @@ Do not run unscoped pytest by default; intentional full-suite runs use the exist
 - ECI owns CI/CD quality policy, release evidence and delivery. Agent Harness, mining and generic Workflow execution are outside this repository; do not add forwarding or compatibility layers for them.
 - ECI may depend on vesryn-log for CI event recording and vesryn-tool-runtime for actual CI tool contracts/invocation. ECI must not depend directly or transitively on vesryn or vesryn-workflow, including through Log or Tool Runtime. Those components may consume ECI. Generic log storage, archiving and querying belong to Log; keep ECI instrumentation minimal.
 - Native Dagger Checks define repository checks; standard Ruff settings and locked tools live in pyproject.toml. Dagger owns internal execution graphs, containers and caching; Lefthook owns native local Hook dispatch; GitHub Actions owns remote orchestration, permissions and release gates.
-- Use native Git/gh for Git/PR operations and selected Run downloads. Release CLI requests, inspects and waits for the Workflow. Do not recreate a generic scheduler, input-hash receipt, check registry, FSM, StateStore, download backend or host delivery lifecycle. Preserve concrete dispatch uncertainty and release evidence safeguards.
+- Use native Git/gh for Git/PR operations and selected Run downloads. Release CLI requests, inspects and waits for the Workflow. Preserve concrete dispatch uncertainty and release evidence safeguards.
 - Installed Python packages expose reusable APIs directly; cross-repository tool execution uses Dagger interfaces and declared observation boundaries. If a forbidden dependency appears necessary, reassess responsibility rather than adding a compatibility layer.
 
 <a name="delivery"></a>

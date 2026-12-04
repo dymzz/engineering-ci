@@ -1,7 +1,7 @@
 # 发布门禁、证据与恢复
 
 当前定位为个人开发：本地获得完整反馈，GitHub 提供快速 PR 检查，
-正式版本由人主动发起完整验收。无需团队审批环境、常驻服务或额外调度器。
+正式版本由人主动发起完整验收。
 功能 PR 的合并授权与阶段备份遵循[Agent 指令](../../../AGENTS.md)；
 人或已授权 Agent 完成审查与合并，本地通过不能替代正式发布验收。
 本文解释发布机制；用户命令、执行顺序和迁移方式统一维护在[使用说明](../../../guides/README.md)。
@@ -169,5 +169,5 @@ Git/PR 使用原生工具完成；用户 `publish` 只请求 main 上已有的 R
 
 Actions 通过 `engineering_ci.workflow_actions` 调用 `release prepare/verify/publish` 与
 `manifest facts/tools`。内部动作核验真实 Actions 上下文和发布准入，不是用户请求的另一个入口。
-原始 Manifest Schema、检查/工具定义与发布冲突检查保留；不重建本地交付 FSM 或远端 DAG 镜像。
+原始 Manifest Schema、检查/工具定义与发布冲突检查保留。
 操作与继续方式见[使用说明](../../../guides/common-tasks.md)。

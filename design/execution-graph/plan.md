@@ -30,7 +30,7 @@ B 需对一条已明确的前置 PASS 关系演示：前置失败 → 依赖者�
 - `dagger check` 原生 Check 与 Plan-driven 入口分别可用；新的 #63 短路不能未经实际实现就宣称覆盖原生 `dagger check`。
 - `engineering-ci select --mode worktree/index/commit/pr` 等真实 Source 身份不得合并为单个 HEAD SHA；PR Merge Tree 与工作区快照必须以真实输入为准。
 - GitHub Workflow 既有 Job/Required/Release 约束不因“单一 Root”被强行合并或删除。
-- ECI 公共核心不依赖 Knowledge 私有 RDF；Knowledge 消费端不复制 ECI Selector/Runner。
+- ECI 公共核心不依赖 Knowledge 私有 RDF。
 - Pants Python Test Impact 为独立技术选型候选，Dagger Execution DAG 不自称具备全部语言测试影响分析。
 
 ## 4. 首批关键反例（仅针对新增行为）
