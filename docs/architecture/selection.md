@@ -220,10 +220,11 @@ ECI version they run and whose `git` identity is not the object they execute.
 Dagger receives the plan and the consumer source; it executes the selected
 checks/tests in containers and records native results. It must not recompute
 selection from a container without `.git`.
-Selection interprets configured pytest aliases against the selected Source. A
-configured `tests.foo` binds to `tests/foo.py` when that file exists. If a
-literal `tests.foo` also exists, Selection writes the file path into the Plan.
-Spell a literal path `./tests.foo` to select it explicitly. When a configured
+Selection interprets configured pytest aliases against the selected Source.
+`tests.foo` binds to `tests/foo.py`, and `test_root` binds to `test_root.py`,
+when the corresponding file exists. If a same-named literal also exists,
+Selection writes the file path and any node suffix into the Plan.
+To select a literal path, use `./test_root` or `./tests.foo`. When a configured
 dotted target has only a conflicting literal, Selection reports the ambiguity.
 Discovered files keep their path when a dotted alias would lose information.
 A dotted Source package with a regular `__init__.py` is recorded as an explicit
@@ -232,18 +233,21 @@ directory scope when there is no corresponding mapped file.
 Prerequisites compare Source identities. A package directory covers its files,
 a file covers its node selections,
 and distinct nodes, modules and literal paths keep separate identities. Per-ref
-inventory validation recognizes equivalent file, module and node labels within
-the discovered Source inventory. A bare legacy label does not prove membership
-when that inventory records the conflicting file by its explicit path.
+inventory validation recognizes equivalent file and alias labels and checks a
+node's containing file. Native pytest collection determines whether the node
+exists. On a literal collision, membership in the file requires its explicit
+path.
 
 Host and Dagger keep the Plan labels and node selectors in their results.
 Unqualified Plan targets use literal-path precedence in the bound base Source,
 then a mapped file or a Source-backed package. Host uses Git Tree membership and
 a byte-verified temporary checkout for immutable pytest Plans. Dagger resolves
 the same aliases against its base Directory. Verified prerequisite outputs are
-applied to the execution Source on both paths. Explicit generated file targets
-are passed to native pytest in that prepared view. Native pytest imports the
-remaining module targets from the execution environment.
+applied to the execution Source on both paths. The shared launcher selects the
+installed pytest and restores the execution directory for native Python module
+lookup. Runtime-only module targets can import from the delivered view, including
+verified generated files. Explicit file and directory arguments remain paths
+when the same invocation uses `--pyargs`.
 
 ### Tach graph validation
 

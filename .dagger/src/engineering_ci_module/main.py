@@ -11,10 +11,10 @@ from typing import Annotated
 import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
+from engineering_ci import pytest_tool
 from engineering_ci.selection import (
     SelectionError,
     pytest_native_target,
-    pytest_package_candidate,
     pytest_target_arguments,
     pytest_target_candidates,
     pytest_target_source_path,
@@ -1481,35 +1481,21 @@ class EngineeringCi:
 
             async def native_target(target: str) -> tuple[str, bool]:
                 test_policy(target)
-                literal_path, candidate = pytest_target_candidates(target)
-                literal = literal_path is not None and await target_source.exists(
-                    literal_path, do_not_follow_symlinks=True
-                )
-                if (
-                    candidate is not None
-                    and not literal
-                    and not await target_source.exists(
-                        candidate,
-                        expected_type=dagger.ExistsType.REGULAR_TYPE,
-                        do_not_follow_symlinks=True,
-                    )
+                literal, mapped, package = pytest_target_candidates(target)
+                members = {}
+                if literal is not None and await target_source.exists(
+                    literal, do_not_follow_symlinks=True
                 ):
-                    candidate = None
-                package = None
-                if not literal and candidate is None:
-                    path = pytest_package_candidate(target)
-                    if path and await target_source.exists(
-                        f"{path}/__init__.py",
-                        expected_type=dagger.ExistsType.REGULAR_TYPE,
-                        do_not_follow_symlinks=True,
-                    ):
-                        package = path
-                argument, is_module = pytest_native_target(
-                    target,
-                    literal=literal,
-                    mapped_file=candidate,
-                    mapped_package=package,
-                )
+                    members[literal] = "path"
+                else:
+                    for path in (mapped, f"{package}/__init__.py" if package else None):
+                        if path and await target_source.exists(
+                            path,
+                            expected_type=dagger.ExistsType.REGULAR_TYPE,
+                            do_not_follow_symlinks=True,
+                        ):
+                            members[path] = "file"
+                argument, is_module = pytest_native_target(target, members.get)
                 if not is_module and pytest_target_source_path(argument) is None:
                     raise SelectionError("pytest_target_source_mismatch")
                 return argument, is_module
@@ -1534,6 +1520,14 @@ class EngineeringCi:
                 python_version,
                 *arguments[4:],
             ]
+        elif _targets is not None:
+            launcher = "/tmp/engineering-ci-pytest-tool.py"
+            prepared = prepared.with_new_file(
+                launcher, Path(pytest_tool.__file__).read_text(encoding="utf-8")
+            )
+            arguments[3:] = pytest_tool.launcher_command(
+                arguments[4:], python="python", launcher=launcher
+            )
         if repository_source:
             prepared = prepared.with_env_variable(
                 "ECI_PYTEST_REPORT_DIRECTORY", _REPOSITORY_PYTEST_INVOCATION
@@ -1569,6 +1563,12 @@ class EngineeringCi:
         )
         if _targets is not None:
             report["selected_targets"] = list(_targets)
+            report["selection_invocation"] = {
+                "argv": arguments,
+                "pytest_module_targets": [
+                    target for target, is_module in resolved if is_module
+                ],
+            }
         if evidence["diagnostic"]:
             report["diagnostic"] = evidence["diagnostic"]
         invocation_files = ()

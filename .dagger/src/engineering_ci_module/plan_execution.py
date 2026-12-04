@@ -469,6 +469,7 @@ async def _tests(
         ) or "bound_source_delivery_failed"
         return await refuse_tests(reason)
 
+    invocation = None
     if framework == "pytest":
         from engineering_ci.selection import SelectionError
 
@@ -501,6 +502,11 @@ async def _tests(
         stderr = await execution.container.stderr()
         xml = execution.xml
         files = module._pytest_bundle(execution)
+        invocation = execution.report.get("selection_invocation")
+        if invocation and invocation["pytest_module_targets"]:
+            effective_binding = native_results._downgrade_binding_source(
+                effective_binding
+            )
     else:
         if consumed_source is not None and _accepts_bound_source_kwarg(
             module._uv_container
@@ -555,6 +561,7 @@ async def _tests(
         plan=plan,
         generated_inputs=generated_inputs,
         binding=effective_binding,
+        invocation=invocation,
         **result_kwargs,
     )
     files = files.with_new_file(

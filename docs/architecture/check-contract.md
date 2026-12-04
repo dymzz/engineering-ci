@@ -59,6 +59,14 @@ attestation format.
   The outer `generated_input_refs` field mirrors these facts for inspection;
   it is not their only record. An invalid/missing data closure prevents the
   affected consumer from starting and creates no proved input or native exit.
+- Host Plan tests retain Source proof before starting pytest and before the
+  temporary checkout is removed. For a verified Git Tree, the report binds
+  the actual materialization. With a Data Overlay, it verifies the delivered
+  bytes against the pre-overlay checkout and the measured producer outputs.
+  The resulting view identity and generated inputs are retained with the same
+  Native Result. Eligible plain materialized tests can record full input
+  closure. Overlay and runtime module observations retain the scope of the
+  verified Source bytes. Admission verifies trust independently.
 - Weaver Registry/Live/Terminal map only command records that actually have
   an integer native exit. Each declared stage receives its actual access,
   verified ECI-pinned asset, rule/config digest, original stdio artifact refs

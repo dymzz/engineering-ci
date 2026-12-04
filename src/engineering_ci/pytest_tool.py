@@ -266,7 +266,9 @@ def _launch(
     # internal launcher parameters never leak into sys.argv.
     sys.argv[:] = [original_argv[0] if original_argv else "", *arguments]
     try:
-        inherited = os.environ.pop(_SESSION_PATH_ENV, "")
+        inherited = os.environ.pop(
+            _SESSION_PATH_ENV, "" if lock_path else os.environ.get("PYTHONPATH", "")
+        )
         # Restore the native ``python -m pytest`` import roots before the tool and
         # its dependencies load, instead of appending them after tool selection.
         cwd_entry = _native_cwd_entry()
@@ -304,6 +306,29 @@ def _launch(
         sys.argv[:] = original_argv
 
 
+def launcher_command(
+    arguments,
+    *,
+    python,
+    launcher,
+    candidate_source="",
+    lock_path="",
+    source_checkout="",
+):
+    return [
+        os.fspath(python),
+        "-X",
+        "utf8",
+        "-P",
+        os.fspath(launcher),
+        os.fspath(candidate_source),
+        os.fspath(lock_path),
+        "",
+        os.fspath(source_checkout),
+        *arguments,
+    ]
+
+
 def run_pytest(
     arguments,
     *,
@@ -321,18 +346,16 @@ def run_pytest(
         inherited = os.pathsep.join(filter(None, (str(candidate_source), inherited)))
         environment["PYTHONPATH"] = inherited
     environment[_SESSION_PATH_ENV] = inherited
-    command = [
-        os.fspath(python),
-        "-X",
-        "utf8",
-        "-P",
-        str(Path(__file__).resolve()),
-        str(candidate_source),
-        str(lock_path) if lock_path is not None else "",
-        "",
-        str(source_checkout or root.resolve()) if lock_path is not None else "",
-        *arguments,
-    ]
+    command = launcher_command(
+        arguments,
+        python=python,
+        launcher=Path(__file__).resolve(),
+        candidate_source=candidate_source,
+        lock_path=lock_path if lock_path is not None else "",
+        source_checkout=(source_checkout or root.resolve())
+        if lock_path is not None
+        else "",
+    )
     record = {}
     stdout = stderr = ""
     try:

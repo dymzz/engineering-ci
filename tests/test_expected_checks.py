@@ -2080,14 +2080,32 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
     assert raised_tampered_export.value.code == "expected_per_ref_source_unverifiable"
 
 
-@pytest.mark.parametrize("package_scope", [False, True], ids=["file", "package"])
+@pytest.mark.parametrize("scope", ["file", "package", "root-file", "root-collision"])
 def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
-    repo, tmp_path, package_scope
+    repo, tmp_path, scope
 ):
     path, _ = repo
     policy = path / "ci-selection.toml"
     source = policy.read_text(encoding="utf-8")
-    if package_scope:
+    if scope.startswith("root"):
+        source = source.replace('tests_dir = "tests"', 'tests_dir = "."')
+        source = source.replace(
+            'identity_commit = ["tests.test_sub"]',
+            'identity_commit = ["test_root.py::test_example"]',
+        )
+        root_test = path / "test_root.py"
+        root_test.write_text("def test_example(): pass\n", encoding="utf-8")
+        target = expected = inventory = "test_root"
+        if scope == "root-collision":
+            literal = path / "test_root"
+            literal.mkdir()
+            (literal / "test_wrong.py").write_text(
+                "def test_wrong(): assert False\n", encoding="utf-8"
+            )
+            target = "test_root::test_example"
+            expected = "test_root.py::test_example"
+            inventory = "test_root.py"
+    elif scope == "package":
         package = path / "tests/pkg"
         package.mkdir()
         (package / "__init__.py").touch()
@@ -2123,6 +2141,8 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
     data = path / "data/trigger.txt"
     data.parent.mkdir(exist_ok=True)
     data.write_text("changed\n", encoding="utf-8")
+    if scope == "root-file":
+        root_test.write_text("def test_example(): assert True\n", encoding="utf-8")
     run(path, "add", "-A")
     run(path, "commit", "-qm", "change the mapped input")
     head = run(path, "rev-parse", "HEAD").strip()
@@ -2136,8 +2156,10 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
     ref = plan["selection"]["per_ref"][0]
     assert ref["tests"] == [expected]
     assert inventory in ref["source_snapshot_ref"]["tests_modules"]
-    if package_scope:
+    if scope != "file":
         assert ref["prerequisites"] == ["identity_commit"]
+    if scope == "root-file":
+        assert "Direct test file modification: test_root.py" in ref["reasons"][expected]
     assert (
         expected_checks.verify_per_ref_source_handoff(plan, root=path)["origin"]
         == "git_odb"

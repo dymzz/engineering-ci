@@ -2012,31 +2012,37 @@ def _tree_test_modules(root, tree, tests_dir_rel, source_lookup):
 
 def _configured_pytest_target(target, lookup):
     """Keep configured aliases bound to their Source files or package scopes."""
-    literal, mapped = pytest_target_candidates(target)
+    literal, mapped, _ = pytest_target_candidates(target)
     if literal is None:
         return target
-    if mapped is not None and lookup(mapped) == "file":
-        return _with_pytest_node(mapped, target) if lookup(literal) else target
-    if package := _bound_pytest_package(target, lookup):
-        return "./" + package
-    if lookup(literal) is None:
+    kind, path, _ = pytest_target_identity(target, lookup, configured=True)
+    if path == mapped and kind == "file":
+        return _with_pytest_node(path, target) if lookup(literal) else target
+    if kind == "module":
         return target
-    if mapped is not None:
-        raise SelectionError(f"pytest_config_target_ambiguous: {literal}")
-    return "./" + target
+    return "./" + _with_pytest_node(path, target)
 
 
-def _pytest_target_key(target, lookup):
-    literal, mapped = pytest_target_candidates(target)
-    if mapped is not None and lookup(mapped) == "file":
-        return "file", mapped, target.partition("::")[2]
-    if package := _bound_pytest_package(target, lookup):
-        return "directory", package, ""
-    if literal is not None:
-        return "module", literal, target.partition("::")[2]
+def pytest_target_identity(target, lookup, *, configured=False):
+    """Resolve a target against Source membership, preserving the node suffix."""
     path, _, node = target.partition("::")
-    normalized = _pytest_source_path(path) or path
-    return lookup(normalized) or "path", normalized, node
+    literal, mapped, package = pytest_target_candidates(target)
+    if literal is None:
+        normalized = _pytest_source_path(path)
+        kind = lookup(normalized) if normalized is not None else None
+        return kind or "path", normalized or path, node
+    literal_kind = lookup(literal)
+    # Already issued Plan labels give the literal path precedence. Configured
+    # aliases can instead select the file/package and emit an explicit path.
+    if literal_kind and not configured:
+        return literal_kind, literal, node
+    if mapped and lookup(mapped) == "file":
+        return "file", mapped, node
+    if package and lookup(f"{package}/__init__.py") == "file":
+        return "directory", package, node
+    if configured and literal_kind and mapped and "." in literal:
+        raise SelectionError(f"pytest_config_target_ambiguous: {literal}")
+    return literal_kind or "module", literal, node
 
 
 def _pytest_targets_overlap(left, right):
@@ -2469,7 +2475,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                 for test in rule.tests:
                     add_configured_target(test, rule.reason)
         if (
-            path.startswith(config.tests_dir.rstrip("/") + "/")
+            PurePosixPath(path).is_relative_to(_normalized(config.tests_dir))
             and path.endswith(".py")
             and path.split("/")[-1].startswith("test_")
         ):
@@ -2539,16 +2545,14 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             if selected.intersection(tests)
         )
     else:
-        identities = {_pytest_target_key(test, source_lookup) for test in selected}
+        identities = {pytest_target_identity(test, source_lookup) for test in selected}
         base_prereqs = frozenset(
             name
             for name, tests in config.prerequisites.items()
             if any(
                 _pytest_targets_overlap(
                     chosen,
-                    _pytest_target_key(
-                        _configured_pytest_target(test, source_lookup), source_lookup
-                    ),
+                    pytest_target_identity(test, source_lookup, configured=True),
                 )
                 for test in tests
                 for chosen in identities
@@ -3408,35 +3412,46 @@ def _ref_source_snapshot(
     return {**body, "snapshot_digest": f"sha256:{_json_sha256(body)}"}
 
 
-def _pytest_inventory_path(target):
-    literal, mapped = pytest_target_candidates(target)
-    if literal is not None:
-        return mapped
-    return pytest_target_source_path(target)
-
-
 def _test_inventory_contains(selected, inventory, *, pytest):
     if not pytest:
         return set(selected).issubset(inventory)
     labels = set(inventory)
-    paths = {
-        PurePosixPath(path)
-        for target in labels
-        if (path := _pytest_inventory_path(target)) is not None
-    }
-    for target in selected:
-        path = _pytest_inventory_path(target)
+    files = set()
+    members = {}
+    literal_collisions = set()
+    for target in labels:
+        literal, mapped, _ = pytest_target_candidates(target)
+        path = mapped if literal else pytest_target_source_path(target)
         if path is None:
-            return False
-        literal, mapped = pytest_target_candidates(target)
-        # Discovery retains a plain file path on a literal/alias collision.
-        # An unqualified legacy label cannot prove membership in that case.
-        if mapped in labels and literal not in labels:
-            return False
-        member = PurePosixPath(path)
-        if member in paths:
             continue
-        if "::" in target or not any(file.is_relative_to(member) for file in paths):
+        file = PurePosixPath(path)
+        files.add(path)
+        members[path] = "file"
+        for parent in file.parents:
+            members.setdefault(parent.as_posix(), "directory")
+        alias = ".".join(file.with_suffix("").parts)
+        # Discovery uses an explicit file on collision. A bare label then
+        # cannot prove it names that file without observing the literal.
+        if (
+            not literal
+            and alias not in labels
+            and pytest_target_candidates(alias)[1] == path
+        ):
+            literal_collisions.add(alias)
+    for literal in literal_collisions:
+        members.setdefault(literal, "other")
+    for target in selected:
+        identity = pytest_target_identity(target, members.get)
+        kind, path, node = identity
+        if kind == "file" and path in files:
+            continue
+        if (
+            kind != "directory"
+            or node
+            or not any(
+                _pytest_targets_overlap(identity, ("file", file, "")) for file in files
+            )
+        ):
             return False
     return True
 
@@ -4673,8 +4688,8 @@ def validate_post_completion_binding(plan, root):
     return result
 
 
-def pytest_target_candidates(target: str) -> tuple[str | None, str | None]:
-    """Return the literal and mapped paths to check for an unqualified target."""
+def pytest_target_candidates(target: str) -> tuple[str | None, str | None, str | None]:
+    """Return literal, module-file and package paths for an unqualified target."""
     path = target.partition("::")[0]
     if (
         not path
@@ -4682,10 +4697,16 @@ def pytest_target_candidates(target: str) -> tuple[str | None, str | None]:
         or path.startswith((".", "-", "@"))
         or any(char in path for char in "/\\:\0\r\n")
     ):
-        return None, None
+        return None, None, None
     parts = path.split(".")
-    mapped = "/".join(parts) + ".py" if len(parts) > 1 and all(parts) else None
-    return path, mapped
+    stem = "/".join(parts)
+    mapped = stem + ".py" if all(parts) else None
+    package = (
+        stem
+        if "::" not in target and all(part.isidentifier() for part in parts)
+        else None
+    )
+    return path, mapped, package
 
 
 def _with_pytest_node(path, target):
@@ -4697,41 +4718,17 @@ def pytest_target_source_path(target: str) -> str | None:
     return _pytest_source_path(target.partition("::")[0])
 
 
-def pytest_package_candidate(target: str) -> str | None:
-    """Return the candidate directory for an unqualified package scope."""
-    literal, _ = pytest_target_candidates(target)
-    if (
-        literal
-        and "::" not in target
-        and all(part.isidentifier() for part in literal.split("."))
-    ):
-        return literal.replace(".", "/")
-    return None
-
-
-def _bound_pytest_package(target, lookup):
-    package = pytest_package_candidate(target)
-    if package and lookup(f"{package}/__init__.py") == "file":
-        return package
-    return None
-
-
-def pytest_native_target(
-    target: str,
-    *,
-    literal: bool,
-    mapped_file: str | None,
-    mapped_package: str | None = None,
-) -> tuple[str, bool]:
+def pytest_native_target(target: str, lookup) -> tuple[str, bool]:
     """Resolve verified Source paths before asking pytest to import a module."""
-    if literal or target.startswith("@"):
-        return "./" + target, False
-    if mapped_file is not None:
-        return _with_pytest_node(mapped_file, target), False
-    if mapped_package is not None:
-        return "./" + mapped_package, False
-    module, _ = pytest_target_candidates(target)
-    return target, module is not None
+    kind, path, _ = pytest_target_identity(target, lookup)
+    if kind == "module":
+        return target, True
+    literal, _, _ = pytest_target_candidates(target)
+    if literal is None:
+        return ("./" + target if target.startswith("@") else target), False
+    if kind == "directory" or path == literal:
+        path = "./" + path
+    return _with_pytest_node(path, target), False
 
 
 def pytest_target_arguments(resolved: list[tuple[str, bool]]) -> list[str]:
@@ -4739,15 +4736,16 @@ def pytest_target_arguments(resolved: list[tuple[str, bool]]) -> list[str]:
         return []
     if not any(is_module for _, is_module in resolved):
         return ["--", *(target for target, _ in resolved)]
-    # --pyargs applies to every argument. Mark bare explicit files as paths.
+    # --pyargs applies to every argument. Mark explicit relative paths as
+    # paths even when they contain slashes or dotted directory names.
     return [
         "--pyargs",
         "--",
         *(
             "./" + target
             if not is_module
-            and target.partition("::")[0].endswith(".py")
-            and not any(sep in target.partition("::")[0] for sep in ("/", "\\"))
+            and pytest_target_source_path(target) is not None
+            and not target.startswith(("./", ".\\"))
             else target
             for target, is_module in resolved
         ),
@@ -4759,15 +4757,7 @@ def _host_pytest_targets(targets, root, tree, *, overlaid):
     live = _pytest_source_lookup(root)
     resolved = []
     for target in targets:
-        literal, mapped = pytest_target_candidates(target)
-        argument, module = pytest_native_target(
-            target,
-            literal=literal is not None and bound(literal) is not None,
-            mapped_file=mapped
-            if mapped is not None and bound(mapped) == "file"
-            else None,
-            mapped_package=_bound_pytest_package(target, bound),
-        )
+        argument, module = pytest_native_target(target, bound)
         if (tree or overlaid) and not module:
             relative = pytest_target_source_path(argument)
             if relative is None or (
@@ -4805,6 +4795,7 @@ def run_tests(
     full_suite=False,
     source_overlay=None,
     source_checkout=None,
+    observe_source=None,
 ):
     """Run selected targets with their native framework; return the native exit."""
     modules = tuple(modules)
@@ -4844,8 +4835,17 @@ def run_tests(
                     file=sys.stderr,
                 )
                 return 4
+        base = checkout
+        source_kind = "materialized_git_tree" if materialized else "worktree"
         if source_overlay is not None:
-            checkout = cleanup.enter_context(source_overlay(checkout))
+            try:
+                checkout = cleanup.enter_context(source_overlay(base))
+            except SelectionError as error:
+                if capture is not None:
+                    capture["source_refusal"] = error.code
+                print(f"execution refused: {error.code}", file=sys.stderr)
+                return 4
+            source_kind += "_with_generated"
             environment["ENGINEERING_CI_ARTIFACT_DIR"] = str(checkout)
         if checkout != root:
             for key in ("PYTHONPATH", "ECI_PYTEST_SESSION_PYTHONPATH"):
@@ -4879,6 +4879,26 @@ def run_tests(
                 print(f"pytest startup refused: {contract_refusal}", file=sys.stderr)
                 return 4
 
+        if observe_source is not None and source_kind != "worktree":
+            proof = observe_source(
+                base,
+                checkout,
+                kind=source_kind,
+                closed_tree_eligible=(
+                    framework == "pytest"
+                    and not managed
+                    and "--pyargs" not in native_targets
+                ),
+            )
+            if capture is not None:
+                capture["source_delivery"] = proof
+            if reason := proof.get("refusal"):
+                if capture is not None:
+                    capture["source_refusal"] = reason
+                print(f"execution refused: {reason}", file=sys.stderr)
+                return 4
+
+        if framework == "pytest":
             report_directory = None
             if checkout != root:
                 if directory := environment.get("ECI_PYTEST_REPORT_DIRECTORY"):
@@ -4937,11 +4957,8 @@ def run_tests(
                     execution_source=str(checkout.resolve()),
                 )
 
-        if capture is not None and (materialized or source_overlay is not None):
-            kind = "materialized_git_tree" if materialized else "worktree"
-            if source_overlay is not None:
-                kind += "_with_generated"
-            capture["execution_source_kind"] = kind
+        if capture is not None and source_kind != "worktree":
+            capture["execution_source_kind"] = source_kind
     return exit_code
 
 

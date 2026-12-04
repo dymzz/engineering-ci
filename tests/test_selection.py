@@ -1727,9 +1727,12 @@ def test_pytest_runner_propagates_failure_from_one_target(repo):
     assert result == 1
 
 
-def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(repo):
+@pytest.mark.parametrize("name", ["tests.test_pkg", "test_root"])
+def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(
+    repo, name
+):
     path, _ = repo
-    literal = path / "tests.test_pkg"
+    literal = path / name
     literal.mkdir()
     (literal / "test_literal.py").write_text(
         "def test_literal_failure():\n    assert False\n", encoding="utf-8"
@@ -1737,10 +1740,14 @@ def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(rep
     (path / "src" / "native_target_module.py").write_text(
         "def test_imported_module():\n    assert True\n", encoding="utf-8"
     )
+    if name == "test_root":
+        (path / "test_root.py").write_text(
+            "def test_colliding_file(): pass\n", encoding="utf-8"
+        )
     capture = {}
     assert (
         selection.run_tests(
-            ("tests.test_pkg", "native_target_module::test_imported_module"),
+            (name, "native_target_module::test_imported_module"),
             root=path,
             framework="pytest",
             capture=capture,
@@ -1750,12 +1757,12 @@ def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(rep
     assert capture["argv"][-4:] == [
         "--pyargs",
         "--",
-        "./tests.test_pkg",
+        f"./{name}",
         "native_target_module::test_imported_module",
     ]
-    assert "tests.test_pkg/test_literal.py::test_literal_failure" in capture[
-        "stdout"
-    ].replace("\\", "/")
+    assert f"{name}/test_literal.py::test_literal_failure" in capture["stdout"].replace(
+        "\\", "/"
+    )
     assert "1 failed, 1 passed" in capture["stdout"]
 
 
@@ -1878,7 +1885,7 @@ def test_immutable_pytest_consumer_keeps_verified_generated_output(repo, tmp_pat
         framework="pytest",
         expected_tree=tree,
         capture=capture,
-        source_overlay=lambda source: execution._pytest_consumer_view(
+        source_overlay=lambda source: execution._test_consumer_view(
             source,
             artifacts=[
                 (producer, "generated.txt", "file"),

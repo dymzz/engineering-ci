@@ -2259,6 +2259,7 @@ class _ContractNativeDouble:
         self.consumer_sources["tests"] = source
         return types.SimpleNamespace(
             exit_code=0,
+            report={},
             output="controlled pytest output",
             xml="<testsuite/>",
             container=_ContractTestContainer(self),
@@ -3988,6 +3989,7 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
             )
             return types.SimpleNamespace(
                 exit_code=await proc.exit_code(),
+                report={},
                 output=await proc.stdout(),
                 xml="<testsuite/>",
                 container=_make_runtime_unittest_container_class(ws_root)(),
