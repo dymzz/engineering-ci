@@ -115,7 +115,7 @@ engineering-ci hooks run pre-push --repo .
 - **Lefthook（优先评估的成熟调度候选）**：适合真实需要独立只读工具并发、文件快速唤醒或成熟诊断的仓库；但 `glob`、`root`、`{staged_files}` 均非 Index/Push 真实字节证明，且多个 `use_stdin: true` 命令只有一个会收到完整 stdin。采用时，一个 ECI 入口独占 pre-push stdin，一次事件仅构建一次有来源的公共 Source/Plan，不由多个 ECI Profile 分别创建 worktree/重复 Tach。
 - **prek（替代比较项）**：不能与 Lefthook 双安装；需对固定版本的多 ref stdin、目标快照与现有 Hook 兼容性做相同事实核验，不能由工具宣传或默认行为推断。
 - **写入安全**：pre-commit 默认只读，任何工具通过路径读取的实际 staged 字节需由 #66 P0 闭合。Lefthook `stage_fixed` 或自动 `git add` 可能卷入未暂存工作树修改，不能作为默认自动修复模式；明确的 fix 命令另行执行并重新核验受检 Tree。
-- **不重复安装/调度**：已存在的 ECI/Tool Runtime 原生工具与 Check 结果继续消费；Hook 管理不成为二次下载器、二次任务图、重复 Report 解释器或缓存账本。单一事件能并发无冲突的原生 Checks，但真正 Data/PASS 计算依赖、局部失败及同次产物共享由 #86 Dagger DAG/现有执行机制负责。
+- **不重复安装/调度**：已存在的 ECI/Tool Runtime 原生工具与 Check 结果继续消费；单一事件能并发无冲突的原生 Checks，但真正 Data/PASS 计算依赖、局部失败及同次产物共享由 #86 Dagger DAG/现有执行机制负责。
 
 ### 6.2 全阶段工具候选目录及按仓库启用策略
 
@@ -158,7 +158,7 @@ engineering-ci hooks run pre-push --repo .
 - **Trigger Set（触发集合）**：Git 事件或明确调度事件中，哪些路径/对象/条件的变化使该 Check **进入适用性判断**；Lefthook `glob` / `root` 只能作为保守的快速过滤器，不能代替 ECI 当前 `select`/Check 的真实影响决策。匹配到不代表检查已执行；未匹配到也不自动证明原有 PASS 可复用。
 - **Analysis Set（实际分析集合）**：原生命令实际需要读取的 staged 文件、完整包/模块图、依赖、资源反向引用、真实 old→new 接口快照、运行环境等。F/P/R/D/E 描述此集合的形态，**不是**额外工具类型注册表。
 - **Invalidation Set（结果失效集合）**：能够改变 Check 原始结论或覆盖范围的真实输入：被检 Source Tree/文件内容、配置/规则/忽略清单、工具及运行时版本、锁文件/构建定义、导入与反向引用闭包、生成资源、必要外部数据库/服务状态。变化后要么计算新的适用检查并重新执行，要么提供有效的输入/覆盖等价证明；没有证明时不能沿用旧 PASS。对外部漏洞公告、在线链接等非 Git 条件，必须有适用的独立定期/Release 触发或有效期规则，单靠文件 glob 不充分。
-- **联系不变量**：对某 Check 的 Invalidation Set 任意成员发生有效变化时，必须由 Trigger Set 唤醒并由 Analysis Set 覆盖，**或**有 ECI #63 可采信的未受影响证明；不允许 `skipped` / Workflow path-filter 未触发被解释成 `passed`。Check 的实际原生执行属于 ECI #52/#66，历史证据可信接纳属于 #63，最终 Required 完整性仍由 #61 裁决；不新增另一套调度器或缓存账本。
+- **联系不变量**：对某 Check 的 Invalidation Set 任意成员发生有效变化时，必须由 Trigger Set 唤醒并由 Analysis Set 覆盖，**或**有 ECI #63 可采信的未受影响证明；不允许 `skipped` / Workflow path-filter 未触发被解释成 `passed`。Check 的实际原生执行属于 ECI #52/#66，历史证据可信接纳属于 #63，最终 Required 完整性仍由 #61 裁决。
 - **分层保守性**：配置变化可能影响大量文件，应扩大相关 Check 的 Analysis Set（例如 Ruff 配置改动触发受影响 Python 文件检查、Tach 图配置改动触发完整适用依赖图），但**不因此无依据扩大成所有 unittest 和 wheel/CLI smoke**。只对无法判定的**相关** Check 扩大或阻断，明确原因和原始状态。
 
 ### 7.1 执行作用域分类（独立于 pre-commit/commit-msg/pre-push）
@@ -220,7 +220,7 @@ Git Hook Exit（不等于服务端 Required / Release）
 
 ### 7.4 配置与判定数据（复用已有 ECI 公共契约）
 
-每项 Check 的相关信息应**从现有 ECI 对象推导或定点扩展**。下列名称是逻辑视图，**不要求新增同名 `trigger_set`、`analysis_set`、`invalidation_set` 的 TOML/Plan/Report 字段**，更不允许建立第二份工具 Registry、失效算法或执行结果账本：
+每项 Check 的相关信息应**从现有 ECI 对象推导或定点扩展**。下列名称是逻辑视图，**不要求新增同名 `trigger_set`、`analysis_set`、`invalidation_set` 的 TOML/Plan/Report 字段**：
 
 - `hook_phase`、F/P/R/D/E `analysis_scope`、Trigger Set 的输入路径/事件/共享配置和 Invalidation Set 的完整依赖规则及外部有效期；必要时区分根目录与子模块执行上下文。
 - Check ID/适用规则、原生运行输入、实际 Source Tree、受影响模块或旧新契约、工具/规则/锁版本、必要环境与前置条件及真实执行状态。
@@ -306,7 +306,7 @@ PR #72 保持 Draft 的原因是 **本轮 P1 设计/接口收口仍待复审**�
 
 ### 8.4 S1-E 实施入口、共享身份与验收出口（2026-11-15 补充）
 
-本节把 Review 提出的 Git 原生 argv/stdin、合并配置单一 Prepare、逐 Ref Exit 聚合、Glob 误过滤和安装副作用收敛为实施合同；不新增调度器、Registry 或 Required Policy。
+本节把 Review 提出的 Git 原生 argv/stdin、合并配置单一 Prepare、逐 Ref Exit 聚合、Glob 误过滤和安装副作用收敛为实施合同。
 
 #### 8.4.1 pre-push 原生参数与事件/Invocation 身份
 
@@ -425,7 +425,7 @@ PR #102 的实际 `capture_pre_push()`/`persist_event()`/`--json` 产出须统�
 
 #### 8.5.1 首先证明外层收敛，而不是只证明 Job 能启动
 
-- **ECI Event Coordinator** 是逻辑上的一次 Hook 事件控制路径，可以复用现行 ECI CLI/Execution/Plan/Result 能力；不批准第二个 Runner、工作流 FSM、结果数据库或 Check Gate。输入包含真实 pre-commit Index 或 pre-push argv+所有 Ref 元组；生成独立 `invocation_ref` 与逐 Ref 的 `run_ref`/`attempt_ref`；输出为同次、按 Ref 受控的 Source/Selection/执行前 Expected 及可消费的 Source Execution View。
+- **ECI Event Coordinator** 是逻辑上的一次 Hook 事件控制路径，可以复用现行 ECI CLI/Execution/Plan/Result 能力。输入包含真实 pre-commit Index 或 pre-push argv+所有 Ref 元组；生成独立 `invocation_ref` 与逐 Ref 的 `run_ref`/`attempt_ref`；输出为同次、按 Ref 受控的 Source/Selection/执行前 Expected 及可消费的 Source Execution View。
 - **Dispatcher** 使用成熟工具已经支持的静态 Job/Group 条件并行、必要依赖及诊断；每个 Job 消费同次 Event/Ref/Source，产出已有 #52/Runtime Native Check/Result。调度器的 `glob/root` 只作保守唤醒，不承担 Expected 枚举权威或受信 PASS 判定。
 - **Final Reconciliation 是一个外层阶段，不是一次 #104 调用**：Dispatcher 返回后，即使部分 Job 失败、缺失或被过滤，外层 Coordinator 仍须执行该阶段。对多 Ref 的每个可执行 Ref Scope 分别传 `ref_scope_id` 调用 `reconcile_expected_results(expected, ref_scope_id=…, …)`；单 Scope Expected 不传 `ref_scope_id` 或传 `None`（非空会被拒绝为 `expected_ref_scope_unexpected`）；多 Ref 聚合容器不是可执行 Source，不能整体传给 #104。每个 Scope 产生独立 Receipt，再由外层统一汇总未归属 Observations、缺失/失败/unknown 和当前本地策略，形成一个 Git Hook Exit。跨 Ref 的原生 Result 复用仍须 Check/Rule/Source/Baseline/Input/Attempt 等价证明，不能因逐 Ref 调用机械重复执行；一个 Ref PASS 不能掩盖另一个 Ref 的 missing/FAIL。Job Receipt 只在核对实际 Execution Report 与 Job/Run/Attempt 后生成，不能把 Job exit=0 填入 `upstream_verified`。若进程被强制终止，无法保证回执存在，不能伪称完成；可控异常或结果缺失时应禁止成功退出。
 - **Hook Exit** 只聚合当前本地策略下所有 Ref/Check 的执行许可，失败 Ref 不被成功 Ref 覆盖；Native Exit/Check 归因原样保留，不替代 #63/#61 受信和最终 Required 判定。Expected 域未完整认证时必须保留 `partial/unknown`，不能把已运行 Job 的成功当成完整 ExpectedSet。
