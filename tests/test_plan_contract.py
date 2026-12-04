@@ -839,9 +839,6 @@ def test_v2_output_paths_must_be_canonical():
 def test_v2_data_dependency_closure_passes_with_digest_and_refuses_missing_artifact(
     tmp_path, monkeypatch
 ):
-    import os
-    from pathlib import Path
-
     payload_text = '{"schema": 1}\n'
     expected_sha = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
     writer_code = (
@@ -869,20 +866,20 @@ def test_v2_data_dependency_closure_passes_with_digest_and_refuses_missing_artif
         "resolution": "resolved",
         "unresolved_reason": None,
     }
-    seen_env = []
-    monkeypatch.setattr(
-        execution.selection,
-        "run_tests",
-        lambda *a, **k: (
-            seen_env.append(
-                (
-                    Path(os.environ["ENGINEERING_CI_ARTIFACT_DIR"])
-                    / "generated"
-                    / "manifest.json"
-                ).read_text(encoding="utf-8")
-            )
-            or 0
-        ),
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "__init__.py").touch()
+    (tests_dir / "controlled.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "import unittest\n\n"
+        "class Delivery(unittest.TestCase):\n"
+        "    def test_consumes_generated_manifest(self):\n"
+        "        view = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']).resolve()\n"
+        "        self.assertEqual(view, Path.cwd().resolve())\n"
+        "        manifest = view / 'generated' / 'manifest.json'\n"
+        f"        self.assertEqual(manifest.read_text(encoding='utf-8'), {payload_text!r})\n",
+        encoding="utf-8",
     )
 
     plan_ok = _v2_plan(
@@ -892,10 +889,17 @@ def test_v2_data_dependency_closure_passes_with_digest_and_refuses_missing_artif
         tests=["tests.controlled"],
     )
     report_ok = execution.execute(plan_ok, root=tmp_path)
-    assert report_ok["status"] == "passed" and report_ok["exit_code"] == 0
+    assert report_ok["status"] == "passed" and report_ok["exit_code"] == 0, report_ok
     assert report_ok["artifact_closure"][0]["verified"] is True
     assert report_ok["artifact_closure"][0]["sha256"] == expected_sha
-    assert seen_env == [payload_text]
+    tests = report_ok["tests"]
+    assert tests["observation"]["source_delivery"]["consumer_view_closure_verified"]
+    assert (
+        tests["native_result"]["source_ref"]["actual_execution_source"]
+        == "worktree_with_generated"
+    )
+    assert tests["generated_input_refs"][0]["sha256"] == expected_sha
+    assert tests["generated_input_refs"][0] in tests["native_result"]["input_refs"]
     assert not (tmp_path / "generated").exists()
 
     # Verdict == passed WITHOUT writing derived file still blocks consumer!
