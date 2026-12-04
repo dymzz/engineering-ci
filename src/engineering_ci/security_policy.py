@@ -34,6 +34,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .github_cli import ApiError, GitHub
+from .identity import wire
 from .release import manifest as release_manifest
 from .release import verification as release_verification
 
@@ -120,36 +121,21 @@ def _object(name, value, keys):
     return value
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise PolicyError("policy_document_invalid")
-        value[key] = item
-    return value
-
-
 def _load_json(raw, code, limit=MAX_DOCUMENT_BYTES):
     if isinstance(raw, dict):
         return raw
-    if isinstance(raw, bytes):
-        try:
-            raw = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise PolicyError(code) from None
-    if not isinstance(raw, str) or not raw.strip():
-        raise PolicyError(code)
-    if len(raw.encode("utf-8")) > limit:
-        raise PolicyError("policy_size_exceeded")
     try:
-        value = json.loads(raw, object_pairs_hook=_unique)
-    except PolicyError:
-        raise
-    except ValueError:
-        raise PolicyError(code) from None
-    if not isinstance(value, dict):
-        raise PolicyError(code)
-    return value
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        return wire.decode_document(raw, max_bytes=limit).payload
+    except UnicodeEncodeError as error:
+        raise PolicyError(code) from error
+    except wire.WireError as error:
+        domain_code = {
+            "document_duplicate_key": "policy_document_invalid",
+            "document_size_exceeded": "policy_size_exceeded",
+        }.get(error.code, code)
+        raise PolicyError(domain_code) from error
 
 
 def encode(value):

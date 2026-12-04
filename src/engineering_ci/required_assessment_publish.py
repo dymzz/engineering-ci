@@ -29,6 +29,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 
 from . import required_assessment_check as rac
+from .identity import wire
 
 DEFAULT_PROTECTED_WORKFLOW_PATHS = frozenset(
     {
@@ -45,7 +46,6 @@ _WORKFLOW_REF_RE = re.compile(
 )
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_EVIDENCE_REF_FIELDS = frozenset({"name", "version", "path", "sha256"})
 
 
 class RequiredAssessmentPublishError(ValueError):
@@ -77,18 +77,12 @@ def _sha1(value, code):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - _EVIDENCE_REF_FIELDS:
-        raise RequiredAssessmentPublishError(code)
-    record = {
-        "name": _text(value.get("name"), code),
-        "version": _text(value.get("version"), code),
-        "sha256": _text(value.get("sha256"), code).lower(),
-    }
-    if not re.fullmatch(r"[0-9a-f]{64}", record["sha256"]):
-        raise RequiredAssessmentPublishError(code)
-    if value.get("path") is not None:
-        record["path"] = _text(value.get("path"), code)
-    return record
+    try:
+        return wire.parse_evidence_ref(
+            value, wire.EvidenceReferenceKind.NORMALIZED
+        ).as_dict()
+    except wire.WireError as error:
+        raise RequiredAssessmentPublishError(code) from error
 
 
 def _canonical_evidence(value):

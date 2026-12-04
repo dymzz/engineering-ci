@@ -43,6 +43,7 @@ from datetime import datetime
 
 from . import admission as evidence_admission
 from . import expected_checks, reconciliation
+from .identity import wire
 
 UNIVERSE_KIND = "engineering-ci-required-obligations"
 UNIVERSE_VERSION = 1
@@ -79,7 +80,6 @@ CANDIDATE_IDENTITY_FIELDS = (
     "artifact_digest",
     "source_digest",
 )
-_EVIDENCE_REF_FIELDS = frozenset({"name", "version", "path", "sha256"})
 _EXPECTED_ENTRY_FIELDS = (
     "name",
     "check_id",
@@ -168,23 +168,15 @@ def _optional_internal_ref(value, code):
 
 
 def _evidence_ref(value, code, *, allow_prefix=False):
-    if not isinstance(value, dict) or set(value) - _EVIDENCE_REF_FIELDS:
-        raise RequiredAssessmentError(code)
-    _text(value.get("name"), code)
-    version = value.get("version")
-    if not isinstance(version, (str, int)) or isinstance(version, bool):
-        raise RequiredAssessmentError(code)
-    if not str(version):
-        raise RequiredAssessmentError(code)
-    sha256 = value.get("sha256")
-    valid_sha = isinstance(sha256, str) and (
-        bool(_SHA256_RE.fullmatch(sha256))
-        or (allow_prefix and bool(_SHA256_REF_RE.fullmatch(sha256)))
+    kind = (
+        wire.EvidenceReferenceKind.BOUNDED_OR_PREFIXED
+        if allow_prefix
+        else wire.EvidenceReferenceKind.BOUNDED
     )
-    if not valid_sha:
-        raise RequiredAssessmentError(code)
-    if value.get("path") is not None:
-        _text(value["path"], code)
+    try:
+        wire.parse_evidence_ref(value, kind)
+    except wire.WireError as error:
+        raise RequiredAssessmentError(code) from error
     return dict(value)
 
 

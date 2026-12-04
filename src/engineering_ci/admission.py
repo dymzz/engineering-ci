@@ -42,6 +42,7 @@ import json
 import re
 
 from . import check_contract, reconciliation
+from .identity import wire
 
 ADMISSION_KIND = "engineering-ci-evidence-admission"
 ADMISSION_VERSION = 1
@@ -144,22 +145,10 @@ def _digest(value):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - {
-        "name",
-        "version",
-        "path",
-        "sha256",
-    }:
-        raise AdmissionError(code)
-    _text(value.get("name"), code)
-    if not isinstance(value.get("version"), (str, int)) or not str(value["version"]):
-        raise AdmissionError(code)
-    if not isinstance(value.get("sha256"), str) or not _SHA256_RE.fullmatch(
-        value["sha256"]
-    ):
-        raise AdmissionError(code)
-    if value.get("path") is not None:
-        _text(value["path"], code)
+    try:
+        wire.parse_evidence_ref(value, wire.EvidenceReferenceKind.BARE)
+    except wire.WireError as error:
+        raise AdmissionError(code) from error
     return value
 
 

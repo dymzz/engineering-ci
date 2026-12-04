@@ -23,6 +23,8 @@ import json
 import re
 from datetime import datetime
 
+from .identity import wire
+
 HANDOFF_KIND = "engineering-ci-local-actions-handoff"
 HANDOFF_VERSION = 1
 PACKAGE_STATUSES = frozenset({"candidate", "verified", "rejected", "unverified"})
@@ -35,7 +37,6 @@ EXECUTION_BOUNDARY_KINDS = frozenset(
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_EVIDENCE_REF_FIELDS = frozenset({"name", "version", "path", "sha256"})
 _CONSUMER_SCOPE_REQUIRED = frozenset({"action", "target_ref", "phase", "check_ids"})
 _CONSUMER_SCOPE_OPTIONAL = frozenset(
     {"candidate_digest", "scope_id", "event_ref", "expected_set_ref"}
@@ -91,16 +92,12 @@ def _sha256_hex(value, code):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - _EVIDENCE_REF_FIELDS:
-        raise LocalActionsHandoffError(code)
-    record = {
-        "name": _text(value.get("name"), code),
-        "version": _text(value.get("version"), code),
-        "sha256": _sha256_hex(value.get("sha256"), code),
-    }
-    if value.get("path") is not None:
-        record["path"] = _text(value.get("path"), code)
-    return record
+    try:
+        return wire.parse_evidence_ref(
+            value, wire.EvidenceReferenceKind.NORMALIZED
+        ).as_dict()
+    except wire.WireError as error:
+        raise LocalActionsHandoffError(code) from error
 
 
 def _optional_evidence_ref(value, code):

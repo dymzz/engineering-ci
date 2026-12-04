@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import check_contract, hygiene
+from .identity import wire
 
 EXPECTED_VERSION = 1
 EXPECTED_V2 = 2
@@ -1932,33 +1933,12 @@ def _derive_v2_from_profile(
 
 
 def _phase_evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - {
-        "name",
-        "version",
-        "path",
-        "sha256",
-    }:
-        raise ExpectedError(code)
-    name = value.get("name")
-    version = value.get("version")
-    sha = value.get("sha256")
-    if (
-        not isinstance(name, str)
-        or not name.strip()
-        or not isinstance(version, str)
-        or not version.strip()
-        or not isinstance(sha, str)
-        or len(sha) != 64
-        or any(ch not in "0123456789abcdefABCDEF" for ch in sha)
-    ):
-        raise ExpectedError(code)
-    record = {"name": name, "version": version, "sha256": sha.lower()}
-    if value.get("path") is not None:
-        path = value.get("path")
-        if not isinstance(path, str) or not path.strip():
-            raise ExpectedError(code)
-        record["path"] = path
-    return record
+    try:
+        return wire.parse_evidence_ref(
+            value, wire.EvidenceReferenceKind.NORMALIZED
+        ).as_dict()
+    except wire.WireError as error:
+        raise ExpectedError(code) from error
 
 
 def validate_phase_proof(
