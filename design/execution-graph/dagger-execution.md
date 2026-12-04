@@ -43,7 +43,6 @@
 5. 具有宿主/OS/外部副作用约束的检查和动作保留 Host/Provider 原生入口，输出同构结果但不伪装成 Dagger 节点。
 6. 在同一次共享计算节点/Bundle 范围内，严格 `@check`/Enforce、Report 和 Artifact 消费同一原生结果；其严格失败传播属于 B。#61 的最终 Required/Release Gate 在 F 阶段消费已核验结果，不能在 B 阶段被声明为已交付；未执行、取消及基础设施错误不得冒充 PASS。
 
-**不实现：** 自研 Graph Executor、拓扑调度器、统一 Node FSM、Dagger Cache Key 或镜像计算图。
 
 ## 4. 两种入口与增量影响
 - **原生入口** `dagger check --engineering-ci --check=tests` 等：遵守 Dagger 原生 DAG、缓存和 `@check`；**不会因为本设计自动获得 #63 提前证据短路**。
