@@ -3,7 +3,14 @@
 import json
 from pathlib import Path
 
-from engineering_ci import check_contract, native_producer, pytest_contracts
+from engineering_ci import (
+    check_contract,
+    execution,
+    native_producer,
+    pytest_contracts,
+    pytest_tool,
+    selection,
+)
 
 
 def implementation(kind):
@@ -27,7 +34,10 @@ def implementation(kind):
     )
     files = {"dagger/" + name: root / name for name in names}
     if kind != "weaver":
+        files["engineering_ci/execution.py"] = Path(execution.__file__)
         files["engineering_ci/pytest_contracts.py"] = Path(pytest_contracts.__file__)
+        files["engineering_ci/pytest_tool.py"] = Path(pytest_tool.__file__)
+        files["engineering_ci/selection.py"] = Path(selection.__file__)
     return native_producer.implementation("engineering-ci/dagger/" + kind, files)
 
 
@@ -126,10 +136,11 @@ def _downgrade_binding_source(binding):
 
 
 def _pre_execution_closure_verified(proof):
-    return isinstance(proof, dict) and proof.get("source_equivalence_status") in {
-        "verified_equivalent",
-        "unfiltered_identical",
-    }
+    return isinstance(proof, dict) and (
+        proof.get("consumer_view_closure_verified") is True
+        or proof.get("source_equivalence_status")
+        in {"verified_equivalent", "unfiltered_identical"}
+    )
 
 
 async def test_result(
@@ -147,20 +158,15 @@ async def test_result(
     consumed_source=None,
     source_excludes=(),
     pre_execution_proof=None,
+    invocation=None,
 ):
     # This reads the environment of the retained result Container. It never
     # invokes pytest/unittest a second time, and never uses post-exec container
     # file hashes as proof of pre-execution input closure.
     probe = (
-        "import sys,json,platform,importlib.metadata;"
+        "import sys,json,platform;"
         "print(json.dumps({'executable':sys.executable,'python':platform.python_version(),"
-        "'platform':platform.platform(),'tool_version':"
-        + (
-            "importlib.metadata.version('pytest')"
-            if framework == "pytest"
-            else "platform.python_version()"
-        )
-        + "}))"
+        "'platform':platform.platform(),'tool_version':platform.python_version()}))"
     )
     effective_binding = binding
     try:
@@ -170,7 +176,7 @@ async def test_result(
                     ["uv", "run", "--no-sync", "python", "-I", "-c", probe]
                 ).stdout()
             )
-            if container is not None
+            if container is not None and framework == "unittest"
             else {}
         )
         if isinstance(pre_execution_proof, dict):
@@ -219,6 +225,9 @@ async def test_result(
             "status": "unavailable",
             "reason": str(error),
         }
+    observation.update(invocation or {})
+    if item.get("status") in {"unknown", "not_executed"} and invocation:
+        item["observation"] = observation
     impl, hashes = implementation("tests")
     enriched = native_producer.test_check(
         item,

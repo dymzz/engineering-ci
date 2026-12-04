@@ -13,11 +13,21 @@ import sys
 import sysconfig
 import tempfile
 import tomllib
+from contextlib import nullcontext
 from importlib import metadata
 from pathlib import Path
 
 _SESSION_PATH_ENV = "ECI_PYTEST_SESSION_PYTHONPATH"
 _TOOL_PACKAGES = ("pytest", "_pytest")
+MAX_LAUNCH_RECORD_BYTES = 32768
+_TOOL_IDENTITY_FIELDS = (
+    "executable",
+    "tool",
+    "tool_version",
+    "prefix",
+    "python",
+    "platform",
+)
 
 
 class PytestToolError(RuntimeError):
@@ -266,7 +276,9 @@ def _launch(
     # internal launcher parameters never leak into sys.argv.
     sys.argv[:] = [original_argv[0] if original_argv else "", *arguments]
     try:
-        inherited = os.environ.pop(_SESSION_PATH_ENV, "")
+        inherited = os.environ.pop(
+            _SESSION_PATH_ENV, "" if lock_path else os.environ.get("PYTHONPATH", "")
+        )
         # Restore the native ``python -m pytest`` import roots before the tool and
         # its dependencies load, instead of appending them after tool selection.
         cwd_entry = _native_cwd_entry()
@@ -287,21 +299,147 @@ def _launch(
         except Exception as exc:  # noqa: BLE001 - classify errors raised while importing pytest
             reason = f"pytest startup refused: {exc}"
             print(reason, file=sys.stderr)
-            if record_path:
-                Path(record_path).write_text(
-                    json.dumps({"tool_refusal": reason}), encoding="utf-8"
-                )
+            _write_launch_record(record_path, {"state": "refused", "reason": reason})
             return 4
 
-        if record_path:
-            Path(record_path).write_text(json.dumps(record), encoding="utf-8")
+        record.update(
+            state="ready",
+            executable=sys.executable,
+            prefix=sys.prefix,
+            python=sys.version.split()[0],
+            platform=sys.platform,
+        )
         pytest_main_file = Path(record["tool"]).with_name("__main__.py")
         sys.argv[0] = (
             str(pytest_main_file) if pytest_main_file.is_file() else record["tool"]
         )
-        return pytest_main(arguments)
+        _write_launch_record(record_path, record)
+        code = pytest_main(arguments)
+        _write_launch_record(
+            record_path, {**record, "state": "completed", "pytest_exit_code": int(code)}
+        )
+        return code
     finally:
         sys.argv[:] = original_argv
+
+
+def _write_launch_record(path, record):
+    if not path:
+        return
+    target = Path(path)
+    temporary = target.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps(record), encoding="utf-8")
+        temporary.replace(target)
+    except OSError as exc:
+        print(f"Cannot publish pytest launch record: {exc}", file=sys.stderr)
+
+
+def observe_launch(raw, outer_exit_code, *, read_error=None):
+    """Classify one launch using its own record and outer process observation."""
+    observation = {"status": "unknown", "outer_exit_code": outer_exit_code}
+    if read_error is not None:
+        return {
+            **observation,
+            "reason": "pytest_launch_record_unavailable",
+            "diagnostic": read_error,
+        }
+    if not raw:
+        return {**observation, "reason": "pytest_launch_record_missing"}
+    try:
+        if len(raw.encode("utf-8")) > MAX_LAUNCH_RECORD_BYTES:
+            raise ValueError("pytest launch record exceeds its size limit")
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise TypeError("pytest launch record must be an object")
+        state = record.get("state")
+        if (
+            state == "refused"
+            and isinstance(record.get("reason"), str)
+            and record["reason"]
+        ):
+            return {
+                **observation,
+                "status": "refused",
+                "reason": record["reason"],
+                "record": record,
+            }
+        if state not in {"ready", "completed"} or not all(
+            isinstance(record.get(key), str) and record[key]
+            for key in _TOOL_IDENTITY_FIELDS
+        ):
+            raise ValueError(
+                "pytest launch record has an invalid state or tool identity"
+            )
+        if state == "ready":
+            return {
+                **observation,
+                "reason": "pytest_completion_unobserved",
+                "record": record,
+            }
+        native_exit = record.get("pytest_exit_code")
+        if type(native_exit) is not int:
+            raise ValueError("completed pytest launch record has no integer exit")
+        if native_exit != outer_exit_code:
+            return {
+                **observation,
+                "reason": "pytest_outer_exit_mismatch",
+                "record": record,
+            }
+        return {
+            **observation,
+            "status": "completed",
+            "native_exit_code": native_exit,
+            "record": record,
+        }
+    except (TypeError, ValueError, RecursionError) as exc:
+        return {
+            **observation,
+            "reason": "pytest_launch_record_invalid",
+            "diagnostic": str(exc),
+        }
+
+
+def launch_tool_identity(launch):
+    record = launch.get("record", {})
+    if record.get("state") not in {"ready", "completed"}:
+        return {}
+    return {key: record[key] for key in _TOOL_IDENTITY_FIELDS if key in record}
+
+
+def launch_test_result(launch):
+    if launch["status"] == "completed":
+        code = launch["native_exit_code"]
+        return {"status": "passed" if code == 0 else "failed", "exit_code": code}
+    return {
+        "status": "not_executed" if launch["status"] == "refused" else "unknown",
+        "reason": launch["reason"],
+        "exit_code": None,
+    }
+
+
+def launcher_command(
+    arguments,
+    *,
+    python,
+    launcher,
+    candidate_source="",
+    lock_path="",
+    record_path="",
+    source_checkout="",
+):
+    return [
+        os.fspath(python),
+        "-X",
+        "utf8",
+        "-P",
+        os.fspath(launcher),
+        os.fspath(candidate_source),
+        os.fspath(lock_path),
+        os.fspath(record_path),
+        os.fspath(source_checkout),
+        *arguments,
+    ]
 
 
 def run_pytest(
@@ -321,63 +459,78 @@ def run_pytest(
         inherited = os.pathsep.join(filter(None, (str(candidate_source), inherited)))
         environment["PYTHONPATH"] = inherited
     environment[_SESSION_PATH_ENV] = inherited
-    command = [
-        os.fspath(python),
-        "-X",
-        "utf8",
-        "-P",
-        str(Path(__file__).resolve()),
-        str(candidate_source),
-        str(lock_path) if lock_path is not None else "",
-        "",
-        str(source_checkout or root.resolve()) if lock_path is not None else "",
-        *arguments,
-    ]
-    record = {}
-    stdout = stderr = ""
-    try:
-        if capture is None:
-            return subprocess.run(
-                command, cwd=root, env=environment, check=False
-            ).returncode
-        with tempfile.TemporaryDirectory(prefix="eci-pytest-") as directory:
-            record_path = Path(directory) / "launch.json"
-            command[7] = str(record_path)
+    capturing = capture is not None
+    with (
+        tempfile.TemporaryDirectory(prefix="eci-pytest-")
+        if capturing
+        else nullcontext()
+    ) as directory:
+        path = Path(directory) / "launch.json" if directory is not None else None
+        command = launcher_command(
+            arguments,
+            python=python,
+            launcher=Path(__file__).resolve(),
+            candidate_source=candidate_source,
+            lock_path=lock_path if lock_path is not None else "",
+            record_path=path or "",
+            source_checkout=(source_checkout or root.resolve())
+            if lock_path is not None
+            else "",
+        )
+        try:
             result = subprocess.run(
                 command,
                 cwd=root,
                 env=environment,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
+                capture_output=capturing,
+                encoding="utf-8" if capturing else None,
+                errors="replace" if capturing else None,
                 check=False,
             )
-            stdout, stderr = result.stdout, result.stderr
-            if record_path.is_file():
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-            else:
-                record["tool_refusal"] = (
-                    stderr.strip() or "pytest startup produced no launch record"
-                )
-    except OSError as exc:
-        reason = f"pytest is not launchable: {exc}"
-        stderr = reason + "\n"
-        record["tool_refusal"] = reason
-        if capture is None:
+        except OSError as exc:
+            reason = f"pytest is not launchable: {exc}"
             print(reason, file=sys.stderr)
+            if capture is not None:
+                capture.update(
+                    tool_refusal=reason,
+                    stderr=reason + "\n",
+                    argv=command,
+                    launch={
+                        "status": "refused",
+                        "reason": reason,
+                        "outer_exit_code": None,
+                    },
+                )
             return 4
+        if capture is None:
+            return result.returncode
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_LAUNCH_RECORD_BYTES + 1).decode("utf-8")
+        except FileNotFoundError:
+            launch = observe_launch(None, result.returncode)
+        except (OSError, UnicodeError) as exc:
+            launch = observe_launch(None, result.returncode, read_error=str(exc))
+        else:
+            launch = observe_launch(raw, result.returncode)
     capture.update(
-        stdout=stdout,
-        stderr=stderr,
-        argv=command,
-        executable=command[0],
-        execution_source=str(root.resolve()),
-        **record,
+        {
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "argv": command,
+            "executable": command[0],
+            "execution_source": str(root.resolve()),
+            "launch": launch,
+            **launch_tool_identity(launch),
+        }
     )
-    if "tool_refusal" in record:
-        print(record["tool_refusal"], file=sys.stderr)
+    if launch["status"] == "refused":
+        capture["tool_refusal"] = launch["reason"]
+        print(launch["reason"], file=sys.stderr)
         return 4
-    return result.returncode
+    return (
+        result.returncode if launch["status"] == "completed" else result.returncode or 4
+    )
 
 
 if __name__ == "__main__":

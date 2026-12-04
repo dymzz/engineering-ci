@@ -2155,14 +2155,25 @@ def test_index_plan_checks_read_staged_bytes_across_check_families(
         assert hook_checks.prepare(path, binding)["exit_code"] == 0
         report = hook_checks.run_checks(path, binding)
         assert report["exit_code"] == 0, report
+        test_result = report["tests"]["native_result"]
+        assert test_result["source_ref"]["scope_kind"] == "source_members"
+        assert "src/initial.py" in test_result["source_ref"]["verified_input_scope"]
         outcome = hook_checks.reconcile(path, binding)
-        assert outcome["exit_code"] == 0, outcome
+        assert outcome["exit_code"] == 1, outcome
+        receipt = outcome["receipt"]
+        assert receipt["status"] == "partial"
+        assert receipt["trusted"] is False
+        entries = {entry["name"]: entry for entry in receipt["entries"]}
         assert {
-            entry["name"]: entry["binding_status"]
-            for entry in outcome["receipt"]["entries"]
-        } == dict.fromkeys(all_checks, "matched")
-        assert outcome["receipt"]["trusted"] is False
-        assert hook_checks.consume_index_result(path, binding)["exit_code"] == 0
+            name: entries[name]["binding_status"] for name in names
+        } == dict.fromkeys(names, "matched")
+        strict_tests = entries["unittest"]
+        assert strict_tests["native_status"] == "passed"
+        assert strict_tests["binding_status"] == "unknown"
+        assert strict_tests["reason"] == "expected_source_unproven"
+        assert strict_tests["observed_result_ids"] == [test_result["result_id"]]
+        assert strict_tests["selected_result_ids"] == []
+        assert hook_checks.consume_index_result(path, binding)["exit_code"] == 1
     with git_source.materialized_tree(
         path, test_event["index"]["tree"], head=test_event["head_commit"]
     ) as (materialized, _):
@@ -2546,7 +2557,175 @@ def test_execute_keeps_native_pytest_exit_four(repo, tmp_path):
     assert report["reason"] != "index_source_refused"
     assert report["tests"]["status"] == "failed"
     assert report["tests"]["exit_code"] == 4
+    launch = report["tests"]["observation"]["launch"]
+    assert launch["record"]["state"] == "completed"
+    assert launch["native_exit_code"] == 4
     assert report["native_stderr"]
+
+
+def test_execute_retains_outer_exit_when_pytest_completion_is_unobserved(repo):
+    root, _ = repo
+    (root / "tests/test_pkg.py").write_text(
+        "import os\n\ndef test_interrupt(): os._exit(19)\n",
+        encoding="utf-8",
+    )
+    report = execution.execute(
+        plan(["tests/test_pkg.py"], framework="pytest", git={"snapshot": "worktree"}),
+        root=root,
+    )
+    tests = report["tests"]
+    assert report["status"] == "blocked", report
+    assert report["reason"] == "pytest_completion_unobserved"
+    assert tests["status"] == "unknown"
+    assert tests["execution_started"] is None
+    assert "native_result" not in tests
+    assert tests["observation"]["launch"]["outer_exit_code"] == 19
+    assert tests["observation"]["launch"]["record"]["state"] == "ready"
+
+
+@pytest.mark.parametrize("delivery", ["base", "overlay", "corrupt-overlay"])
+def test_pytest_native_result_retains_consumed_source(
+    repo, tmp_path, monkeypatch, delivery
+):
+    root, _ = repo
+    (root / "pyproject.toml").unlink()
+    payload = root / "payload.txt"
+    payload.write_bytes(b"base")
+    expected = "base" if delivery == "base" else "generated"
+    outside = tmp_path / "outside"
+    if delivery == "base":
+        outside.mkdir()
+        (outside / "consumer_input.py").write_text("VALUE = 1\n", encoding="utf-8")
+        monkeypatch.setenv("PYTHONPATH", str(outside))
+    (root / "tests/test_pkg.py").write_text(
+        "from pathlib import Path\n"
+        "def test_input():\n"
+        f"    assert Path('payload.txt').read_text() == {expected!r}\n"
+        "    Path('created-during-pytest').touch()\n"
+        + (
+            "    from consumer_input import VALUE\n    assert VALUE == 1\n"
+            if delivery == "base"
+            else ""
+        ),
+        encoding="utf-8",
+    )
+    config_path = root / "ci-selection.toml"
+    config_text = (
+        'schema_version = 1\nframework = "pytest"\nchecks = []\n'
+        '[[non_code_rules]]\nexact = "trigger.txt"\n'
+        'tests = ["tests/test_pkg.py"]\nreason = "exercise source delivery"\n'
+    )
+    if delivery != "base":
+        config_text += """
+[prerequisite_actions.generate]
+type = "command"
+argv = ["python", "-c", "from pathlib import Path; Path(r'{artifact_dir}/payload.txt').write_bytes(b'generated')"]
+[[dependency_edges]]
+producer_ref = { kind = "prerequisite_action", name = "generate" }
+consumer_ref = { kind = "tests" }
+dependency_kind = "data"
+requires_pass = true
+output_ref = { kind = "file", path = "payload.txt" }
+"""
+    config_path.write_text(config_text, encoding="utf-8")
+    run(root, "add", "-A")
+    run(root, "commit", "-qm", "configure pytest Source")
+    base = run(root, "rev-parse", "HEAD").strip()
+    (root / "trigger.txt").touch()
+    run(root, "add", "trigger.txt")
+    run(root, "commit", "-qm", "select the native test")
+    cfg = selection.load_config(config_path)
+    chosen = selection.select(
+        selection.changeset(root, base=base, mode="commit"), cfg, root=root
+    )
+    value = selection.plan(
+        chosen,
+        config=cfg,
+        config_path=config_path,
+        root=root,
+        tach_validation={
+            "status": "passed",
+            "tach_sha256": selection._digest(root / cfg.tach),
+            "source_tree": chosen.changeset.tree,
+        },
+    )
+    if delivery == "corrupt-overlay":
+        build = execution.build_consumer_view
+
+        def corrupt(source, artifacts):
+            temporary, checkout = build(source, artifacts)
+            (checkout / payload.name).write_bytes(
+                b"corrupted after producer verification"
+            )
+            return temporary, checkout
+
+        monkeypatch.setattr(execution, "build_consumer_view", corrupt)
+
+    report = execution.execute(value, root=root, junit_path=tmp_path / "junit.xml")
+    tests = report["tests"]
+    if delivery == "corrupt-overlay":
+        assert tests["reason"] == "unverified_consumer_view", report
+        assert tests["source_delivery"]["consumer_view_closure_verified"] is False
+        assert "native_result" not in tests
+        assert not (tmp_path / "junit.xml").exists()
+        return
+
+    assert tests["exit_code"] == 0, report
+    native = tests["native_result"]
+    observed = native["evidence"]["observation"]
+    proof = observed["source_delivery"]
+    source = native["source_ref"]
+    assert proof["source_ref"] == source
+    assert proof["base_content_id"] == value["git"]["source_tree_id"]
+    assert source["materialization_ref"] == "sha256:" + proof["consumed_content_id"]
+    assert not Path(observed["execution_source"]).exists()
+    assert (tmp_path / "junit.xml").is_file()
+    assert payload.read_bytes() == b"base"
+    assert not (root / "created-during-pytest").exists()
+    assert source["binding_status"] == "content_digest"
+    assert source["scope_kind"] == "source_members"
+    assert "payload.txt" in source["verified_input_scope"]
+    if delivery == "base":
+        assert proof["consumed_content_id"] == proof["base_content_id"]
+        assert source["actual_execution_source"] == "materialized_git_tree"
+        (outside / "consumer_input.py").write_text("VALUE = 2\n", encoding="utf-8")
+        changed = execution.execute(value, root=root)["tests"]["native_result"]
+        assert changed["native_exit_code"] == 1
+        assert changed["source_ref"] == source
+        assert "consumer_input.py" not in source["verified_input_scope"]
+        expected_check = {**native["check"], "source_ref": source}
+        with pytest.raises(check_contract.CheckContractError) as error:
+            check_contract.validate_expected_instance(expected_check)
+        assert error.value.code == "expected_source_scope_insufficient"
+        stronger = {
+            **expected_check,
+            "source_ref": {**source, "scope_kind": "full_input_closure"},
+        }
+        check_contract.validate_expected_instance(stronger)
+        assert not check_contract.result_matches_expected(native, stronger)
+        assert admission._authenticate_pre_execution_proof(
+            {"status": "verified_candidate_inputs", "source_ref": source},
+            scope_id=None,
+            expected_entry=expected_check,
+            current_authorization=None,
+            pre_execution_authority=None,
+        ) == (False, "pre_execution_source_unverified", None)
+    else:
+        assert proof["consumed_content_id"] != proof["base_content_id"]
+        assert proof["consumer_view_closure_verified"] is True
+        assert (
+            source["actual_execution_source"] == "materialized_git_tree_with_generated"
+        )
+        assert tests["generated_input_refs"] == [
+            {
+                "kind": "generated_input",
+                "input_kind": "file",
+                "producer_ref": {"kind": "prerequisite_action", "name": "generate"},
+                "path": "payload.txt",
+                "sha256": hashlib.sha256(b"generated").hexdigest(),
+            }
+        ]
+        assert tests["generated_input_refs"][0] in native["input_refs"]
 
 
 def test_execute_keeps_native_check_on_pytest_tool_refusal(repo):
@@ -3915,21 +4094,10 @@ def test_a2_index_and_commit_produce_full_input_closure_byte_tree(repo):
         },
     )
     closed_checks = {"whitespace", "forwarding", "docs", "tach"}
+    index_members_verified = (
+        selection.directory_content_id(path) == idx_plan["git"]["source_tree_id"]
+    )
     idx_report = execution.execute(idx_plan, root=path, runner=FakeRunner())
-    assert idx_report["checks"]
-    for check in idx_report["checks"]:
-        assert check["status"] in {"passed", "not_applicable"}, check
-        if not check.get("native_result"):
-            continue
-        sr = check["native_result"]["source_ref"]
-        if check["name"] in closed_checks:
-            assert sr["scope_kind"] == "full_input_closure"
-            assert sr["binding_status"] == "byte_tree"
-            assert sr["materialization_ref"].startswith("sha256:")
-            assert "src/pkg/mod.py" in sr["verified_input_scope"]
-        else:
-            assert sr["scope_kind"] == "changed_paths"
-            assert sr["binding_status"] != "byte_tree"
 
     run(path, "commit", "-q", "-m", "commit mod change")
     head = run(path, "rev-parse", "HEAD").strip()
@@ -3948,21 +4116,33 @@ def test_a2_index_and_commit_produce_full_input_closure_byte_tree(repo):
             "source_tree": cmt_sel.changeset.execution_tree or cmt_sel.changeset.tree,
         },
     )
+    commit_members_verified = (
+        selection.directory_content_id(path) == cmt_plan["git"]["source_tree_id"]
+    )
     cmt_report = execution.execute(cmt_plan, root=path, runner=FakeRunner())
-    assert cmt_report["checks"]
-    for check in cmt_report["checks"]:
-        assert check["status"] in {"passed", "not_applicable"}, check
-        if not check.get("native_result"):
-            continue
-        sr = check["native_result"]["source_ref"]
-        if check["name"] in closed_checks:
-            assert sr["scope_kind"] == "full_input_closure"
-            assert sr["binding_status"] == "byte_tree"
-            assert sr["declared_target_tree"] == idx_cs.index_tree
-            assert sr["materialization_ref"].startswith("sha256:")
-        else:
-            assert sr["scope_kind"] == "changed_paths"
-            assert sr["binding_status"] != "byte_tree"
+    for report, members_verified in (
+        (idx_report, index_members_verified),
+        (cmt_report, commit_members_verified),
+    ):
+        assert report["checks"]
+        for check in report["checks"]:
+            assert check["status"] in {"passed", "not_applicable"}, check
+            if not check.get("native_result"):
+                continue
+            sr = check["native_result"]["source_ref"]
+            if check["name"] in closed_checks:
+                assert sr["scope_kind"] == "full_input_closure"
+                assert sr["binding_status"] == "byte_tree"
+                assert sr["declared_target_tree"] == idx_cs.index_tree
+                assert sr["materialization_ref"].startswith("sha256:")
+                assert "src/pkg/mod.py" in sr["verified_input_scope"]
+            elif check["name"] == "unittest" and members_verified:
+                assert sr["scope_kind"] == "source_members"
+                assert sr["binding_status"] == "content_digest"
+                assert "src/pkg/mod.py" in sr["verified_input_scope"]
+            else:
+                assert sr["scope_kind"] == "changed_paths"
+                assert sr["binding_status"] != "byte_tree"
 
 
 def test_a1_profile_reference_fail_closed_converged_contract(repo):

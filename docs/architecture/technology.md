@@ -28,6 +28,7 @@ relationships only. Maintenance rules: [documentation conventions](../convention
 | Reusable Python CI Workflow | adopted | CI orchestrator | [github-actions](integrations/github-actions.md#reusable-python-ci-workflow) |
 | Ruff | adopted | development, CI | [tools](integrations/tools.md#ruff) |
 | Lefthook | adopted | development, local Git hooks | [tools](integrations/tools.md#lefthook) |
+| Tach | adopted | explicit root import-graph validation and Selection input | [project adoption](selection.md#engineering-ci-project-adoption) |
 | Vulture | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
 | Pyright | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
 | deptry | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |

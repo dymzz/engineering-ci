@@ -51,8 +51,9 @@ argv = ["python", "-m", "your_wheel_smoke"]
 
 - `module_tests` is the only module → test mapping. A shared module without a
   mapping escalates to the full suite (`strict_modules = false` opts out).
-- `non_code_rules` are ordered; `exact` or `prefix` selects one. Unknown paths
-  never silently select zero tests.
+- `non_code_rules` select explicit consumers. Exact matches take precedence
+  over prefixes. A matching test file also selects itself, and deletion keeps
+  the existing escalation to the discovered suite. Unknown paths escalate.
 - `ignored_*` removes documentation/meta changes; those produce `no_tests`, not
   a pass.
 - `prerequisites` names type signals (for example an approved identity commit or
@@ -65,6 +66,30 @@ argv = ["python", "-m", "your_wheel_smoke"]
   and refusal boundaries are defined in the [Dagger integration](integrations/dagger.md#plan-and-link-observation-cache-boundaries).
 - No Knowledge path (`data/catalog/**`, `content/**`) is built into ECI. Its
   domain rules belong in its own config.
+
+## Engineering CI project adoption
+
+The root `tach.toml` describes imports in the shipped `src/engineering_ci`
+package. Tach 0.35.3 generates the dependency lists with `tach sync` and
+validates them with `tach check --exact`. Register new Python module paths in
+the graph when they are added. Existing cycles are part of the observed graph.
+Cycle removal and dependency bans are tracked by #162 B1.
+
+`ci-selection.toml` records test consumers for the audited module groups,
+shared fixtures and test helpers. Strict reverse-closure selection escalates
+when any impacted module lacks a mapping. Review non-import consumers alongside the graph when
+extending mappings. String-based entry points, Dagger sources, configuration
+and fixtures can affect tests through paths that Tach cannot observe. Global
+inputs, shared pytest setup and unknown paths retain conservative escalation.
+
+This project adoption is the first #162 A2 slice after #165 was closed. It uses
+the existing explicit Host Selection and Dagger Tach entry points. Default
+Lefthook Profiles, the Actions classifier and Required evidence keep their
+respective policies. Vulture and Lychee stage adoption and AC-06 require
+separate evidence for their effective scope and actual executions.
+
+See [the repository operations guide](../../guides/common-tasks.md#本仓-tach-与受影响测试)
+for the native commands and the bound Plan query.
 
 ## Git identity
 
@@ -195,10 +220,39 @@ ECI version they run and whose `git` identity is not the object they execute.
 Dagger receives the plan and the consumer source; it executes the selected
 checks/tests in containers and records native results. It must not recompute
 selection from a container without `.git`.
+Selection interprets configured pytest aliases against the selected Source.
+`tests.foo` binds to `tests/foo.py`, and `test_root` binds to `test_root.py`,
+when the corresponding file exists. If a same-named literal also exists,
+Selection writes the file path and any node suffix into the Plan.
+To select a literal path, use `./test_root` or `./tests.foo`. When a configured
+dotted target has only a conflicting literal, Selection reports the ambiguity.
+Discovered files keep their path when a dotted alias would lose information.
+A dotted Source package with a regular `__init__.py` is recorded as an explicit
+directory scope when there is no corresponding mapped file.
+
+Prerequisites compare Source identities. A package directory covers its files,
+a file covers its node selections,
+and distinct nodes, modules and literal paths keep separate identities. Per-ref
+inventory validation recognizes equivalent file and alias labels and checks a
+node's containing file. Native pytest collection determines whether the node
+exists. On a literal collision, membership in the file requires its explicit
+path.
+
+Host and Dagger keep the Plan labels and node selectors in their results.
+Unqualified Plan targets use literal-path precedence in the bound base Source,
+then a mapped file or a Source-backed package. Host uses Git Tree membership and
+a byte-verified temporary checkout for immutable pytest Plans. Dagger resolves
+the same aliases against its base Directory. Verified prerequisite outputs are
+applied to the execution Source on both paths. The shared launcher selects the
+installed pytest and restores the execution directory for native Python module
+lookup. Runtime-only module targets can import from the delivered view, including
+verified generated files. Explicit file and directory arguments remain paths
+when the same invocation uses `--pyargs`.
 
 ### Tach graph validation
 
-The TOML graph is never trusted on its own. `plan.selection` carries
+Use `--json --validate-tach` to record native graph validation. Direct
+`select --run` is diagnostic. `plan.selection` carries
 `requires_tach_check` and a bound `tach_graph_validation`:
 
 - without `--validate-tach`: `{"status": "not_executed"}`;

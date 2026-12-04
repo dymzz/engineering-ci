@@ -17,6 +17,16 @@ from engineering_ci import execution, plan_contract, pytest_tool, selection, wea
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
+SELECTION_APP_CONSUMERS = {
+    "tests.test_execution",
+    "tests.test_expected_checks",
+    "tests.test_hygiene",
+    "tests.test_issue52_githubreceiver_e2e",
+    "tests.test_plan_result",
+    "tests.test_reconciliation",
+    "tests.test_selection",
+    "tests.test_terminal_expected",
+}
 
 
 def run(repo, *args):
@@ -63,6 +73,103 @@ def select(repo, base, *, full=False, include_worktree=True):
         root=repo,
         full=full,
     )
+
+
+@pytest.mark.parametrize(
+    ("path", "expected", "escalation"),
+    [
+        (
+            "src/engineering_ci/powershell_analysis.py",
+            {
+                "tests.test_script_analysis",
+                "tests.test_unified_cli",
+                "tests.test_manual_release",
+                "tests.test_workflow_security_checks",
+            },
+            None,
+        ),
+        (
+            "src/engineering_ci/local_actions_handoff.py",
+            {"tests.test_local_actions_handoff", "tests.test_d_f02_interop"},
+            None,
+        ),
+        (
+            "tests/fixtures/selection-app/tach.toml",
+            SELECTION_APP_CONSUMERS,
+            None,
+        ),
+        (
+            "tests/fixtures/selection-app/tests/test_pkg.py",
+            SELECTION_APP_CONSUMERS | {"tests.fixtures.selection-app.tests.test_pkg"},
+            None,
+        ),
+        (
+            "tests/fixtures/weaver-cicd/.weaver.toml",
+            {
+                "tests.test_weaver",
+                "tests.test_github_receiver",
+                "tests.test_issue52_githubreceiver_e2e",
+                "tests.test_selection",
+                "tests.test_terminal_expected",
+            },
+            None,
+        ),
+        ("tests/test_selection.py", {"tests.test_selection"}, None),
+        (
+            "tests/test_dependency_security.py",
+            {"tests.test_dependency_security", "tests.test_dependency_security_git"},
+            None,
+        ),
+        (
+            "tests/test_release_manifest.py",
+            {"tests.test_release_manifest", "tests.test_manual_release"},
+            None,
+        ),
+        (
+            "tests/test_reconciliation.py",
+            {"tests.test_reconciliation", "tests.test_workflow_security_checks"},
+            None,
+        ),
+        (
+            "tests/test_security_policy.py",
+            {"tests.test_security_policy", "tests.test_workflow_security_checks"},
+            None,
+        ),
+        ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
+        ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
+        ("config/unclassified.toml", set(), "Unknown or unmapped path"),
+        ("tach.toml", set(), "Global configuration modified"),
+        ("tests/conftest.py", set(), "Global configuration modified"),
+    ],
+)
+def test_repository_selection_adoption_uses_audited_edges(path, expected, escalation):
+    changeset = selection.ChangeSet(
+        root=ROOT,
+        base_ref="base",
+        head_ref="target",
+        base_commit=None,
+        head_commit=None,
+        tree=None,
+        paths=(path,),
+        worktree_dirty=True,
+        complete=True,
+    )
+    policy = config(ROOT)
+    result = selection.select(changeset, policy, root=ROOT)
+
+    if escalation is not None:
+        assert result.status == "escalated"
+        assert "tests.test_selection" in result.tests
+        assert "tests.test_execution" in result.tests
+        assert escalation in result.escalation_reason
+    else:
+        assert result.status == "targeted"
+        assert not result.full_tests
+        assert expected == set(result.tests)
+        assert all(
+            (ROOT / Path(*target.split("."))).with_suffix(".py").is_file()
+            for target in result.tests
+        )
 
 
 def test_plan_validator_accepts_all_actual_selector_scope_states(repo):
@@ -186,8 +293,15 @@ def test_unknown_path_escalates_instead_of_zero_tests(repo):
     assert result.tests
 
 
-def test_deleted_test_file_escalates(repo):
+@pytest.mark.parametrize("mapped", [False, True])
+def test_deleted_test_file_escalates(repo, mapped):
     path, base = repo
+    if mapped:
+        with (path / "ci-selection.toml").open("a", encoding="utf-8") as stream:
+            stream.write(
+                '\n[[non_code_rules]]\nprefix = "tests/"\n'
+                'tests = ["tests.test_other"]\nreason = "shared test fixture"\n'
+            )
     (path / "tests/test_pkg.py").unlink()
     result = select(path, base)
     assert result.escalated is True
@@ -494,12 +608,19 @@ def test_unittest_runner_propagates_failure(repo):
 
 def test_pytest_runner_accepts_multiple_targets_in_one_execution(repo):
     path, _ = repo
+    capture = {}
     result = selection.run_tests(
-        ("tests/test_pkg.py", "tests/test_sub.py"),
+        ("tests.test_pkg::PackageTests::test_ok", "tests/test_sub.py"),
         root=path,
         framework="pytest",
+        capture=capture,
     )
     assert result == 0
+    assert capture["argv"][-3:] == [
+        "--",
+        "tests/test_pkg.py::PackageTests::test_ok",
+        "tests/test_sub.py",
+    ]
 
 
 def test_pytest_runner_uses_installed_console_script_not_candidate_module(repo):
@@ -1340,12 +1461,12 @@ def test_pytest_runner_preserves_native_sys_argv(repo, managed_eci):
         "import json, sys\nfrom pathlib import Path\n\n"
         "def test_native_argv():\n"
         "    Path('test-argv.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n"
-        "    assert sys.argv[1:] == ['-q', 'tests/test_pkg.py']\n",
+        "    assert sys.argv[1:] == ['-q', '--', 'tests/test_pkg.py']\n",
         encoding="utf-8",
     )
 
     native = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests/test_pkg.py"],
+        [sys.executable, "-m", "pytest", "-q", "--", "tests/test_pkg.py"],
         cwd=root,
         capture_output=True,
         text=True,
@@ -1591,6 +1712,27 @@ def test_pytest_runner_tool_refusal_for_unlaunchable_python(repo, tmp_path):
     assert "tool" not in capture
 
 
+@pytest.mark.parametrize(
+    ("record", "read_error", "reason"),
+    [
+        (None, None, "pytest_launch_record_missing"),
+        ("{", None, "pytest_launch_record_invalid"),
+        (None, "unreadable", "pytest_launch_record_unavailable"),
+    ],
+)
+def test_pytest_launch_evidence_failure_preserves_outer_exit(
+    record, read_error, reason
+):
+    observed = pytest_tool.observe_launch(record, 4, read_error=read_error)
+    assert observed["outer_exit_code"] == 4
+    assert observed["reason"] == reason
+    assert pytest_tool.launch_test_result(observed) == {
+        "status": "unknown",
+        "reason": reason,
+        "exit_code": None,
+    }
+
+
 def test_pytest_runner_propagates_failure_from_one_target(repo):
     path, _ = repo
     (path / "tests/test_sub.py").write_text(
@@ -1599,11 +1741,292 @@ def test_pytest_runner_propagates_failure_from_one_target(repo):
         encoding="utf-8",
     )
     result = selection.run_tests(
-        ("tests/test_pkg.py", "tests/test_sub.py"),
+        ("tests/test_pkg.py", "tests.test_sub"),
         root=path,
         framework="pytest",
     )
-    assert result != 0
+    assert result == 1
+
+
+@pytest.mark.parametrize("name", ["tests.test_pkg", "test_root"])
+def test_pytest_runner_keeps_a_literal_target_when_module_fallback_is_needed(
+    repo, name
+):
+    path, _ = repo
+    literal = path / name
+    literal.mkdir()
+    (literal / "test_literal.py").write_text(
+        "def test_literal_failure():\n    assert False\n", encoding="utf-8"
+    )
+    (path / "src" / "native_target_module.py").write_text(
+        "def test_imported_module():\n    assert True\n", encoding="utf-8"
+    )
+    if name == "test_root":
+        (path / "test_root.py").write_text(
+            "def test_colliding_file(): pass\n", encoding="utf-8"
+        )
+    capture = {}
+    assert (
+        selection.run_tests(
+            (name, "native_target_module::test_imported_module"),
+            root=path,
+            framework="pytest",
+            capture=capture,
+        )
+        == 1
+    )
+    assert capture["argv"][-4:] == [
+        "--pyargs",
+        "--",
+        f"./{name}",
+        "native_target_module::test_imported_module",
+    ]
+    assert f"{name}/test_literal.py::test_literal_failure" in capture["stdout"].replace(
+        "\\", "/"
+    )
+    assert "1 failed, 1 passed" in capture["stdout"]
+
+
+@pytest.mark.parametrize("origin", ["module", "non_code"])
+def test_configured_pytest_target_and_prerequisite_keep_file_identity(repo, origin):
+    path, _ = repo
+    literal = path / "tests.test_pkg"
+    literal.mkdir()
+    (literal / "test_wrong.py").write_text("def test_wrong(): pass\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "track a literal collision")
+    base = run(path, "rev-parse", "HEAD").strip()
+    alias = "tests.test_pkg::PackageTests::test_ok"
+    if origin == "module":
+        changed = path / "src/pkg/sub.py"
+    else:
+        changed = path / "data/input.txt"
+        changed.parent.mkdir(exist_ok=True)
+    changed.write_text("# changed\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "change a configured input")
+    policy = dataclasses.replace(
+        config(path),
+        framework="pytest",
+        strict_modules=False,
+        module_tests={"pkg.sub": (alias,)},
+        non_code_rules=(
+            selection.NonCodeRule(None, "data/input.txt", (alias,), "fixture"),
+        ),
+        prerequisites={
+            "alias": ("tests.test_pkg",),
+            "file": ("tests/test_pkg.py",),
+            "node": ("./tests/test_pkg.py::PackageTests",),
+            "different_node": ("tests/test_pkg.py::PackageTests::other",),
+            "literal": ("./tests.test_pkg",),
+        },
+    )
+    chosen = selection.select(changes(path, base, mode="commit"), policy, root=path)
+    assert chosen.tests == ("tests/test_pkg.py::PackageTests::test_ok",)
+    assert chosen.base_prerequisites == {"alias", "file", "node"}
+
+
+def test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_path(
+    repo,
+):
+    path, _ = repo
+    (path / ".gitignore").write_text(
+        "/tests.test_pkg/\n/tests/test_wrong.py\n/tests/_eci_pytest_scope.py\n",
+        encoding="utf-8",
+    )
+    (path / "tests/test_pkg.py").write_text(
+        "def test_bound_failure():\n    assert False, 'expected bound failure'\n",
+        encoding="utf-8",
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "bind the test Source")
+    tree = run(path, "rev-parse", "HEAD^{tree}").strip()
+    kwargs = {"root": path, "framework": "pytest", "expected_tree": tree}
+    before = {}
+    assert selection.run_tests(("tests.test_pkg",), capture=before, **kwargs) == 1
+
+    literal = path / "tests.test_pkg"
+    literal.mkdir()
+    (literal / "test_wrong.py").write_text("def test_wrong(): pass\n", encoding="utf-8")
+    (path / "tests/test_wrong.py").write_text(
+        "def test_ignored_child(): assert False\n", encoding="utf-8"
+    )
+    (path / "tests/_eci_pytest_scope.py").touch()
+    assert not run(path, "status", "--porcelain")
+    after = {}
+    assert selection.run_tests(("tests.test_pkg",), capture=after, **kwargs) == 1
+    assert before["argv"][8:] == after["argv"][8:]
+    assert after["argv"][-1] == "tests/test_pkg.py"
+    assert "test_bound_failure" in after["stdout"]
+    assert after["execution_source_kind"] == "materialized_git_tree"
+    directory = {}
+    assert (
+        selection.run_tests(("./tests",), capture=directory, full_suite=True, **kwargs)
+        == 1
+    )
+    assert "test_ignored_child" not in directory["stdout"]
+    assert "--full-suite" not in directory["argv"]
+    refused = {}
+    assert selection.run_tests(("./tests.test_pkg",), capture=refused, **kwargs) == 4
+    assert refused == {"source_refusal": "pytest_target_source_mismatch"}
+
+
+def test_immutable_pytest_consumer_keeps_verified_generated_output(repo, tmp_path):
+    path, _ = repo
+    (path / ".gitignore").write_text("/tests/test_overlay.py\n", encoding="utf-8")
+    (path / "tests/test_pkg.py").write_text(
+        "import os\nfrom pathlib import Path\n\n"
+        "def test_generated():\n"
+        "    file = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']) / 'generated.txt'\n"
+        "    assert file.read_text() == 'producer output'\n",
+        encoding="utf-8",
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "bind the generated-output consumer")
+    tree = run(path, "rev-parse", "HEAD^{tree}").strip()
+    producer = tmp_path / "generated-producer"
+    producer.mkdir()
+    (producer / "generated.txt").write_text("producer output", encoding="utf-8")
+    (producer / "tests.test_pkg").mkdir()
+    (producer / "tests.test_pkg/test_alias.py").write_text(
+        "def test_wrong_alias(): assert False\n", encoding="utf-8"
+    )
+    (producer / "tests").mkdir()
+    (producer / "tests/test_overlay.py").write_text(
+        "def test_generated_target(): pass\n", encoding="utf-8"
+    )
+    (path / "tests/test_overlay.py").write_text(
+        "def test_wrong_ignored_source(): assert False\n", encoding="utf-8"
+    )
+    assert not run(path, "status", "--porcelain")
+    capture = {}
+    result = selection.run_tests(
+        ("tests.test_pkg", "tests/test_overlay.py"),
+        root=path,
+        framework="pytest",
+        expected_tree=tree,
+        capture=capture,
+        source_overlay=lambda source: execution._test_consumer_view(
+            source,
+            artifacts=[
+                (producer, "generated.txt", "file"),
+                (producer, "tests.test_pkg/test_alias.py", "file"),
+                (producer, "tests/test_overlay.py", "file"),
+            ],
+        ),
+    )
+    assert result == 0
+    assert capture["argv"][-2:] == ["tests/test_pkg.py", "tests/test_overlay.py"]
+    assert "2 passed" in capture["stdout"]
+    assert capture["execution_source_kind"] == "materialized_git_tree_with_generated"
+    assert not (path / "generated.txt").exists()
+
+
+@pytest.mark.parametrize("destination", [None, "explicit reports", "disabled"])
+def test_bound_pytest_keeps_reports_after_source_cleanup(
+    repo, monkeypatch, destination
+):
+    root, _ = repo
+    candidate = root / "src/engineering_ci"
+    candidate.mkdir()
+    (candidate / "__init__.py").touch()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "engineering-ci"\n', encoding="utf-8"
+    )
+    (root / "uv.lock").write_text(
+        f'[[package]]\nname = "pytest"\nversion = "{pytest.__version__}"\n'
+        f'[[package]]\nname = "pytest-reportlog"\nversion = "{importlib.metadata.version("pytest-reportlog")}"\n',
+        encoding="utf-8",
+    )
+    for file in ("conftest.py", "_eci_pytest_report.py", "_eci_pytest_scope.py"):
+        shutil.copyfile(ROOT / "tests" / file, root / "tests" / file)
+    (root / "tests/test_pkg.py").write_text(
+        "def test_native_failure(): assert False\n", encoding="utf-8"
+    )
+    run(root, "add", "-A")
+    run(root, "commit", "-qm", "bind the report producer")
+    tree = run(root, "rev-parse", "HEAD^{tree}").strip()
+    monkeypatch.delenv("ECI_PYTEST_REPORT_DIRECTORY", raising=False)
+    monkeypatch.delenv("ECI_PYTEST_NO_AUTO_REPORT", raising=False)
+    if destination == "disabled":
+        monkeypatch.setenv("ECI_PYTEST_NO_AUTO_REPORT", "1")
+    elif destination:
+        monkeypatch.setenv("ECI_PYTEST_REPORT_DIRECTORY", destination)
+
+    native = {}
+    assert (
+        selection.run_tests(
+            ["tests.test_pkg"],
+            root=root,
+            expected_tree=tree,
+            framework="pytest",
+            capture=native,
+        )
+        == 1
+    ), native
+    assert not Path(native["execution_source"]).exists()
+    if destination == "disabled":
+        assert "pytest_report_directory" not in native
+        assert not (root / ".artifacts/pytest").exists()
+        return
+    report_dir = Path(native["pytest_report_directory"])
+    if destination:
+        assert report_dir == root / destination
+    else:
+        assert report_dir.parent == root / ".artifacts/pytest"
+    assert {file.name for file in report_dir.iterdir()} == {
+        "metadata.json",
+        "summary.json",
+        "pytest-reportlog.jsonl",
+        "junit.xml",
+    }
+    summary = json.loads((report_dir / "summary.json").read_bytes())
+    assert summary["exitstatus"] == 1 and summary["report_sealed"]
+    assert "test_native_failure" in (report_dir / "junit.xml").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("mode", ["worktree", "commit"])
+def test_pytest_discovery_preserves_paths_that_cannot_use_dotted_names(repo, mode):
+    path, _ = repo
+    collision = path / "tests.test_pkg"
+    collision.mkdir()
+    (collision / "test_literal.py").write_text("# collision\n", encoding="utf-8")
+    extended = path / "tests" / "fixture.v1" / "test_extra.py"
+    extended.parent.mkdir()
+    extended.write_text("# fixture\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "track both forms")
+    base = run(path, "rev-parse", "HEAD").strip()
+    extended.write_text("# changed fixture\n", encoding="utf-8")
+    with (path / "tests/test_pkg.py").open("a", encoding="utf-8") as stream:
+        stream.write("\n# changed module\n")
+    if mode == "commit":
+        run(path, "add", "-A")
+        run(path, "commit", "-qm", "modify discovered files")
+    policy = dataclasses.replace(
+        config(path),
+        framework="pytest",
+        prerequisites={"legacy": ("tests.test_pkg",)},
+    )
+    scope = changes(path, base, mode=mode)
+    targeted = selection.select(scope, policy, root=path)
+    assert set(targeted.tests) == {
+        "tests/test_pkg.py",
+        "tests/fixture.v1/test_extra.py",
+    }
+    assert targeted.base_prerequisites == {"legacy"}
+    full = selection.select(scope, policy, root=path, full=True)
+    assert set(targeted.tests) <= set(full.tests)
+    assert "tests.test_pkg" not in full.tests
+
+
+def test_select_rejects_tach_validation_without_json(capsys):
+    with pytest.raises(SystemExit) as raised:
+        selection.main(["--run", "--validate-tach"])
+    assert raised.value.code == 2
+    assert "--validate-tach requires --json" in capsys.readouterr().err
 
 
 def test_pytest_runner_writes_junit_and_preserves_exit(repo, tmp_path):

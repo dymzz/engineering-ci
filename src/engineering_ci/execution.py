@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import (
@@ -3951,9 +3952,7 @@ def _verified_check_source_ref(
             hygiene_config=loaded_hyg,
             item=item,
         )
-        and not _closed_tree_check(
-            plan, name, resolved_root, base_path, execution_context, sources_config
-        )
+        and not _closed_tree_check(plan, name, resolved_root, base_path, sources_config)
     ):
         return None
     git = plan.get("git") or {}
@@ -4135,10 +4134,10 @@ def _canonical_sha256(value):
     )
 
 
-def _closed_tree_check(plan, name, root, base_path, execution_context, sources_config):
+def _closed_tree_check(plan, name, root, base_path, sources_config):
     git = plan["git"]
     if (
-        name not in {"forwarding", "source", "unittest", "pytest"}
+        name not in {"forwarding", "source"}
         or root != base_path
         or git.get("snapshot") not in {"index", "commit", "push", "pr_merge"}
         or not git.get("source_tree_id")
@@ -4147,35 +4146,24 @@ def _closed_tree_check(plan, name, root, base_path, execution_context, sources_c
         return False
     if name == "forwarding":
         return True
-    if name == "source":
-        config, path, _, error = _load_verified_config(
-            plan,
-            root,
-            sources_config,
-            key="sources",
-            default_name="ci-sources.toml",
-            loader=sources.load_config,
-            error_type=sources.SourcesError,
-            identity_fn=sources.config_identity,
-        )
-        return (
-            error is None
-            and config is not None
-            and not config.require_text_unset
-            and path.is_relative_to(root)
-            and all(
-                (root / candidate).resolve().is_relative_to(root)
-                for candidate in (config.manifest, *config.acquired_roots)
-            )
-        )
-    chosen = plan["selection"]
+    config, path, _, error = _load_verified_config(
+        plan,
+        root,
+        sources_config,
+        key="sources",
+        default_name="ci-sources.toml",
+        loader=sources.load_config,
+        error_type=sources.SourcesError,
+        identity_fn=sources.config_identity,
+    )
     return (
-        name == chosen.get("framework", "unittest")
-        and bool(chosen.get("tests"))
-        and (root / chosen.get("src_root", "src")).resolve().is_relative_to(root)
-        and (
-            execution_context == "dagger_export"
-            or not (root / "pyproject.toml").is_file()
+        error is None
+        and config is not None
+        and not config.require_text_unset
+        and path.is_relative_to(root)
+        and all(
+            (root / candidate).resolve().is_relative_to(root)
+            for candidate in (config.manifest, *config.acquired_roots)
         )
     )
 
@@ -6608,6 +6596,91 @@ def run_host_check(
     return decorated[0]
 
 
+@contextmanager
+def _test_consumer_view(source, *, artifacts):
+    try:
+        temporary, checkout = build_consumer_view(source, artifacts)
+    except ExecutionError as error:
+        raise selection.SelectionError(error.code) from error
+    except OSError as error:
+        raise selection.SelectionError("data_consumer_view_unavailable") from error
+    with temporary:
+        yield checkout
+
+
+def test_source_members(root):
+    """Hash regular members of the observed test Source."""
+    if files := _all_source_entries(root):
+        return selection.worktree_content_binding(root, files, require_files=True)
+    return None
+
+
+def test_source_reference(plan, *, kind, content_id, binding):
+    """Bind verified Source bytes without asserting a closed test environment."""
+    source = native_producer.source_reference(plan, actual=kind)
+    source["materialization_ref"] = f"sha256:{content_id}"
+    if binding and binding.get("paths") and not binding.get("unverified_paths"):
+        source.update(
+            content_digest=binding["digest"],
+            verified_input_scope=sorted(binding["paths"]),
+            binding_status="content_digest",
+            scope_kind="source_members",
+        )
+    return source
+
+
+def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
+    """Retain the pre-execution Source for the invocation that consumes it."""
+    materialized = kind.startswith("materialized_git_tree")
+    expected = plan["git"].get("source_tree_id")
+    if kind == "worktree" and not expected:
+        return None
+    proof = {
+        "equivalence_verified_at": "pre_execution",
+        "source_equivalence_status": "unproven",
+    }
+    if base != checkout:
+        try:
+            verified = _verify_consumer_view_closure(base, checkout, generated_inputs)
+        except OSError as error:
+            return {
+                **proof,
+                "source_equivalence_status": "unproven",
+                "source_equivalence_reason": str(error),
+                "refusal": "consumer_view_verification_unavailable",
+            }
+        proof["consumer_view_closure_verified"] = verified
+        if not verified:
+            reason = "unverified_consumer_view"
+            return {**proof, "source_equivalence_status": reason, "refusal": reason}
+        proof["source_equivalence_status"] = "verified_consumer_view"
+    try:
+        base_id = selection.directory_content_id(base)
+        view_id = (
+            selection.directory_content_id(checkout) if base != checkout else base_id
+        )
+    except OSError as error:
+        proof["source_metadata_error"] = str(error)
+        return proof
+    if kind == "worktree" and base_id != expected:
+        return proof
+    proof.update(
+        base_content_id=base_id,
+        consumed_content_id=view_id,
+    )
+    if materialized and expected not in (None, base_id):
+        reason = "source_tree_mismatch"
+        return {**proof, "source_equivalence_status": reason, "refusal": reason}
+    if base == checkout:
+        proof["source_equivalence_status"] = (
+            "verified_materialized_tree" if materialized else "verified_worktree"
+        )
+    proof["source_ref"] = test_source_reference(
+        plan, kind=kind, content_id=view_id, binding=test_source_members(checkout)
+    )
+    return proof
+
+
 def _blocked_consumer_entry(name, selected_status, reason, blocked_by):
     return {
         "name": name,
@@ -6621,19 +6694,32 @@ def _blocked_consumer_entry(name, selected_status, reason, blocked_by):
     }
 
 
-def _record_test_execution(report, native, exit_code):
+def _record_test_execution(report, native, exit_code, *, generated_inputs=()):
+    from engineering_ci import pytest_tool
+
+    report["native_stdout"] = native.get("stdout", "")
+    report["native_stderr"] = native.get("stderr", "")
+    launch = native.get("launch")
     for kind in ("source_refusal", "tool_refusal"):
         if reason := native.get(kind):
             report["tests"] = {"status": "not_executed", "reason": reason, kind: reason}
+            if launch:
+                report["tests"].update(launch=launch, argv=native.get("argv"))
+            if proof := native.get("source_delivery"):
+                report["tests"]["source_delivery"] = proof
             return True
-    report["native_stdout"] = native.get("stdout", "")
-    report["native_stderr"] = native.get("stderr", "")
-    report["tests"] = {
-        "status": "passed" if exit_code == 0 else "failed",
-        "exit_code": exit_code,
-        "observation": native,
-    }
-    return False
+    verdict = (
+        pytest_tool.launch_test_result(launch)
+        if launch
+        else {
+            "status": "passed" if exit_code == 0 else "failed",
+            "exit_code": exit_code,
+        }
+    )
+    report["tests"] = {**verdict, "observation": native}
+    if generated_inputs:
+        report["tests"]["generated_input_refs"] = generated_inputs
+    return verdict["status"] == "unknown"
 
 
 def _execute_with_dependencies(
@@ -6981,14 +7067,14 @@ def _execute_with_dependencies(
             }
         else:
             native = {}
-            temporary = None
-            test_root = root
-            artifact_env = artifact_root
+            test_options = {}
+            generated_refs = generated_input_refs(closure_records, {"kind": "tests"})
             if test_files:
-                temporary, test_root = build_consumer_view(root, test_files)
-                artifact_env = test_root
+                test_options["source_overlay"] = functools.partial(
+                    _test_consumer_view, artifacts=test_files
+                )
             previous_env = os.environ.get("ENGINEERING_CI_ARTIFACT_DIR")
-            os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_env)
+            os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
             test_expected_tree = (
                 expected_tree
                 if (
@@ -7000,7 +7086,7 @@ def _execute_with_dependencies(
             try:
                 exit_code = selection.run_tests(
                     tests,
-                    root=test_root,
+                    root=root,
                     framework=framework,
                     src_root=chosen.get("src_root", "src"),
                     expected_tree=test_expected_tree,
@@ -7012,15 +7098,19 @@ def _execute_with_dependencies(
                     capture=native,
                     full_suite=bool(chosen.get("full_tests")),
                     source_checkout=root.resolve(),
+                    observe_source=functools.partial(
+                        _observe_test_source, plan, generated_inputs=generated_refs
+                    ),
+                    **test_options,
                 )
             finally:
                 if previous_env is None:
                     os.environ.pop("ENGINEERING_CI_ARTIFACT_DIR", None)
                 else:
                     os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = previous_env
-                if temporary is not None:
-                    temporary.cleanup()
-            test_refused = _record_test_execution(report, native, exit_code)
+            test_refused = _record_test_execution(
+                report, native, exit_code, generated_inputs=generated_refs
+            )
 
     checks_out = [check_cache[item.get("name")] for item in selected]
     omitted = omitted_hygiene_checks(
@@ -7122,25 +7212,15 @@ def _test_target_inputs(plan, expected=None):
     return refs
 
 
-def test_input_binding(plan, *, root, execution_context, source_snapshots):
+def test_input_binding(plan, *, root, execution_context, source):
     """Bind a selected framework invocation to its rules and observed Source."""
-    if not plan or source_snapshots is None:
+    if not plan or source is None:
         return None
     framework = plan["selection"].get("framework", "unittest")
-    source = _verified_check_source_ref(
-        plan,
-        framework,
-        {},
-        root=root,
-        execution_context=execution_context,
-        source_snapshots=source_snapshots,
-    )
-    if source is None:
-        return None
     try:
         rule, _, config = _independent_rule_for_check(plan, framework, root=root)
     except ExecutionError:
-        return None
+        return {"source_ref": source}
     expected = next(
         (
             item
@@ -7160,32 +7240,35 @@ def test_input_binding(plan, *, root, execution_context, source_snapshots):
     }
 
 
-def _finalize_report(report, *, plan, root, source_snapshots=None):
+def _finalize_report(report, *, plan, root):
     tests = report.get("tests") or {}
     if tests.get("observation") and not tests.get("check_contract"):
         origin, _, parent = _result_origin_and_runner(report["execution_context"])
-        from engineering_ci import pytest_tool
+        observation = tests["observation"]
+        actual = observation.get("execution_source_kind", "worktree")
+        consumed_source = (observation.get("source_delivery") or {}).get("source_ref")
+        implementation_sources = {
+            "engineering_ci/execution.py": Path(__file__),
+            "engineering_ci/selection.py": Path(selection.__file__),
+        }
+        if report["framework"] == "pytest":
+            from engineering_ci import pytest_tool
 
+            implementation_sources.update(pytest_tool.implementation_sources())
+        elif actual.startswith("materialized_git_tree"):
+            implementation_sources["engineering_ci/git_source.py"] = Path(
+                git_source.__file__
+            )
         impl, hashes = native_producer.implementation(
-            "engineering-ci/host/tests",
-            {
-                "engineering_ci/execution.py": Path(__file__),
-                "engineering_ci/selection.py": Path(selection.__file__),
-                **(
-                    pytest_tool.implementation_sources()
-                    if report["framework"] == "pytest"
-                    else {"engineering_ci/pytest_tool.py": Path(pytest_tool.__file__)}
-                ),
-            },
+            "engineering-ci/host/tests", implementation_sources
         )
         native_producer.test_check(
             tests,
             framework=report["framework"],
             targets=report["targets"],
-            observation={**tests["observation"], "parent_execution_context": parent},
-            source=native_producer.source_reference(
-                report.get("plan"), actual="worktree"
-            ),
+            observation={**observation, "parent_execution_context": parent},
+            source=consumed_source
+            or native_producer.source_reference(report.get("plan"), actual=actual),
             context=report["execution_identity"],
             impl=impl,
             origin=origin,
@@ -7196,7 +7279,7 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
                 plan,
                 root=root,
                 execution_context=report["execution_context"],
-                source_snapshots=source_snapshots,
+                source=consumed_source,
             ),
         )
         tests["implementation_sources"] = hashes
@@ -7228,12 +7311,13 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
         item for item in report["prerequisites"] if item.get("status") == "not_executed"
     ]
     unresolved = [item for item in report["checks"] if item.get("status") == "unknown"]
-    if report.get("targets") and tests_res.get("status") == "not_executed":
+    if report.get("targets") and tests_res.get("status") in {"not_executed", "unknown"}:
         unfinished.append(tests_res)
     invalid_contract = [
         item
         for item in report["checks"]
-        if item.get("check_contract", {}).get("status") not in {"valid", "not_started"}
+        if item.get("check_contract", {}).get("status")
+        not in {"valid", "not_started", "unobserved"}
     ]
     artifact_blocked = [
         entry
@@ -7300,7 +7384,8 @@ def _finalize_report(report, *, plan, root, source_snapshots=None):
         report["exit_code"] = 5
         specific = (
             tests_res.get("reason")
-            if tests_res.get("status") == "not_executed" and tests_res.get("reason")
+            if tests_res.get("status") in {"not_executed", "unknown"}
+            and tests_res.get("reason")
             else next(
                 (
                     entry.get("reason")
@@ -7607,6 +7692,7 @@ def execute(
             capture=native,
             full_suite=bool(chosen.get("full_tests")),
             source_checkout=root.resolve(),
+            observe_source=functools.partial(_observe_test_source, plan),
         )
         test_refused = _record_test_execution(report, native, exit_code)
     else:
@@ -7652,9 +7738,7 @@ def execute(
             runner=runner,
             execution_context=execution_context,
         )
-    return _finalize_report(
-        report, plan=plan, root=root, source_snapshots=source_snapshots
-    )
+    return _finalize_report(report, plan=plan, root=root)
 
 
 def _print(value):

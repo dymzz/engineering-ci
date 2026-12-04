@@ -48,6 +48,32 @@ python -I -S src/engineering_ci/cli ci-applicability \
 相对既有有效证据的增量复用仍属 #63 接纳，未实现前不因此跳过 Required 义务；
 测试目标由 [#66 的 Selection 入口](../docs/architecture/selection.md)生成，不把本决策当作受影响测试清单。
 
+### 本仓 Tach 与受影响测试
+
+根 `tach.toml` 记录 `src/engineering_ci` 的静态 import 关系。使用已装的 Tach
+`0.35.3` 在仓库根运行 `tach check --exact`，或使用已有 Dagger 容器入口：
+
+```sh
+dagger call tach-check --source .
+```
+
+Dagger 返回 JSON，实际状态和原生退出码见 `status` 和 `exit_code`。
+在干净 checkout 上可从明确的 Git 基线生成并校验 Selection Plan：
+
+```sh
+python -I -S src/engineering_ci/cli select --mode commit \
+  --base origin/main --head HEAD --validate-tach --json
+```
+
+检查 `selection` 的目标或升级原因，以及同一 Source 的 `tach_graph_validation`。
+已登记的模块与 fixture 消费者可生成定向目标。缺少登记、未知路径和全局配置变化会升级到发现的测试清单。
+`select --run` 可用于直接诊断。图验证使用上面的 `--json --validate-tach`，核对结果后通过
+`python -I -S src/engineering_ci/cli execute --plan <file>` 执行适用的 Plan。
+例如只修改 `src/engineering_ci/dependency_security.py` 时，Plan 会沿
+`tools.security` 和 `workflow_actions` 的反向依赖选择已登记的直接及传递消费者。
+用上述入口执行这些目标，并从同次 pytest 报告核对实际节点。共享配置变更按升级后的 Plan 判断范围。
+本仓采用范围与维护方式见 [Selection 的项目配置](../docs/architecture/selection.md#engineering-ci-project-adoption)。
+
 ## 开发、审查与合并
 
 先按 [AGENTS.md 启动流程](../AGENTS.md#1-start-or-resume-work)确定实际 checkout 和环境；版本必须与功能代码进入同一 PR。
@@ -160,6 +186,8 @@ Release 的 `core_artifact_id` 与 `core-*` 仍使用原证据路径。
 跨次节点比较使用适用的原始 Invocation。Live Collector 专项沿用其 opt-in 入口。
 
 已保存的本地 pytest Invocation 可用 `python -I -S src/engineering_ci/cli verify report --pytest-invocation <dir>` 查询。
+Host 从临时 Source 执行时将受管 pytest 报告写入原检出的 `.artifacts/pytest/`。
+显式设置的相对 `ECI_PYTEST_REPORT_DIRECTORY` 按物化前的检出解析，临时 Source 清理后仍可查询。
 该入口读取最终生产合同并进行独立对账。节点、阶段及历史查询参数见[显式本地综合验证](#显式本地综合验证)。
 
 ### 本地 pytest 试验

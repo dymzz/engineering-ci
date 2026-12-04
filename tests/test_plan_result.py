@@ -2241,6 +2241,18 @@ class _ContractTestContainer:
         return ""
 
 
+def _completed_pytest_observation(exit_code):
+    return {
+        "selection_invocation": {
+            "launch": {
+                "status": "completed",
+                "outer_exit_code": exit_code,
+                "native_exit_code": exit_code,
+            }
+        }
+    }
+
+
 class _ContractNativeDouble:
     def __init__(self, collector):
         self.adapter = __import__(
@@ -2259,7 +2271,9 @@ class _ContractNativeDouble:
         self.consumer_sources["tests"] = source
         return types.SimpleNamespace(
             exit_code=0,
+            report=_completed_pytest_observation(0),
             output="controlled pytest output",
+            stderr="",
             xml="<testsuite/>",
             container=_ContractTestContainer(self),
         )
@@ -2317,6 +2331,29 @@ def _plan_git_identity(snapshot):
             else {}
         ),
     }
+
+
+@pytest.mark.parametrize("module_name", ["selection", "execution"])
+def test_dagger_pytest_implementation_digest_tracks_shared_source_proof(
+    modules, monkeypatch, tmp_path, module_name
+):
+    _, collector = modules
+    adapter = _ContractNativeDouble(collector).adapter
+    module = getattr(adapter, module_name)
+    source = Path(module.__file__)
+    original, original_sources = adapter.implementation("tests")
+    name = f"engineering_ci/{module_name}.py"
+    assert original_sources[name] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+    altered = tmp_path / source.name
+    altered.write_bytes(source.read_bytes() + b"\n# proof implementation change\n")
+    monkeypatch.setattr(module, "__file__", str(altered))
+    changed, changed_sources = adapter.implementation("tests")
+    assert changed["implementation_sha256"] != original["implementation_sha256"]
+    assert changed_sources[name] == hashlib.sha256(altered.read_bytes()).hexdigest()
+    assert {
+        key for key in original_sources if original_sources[key] != changed_sources[key]
+    } == {name}
 
 
 def _assert_native_source_identity(report, git):
@@ -3286,9 +3323,9 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
     assert ok_obs["container_source_excludes"] == [".git"]
     assert ok_obs["equivalence_verified_at"] == "pre_execution"
     assert ok_obs["source_equivalence_status"] == "verified_equivalent"
-    assert ok_native["source_ref"]["binding_status"] == "byte_tree"
-    assert ok_native["source_ref"]["scope_kind"] == "full_input_closure"
-    assert "source_limit" not in ok_native["evidence"]
+    assert ok_native["source_ref"]["binding_status"] == "content_digest"
+    assert ok_native["source_ref"]["scope_kind"] == "source_members"
+    assert ok_native["evidence"]["source_limit"] == "input_closure_not_proven"
 
     # 2. When a consumer view explicitly filters only .git while matching the bound byte
     # tree, pre-execution full-tree closure proof verifies equivalence as verified_equivalent.
@@ -3301,8 +3338,7 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
         same_native["evidence"]["observation"]["source_equivalence_status"]
         == "unfiltered_identical"
     )
-    assert same_native["source_ref"]["binding_status"] == "byte_tree"
-    assert "source_limit" not in same_native["evidence"]
+    assert same_native["source_ref"] == ok_native["source_ref"]
 
     src_memdir = MemoryDirectory(
         {
@@ -3345,8 +3381,7 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
     gf_obs = gf_native["evidence"]["observation"]
     assert gf_obs["container_source_filtered"] is True
     assert gf_obs["source_equivalence_status"] == "verified_equivalent"
-    assert gf_native["source_ref"]["binding_status"] == "byte_tree"
-    assert "source_limit" not in gf_native["evidence"]
+    assert gf_native["source_ref"] == ok_native["source_ref"]
 
     # 3. P1-01: Bound tracked fixture under a SOURCE_NOISE directory (.ruff_cache/fixture.txt)
     # actually read by unittest: bare _bound_public_source fails (exit=1), while fixed _tests
@@ -3389,9 +3424,10 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
         tmp_path / "unfiltered_fix", bind_src=unfiltered_fix_src
     )
     assert unfiltered_report["tests"]["exit_code"] == 0
-    assert unfiltered_report["tests"]["native_result"]["source_ref"][
-        "binding_status"
-    ] == ("byte_tree")
+    assert (
+        unfiltered_report["tests"]["native_result"]["source_ref"]["binding_status"]
+        == "content_digest"
+    )
 
     direct_report, direct_kwargs = run_case(tmp_path / "direct_bound", bind_src=fix_src)
     assert direct_kwargs == [True]
@@ -3402,9 +3438,11 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
     assert direct_obs["container_source_excludes"] == [".git"]
     assert "restored_bound_paths" not in direct_obs
     assert direct_obs["source_equivalence_status"] == "verified_equivalent"
-    assert direct_native["source_ref"]["binding_status"] == "byte_tree"
-    assert direct_native["source_ref"]["scope_kind"] == "full_input_closure"
-    assert "source_limit" not in direct_native["evidence"]
+    assert direct_native["source_ref"]["binding_status"] == "content_digest"
+    assert direct_native["source_ref"]["scope_kind"] == "source_members"
+    assert (
+        ".ruff_cache/fixture.txt" in direct_native["source_ref"]["verified_input_scope"]
+    )
 
     # Known missing bound input refuses BEFORE running unittest (no synthetic exit=1).
     fix_plan = json.loads(json.dumps(plan))
@@ -3929,6 +3967,7 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
             self.weaver_bound = None
             self.weaver_excludes = None
             self.git_sources = []
+            self.pytest_target_source = None
 
         def _bound_public_source(self, source):
             return _filter_source_with_patterns(source, tooling.SOURCE_NOISE)
@@ -3944,8 +3983,16 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
             return _make_runtime_unittest_container_class(ws_root)()
 
         async def _run_pytest(
-            self, source, version, target, *, _targets, _bound_source=None
+            self,
+            source,
+            version,
+            target,
+            *,
+            _targets,
+            _bound_source=None,
+            _target_source=None,
         ):
+            self.pytest_target_source = _target_source
             mounted = (
                 _bound_source
                 if _bound_source is not None
@@ -3956,9 +4003,12 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
             proc = _make_runtime_unittest_container_class(ws_root)().with_exec(
                 ["uv", "run", "--no-sync", "python", "-m", "unittest", *_targets]
             )
+            code = await proc.exit_code()
             return types.SimpleNamespace(
-                exit_code=await proc.exit_code(),
+                exit_code=code,
+                report=_completed_pytest_observation(code),
                 output=await proc.stdout(),
+                stderr=await proc.stderr(),
                 xml="<testsuite/>",
                 container=_make_runtime_unittest_container_class(ws_root)(),
             )
@@ -4063,6 +4113,8 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
     assert not any(rel.startswith(".git/") for rel in native.test_source.files)
     assert native.test_source.files[".ruff_cache/fixture.txt"] == b"fixture-bound=ok\n"
     assert native.test_source.files["config/generated.local.toml"] == local_bytes
+    if framework == "pytest":
+        assert native.pytest_target_source.files == tree_files
     test_obs = report["tests"]["native_result"]["evidence"]["observation"]
     assert test_obs["container_source_excludes"] == [".git"]
     assert test_obs["consumer_view_closure_verified"] is True

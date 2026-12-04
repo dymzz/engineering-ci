@@ -81,6 +81,7 @@ def _aggregate(report):
         if isinstance(contract, dict) and contract.get("status") not in {
             "valid",
             "not_started",
+            "unobserved",
         }:
             report.update(
                 status="blocked",
@@ -181,17 +182,18 @@ async def _verify_pre_execution_source_closure(
     source,
     consumed_source,
     *,
+    plan,
     binding_root,
     snapshots,
-    binding,
+    source_ref,
     generated_inputs,
     source_excludes,
 ):
-    """Verify final consumed immutable Directory identity & closure before tests."""
+    """Verify the immutable Source delivered to the container before tests."""
     from . import native_results
 
     if consumed_source is None:
-        return True, binding, None
+        return True, source_ref, None
 
     metadata_errors = {}
     try:
@@ -228,40 +230,51 @@ async def _verify_pre_execution_source_closure(
             proof["source_equivalence_status"] = (
                 "unfiltered_identical" if filtered is False else "unproven"
             )
-            return True, binding, proof
-        from engineering_ci import execution
+            return True, None, proof
+        from engineering_ci import execution, selection
 
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 await consumed_source.export(tmpdir)
+                view = Path(tmpdir)
                 verified = execution._verify_consumer_view_closure(
-                    binding_root, Path(tmpdir), generated_inputs
+                    binding_root, view, generated_inputs
                 )
+                if verified:
+                    try:
+                        source_ref = execution.test_source_reference(
+                            plan,
+                            kind="dagger_directory",
+                            content_id=selection.directory_content_id(view),
+                            binding=execution.test_source_members(view),
+                        )
+                    except OSError as error:
+                        proof["source_metadata_error"] = str(error)
         except Exception as error:  # noqa: BLE001 - retain proof limit when consumer export unavailable
             proof["source_equivalence_status"] = "unproven"
             proof["source_equivalence_reason"] = str(error)
-            return True, binding, proof
+            return True, None, proof
         proof["consumer_view_closure_verified"] = bool(verified)
         if not verified:
             proof["source_equivalence_status"] = "unverified_consumer_view"
-            return False, binding, proof
+            return False, None, proof
         if metadata_errors:
             proof["source_equivalence_status"] = "unproven"
             proof["source_equivalence_reason"] = "source_metadata_unavailable"
         else:
             proof["source_equivalence_status"] = "verified_consumer_view"
-        return True, binding, proof
+        return True, source_ref, proof
 
-    has_bound_source_ref = isinstance((binding or {}).get("source_ref"), dict)
-    if not has_bound_source_ref:
+    if (source_ref or {}).get("scope_kind") != "source_members":
         if filtered is False:
             proof["source_equivalence_status"] = "unfiltered_identical"
-        return True, binding, proof
+            return True, source_ref, proof
+        return True, None, proof
 
     if filtered is False:
         # Identical immutable Directory digest: reuse verified source proof without re-hashing.
         proof["source_equivalence_status"] = "unfiltered_identical"
-        return True, binding, proof
+        return True, source_ref, proof
 
     bound_binding = snapshots.get("binding") if isinstance(snapshots, dict) else None
     if (
@@ -274,7 +287,7 @@ async def _verify_pre_execution_source_closure(
     ):
         proof["source_equivalence_status"] = "unproven"
         proof["source_equivalence_reason"] = "pre_execution_export_unavailable"
-        return True, native_results._downgrade_binding_source(binding), proof
+        return True, None, proof
 
     from engineering_ci import execution, selection
 
@@ -290,7 +303,7 @@ async def _verify_pre_execution_source_closure(
     except Exception as error:  # noqa: BLE001 - fail closure proof cleanly before test exec
         proof["source_equivalence_status"] = "unproven"
         proof["source_equivalence_reason"] = str(error)
-        return True, native_results._downgrade_binding_source(binding), proof
+        return True, None, proof
 
     missing = sorted(
         p
@@ -328,10 +341,10 @@ async def _verify_pre_execution_source_closure(
         if metadata_errors:
             proof["source_equivalence_status"] = "unproven"
             proof["source_equivalence_reason"] = "source_metadata_unavailable"
-            return True, native_results._downgrade_binding_source(binding), proof
+            return True, None, proof
         proof["source_equivalence_status"] = "verified_equivalent"
         proof["verified_bound_digest"] = after["digest"]
-        return True, binding, proof
+        return True, source_ref, proof
 
     if missing:
         status = "missing_bound_inputs"
@@ -355,7 +368,7 @@ async def _verify_pre_execution_source_closure(
     known_input_mismatch = bool(missing or non_regular or mismatched or unexpected)
     return (
         not known_input_mismatch,
-        native_results._downgrade_binding_source(binding),
+        None,
         proof,
     )
 
@@ -372,8 +385,11 @@ async def _tests(
     generated_inputs=(),
     binding_root=None,
     consumed_source=None,
+    target_source=None,
 ):
     """Use the existing pytest computation, or native unittest, exactly once."""
+    from engineering_ci import execution as host_execution
+
     from . import native_results, tooling
 
     source_excludes = (
@@ -389,34 +405,40 @@ async def _tests(
         elif hasattr(module, "_bound_public_source"):
             consumed_source = module._bound_public_source(source)
 
-    binding = None
     snapshots = None
+    source_ref = None
+    bound_plan = _plan_with_repo_relative_configs(plan) if plan is not None else None
     if binding_root is not None and not generated_inputs:
-        from engineering_ci import execution
-
-        bound_plan = _plan_with_repo_relative_configs(plan)
-        snapshots = execution._prepare_source_snapshots(
+        snapshots = host_execution._prepare_source_snapshots(
             bound_plan, [], root=binding_root, execution_context="dagger_export"
         )
-        binding = execution.test_input_binding(
-            bound_plan,
-            root=binding_root,
-            execution_context="dagger_export",
-            source_snapshots=snapshots,
-        )
+        if snapshots["kind"] == "full":
+            source_ref = host_execution.test_source_reference(
+                bound_plan,
+                kind="dagger_directory",
+                content_id=bound_plan["git"]["source_tree_id"],
+                binding=snapshots["binding"],
+            )
 
     (
         delivery_ok,
-        effective_binding,
+        source_ref,
         pre_execution_proof,
     ) = await _verify_pre_execution_source_closure(
         source,
         consumed_source,
+        plan=bound_plan,
         binding_root=binding_root,
         snapshots=snapshots,
-        binding=binding,
+        source_ref=source_ref,
         generated_inputs=generated_inputs,
         source_excludes=source_excludes,
+    )
+    effective_binding = host_execution.test_input_binding(
+        bound_plan,
+        root=binding_root,
+        execution_context="dagger_export",
+        source=source_ref,
     )
 
     result_kwargs = (
@@ -433,10 +455,7 @@ async def _tests(
         else {}
     )
 
-    if not delivery_ok:
-        reason = (pre_execution_proof or {}).get(
-            "source_equivalence_status"
-        ) or "bound_source_delivery_failed"
+    async def refuse_tests(reason):
         refused_item = {
             "status": "not_executed",
             "exit_code": None,
@@ -465,34 +484,55 @@ async def _tests(
         )
         return {"tests": tests_result, "stdout": "", "stderr": ""}, files
 
+    if not delivery_ok:
+        reason = (pre_execution_proof or {}).get(
+            "source_equivalence_status"
+        ) or "bound_source_delivery_failed"
+        return await refuse_tests(reason)
+
+    invocation = None
     if framework == "pytest":
+        from engineering_ci import pytest_tool
+        from engineering_ci.selection import SelectionError
+
         pytest_scope = {}
         if (plan or {}).get("selection", {}).get("full_tests") is True and (
             _accepts_bound_source_kwarg(module._run_pytest, "_plan_full_suite")
         ):
             pytest_scope["_plan_full_suite"] = True
+        if target_source is not None and _accepts_bound_source_kwarg(
+            module._run_pytest, "_target_source"
+        ):
+            pytest_scope["_target_source"] = target_source
+        run_source = consumed_source if consumed_source is not None else source
         if consumed_source is not None and _accepts_bound_source_kwarg(
             module._run_pytest
         ):
-            execution = await module._run_pytest(
-                source,
-                python_version,
-                targets[0],
-                _targets=targets,
-                _bound_source=consumed_source,
-                **pytest_scope,
-            )
-        else:
-            run_source = consumed_source if consumed_source is not None else source
+            pytest_scope["_bound_source"] = consumed_source
+            run_source = source
+        try:
             execution = await module._run_pytest(
                 run_source, python_version, targets[0], _targets=targets, **pytest_scope
             )
+        except SelectionError as error:
+            if error.code != "pytest_target_source_mismatch":
+                raise
+            return await refuse_tests(error.code)
         code = execution.exit_code
         container = execution.container
         stdout = execution.output
-        stderr = await execution.container.stderr()
+        stderr = execution.stderr
         xml = execution.xml
         files = module._pytest_bundle(execution)
+        invocation = execution.report.get("selection_invocation") or {}
+        launch = invocation.get("launch") or pytest_tool.observe_launch(None, None)
+        invocation = {
+            **invocation,
+            "launch": launch,
+            **pytest_tool.launch_tool_identity(launch),
+        }
+        if errors := execution.report.get("delivery_errors"):
+            invocation["delivery_errors"] = errors
     else:
         if consumed_source is not None and _accepts_bound_source_kwarg(
             module._uv_container
@@ -515,27 +555,19 @@ async def _tests(
     files = files.with_new_file("stdout.txt", stdout).with_new_file(
         "stderr.txt", stderr
     )
+    test_verdict = (
+        pytest_tool.launch_test_result(invocation["launch"])
+        if invocation
+        else {"status": "passed" if code == 0 else "failed", "exit_code": code}
+    )
     payload = {
-        "tests": {"status": "passed" if code == 0 else "failed", "exit_code": code},
+        "tests": test_verdict,
         "stdout": stdout,
         "stderr": stderr,
     }
     if xml is not None:
         payload["junit"] = xml
 
-    result_kwargs = (
-        {
-            "consumed_source": consumed_source,
-            "source_excludes": source_excludes,
-            **(
-                {"pre_execution_proof": pre_execution_proof}
-                if pre_execution_proof is not None
-                else {}
-            ),
-        }
-        if consumed_source is not None
-        else {}
-    )
     payload["tests"] = await native_results.test_result(
         payload["tests"],
         container,
@@ -547,6 +579,7 @@ async def _tests(
         plan=plan,
         generated_inputs=generated_inputs,
         binding=effective_binding,
+        invocation=invocation,
         **result_kwargs,
     )
     files = files.with_new_file(
@@ -1547,13 +1580,16 @@ async def _execute_dag(
                 ):
                     # Ordinary consumers get tree members plus Data Overlay,
                     # never the root Git Context reserved for Git-native checks.
-                    consumed_source = _overlay_files(
-                        _git_tree_members(source), dag_objects
-                    )
+                    base_source = _git_tree_members(source)
                 elif hasattr(module, "_bound_public_source"):
-                    consumed_source = _overlay_bound_source(module, source, dag_objects)
+                    base_source = module._bound_public_source(source)
                 else:
-                    consumed_source = None
+                    base_source = None
+                consumed_source = (
+                    _overlay_files(base_source, dag_objects)
+                    if base_source is not None
+                    else None
+                )
                 payload, test_files = await _tests(
                     module,
                     consumer_source,
@@ -1567,6 +1603,7 @@ async def _execute_dag(
                     if report.get("tree_verified") is True
                     else None,
                     consumed_source=consumed_source,
+                    target_source=base_source if dag_objects else None,
                 )
                 return payload, test_files
             if kind == "report_artifacts":

@@ -41,10 +41,14 @@ attestation format.
   field keeps its original verdict/exit and gains the framework Native Result.
   `checks` exposes that same Result to per-Check consumers; registering or
   selecting the matching framework definition does not start another runner.
-  Host tests retain actual argv, executable and captured output. Container
-  tests read environment metadata from the retained Container, not a second
-  test invocation. A failed metadata read cannot erase a completed native
-  PASS/FAIL. Missing metadata is explicitly unavailable.
+  Host and selected Dagger pytest retain argv, the outer exit, and the common
+  launcher's record. A refusal records a tool startup failure. A readiness
+  record attests the loaded interpreter and pytest distribution. A completed
+  record with a matching process exit establishes the native pytest exit,
+  including usage exit 4. Missing, unreadable, and incomplete records leave
+  the native outcome unknown. Dagger exports `launch.json` and
+  `outer-exit-code.txt` when available. JUnit and other report delivery have
+  their own diagnostics and preserve any confirmed native outcome.
 - Both Plan execution paths pass the validated Plan's Git identity into the
   framework/Weaver adapters before Native Result construction. The Source
   snapshot, declared execution Tree, Head and Index identities are retained
@@ -59,6 +63,16 @@ attestation format.
   The outer `generated_input_refs` field mirrors these facts for inspection;
   it is not their only record. An invalid/missing data closure prevents the
   affected consumer from starting and creates no proved input or native exit.
+- Plan tests record the actual materialization before execution. With a Data
+  Overlay, the delivered view is verified against the pre-overlay Source and
+  measured producer outputs. A `source_members` scope pairs the verified
+  paths and their `content_digest` with the consumed `materialization_ref`.
+  Test imports, installed dependencies, and plugins can add runtime inputs
+  beyond those members. Strict Expected matching and Admission reuse require
+  a Check input closure. Data Overlay producer refs remain individual native
+  inputs. For a Hook profile that requires a strict Expected test witness,
+  the Receipt retains the observed native verdict and leaves qualification
+  unresolved until the Check input closure is proven.
 - Weaver Registry/Live/Terminal map only command records that actually have
   an integer native exit. Each declared stage receives its actual access,
   verified ECI-pinned asset, rule/config digest, original stdio artifact refs
@@ -459,9 +473,10 @@ This is the `links` result of the real `docs` execution; the separate
 Check's `native_results`. `binding_status` is explicit: `byte_tree` (a
 materializer verified the exact Tree and full input closure), `content_digest`
 (a content digest over the listed scope), `identity_only` (commit/index/Tree
-identity without byte verification), or `unknown`. `byte_tree` also requires
-`scope_kind="full_input_closure"` and a `materialization_ref`; execution emits
-only `identity_only` or changed-path `content_digest`.
+identity without byte verification), or `unknown`. `byte_tree` requires
+`scope_kind="full_input_closure"` and a `materialization_ref`. The
+`source_members` scope requires `content_digest` and a `materialization_ref`
+for the consumed directory.
 
 ## Definition scope
 
@@ -602,8 +617,8 @@ exits and the resulting Report) is recorded in
 
 - **Per-Producer Source closure matrix (`execution.execute()` / `build_source_resolution()` / `build_pre_execution_source_proof()`)**:
   - **Verified (`check_input_closure` on Host `worktree`, `full_input_closure`/`byte_tree` on verified Host `index`/`commit`/`push`/`pr_merge`)**: only Checks whose tool-relevant inputs form a closed static set — `whitespace` (requires resolved Git ODB `base_commit`, `.gitattributes`, and effective Git `core.whitespace` / `git rev-parse --git-path info/attributes` / `core.attributesFile` and all Git-resolved effective attributes of every checked path (`git check-attr -a -z --stdin`, covering default user-level attributes and attributes such as `conflict-marker-size`/`diff` that also change `git diff --check`) captured without mid-execution drift in `environment_inputs` / `evidence.git_whitespace_config`), `forwarding` (requires resolved Git ODB `base_commit`), `--offline` `docs` (with succeeded `inventory` / configured `suffixes` & `excluded_prefixes`), and local `tach` (`tach.external == false` with `tach.toml` on disk). Incoming `data` prerequisite edges require verified producer results and `verify_artifact_output` SHA-256 closure (`evaluate_edge` / `generated_input_refs`), never bare `artifact_paths`, and evaluate `build_pre_execution_source_proof()` against a `build_consumer_view()` overlay matching `execution.execute()`. `build_pre_execution_source_proof()` downgrades pre-execution snapshots from `byte_tree` to `content_digest`, marks `actual_execution_source="planned_host_worktree"` with `execution_started=false`/`trusted=false`/`required=false`, binds `rule_ref`, `profile_ref`, `baseline_ref`+`baseline_source_ref` (Git ODB verified), `environment_inputs`, active `tool_identities`, `prerequisite_inputs`, and `closure_digest` (supporting multi-ref `per_ref` scoping). `compare_pre_execution_to_historical_result()` evaluates **only single-Result factual input equivalence** (`comparison_scope="single_native_result"`, `whole_check_reuse_admitted=false`, `check_satisfaction_evaluated=false`, `trusted=false`, `admission_status="not_evaluated"`); composite all-required/after/alternative satisfaction remains owned by `check_contract.evaluate_expected_satisfaction()` and future `#63 T2` admission.
-  - **Limited (`changed_paths` / `identity_only`)**: `vulture` (open-world dead-code scan), `tach_external` (external module inspection), online `docs` (without `--offline`), `source`, test runners (`unittest`/`pytest` in `execution.execute()`), and `dagger_export` without full verified closure; these never claim `check_input_closure` or `full_input_closure` and remain `unverified` in pre-execution reuse proofs.
-  - **Undelivered / N/A**: Native Result producers for `unittest`/`pytest`/`weaver_registry`/`weaver_live`/`weaver_terminal` live outside `execution.execute()` (synthetic contract fixtures only for weaver), `#63` issuer/admission trust, `#61` required gate, `#72/#102` hook dispatch/collect.
+  - **Limited**: Test runners record verified `source_members` on a bound materialization, including verified Data Overlays. `vulture` (open-world dead-code scan), `tach_external` (external module inspection), online `docs`, limited `source` checks, and executions without verified member bytes retain their applicable `changed_paths` or identity scope. Closed input equivalence for these invocations remains unverified.
+  - **Downstream obligations**: `#63` issuer/admission trust, `#61` Required Gate, and `#72/#102` Hook dispatch and collection each apply their own contracts.
 - No verified Runtime ToolAsset identity exists for the Host `git`/Lychee/
   Vulture/Tach tools, so their results keep `authority=eci_local_entry`,
   `tool_id=null` and `tool_id_source=null`. The `runtime_tool_access` authority
