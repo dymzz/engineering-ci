@@ -1712,6 +1712,27 @@ def test_pytest_runner_tool_refusal_for_unlaunchable_python(repo, tmp_path):
     assert "tool" not in capture
 
 
+@pytest.mark.parametrize(
+    ("record", "read_error", "reason"),
+    [
+        (None, None, "pytest_launch_record_missing"),
+        ("{", None, "pytest_launch_record_invalid"),
+        (None, "unreadable", "pytest_launch_record_unavailable"),
+    ],
+)
+def test_pytest_launch_evidence_failure_preserves_outer_exit(
+    record, read_error, reason
+):
+    observed = pytest_tool.observe_launch(record, 4, read_error=read_error)
+    assert observed["outer_exit_code"] == 4
+    assert observed["reason"] == reason
+    assert pytest_tool.launch_test_result(observed) == {
+        "status": "unknown",
+        "reason": reason,
+        "exit_code": None,
+    }
+
+
 def test_pytest_runner_propagates_failure_from_one_target(repo):
     path, _ = repo
     (path / "tests/test_sub.py").write_text(

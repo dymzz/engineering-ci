@@ -4879,17 +4879,9 @@ def run_tests(
                 print(f"pytest startup refused: {contract_refusal}", file=sys.stderr)
                 return 4
 
-        if observe_source is not None and source_kind != "worktree":
-            proof = observe_source(
-                base,
-                checkout,
-                kind=source_kind,
-                closed_tree_eligible=(
-                    framework == "pytest"
-                    and not managed
-                    and "--pyargs" not in native_targets
-                ),
-            )
+        if observe_source is not None and (
+            proof := observe_source(base, checkout, kind=source_kind)
+        ):
             if capture is not None:
                 capture["source_delivery"] = proof
             if reason := proof.get("refusal"):

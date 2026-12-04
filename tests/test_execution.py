@@ -2546,7 +2546,30 @@ def test_execute_keeps_native_pytest_exit_four(repo, tmp_path):
     assert report["reason"] != "index_source_refused"
     assert report["tests"]["status"] == "failed"
     assert report["tests"]["exit_code"] == 4
+    launch = report["tests"]["observation"]["launch"]
+    assert launch["record"]["state"] == "completed"
+    assert launch["native_exit_code"] == 4
     assert report["native_stderr"]
+
+
+def test_execute_retains_outer_exit_when_pytest_completion_is_unobserved(repo):
+    root, _ = repo
+    (root / "tests/test_pkg.py").write_text(
+        "import os\n\ndef test_interrupt(): os._exit(19)\n",
+        encoding="utf-8",
+    )
+    report = execution.execute(
+        plan(["tests/test_pkg.py"], framework="pytest", git={"snapshot": "worktree"}),
+        root=root,
+    )
+    tests = report["tests"]
+    assert report["status"] == "blocked", report
+    assert report["reason"] == "pytest_completion_unobserved"
+    assert tests["status"] == "unknown"
+    assert tests["execution_started"] is None
+    assert "native_result" not in tests
+    assert tests["observation"]["launch"]["outer_exit_code"] == 19
+    assert tests["observation"]["launch"]["record"]["state"] == "ready"
 
 
 @pytest.mark.parametrize("delivery", ["base", "overlay", "corrupt-overlay"])
@@ -2558,11 +2581,21 @@ def test_pytest_native_result_retains_consumed_source(
     payload = root / "payload.txt"
     payload.write_bytes(b"base")
     expected = "base" if delivery == "base" else "generated"
+    outside = tmp_path / "outside"
+    if delivery == "base":
+        outside.mkdir()
+        (outside / "consumer_input.py").write_text("VALUE = 1\n", encoding="utf-8")
+        monkeypatch.setenv("PYTHONPATH", str(outside))
     (root / "tests/test_pkg.py").write_text(
         "from pathlib import Path\n"
         "def test_input():\n"
         f"    assert Path('payload.txt').read_text() == {expected!r}\n"
-        "    Path('created-during-pytest').touch()\n",
+        "    Path('created-during-pytest').touch()\n"
+        + (
+            "    from consumer_input import VALUE\n    assert VALUE == 1\n"
+            if delivery == "base"
+            else ""
+        ),
         encoding="utf-8",
     )
     config_path = root / "ci-selection.toml"
@@ -2638,18 +2671,40 @@ output_ref = { kind = "file", path = "payload.txt" }
     assert (tmp_path / "junit.xml").is_file()
     assert payload.read_bytes() == b"base"
     assert not (root / "created-during-pytest").exists()
+    assert source["binding_status"] == "content_digest"
+    assert source["scope_kind"] == "source_members"
+    assert "payload.txt" in source["verified_input_scope"]
     if delivery == "base":
         assert proof["consumed_content_id"] == proof["base_content_id"]
         assert source["actual_execution_source"] == "materialized_git_tree"
-        assert source["binding_status"] == "byte_tree"
-        assert source["scope_kind"] == "full_input_closure"
+        (outside / "consumer_input.py").write_text("VALUE = 2\n", encoding="utf-8")
+        changed = execution.execute(value, root=root)["tests"]["native_result"]
+        assert changed["native_exit_code"] == 1
+        assert changed["source_ref"] == source
+        assert "consumer_input.py" not in source["verified_input_scope"]
+        expected_check = {**native["check"], "source_ref": source}
+        with pytest.raises(check_contract.CheckContractError) as error:
+            check_contract.validate_expected_instance(expected_check)
+        assert error.value.code == "expected_source_scope_insufficient"
+        stronger = {
+            **expected_check,
+            "source_ref": {**source, "scope_kind": "full_input_closure"},
+        }
+        check_contract.validate_expected_instance(stronger)
+        assert not check_contract.result_matches_expected(native, stronger)
+        assert admission._authenticate_pre_execution_proof(
+            {"status": "verified_candidate_inputs", "source_ref": source},
+            scope_id=None,
+            expected_entry=expected_check,
+            current_authorization=None,
+            pre_execution_authority=None,
+        ) == (False, "pre_execution_source_unverified", None)
     else:
         assert proof["consumed_content_id"] != proof["base_content_id"]
         assert proof["consumer_view_closure_verified"] is True
         assert (
             source["actual_execution_source"] == "materialized_git_tree_with_generated"
         )
-        assert source["binding_status"] == "identity_only"
         assert tests["generated_input_refs"] == [
             {
                 "kind": "generated_input",

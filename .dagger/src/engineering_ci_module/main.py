@@ -43,11 +43,12 @@ from .python_dependency_auth import prepare_private_git
 from .python_dependency_auth import sync_dependencies as sync_python_dependencies
 
 _REPOSITORY_PYTEST_INVOCATION = "/tmp/engineering-ci-pytest-invocation"
+_PYTEST_LAUNCH_RECORD = "/tmp/engineering-ci-pytest-launch.json"
 
 
 @dataclass(frozen=True)
 class _PytestExecution:
-    exit_code: int
+    exit_code: int | None
     report: dict
     output: str
     xml: str
@@ -57,6 +58,8 @@ class _PytestExecution:
     runtime: dict | None = None
     dependency_packages: str | None = None
     invocation_files: tuple[str, ...] = ()
+    stderr: str = ""
+    launch_record: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1524,9 +1527,12 @@ class EngineeringCi:
             launcher = "/tmp/engineering-ci-pytest-tool.py"
             prepared = prepared.with_new_file(
                 launcher, Path(pytest_tool.__file__).read_text(encoding="utf-8")
-            )
+            ).with_new_file(_PYTEST_LAUNCH_RECORD, "")
             arguments[3:] = pytest_tool.launcher_command(
-                arguments[4:], python="python", launcher=launcher
+                arguments[4:],
+                python="python",
+                launcher=launcher,
+                record_path=_PYTEST_LAUNCH_RECORD,
             )
         if repository_source:
             prepared = prepared.with_env_variable(
@@ -1539,23 +1545,62 @@ class EngineeringCi:
             arguments,
             expect=dagger.ReturnType.ANY,
         )
-        exit_code = await container.exit_code()
-        output = await container.stdout()
-        stderr = await container.stderr()
+        delivery_errors = {}
+
+        async def read_evidence(name, query, default, *, json_result=False):
+            try:
+                value = await query
+                return json.loads(value) if json_result else value
+            except Exception as error:
+                if _targets is None:
+                    raise
+                # Evidence transport cannot replace a selected process exit.
+                delivery_errors[name] = str(error)
+                return default
+
+        try:
+            outer_exit = await container.exit_code()
+        except dagger.ExecError:
+            # The selected exec accepts any exit. An upstream exec failure
+            # retains its own operation and status in the Plan adapter.
+            raise
+        except Exception as error:
+            if _targets is None:
+                raise
+            outer_exit = None
+            delivery_errors["exit_code"] = str(error)
+        output = await read_evidence("stdout", container.stdout(), "")
+        stderr = await read_evidence("stderr", container.stderr(), "")
+        exit_code = outer_exit
+        launch = None
+        launch_record = None
+        if _targets is not None:
+            launch_record = await read_evidence(
+                "launch_record", container.file(_PYTEST_LAUNCH_RECORD).contents(), None
+            )
+            launch = pytest_tool.observe_launch(
+                launch_record,
+                outer_exit,
+                read_error=delivery_errors.get("launch_record"),
+            )
+            exit_code = launch.get("native_exit_code")
         # JUnit XML is optional when pytest exits before initializing plugins.
         reader = container.with_new_file(
             "/tmp/engineering-ci-pytest-ci.py",
             Path(__file__).with_name("pytest_ci.py").read_text(encoding="utf-8"),
         )
-        evidence = json.loads(
-            await reader.with_exec(
+        evidence = await read_evidence(
+            "junit",
+            reader.with_exec(
                 [
                     "python",
                     "/tmp/engineering-ci-pytest-ci.py",
                     "read-xml",
                     report_path,
                 ]
-            ).stdout()
+            ).stdout(),
+            {"xml": "", "diagnostic": "Cannot read the selected pytest JUnit report"},
+            json_result=True,
         )
         xml = evidence["xml"]
         report = summarize_pytest(
@@ -1565,26 +1610,35 @@ class EngineeringCi:
             report["selected_targets"] = list(_targets)
             report["selection_invocation"] = {
                 "argv": arguments,
+                "launch": launch,
                 "pytest_module_targets": [
                     target for target, is_module in resolved if is_module
                 ],
             }
+            if exit_code is None:
+                verdict = pytest_tool.launch_test_result(launch)
+                report.update(status=verdict["status"], reason=verdict["reason"])
         if evidence["diagnostic"]:
             report["diagnostic"] = evidence["diagnostic"]
         invocation_files = ()
         if repository_source:
-            invocation = json.loads(
-                await reader.with_exec(
+            invocation = await read_evidence(
+                "invocation_report",
+                reader.with_exec(
                     [
                         "python",
                         "/tmp/engineering-ci-pytest-ci.py",
                         "read-invocation",
                         _REPOSITORY_PYTEST_INVOCATION,
                     ]
-                ).stdout()
+                ).stdout(),
+                {"files": [], "status": "unavailable"},
+                json_result=True,
             )
             invocation_files = tuple(invocation["files"])
             report["invocation_delivery"] = invocation
+        if delivery_errors:
+            report["delivery_errors"] = delivery_errors
         coverage = None
         if coverage_source:
             reader = reader.with_new_file(
@@ -1640,6 +1694,8 @@ class EngineeringCi:
             runtime,
             packages_receipt,
             invocation_files,
+            stderr=stderr,
+            launch_record=launch_record,
         )
 
     def _require_pytest_success(self, execution: _PytestExecution) -> str:
@@ -1658,7 +1714,6 @@ class EngineeringCi:
     def _pytest_bundle(self, execution: _PytestExecution) -> dagger.Directory:
         directory = (
             dag.directory()
-            .with_new_file("exit-code.txt", str(execution.exit_code) + "\n")
             .with_new_file(
                 "report.json",
                 json.dumps(execution.report, ensure_ascii=False, sort_keys=True),
@@ -1669,6 +1724,21 @@ class EngineeringCi:
                 Path(__file__).with_name("pytest_ci.py").read_text(encoding="utf-8"),
             )
         )
+        if execution.exit_code is not None:
+            directory = directory.with_new_file(
+                "exit-code.txt", str(execution.exit_code) + "\n"
+            )
+        if invocation := execution.report.get("selection_invocation"):
+            if type(outer_exit := invocation["launch"]["outer_exit_code"]) is int:
+                directory = directory.with_new_file(
+                    "outer-exit-code.txt", str(outer_exit) + "\n"
+                )
+            record = execution.launch_record
+            if (
+                record
+                and len(record.encode("utf-8")) <= pytest_tool.MAX_LAUNCH_RECORD_BYTES
+            ):
+                directory = directory.with_new_file("launch.json", record)
         if execution.dependency_packages is not None:
             directory = directory.with_new_file(
                 "dependency-packages.json", execution.dependency_packages

@@ -69,6 +69,9 @@ python -I -S src/engineering_ci/cli select --mode commit \
 已登记的模块与 fixture 消费者可生成定向目标。缺少登记、未知路径和全局配置变化会升级到发现的测试清单。
 `select --run` 可用于直接诊断。图验证使用上面的 `--json --validate-tach`，核对结果后通过
 `python -I -S src/engineering_ci/cli execute --plan <file>` 执行适用的 Plan。
+例如只修改 `src/engineering_ci/dependency_security.py` 时，Plan 会沿
+`tools.security` 和 `workflow_actions` 的反向依赖选择已登记的直接及传递消费者。
+用上述入口执行这些目标，并从同次 pytest 报告核对实际节点。共享配置变更按升级后的 Plan 判断范围。
 本仓采用范围与维护方式见 [Selection 的项目配置](../docs/architecture/selection.md#engineering-ci-project-adoption)。
 
 ## 开发、审查与合并

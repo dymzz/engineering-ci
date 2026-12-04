@@ -663,12 +663,6 @@ def source_ref(
             result[key] = _text(value, key)
     scope = sorted({_text(item, "verified_scope") for item in verified_scope})
     result["verified_input_scope"] = scope
-    if scope_kind not in {
-        "changed_paths",
-        "check_input_closure",
-        "full_input_closure",
-    }:
-        raise CheckContractError("source_scope_kind_invalid")
     result["scope_kind"] = scope_kind
     if materialization_ref is not None:
         result["materialization_ref"] = _text(
@@ -681,24 +675,8 @@ def source_ref(
             binding_status = "identity_only"
         else:
             binding_status = "unknown"
-    if not isinstance(binding_status, str) or binding_status not in {
-        "byte_tree",
-        "content_digest",
-        "identity_only",
-        "unknown",
-    }:
-        raise CheckContractError("source_binding_invalid")
-    if binding_status == "byte_tree" and not (
-        declared_target_tree
-        and scope
-        and scope_kind == "full_input_closure"
-        and materialization_ref
-    ):
-        raise CheckContractError("source_byte_binding_unproven")
-    if binding_status == "content_digest" and not (content_digest and scope):
-        raise CheckContractError("source_content_binding_unproven")
     result["binding_status"] = binding_status
-    return result
+    return validate_source_ref(result)
 
 
 def validate_source_ref(source):
@@ -720,8 +698,9 @@ def validate_source_ref(source):
     ):
         raise CheckContractError("source_scope_invalid")
     scope_kind = source.get("scope_kind")
-    if scope_kind not in {
+    if not isinstance(scope_kind, str) or scope_kind not in {
         "changed_paths",
+        "source_members",
         "check_input_closure",
         "full_input_closure",
     }:
@@ -729,7 +708,12 @@ def validate_source_ref(source):
     if source.get("materialization_ref") is not None:
         _text(source["materialization_ref"], "materialization_ref")
     status = source.get("binding_status")
-    if status not in {"byte_tree", "content_digest", "identity_only", "unknown"}:
+    if not isinstance(status, str) or status not in {
+        "byte_tree",
+        "content_digest",
+        "identity_only",
+        "unknown",
+    }:
         raise CheckContractError("source_binding_invalid")
     if status == "byte_tree" and not (
         source.get("declared_target_tree")
@@ -740,6 +724,10 @@ def validate_source_ref(source):
         raise CheckContractError("source_byte_binding_unproven")
     if status == "content_digest" and not (source.get("content_digest") and scope):
         raise CheckContractError("source_content_binding_unproven")
+    if scope_kind == "source_members" and (
+        status != "content_digest" or not source.get("materialization_ref")
+    ):
+        raise CheckContractError("source_members_binding_unproven")
     return source
 
 

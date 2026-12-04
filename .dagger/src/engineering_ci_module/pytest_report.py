@@ -46,7 +46,7 @@ def _diagnosis(kind: str, message: str, details: str, exception_type: str = "") 
 
 
 def summarize_pytest(
-    xml_text: str, exit_code: int, console_output: str, *, max_failures: int = 10
+    xml_text: str, exit_code: int | None, console_output: str, *, max_failures: int = 10
 ) -> dict:
     """Summarize one run from JUnit XML and pytest exit status.
 
@@ -106,7 +106,10 @@ def summarize_pytest(
             result["counts"] = counts
             result["failures"] = failures[:max_failures]
             result["omitted_failures"] = max(0, len(failures) - max_failures)
-            result["status"] = pytest_contracts.native_pytest_status(exit_code, counts)
+            if exit_code is not None:
+                result["status"] = pytest_contracts.native_pytest_status(
+                    exit_code, counts
+                )
         except (ET.ParseError, ValueError) as exc:
             result["diagnostic"] = "Invalid JUnit XML: " + _bounded(str(exc), 390)
 
@@ -151,7 +154,9 @@ def markdown_summary(report: dict) -> str:
         )
 
     execution_status = (
-        "PASSED"
+        "UNOBSERVED"
+        if report["exit_code"] is None
+        else "PASSED"
         if report["exit_code"] == 0
         else "FAILED"
         if report["exit_code"] == 1
@@ -161,7 +166,7 @@ def markdown_summary(report: dict) -> str:
         f"## Pytest Results — {cell(report['status'].upper())}",
         "",
         f"Test execution: **{execution_status}**; report status: **{cell(report['status'].upper())}**",
-        f"Original pytest exit code: **{report['exit_code']}** ({cell(report['reason'])})",
+        f"Original pytest exit code: **{report['exit_code'] if report['exit_code'] is not None else 'unavailable'}** ({cell(report['reason'])})",
         f"JUnit report available: **{str(report['report_available']).lower()}**",
         "",
     ]

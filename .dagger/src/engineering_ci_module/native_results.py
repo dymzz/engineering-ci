@@ -134,10 +134,11 @@ def _downgrade_binding_source(binding):
 
 
 def _pre_execution_closure_verified(proof):
-    return isinstance(proof, dict) and proof.get("source_equivalence_status") in {
-        "verified_equivalent",
-        "unfiltered_identical",
-    }
+    return isinstance(proof, dict) and (
+        proof.get("consumer_view_closure_verified") is True
+        or proof.get("source_equivalence_status")
+        in {"verified_equivalent", "unfiltered_identical"}
+    )
 
 
 async def test_result(
@@ -161,15 +162,9 @@ async def test_result(
     # invokes pytest/unittest a second time, and never uses post-exec container
     # file hashes as proof of pre-execution input closure.
     probe = (
-        "import sys,json,platform,importlib.metadata;"
+        "import sys,json,platform;"
         "print(json.dumps({'executable':sys.executable,'python':platform.python_version(),"
-        "'platform':platform.platform(),'tool_version':"
-        + (
-            "importlib.metadata.version('pytest')"
-            if framework == "pytest"
-            else "platform.python_version()"
-        )
-        + "}))"
+        "'platform':platform.platform(),'tool_version':platform.python_version()}))"
     )
     effective_binding = binding
     try:
@@ -179,7 +174,7 @@ async def test_result(
                     ["uv", "run", "--no-sync", "python", "-I", "-c", probe]
                 ).stdout()
             )
-            if container is not None
+            if container is not None and framework == "unittest"
             else {}
         )
         if isinstance(pre_execution_proof, dict):
@@ -229,6 +224,8 @@ async def test_result(
             "reason": str(error),
         }
     observation.update(invocation or {})
+    if item.get("status") in {"unknown", "not_executed"} and invocation:
+        item["observation"] = observation
     impl, hashes = implementation("tests")
     enriched = native_producer.test_check(
         item,

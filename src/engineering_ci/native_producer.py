@@ -66,17 +66,22 @@ def source_reference(plan=None, *, actual="dagger_directory"):
 
 
 def _attach(item, definition, results, impl):
+    unobserved = not results and item.get("status") == "unknown"
     item.update(
         check_id=definition.check_id,
         definition_version=definition.definition_version,
         check_version=definition.definition_version,
         verification_implementation=impl,
         native_results=results,
-        execution_started=bool(results),
+        execution_started=None if unobserved else bool(results),
         check_contract={
             "kind": check_contract.CHECK_CONTRACT_KIND,
             "schema_version": check_contract.CONTRACT_VERSION,
-            "status": "valid" if results else "not_started",
+            "status": "unobserved"
+            if unobserved
+            else "valid"
+            if results
+            else "not_started",
         },
     )
     if results:
@@ -133,6 +138,12 @@ def test_check(
             and source_ref.get("scope_kind") == "full_input_closure"
             and bool(source_ref.get("content_digest"))
         )
+        artifact_refs = []
+        if artifact_prefix:
+            names = ["stdout.txt", "stderr.txt", "exit-code.txt"]
+            if (observation.get("launch") or {}).get("status") == "completed":
+                names.extend(("launch.json", "outer-exit-code.txt"))
+            artifact_refs = [artifact_prefix + "/" + name for name in names]
         result = check_contract.native_result(
             definition,
             source=source_ref if isinstance(source_ref, dict) else source,
@@ -153,12 +164,7 @@ def test_check(
                 "input_refs", [{"kind": "test_target", "path": t} for t in targets]
             )
             + list(generated_inputs),
-            artifact_refs=[
-                artifact_prefix + "/" + p
-                for p in ("stdout.txt", "stderr.txt", "exit-code.txt")
-            ]
-            if artifact_prefix
-            else [],
+            artifact_refs=artifact_refs,
             evidence={
                 "execution": context,
                 "observation": observation,
