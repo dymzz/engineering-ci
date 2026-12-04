@@ -147,15 +147,19 @@ _eci_is_declared_checkout() {
   [ "$_eci_head_declaration" = engineering-ci ]
 }
 
-_eci_source_policy() {
+_eci_source_helper() {
   _eci_entry_dir=${SCRIPT_DIR:-$ECI_WORKTREE_ROOT/scripts}
-  _eci_source_helper="$_eci_entry_dir/../src/engineering_ci/git_source.py"
+  _eci_helper_path="$_eci_entry_dir/../src/engineering_ci/git_source.py"
   if [ -f "$_eci_entry_dir/eci-source.py" ]; then
-    if [ ! -f "$_eci_source_helper" ] || ! _eci_is_declared_checkout "$_eci_entry_dir/.."; then
-      _eci_source_helper="$_eci_entry_dir/eci-source.py"
+    if [ ! -f "$_eci_helper_path" ] || ! _eci_is_declared_checkout "$_eci_entry_dir/.."; then
+      _eci_helper_path="$_eci_entry_dir/eci-source.py"
     fi
   fi
-  "$ECI_PYTHON" -I -S -X utf8 "$(_eci_native_path "$_eci_source_helper")" "$@" </dev/null
+  _eci_native_path "$_eci_helper_path"
+}
+
+_eci_source_policy() {
+  "$ECI_PYTHON" -I -S -X utf8 "$(_eci_source_helper)" "$@" </dev/null
 }
 
 _eci_check_source_contract() {
@@ -200,7 +204,6 @@ _eci_clear_bound_tools() {
 }
 
 _eci_export_bound_tools() {
-  _eci_bind_mode=${1:-verify}
   ECI_BOUND_PYTHON=$(_eci_native_path "$ECI_PYTHON")
   ECI_BOUND_WORKTREE_SH=$(cd "$ECI_WORKTREE_ROOT" 2>/dev/null && pwd -P)
   export ECI_BOUND_PYTHON ECI_BOUND_WORKTREE_SH
@@ -210,16 +213,12 @@ _eci_export_bound_tools() {
   else
     unset ECI_BOUND_LEFTHOOK
   fi
-  if [ "$_eci_bind_mode" = hook ]; then
-    ECI_BOUND_ENV_SH=$(_eci_abspath "$ECI_ENV_DIR")
-    ECI_BOUND_PROJECT_SH=$(_eci_abspath "$ECI_PROJECT_ROOT")
-    ECI_BOUND_UV_PROJECT=${UV_PROJECT:-}
-    ECI_BOUND_UV_ENV=${UV_PROJECT_ENVIRONMENT:-}
-    ECI_BOUND_HOOK_PREFLIGHT=1
-    export ECI_BOUND_ENV_SH ECI_BOUND_PROJECT_SH ECI_BOUND_UV_PROJECT ECI_BOUND_UV_ENV ECI_BOUND_HOOK_PREFLIGHT
-  else
-    unset ECI_BOUND_ENV_SH ECI_BOUND_PROJECT_SH ECI_BOUND_UV_PROJECT ECI_BOUND_UV_ENV ECI_BOUND_HOOK_PREFLIGHT
-  fi
+  ECI_BOUND_ENV_SH=$(_eci_abspath "$ECI_ENV_DIR")
+  ECI_BOUND_PROJECT_SH=$(_eci_abspath "$ECI_PROJECT_ROOT")
+  ECI_BOUND_UV_PROJECT=${UV_PROJECT:-}
+  ECI_BOUND_UV_ENV=${UV_PROJECT_ENVIRONMENT:-}
+  ECI_BOUND_HOOK_PREFLIGHT=1
+  export ECI_BOUND_ENV_SH ECI_BOUND_PROJECT_SH ECI_BOUND_UV_PROJECT ECI_BOUND_UV_ENV ECI_BOUND_HOOK_PREFLIGHT
 }
 
 # Hook bootstrap shares project/environment discovery, interpreter validation,
@@ -312,7 +311,7 @@ _configure_worktree_uv_env() {
     UV_PROJECT_ENVIRONMENT="$_eci_native_env"
     export UV_PROJECT_ENVIRONMENT
   fi
-  _eci_export_bound_tools hook
+  _eci_export_bound_tools
   _eci_clear_uv_overrides
 
   # 5. Independently bind candidate ECI source whenever executing inside an ECI
@@ -435,54 +434,8 @@ _eci_find_env_python() {
 }
 
 _eci_check_source_env_composition() {
-  _eci_comp_env=$1
-  _eci_comp_python=$2
-  _eci_comp_output=$(PYTHONPATH='' "$_eci_comp_python" -P -c '
-import importlib.metadata as metadata
-import importlib.util
-import pathlib
-import re
-import sys
-import sysconfig
-
-
-def norm(value: str) -> str:
-    return re.sub(r"[-_.]+", "-", value).casefold()
-
-
-prefix = pathlib.Path(sys.prefix).resolve()
-sites = {
-    path
-    for key in ("purelib", "platlib")
-    if (path := pathlib.Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
-}
-dist = next(
-    (
-        item
-        for item in (metadata.distributions(path=sorted(sites)) if sites else ())
-        if norm(item.metadata.get("Name") or item.name or "") == "engineering-ci"
-    ),
-    None,
-)
-existing = importlib.util.find_spec("engineering_ci")
-if existing is not None:
-    print(f"the selected environment already binds engineering_ci: {existing.origin}")
-    if dist is not None:
-        dist_name = dist.metadata.get("Name") or dist.name
-        dist_root = dist.locate_file("").resolve()
-        print(f"installed distribution: {dist_name} {dist.version} ({dist_root})")
-    print("  uv pip uninstall --python \"" + sys.executable + "\" engineering-ci")
-    print("If an obsolete editable .pth or startup file remains, remove it without uninstalling shared dependencies.")
-    print("Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev.")
-    raise SystemExit(3)
-if dist is not None:
-    location = dist.locate_file("").resolve()
-    print(f"the selected environment still has engineering-ci installed ({dist.version}) at {prefix}: {location}")
-    print("  uv pip uninstall --python \"" + sys.executable + "\" engineering-ci")
-    print("Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev.")
-    raise SystemExit(4)
-' </dev/null 2>&1) || {
-    _eci_error "incompatible source-development environment composition: $_eci_comp_env"
+  _eci_comp_output=$(PYTHONPATH='' "$2" -P -X utf8 "$(_eci_source_helper)" check-environment </dev/null 2>&1) || {
+    _eci_error "incompatible source-development environment composition: $1"
     printf '%s\n' "$_eci_comp_output" >&2
     return 1
   }
@@ -510,7 +463,7 @@ try:
     with open(sys.argv[1], "rb") as lock:
         packages = tomllib.load(lock).get("package")
 except (FileNotFoundError, tomllib.TOMLDecodeError):
-    raise SystemExit(2)
+    raise SystemExit(1)
 
 if not isinstance(packages, list):
     raise SystemExit(1)
@@ -574,35 +527,12 @@ print(distribution.version)
     _eci_error "$_eci_dist_name is not installed from $ECI_ENV_DIR: $_eci_dist_result"
     return 1
   }
-  _eci_pin_file=uv.lock
-  _eci_lock_status=0
-  _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name") || _eci_lock_status=$?
-  if [ "$_eci_lock_status" = 2 ] && [ "${3:-}" = verify ]; then
-    # A missing or malformed lock is diagnosed by the native metadata job.
-    # Its host tool can still be checked against an exact manifest pin.
-    _eci_expected_version=$("$ECI_PYTHON" -I -S -c '
-import re
-import sys
-import tomllib
-
-with open(sys.argv[1], "rb") as manifest:
-    dev = tomllib.load(manifest).get("dependency-groups", {}).get("dev", [])
-pattern = re.compile(r"lefthook\s*==\s*([\w.+!-]+)", re.IGNORECASE)
-pins = set()
-for requirement in dev:
-    if isinstance(requirement, str) and (match := pattern.fullmatch(requirement.strip())):
-        pins.add(match.group(1))
-if len(pins) == 1:
-    print(pins.pop())
-' "$(_eci_native_path "$ECI_PROJECT_ROOT/pyproject.toml")") || return 1
-    if [ -n "$_eci_expected_version" ]; then _eci_pin_file=pyproject.toml; fi
-  fi
-  if [ -z "$_eci_expected_version" ]; then
+  if ! _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name") || [ -z "$_eci_expected_version" ]; then
     _eci_error "cannot read the locked $_eci_lock_name version from $ECI_PROJECT_ROOT/uv.lock"
     return 1
   fi
   if [ "$_eci_dist_result" != "$_eci_expected_version" ]; then
-    _eci_error "$_eci_dist_name distribution version mismatch: environment has $_eci_dist_result, $_eci_pin_file requires $_eci_expected_version"
+    _eci_error "$_eci_dist_name distribution version mismatch: environment has $_eci_dist_result, uv.lock requires $_eci_expected_version"
     return 1
   fi
   return 0
@@ -618,14 +548,14 @@ _eci_require_distribution_tool() {
     _eci_error "$_eci_bin_name is not available in $_eci_bin; the selected environment is not ready"
     return 1
   fi
-  _eci_require_metadata_distribution "$_eci_dist_name" "$_eci_lock_name" "${5:-}" || return 1
+  _eci_require_metadata_distribution "$_eci_dist_name" "$_eci_lock_name" || return 1
   _eci_version_output=$(PYTHONPATH='' "$_eci_tool" "$_eci_version_cmd" </dev/null 2>&1) || {
     _eci_error "$_eci_bin_name version check failed for $_eci_tool"
     return 1
   }
   _eci_actual_version=$(printf '%s\n' "$_eci_version_output" | tr -d '\r' | awk 'NF { value=$NF } END { print value }')
   if [ "$_eci_actual_version" != "$_eci_expected_version" ]; then
-    _eci_error "$_eci_bin_name version mismatch: $_eci_tool reports $_eci_actual_version, $_eci_pin_file requires $_eci_expected_version"
+    _eci_error "$_eci_bin_name version mismatch: $_eci_tool reports $_eci_actual_version, uv.lock requires $_eci_expected_version"
     return 1
   fi
   ECI_TOOL_BIN=$_eci_tool
@@ -639,16 +569,9 @@ _eci_require_ruff() {
 
 _eci_require_lefthook() {
   # shellcheck disable=SC2034
-  _eci_require_distribution_tool lefthook lefthook lefthook version "${1:-}" && ECI_LEFTHOOK_BIN=$ECI_TOOL_BIN
+  _eci_require_distribution_tool lefthook lefthook lefthook version && ECI_LEFTHOOK_BIN=$ECI_TOOL_BIN
 }
 
-_eci_require_dagger() {
-  if ! command -v dagger >/dev/null 2>&1; then
-    _eci_error "dagger is not available on PATH; full verify requires the native Dagger engine entry"
-    return 1
-  fi
-  return 0
-}
 
 _eci_validate_interpreter() {
   if [ -z "$ECI_ENV_DIR" ]; then
@@ -739,7 +662,7 @@ print("OK" if actual_root == expected / "__init__.py" else f"MISMATCH {actual_ro
 
 _eci_validate_environment() {
   case "$1" in
-    runtime|source|verify)
+    runtime|source)
       _eci_check_source_env_composition "$ECI_ENV_DIR" "$ECI_PYTHON" || return 1
       ;;
   esac
@@ -847,13 +770,8 @@ eci_entry_validate() {
   esac
   _eci_validate_environment "$_eci_scope" || return 1
   case "$_eci_scope" in
-    diagnostic|source)
+    diagnostic|source|verify)
       return 0
-      ;;
-    verify)
-      _eci_require_lefthook verify || return 1
-      _eci_require_dagger
-      return $?
       ;;
   esac
   _eci_require_persistent_cache || return 1
@@ -865,14 +783,7 @@ eci_entry_export() {
   _eci_scope=$1
   _eci_native_env=$(_eci_native_path "$ECI_ENV_DIR")
   _eci_native_project=$(_eci_native_path "$ECI_PROJECT_ROOT")
-  case "$_eci_scope" in
-    verify)
-      _eci_export_bound_tools verify
-      ;;
-    *)
-      _eci_clear_bound_tools
-      ;;
-  esac
+  _eci_clear_bound_tools
   # shellcheck disable=SC2031
   export UV_PROJECT_ENVIRONMENT="$_eci_native_env"
   # shellcheck disable=SC2031

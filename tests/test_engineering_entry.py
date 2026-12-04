@@ -108,14 +108,6 @@ print(json.dumps({
 }))
 """
 
-LEFTHOOK_STUB = """\
-#!/bin/sh
-if [ "$1" = "version" ]; then
-  printf '2.2.2\\n'
-  exit 0
-fi
-printf 'lefthook-argv=%s\\n' "$*"
-"""
 
 UV_STUB = """\
 #!/bin/sh
@@ -220,16 +212,11 @@ def _write_pytest(venv: Path, version: str) -> None:
     )
 
 
-def _write_tools(venv: Path, *, lefthook: bool = False) -> None:
+def _write_tools(venv: Path) -> None:
     _write_pytest(venv, "9.0.3")
     _write_dist(venv, "ruff", "0.16.10")
     _write_tool_script(venv, "ruff", "0.16.10")
     _write_dist(venv, "pytest-reportlog", "1.0.0")
-    if lefthook:
-        _write_dist(venv, "lefthook", "2.2.2")
-        target = _venv_bin(venv) / "lefthook"
-        target.write_text(LEFTHOOK_STUB, encoding="utf-8")
-        target.chmod(0o755)
 
 
 def _remove_tool(venv: Path, name: str) -> None:
@@ -493,9 +480,6 @@ def test_entry_refuses_installed_project_in_source_test_environment(
     assert "uv pip uninstall --python" in tested.stderr
     assert not tested.stdout
 
-    verification = _entry(linked, env, "verify")
-    assert verification.returncode == 1, verification.stdout + verification.stderr
-    assert "already binds engineering_ci" in verification.stderr
     assert export.is_file()
     assert installed.is_dir()
 
@@ -504,7 +488,6 @@ def test_entry_refuses_dormant_editable_metadata_and_pth_only_independently(
     tmp_path, entry_env
 ):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
-    _write_tools(primary / ".venv", lefthook=True)
     site = _venv_site(primary / ".venv")
 
     # 1. Dormant editable .dist-info after the referenced checkout was deleted:
@@ -542,12 +525,6 @@ def test_entry_refuses_dormant_editable_metadata_and_pth_only_independently(
     assert not log.exists()
     assert not _cache_log(env).exists()
 
-    blocked_verify = _entry(linked, env, "verify", "--out", ".artifacts/verify")
-    assert blocked_verify.returncode == 1, blocked_verify.stdout + blocked_verify.stderr
-    assert "still has engineering-ci installed" in blocked_verify.stderr
-    assert not log.exists()
-    assert not _cache_log(env).exists()
-
     blocked_pytest = _entry(linked, env, "pytest", "-q")
     assert blocked_pytest.returncode == 4, blocked_pytest.stdout + blocked_pytest.stderr
     assert "still has engineering-ci installed" in blocked_pytest.stderr
@@ -561,9 +538,9 @@ def test_entry_refuses_dormant_editable_metadata_and_pth_only_independently(
     export = site / "engineering_ci_legacy.pth"
     export.write_text(f"{primary / 'src'}\n", encoding="utf-8")
 
-    pth_verify = _entry(primary, env, "verify", "--out", ".artifacts/verify")
-    assert pth_verify.returncode == 1, pth_verify.stdout + pth_verify.stderr
-    assert "already binds engineering_ci" in pth_verify.stderr
+    pth_source = _entry(primary, env, "select", "--list")
+    assert pth_source.returncode == 1, pth_source.stdout + pth_source.stderr
+    assert "already binds engineering_ci" in pth_source.stderr
     assert not log.exists()
     assert not _cache_log(env).exists()
 
@@ -585,7 +562,7 @@ def test_entry_refuses_dormant_editable_metadata_and_pth_only_independently(
 
     # 3. After removing the obsolete .pth, all source-dev entries pass cleanly.
     export.unlink()
-    assert _entry(primary, env, "verify", "--out", ".artifacts/verify").returncode == 0
+    assert _entry(primary, env, "select", "--list").returncode == 0
     assert _entry(primary, env, "pytest", "-q").returncode == 0
     assert _entry(linked, env, "pytest", "-q").returncode == 0
 
@@ -884,34 +861,27 @@ def test_entry_pytest_env_disable_skips_reportlog(tmp_path, entry_env):
     assert "--no-dev" in _sync_lines(log)[0]
 
 
-def test_entry_full_verify_requires_bound_lefthook(tmp_path, entry_env):
+def test_entry_passes_candidate_binding_to_verify(tmp_path, entry_env):
     primary, linked, env, log = _fixture(tmp_path, entry_env)
-    result = _entry(linked, env, "verify", "--out", ".artifacts/verify")
-    assert result.returncode != 0
-    assert "lefthook is not available" in result.stderr
-    assert not log.exists()
-
-    _write_tools(primary / ".venv", lefthook=True)
-    # Windows checkouts uploaded into Linux Dagger containers carry CRLF uv.lock.
-    (linked / "uv.lock").write_bytes(UV_LOCK.replace("\n", "\r\n").encode("utf-8"))
     ready = _entry(
         linked,
-        {**env, "UV_WORKING_DIR": str(tmp_path / "other working dir")},
+        {
+            **env,
+            "UV_WORKING_DIR": str(tmp_path / "other working dir"),
+            "ECI_BOUND_PYTHON": "stale-python",
+            "ECI_BOUND_LEFTHOOK": "stale-lefthook",
+        },
         "verify",
         "--out",
         ".artifacts/verify",
     )
     assert ready.returncode == 0, ready.stdout + ready.stderr
     payload = _json_output(ready)
-    assert payload["tool"] == "cli"
-    assert (
-        Path(payload["bound_python"]).resolve().parent
-        == _venv_bin(primary / ".venv").resolve()
-    )
-    assert (
-        Path(payload["bound_lefthook"]).resolve()
-        == (_venv_bin(primary / ".venv") / "lefthook").resolve()
-    )
+    assert payload["marker"] == "linked"
+    assert Path(payload["prefix"]).resolve() == (primary / ".venv").resolve()
+    assert payload["argv"] == ["verify", "--out", ".artifacts/verify"]
+    assert payload["bound_python"] is None
+    assert payload["bound_lefthook"] is None
     assert payload["uv_working_dir"] is None
     assert not log.exists()
     assert not _cache_log(env).exists()
@@ -1056,34 +1026,87 @@ def test_entry_uv_dependent_operation_still_requires_uv(tmp_path, entry_env):
     assert not log.exists()
 
 
-def test_verify_can_diagnose_a_broken_candidate_lock(tmp_path, entry_env):
+def test_verify_runs_metadata_with_an_independent_host_pin(tmp_path, entry_env):
+    native_name = "lefthook.exe" if os.name == "nt" else "lefthook"
+    installed = Path(sys.executable).parent / native_name
+    if not installed.is_file():
+        pytest.skip("native Lefthook is not installed in the test environment")
     primary, linked, env, log = _fixture(tmp_path, entry_env)
-    _remove_tool(primary / ".venv", "pytest")
-    _remove_tool(primary / ".venv", "ruff")
-    _remove_tool(primary / ".venv", "pytest-reportlog")
-    _write_tools(primary / ".venv", lefthook=True)
     _remove_stub_tool(env, "uv")
     _hide_tool(env, "uv")
-    (linked / "uv.lock").write_text("broken = [", encoding="utf-8")
-    result = _entry(linked, env, "verify", "--out", ".artifacts/verify")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert _json_output(result)["argv"] == ["verify", "--out", ".artifacts/verify"]
-    assert not log.exists()
-    assert not _cache_log(env).exists()
+    selected = primary / ".venv"
+    _write_dist(selected, "lefthook", "2.2.2")
+    shutil.copy2(installed, _venv_bin(selected) / native_name)
+    if os.name == "nt":
+        shutil.copyfile(
+            _venv_bin(selected) / "python.exe", _venv_bin(selected) / "dagger.exe"
+        )
+    shutil.copytree(
+        ROOT / "src/engineering_ci",
+        linked / "src/engineering_ci",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    (linked / "lefthook.yml").write_text(
+        "verify:\n  jobs:\n    - name: metadata\n      run: sh metadata-probe.sh\n",
+        encoding="utf-8",
+    )
+    (linked / "metadata-probe.sh").write_text(
+        "printf 'metadata reached\\n'\nexit \"$(cat metadata-exit)\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    lock = linked / "uv.lock"
+    for scope, contents in (
+        ("normal", UV_LOCK),
+        ("stale", UV_LOCK.replace('version = "2.2.2"', 'version = "2.2.1"')),
+        ("no entry", UV_LOCK.replace('name = "lefthook"', 'name = "other"')),
+        ("malformed", "broken = ["),
+        ("absent", None),
+    ):
+        if contents is None:
+            lock.unlink()
+        else:
+            lock.write_text(contents, encoding="utf-8")
+        original = lock.read_bytes() if lock.is_file() else None
+        (linked / "metadata-exit").write_text(
+            "0" if scope == "normal" else "17", encoding="ascii"
+        )
+        output = linked / ".artifacts" / scope
+        result = _entry(linked, env, "verify", "--out", str(output))
+        assert (result.returncode == 0) == (scope == "normal"), result.stderr
+        (record,) = output.glob("*/verify-timing.json")
+        timing = json.loads(record.read_bytes())
+        assert timing["native_exit_code"] == result.returncode
+        assert timing["declared_verify_jobs"] == ["metadata"]
+        assert b"metadata reached" in (record.parent / "lefthook.stdout").read_bytes()
+        assert (lock.read_bytes() if lock.is_file() else None) == original
+
+    foreign = _venv_site(selected) / "engineering_ci.pth"
+    foreign.write_text(str(primary / "src") + "\n", encoding="utf-8")
+    refused = _entry(linked, env, "verify", "--out", ".artifacts/refused")
+    assert refused.returncode == 1 and "already binds engineering_ci" in refused.stderr
+    foreign.unlink()
+
+    _remove_stub_tool(env, "dagger")
+    _hide_tool(env, "dagger")
+    (_venv_bin(selected) / "dagger.exe").unlink(missing_ok=True)
+    missing_dagger = _entry(linked, env, "verify", "--out", ".artifacts/no dagger")
+    assert missing_dagger.returncode == 1
+    assert "dagger is not available" in missing_dagger.stderr
 
     manifest = linked / "pyproject.toml"
     manifest.write_bytes(
         manifest.read_bytes().replace(b"lefthook==2.2.2", b"lefthook==9.9.9")
     )
-    refused = _entry(linked, env, "cli", "verify", "--out", ".artifacts/verify")
-    assert refused.returncode != 0
-    assert "pyproject.toml requires 9.9.9" in refused.stderr
-    assert not refused.stdout
-
-    (linked / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
-    locked = _entry(linked, env, "verify", "--out", ".artifacts/verify")
-    assert locked.returncode == 0, locked.stdout + locked.stderr
+    output = linked / ".artifacts" / "wrong host version"
+    refused = _entry(linked, env, "verify", "--out", str(output))
+    assert refused.returncode == 1 and "pyproject.toml requires 9.9.9" in refused.stderr
+    (record,) = output.glob("*/verify-status.json")
+    assert json.loads(record.read_bytes())["native_started"] is False
     assert not log.exists()
+    assert not _cache_log(env).exists()
 
 
 def test_metadata_job_preserves_dagger_exit_and_diagnoses_candidate(
@@ -1121,17 +1144,6 @@ def test_metadata_job_preserves_dagger_exit_and_diagnoses_candidate(
         f"args=lock --project {path} --directory {path} --check --offline --no-python-downloads"
         for path in (linked, linked / ".dagger")
     ]
-
-
-def test_entry_full_verify_requires_dagger(tmp_path, entry_env):
-    primary, linked, env, log = _fixture(tmp_path, entry_env)
-    _write_tools(primary / ".venv", lefthook=True)
-    _remove_stub_tool(env, "dagger")
-    _hide_tool(env, "dagger")
-    result = _entry(linked, env, "verify", "--out", ".artifacts/verify")
-    assert result.returncode != 0
-    assert "dagger is not available" in result.stderr
-    assert not log.exists()
 
 
 def test_entry_accepts_symlinked_default_venv_and_rejects_different_env(

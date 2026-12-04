@@ -5,7 +5,7 @@
 | 脚本 | 职责 |
 | --- | --- |
 | `engineering-ci.sh` | 供 Windows 和 Linux 的 [Python 标准入口](../AGENTS.md#3-engineering-commands) 调用，解析共享环境、绑定候选源码并执行就绪检查 |
-| `eci-env.sh` | 薄入口与 Git Hook 共享的宿主环境解析、组成检查、候选源码绑定与操作级就绪合同。锁定版本由所选 Python 的 TOML 解析器读取 |
+| `eci-env.sh` | 薄入口与 Git Hook 共享的环境解析、候选源码绑定与操作级前置。普通 Verify 绑定后由 Python CLI 校验宿主工具，Hook 继续按锁检查 |
 | `verify-metadata.sh` | 运行 Verify 的 Dagger version、lock 检查。失败时在同一工作组记录独立版本和锁诊断，保留 Dagger 退出码 |
 | `lefthook-arguments.sh` | Git Hook 原生参数交接与单次公共组成/cache/runtime/Lefthook 绑定前置（调用 `eci-env.sh`，直接执行已绑定原生 Lefthook，不再通过 `uv run` 重选环境；调度/高频优化归 #152/#66） |
 | `eci-hook-exec.sh` | `lefthook.yml` 内部 Hook Job 的直接执行桥接：复用同次前置绑定的 `python` / `lefthook` 可执行文件，零 `uv run` 重解析，并避免 Windows Lefthook v2.2.2 剥离含空格路径双引号 |

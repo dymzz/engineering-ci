@@ -92,25 +92,7 @@ def _managed_verify_root() -> Path | None:
 
 
 def _required_lefthook(root: Path) -> tuple[str, str]:
-    try:
-        with (root / "uv.lock").open("rb") as lock:
-            packages = tomllib.load(lock).get("package", [])
-    except (FileNotFoundError, tomllib.TOMLDecodeError):
-        pass
-    else:
-        versions = {
-            package["version"]
-            for package in packages
-            if isinstance(package, dict)
-            and package.get("name") == "lefthook"
-            and isinstance(package.get("version"), str)
-        }
-        if len(versions) == 1:
-            return versions.pop(), "uv.lock"
-        raise ValueError(f"cannot identify a single locked Lefthook version in {root}")
-
-    # An exact manifest pin lets the native metadata job diagnose an unreadable
-    # lock while still requiring a known host Lefthook version.
+    # The host tool must be ready even when the candidate lock needs diagnosis.
     with (root / "pyproject.toml").open("rb") as manifest:
         dev = tomllib.load(manifest).get("dependency-groups", {}).get("dev", [])
     pattern = re.compile(r"lefthook\s*==\s*([\w.+!-]+)", re.IGNORECASE)
@@ -122,7 +104,25 @@ def _required_lefthook(root: Path) -> tuple[str, str]:
     }
     if len(pins) == 1:
         return pins.pop(), "pyproject.toml"
-    raise ValueError(f"cannot identify a Lefthook pin for Verify in {root}")
+
+    lock_path = root / "uv.lock"
+    try:
+        with lock_path.open("rb") as lock:
+            packages = tomllib.load(lock).get("package", [])
+    except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"cannot read the Lefthook pin from {lock_path}") from exc
+    versions = {
+        package["version"]
+        for package in packages
+        if isinstance(package, dict)
+        and package.get("name") == "lefthook"
+        and isinstance(package.get("version"), str)
+    }
+    if len(versions) != 1:
+        raise ValueError(
+            f"cannot identify a single locked Lefthook version in {lock_path}"
+        )
+    return versions.pop(), "uv.lock"
 
 
 def _managed_lefthook(root: Path) -> tuple[str, str]:
@@ -138,19 +138,33 @@ def _managed_lefthook(root: Path) -> tuple[str, str]:
             f"UV_PROJECT_ENVIRONMENT={selected} disagrees with sys.prefix={prefix}"
         )
 
+    clean_env = {**os.environ, "PYTHONPATH": ""}
+    try:
+        subprocess.check_output(
+            (
+                sys.executable,
+                "-P",
+                "-X",
+                "utf8",
+                str(Path(__file__).parents[1] / "git_source.py"),
+                "check-environment",
+            ),
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            env=clean_env,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = exc.output.decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            f"incompatible source-development environment: {detail}"
+        ) from exc
+
     executable = _lefthook_binary(allow_external=False)
     sites = {
         str(path)
         for key in ("purelib", "platlib")
         if (path := Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
     }
-    if (
-        next(metadata.distributions(name="engineering-ci", path=sites), None)
-        is not None
-    ):
-        raise ValueError(
-            f"the selected dependency environment still has engineering-ci installed: {prefix}"
-        )
     expected, pin_file = _required_lefthook(root)
     dist = next(metadata.distributions(name="lefthook", path=sites), None)
     if dist is None or dist.version != expected:
@@ -165,7 +179,7 @@ def _managed_lefthook(root: Path) -> tuple[str, str]:
         subprocess.check_output(
             (executable, "version"),
             stdin=subprocess.DEVNULL,
-            env={**os.environ, "PYTHONPATH": ""},
+            env=clean_env,
         )
         .decode("utf-8")
         .strip()

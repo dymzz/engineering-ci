@@ -602,8 +602,49 @@ def run_exported_index_whitespace(source, git, paths):
         return {"exit_code": None, "stderr": str(error)}
 
 
+def _check_source_environment():
+    """Use the interpreter's unbound startup paths to detect installed ECI Source."""
+    import sysconfig
+    from importlib import metadata
+    from importlib.util import find_spec
+
+    prefix = Path(sys.prefix).resolve()
+    sites = {
+        str(path)
+        for key in ("purelib", "platlib")
+        if (path := Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
+    }
+    dist = next(metadata.distributions(name="engineering-ci", path=sites), None)
+    existing = find_spec("engineering_ci")
+    if existing is None and dist is None:
+        return 0
+    if existing is not None:
+        print(
+            f"the selected environment already binds engineering_ci: {existing.origin}"
+        )
+        if dist is not None:
+            print(
+                f"installed distribution: {dist.name} {dist.version} ({dist.locate_file('').resolve()})"
+            )
+    else:
+        print(
+            f"the selected environment still has engineering-ci installed ({dist.version}) at {prefix}: {dist.locate_file('').resolve()}"
+        )
+    print(f'  uv pip uninstall --python "{sys.executable}" engineering-ci')
+    if existing is not None:
+        print(
+            "If an obsolete editable .pth or startup file remains, remove it without uninstalling shared dependencies."
+        )
+    print(
+        "Then prepare dependencies with uv sync --locked --no-install-project --inexact --group dev."
+    )
+    return 1
+
+
 def _source_entry(arguments):
     operation, *args = arguments
+    if operation == "check-environment":
+        return _check_source_environment()
     if operation == "identity":
         worktree, project = map(Path, args)
         roles = {}

@@ -284,8 +284,10 @@ def test_managed_verify_refuses_foreign_lefthook(tmp_path, monkeypatch, paired_b
     else:
         monkeypatch.delenv("ECI_BOUND_PYTHON", raising=False)
 
-    def refuse_tool_probe(*args, **kwargs):
-        pytest.fail(f"Verify tried to execute a tool: {args!r}")
+    def refuse_tool_probe(command, **kwargs):
+        if command[0] == str(interpreter) and command[-1] == "check-environment":
+            return b""
+        pytest.fail(f"Verify tried to execute a tool: {command!r}")
 
     monkeypatch.setattr(verify.subprocess, "check_output", refuse_tool_probe)
     out = tmp_path / "output"
@@ -297,20 +299,20 @@ def test_managed_verify_refuses_foreign_lefthook(tmp_path, monkeypatch, paired_b
     assert "lefthook is not available" in status["error"]["message"]
 
 
-@pytest.mark.parametrize(
-    ("lock", "expected"),
-    [
-        ('[[package]]\nname = "lefthook"\nversion = "2.2.1"\n', ("2.2.1", "uv.lock")),
-        ("broken = [", ("2.2.2", "pyproject.toml")),
-    ],
-)
-def test_verify_uses_locked_lefthook_unless_lock_cannot_parse(tmp_path, lock, expected):
+def test_verify_uses_lock_without_an_exact_manifest_pin(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
-        '[dependency-groups]\ndev = ["lefthook==2.2.2"]\n', encoding="utf-8"
+        '[dependency-groups]\ndev = ["lefthook>=2"]\n', encoding="utf-8"
     )
-    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        '[[package]]\nversion = "2.2.1"\nname = "lefthook"\n', encoding="utf-8"
+    )
 
-    assert verify._required_lefthook(tmp_path) == expected
+    assert verify._required_lefthook(tmp_path) == ("2.2.1", "uv.lock")
+
+    lock.write_text("broken = [", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot read the Lefthook pin"):
+        verify._required_lefthook(tmp_path)
 
 
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):

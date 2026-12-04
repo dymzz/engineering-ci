@@ -306,7 +306,7 @@ Windows 和 Linux 在实际检出目录使用同一入口。入口在启动 Veri
 python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 ```
 
-执行前，Verify 核对候选源码、已选依赖环境和环境内的 Lefthook，按 `uv.lock` 验证其发行版与可执行文件版本，并确认 PATH 上有 Dagger。预检失败时记录 `preflight_failed`，原生 Job 尚未启动。缺锁或锁无法解析时，Verify 使用 Lefthook 的精确项目声明完成工具预检，metadata 工作组仍记录原生版本和锁检查结果。
+入口绑定解释器和候选源码后，由 Python Verify 一次核对环境组成、Lefthook 发行版与可执行文件版本，以及 Dagger 是否可用。宿主 Lefthook 以项目清单中的精确版本为准，无精确版本时才读 `uv.lock`。前置失败记录 `preflight_failed`。宿主符合精确版本时，metadata 工作组独立诊断候选锁的缺失、陈旧或损坏并保留原生失败。
 
 若 Dagger 因候选模块的锁过期而无法加载 Check，metadata 工作组会保留 Dagger 的退出码，
 再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
