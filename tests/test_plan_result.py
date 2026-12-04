@@ -2333,19 +2333,21 @@ def _plan_git_identity(snapshot):
     }
 
 
-def test_dagger_pytest_implementation_digest_tracks_shared_target_resolver(
-    modules, monkeypatch, tmp_path
+@pytest.mark.parametrize("module_name", ["selection", "execution"])
+def test_dagger_pytest_implementation_digest_tracks_shared_source_proof(
+    modules, monkeypatch, tmp_path, module_name
 ):
     _, collector = modules
     adapter = _ContractNativeDouble(collector).adapter
-    source = Path(adapter.selection.__file__)
+    module = getattr(adapter, module_name)
+    source = Path(module.__file__)
     original, original_sources = adapter.implementation("tests")
-    name = "engineering_ci/selection.py"
+    name = f"engineering_ci/{module_name}.py"
     assert original_sources[name] == hashlib.sha256(source.read_bytes()).hexdigest()
 
-    altered = tmp_path / "selection.py"
-    altered.write_bytes(source.read_bytes() + b"\n# resolver change\n")
-    monkeypatch.setattr(adapter.selection, "__file__", str(altered))
+    altered = tmp_path / source.name
+    altered.write_bytes(source.read_bytes() + b"\n# proof implementation change\n")
+    monkeypatch.setattr(module, "__file__", str(altered))
     changed, changed_sources = adapter.implementation("tests")
     assert changed["implementation_sha256"] != original["implementation_sha256"]
     assert changed_sources[name] == hashlib.sha256(altered.read_bytes()).hexdigest()

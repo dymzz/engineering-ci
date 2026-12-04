@@ -5,6 +5,7 @@ from pathlib import Path
 
 from engineering_ci import (
     check_contract,
+    execution,
     native_producer,
     pytest_contracts,
     pytest_tool,
@@ -33,6 +34,7 @@ def implementation(kind):
     )
     files = {"dagger/" + name: root / name for name in names}
     if kind != "weaver":
+        files["engineering_ci/execution.py"] = Path(execution.__file__)
         files["engineering_ci/pytest_contracts.py"] = Path(pytest_contracts.__file__)
         files["engineering_ci/pytest_tool.py"] = Path(pytest_tool.__file__)
         files["engineering_ci/selection.py"] = Path(selection.__file__)
