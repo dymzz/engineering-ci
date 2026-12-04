@@ -11,6 +11,7 @@ This directory retains results of executed verification, risk reviews, and perfo
 - [Security policy snapshots](security-policy.md) — Local verification of trusted policy inputs, receipt/anti-rollback, and decision contracts.
 - [Plan dependency inventory](plan-dependencies/README.md) — #86 A instance matrix, version rejection, and Host/Dagger context evidence.
 - [Plan native-result sharing](plan-result-sharing/README.md) — #86 B first-slice same-result object, native failure, artifacts, and targeted Enforce verification.
+- [PR #176 review evidence](plan-result-sharing/pr-176/README.md) — Selected Dagger launch and Source observations, the F05 implementation fingerprint check, and the executed Selection adoption sample.
 - [Dagger inputs and caching](dagger-input-cache/README.md) — #86 D.1 native verification of online link refresh, offline caching, and same-occurrence result reading.
 - [Native tool contracts](native-tool-contract/README.md) — #52 multi-tool satisfaction relationships and actual Host `git`+Lychee execution evidence.
 - [Change impact selection](selection.md) — Local verification of Git objects, Tach closure, Plan identity, and native unittest.

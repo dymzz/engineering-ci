@@ -1,0 +1,181 @@
+{
+  "review_id": 6194958290,
+  "review_head": "8a8f795f2eadbc8b2c3faafd0a69f1a10602c629",
+  "f05_implementation_commit": "0a154f37835f7f0a176dc37b384e62cc861ea312",
+  "archive_sha256": "3a814daa7632fabd941755345921b2e799fd780d75302a5e940334763ff39f15",
+  "dagger_cases": [
+    {
+      "case": "runtime",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/runtime/3.14-final",
+      "git_tree": "e061548180578aefd82da38aae333fdf4998792f",
+      "source_content_id": "a70a313b55c37a2642a180861ddeed9c9d2bef34d976040365330305b8c685b8",
+      "source_members_digest": "148515f0dc597dca08a7d72d0254e4c3ea58f74fe976e25838f43830a69bf48c",
+      "test_status": "passed",
+      "outer_exit": 0,
+      "pytest_exit": 0,
+      "uv_sync_exit": null,
+      "gate_exit": 0
+    },
+    {
+      "case": "runtime",
+      "python": "3.13",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": false,
+      "archive_prefix": "dagger/runtime/3.13-final",
+      "git_tree": "e061548180578aefd82da38aae333fdf4998792f",
+      "source_content_id": "a70a313b55c37a2642a180861ddeed9c9d2bef34d976040365330305b8c685b8",
+      "source_members_digest": "148515f0dc597dca08a7d72d0254e4c3ea58f74fe976e25838f43830a69bf48c",
+      "test_status": "failed",
+      "outer_exit": 1,
+      "pytest_exit": 1,
+      "uv_sync_exit": null,
+      "gate_exit": 1
+    },
+    {
+      "case": "refused",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/refused/3.14-final",
+      "git_tree": "e7eef76bd902c5be10e655175a92350f7f06ab5f",
+      "source_content_id": "c755f6210b1fa1bbf263a97966fcfc8904ffa418d8839c515d417156a92e185b",
+      "source_members_digest": null,
+      "test_status": "not_executed",
+      "outer_exit": 4,
+      "pytest_exit": null,
+      "uv_sync_exit": null,
+      "gate_exit": 5
+    },
+    {
+      "case": "missing",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/missing/3.14-final",
+      "git_tree": "07ce600851aa738946dacf5375acfdf4bb48420c",
+      "source_content_id": "a7fb1dc84edb58f1ee46c0108b4b6ea06afc412f06ea3d91d9db98dad3537daa",
+      "source_members_digest": "65e0615e4ef929065455cc923f5273dfbf370c9b16467918c087a2af819f3b3a",
+      "test_status": "failed",
+      "outer_exit": 4,
+      "pytest_exit": 4,
+      "uv_sync_exit": null,
+      "gate_exit": 4
+    },
+    {
+      "case": "interrupted",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/interrupted/3.14-final",
+      "git_tree": "f5869cfc475e07554f7c2a454d4a5af83ef0e2d5",
+      "source_content_id": "9524a11f65f1369bd5523b192f5d454449721d876a9ffb7b434b7ca705677dac",
+      "source_members_digest": null,
+      "test_status": "unknown",
+      "outer_exit": 17,
+      "pytest_exit": null,
+      "uv_sync_exit": null,
+      "gate_exit": 5
+    },
+    {
+      "case": "transport",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/transport/3.14-final",
+      "git_tree": "f9a7b40b054d28eb3975f06e2a4bd5afd3e788e0",
+      "source_content_id": "a0a3f97a7a5f0618cfa0fbcec65012ddca843924159d135f3d18e2b243132f40",
+      "source_members_digest": null,
+      "test_status": "unknown",
+      "outer_exit": 18,
+      "pytest_exit": null,
+      "uv_sync_exit": null,
+      "gate_exit": 5
+    },
+    {
+      "case": "prepare",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": null,
+      "original_command_retained": true,
+      "archive_prefix": "dagger/prepare/3.14-final",
+      "git_tree": "988590316e6717085a7e76aa34937c98ed818b5a",
+      "source_content_id": "b337aa14e6feaa88da77ac5e525276b9b7de60f40fd97cd5795905aec26a41a3",
+      "source_members_digest": null,
+      "test_status": "not_executed",
+      "outer_exit": null,
+      "pytest_exit": null,
+      "uv_sync_exit": 1,
+      "gate_exit": 5
+    },
+    {
+      "case": "mixed",
+      "python": "3.14",
+      "implementation_commit": "b169e18aa9cee4e12e655639d5903bb6c6ed84f0",
+      "implementation_sha256": "d9118b021b3c272c199df230e25570a4b8333708b71dfdf3f3cc9fadc67493ee",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/mixed/3.14-final",
+      "git_tree": "5b3572ab7d7851b009ee7768222a878b86d3847e",
+      "source_content_id": "41ae54d2c01a7183ff395488e7e37e06aa25831394731d6a40d3b571d4249bb0",
+      "source_members_digest": "dc01017d86503bd1c67526aed488816e6ad1a79cf07fec1ae3d6b71b009e31ba",
+      "test_status": "passed",
+      "outer_exit": 0,
+      "pytest_exit": 0,
+      "uv_sync_exit": null,
+      "gate_exit": 0
+    },
+    {
+      "case": "runtime",
+      "python": "3.13",
+      "implementation_commit": "0a154f37835f7f0a176dc37b384e62cc861ea312",
+      "implementation_sha256": "67ae7955861a746aa7c8a62088a67d5949e7e20f32838245a80cdf6d7fd23d69",
+      "original_command_retained": true,
+      "archive_prefix": "dagger/runtime/3.13-f05",
+      "git_tree": "e061548180578aefd82da38aae333fdf4998792f",
+      "source_content_id": "a70a313b55c37a2642a180861ddeed9c9d2bef34d976040365330305b8c685b8",
+      "source_members_digest": "148515f0dc597dca08a7d72d0254e4c3ea58f74fe976e25838f43830a69bf48c",
+      "test_status": "failed",
+      "outer_exit": 1,
+      "pytest_exit": 1,
+      "uv_sync_exit": null,
+      "gate_exit": 1
+    }
+  ],
+  "selection_adoption": {
+    "repository_revision": "4956fc6c33f9d3fedf09fe05f24d110d1496cf27",
+    "targeted_tree": "91ba26c8d4fd62fbf1805668c0578cb2febeca8a",
+    "unmapped_tree": "ad4b5e4f17ff9a980ae29f161d1bf9ec5d5c3694",
+    "reverse_module_levels": [
+      [
+        "engineering_ci.dependency_security"
+      ],
+      [
+        "engineering_ci.tools.security"
+      ],
+      [
+        "engineering_ci.workflow_actions"
+      ]
+    ],
+    "selected_files": [
+      "tests/test_dependency_security.py",
+      "tests/test_dependency_security_git.py",
+      "tests/test_manual_release.py",
+      "tests/test_script_analysis.py",
+      "tests/test_unified_cli.py",
+      "tests/test_workflow_security_checks.py"
+    ],
+    "discovered_file_count": 70,
+    "native_nodes": 210,
+    "native_exit": 0,
+    "wall_time_seconds": 110.51,
+    "archive_prefix": "adoption"
+  }
+}
