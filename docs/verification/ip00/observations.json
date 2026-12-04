@@ -1,0 +1,141 @@
+{
+  "j": "e98e8ce263bd1ace4989eaf857b438756c6e4ddd",
+  "tree": "6d2d9fdeb295e388ddbf8237f968029dc82c8864",
+  "historical_baseline": "3bfc090d1da98497c51c5f1fc1c82ae00f33996b",
+  "historical_175": "1dcece142a046dfd16c2fd28ae62ef31e06ac70e",
+  "historical_176": "69519ddd95ce193aeeb62eec149fb080ba705974",
+  "comparison_bases": {
+    "175": "d069ee1cac4833840e7bccd9c14021abcd337d51",
+    "176": "5022b48773ce55554f1633c314937d5936ca533c"
+  },
+  "path_intersection": [
+    ".dagger/src/engineering_ci_module/main.py",
+    ".gitattributes",
+    "guides/common-tasks.md",
+    "src/engineering_ci/execution.py",
+    "src/engineering_ci/selection.py",
+    "tests/test_selection.py"
+  ],
+  "actual_resolution_commit": "54e80219387317b682b7cb96932b15cdf9cb8f82",
+  "remerge_conflicts": [
+    "guides/common-tasks.md",
+    "src/engineering_ci/execution.py",
+    "src/engineering_ci/selection.py"
+  ],
+  "net_text_lines": {
+    "added": 9874,
+    "deleted": 1163
+  },
+  "unmerged": {
+    "147": {
+      "head": "72408d6536f817a7c0a8154617ca6d314c20f391",
+      "ancestor_of_j": false,
+      "merge_base": "a99efd5b59dde41de3ccea82c4d89c2b0e962669",
+      "branch_paths": [
+        "M\tdocs/architecture/required-assessment-release.md",
+        "M\tsrc/engineering_ci/release/publishing.py",
+        "M\tsrc/engineering_ci/required_assessment_release.py",
+        "M\tsrc/engineering_ci/workflow_actions.py",
+        "M\ttests/test_manual_release.py",
+        "M\ttests/test_release_manifest.py",
+        "M\ttests/test_release_verification.py",
+        "M\ttests/test_required_assessment_release.py"
+      ]
+    },
+    "148": {
+      "head": "1904aa0558de7ed3b4848c0b026a9de73c79b071",
+      "ancestor_of_j": false,
+      "merge_base": "a99efd5b59dde41de3ccea82c4d89c2b0e962669",
+      "branch_paths": [
+        "M\tdocs/architecture/required-assessment-post.md",
+        "M\tsrc/engineering_ci/cli/release.py",
+        "M\tsrc/engineering_ci/release/verification.py",
+        "M\tsrc/engineering_ci/required_assessment_post.py",
+        "M\ttests/test_release_verification.py",
+        "M\ttests/test_required_assessment_post.py"
+      ]
+    },
+    "149": {
+      "design_pin": "8b61c76836cb72f5bf3e9ee11875c3105c712098",
+      "head": "8b61c76836cb72f5bf3e9ee11875c1305c712098",
+      "ancestor_of_j": false,
+      "merge_base": "a99efd5b59dde41de3ccea82c4d89c2b0e962669",
+      "branch_paths": [
+        "M\tdocs/architecture/required-assessment-post.md",
+        "M\tguides/common-tasks.md",
+        "M\tsrc/engineering_ci/cli/release.py",
+        "M\tsrc/engineering_ci/release/verification.py",
+        "M\tsrc/engineering_ci/required_assessment_post.py",
+        "M\ttests/test_release_verification.py",
+        "M\ttests/test_required_assessment_post.py"
+      ]
+    }
+  },
+  "design_package_sha256": "2b954ba59e0e5df38093e952cb4bd29bcf6285373a455f5ec870cd742bd9c448",
+  "reused_merged_candidate": {
+    "sha": "682de9fc3a8e2c935d315be5970262c4478df801",
+    "tree": "6d2d9fdeb295e388ddbf8237f968029dc82c8864",
+    "ci_run": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038",
+    "selected_dagger_and_hook_originals": "https://github.com/dymzz/engineering-ci/tree/3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b/docs/verification/plan-result-sharing/pr-176"
+  },
+  "raw_git_artifacts": {
+    ".artifacts/ip00/175-advance-intersection.numstat": "ffaa23243d48ba85a829b29bace73207da3bc9558795f1901919ea5ae2b34a47",
+    ".artifacts/ip00/175-advance-intersection.patch": "8207b7124cbc9535ed5cd1c2a50328da36289e62542958456a3580de6403f475",
+    ".artifacts/ip00/176-advance-intersection.numstat": "275c30f3ba007a25d6279197c18df87bc58372109a29b21785fb201dd8eb7371",
+    ".artifacts/ip00/176-advance-intersection.patch": "adff715e0b5a3957e859e13d8c1cdcf502e794ad90bc4829147434d05eaef6cc",
+    ".artifacts/ip00/accepted-merge-resolution.patch": "e9150452b92238acfce6bd760ba6fab4bf2a1ec4e2431940ad618e4d87524419",
+    ".artifacts/ip00/design-to-j.numstat": "87903d0f15d5a6b2bbb3aaa2ff9f57c13f3483ae7cf39b16484419a86519875b",
+    ".artifacts/ip00/design-to-j.patch": "fd07c485849f9ee7c13ad788b46aa3d61e292cf3df7394df876fa2cda48ed579",
+    ".artifacts/ip00/intersection-at-j.numstat": "3f8c451514441c36ebcf46149f2cd56a83a6b05afd38add1832aa6aaca90d5ee",
+    ".artifacts/ip00/intersection-at-j.patch": "7a65aea5cc9a5f44633f8f6bffaa12de71d68284c4ef1fefeceb296f979d2d71",
+    ".artifacts/ip00/join-to-j.numstat": "5cfe0ce76d01d92875b292e463b793ee82cab0179ac1f4750c3cb2e209c45f81",
+    ".artifacts/ip00/join-to-j.patch": "c2547e9ebf69645989a852b4e8b23484154570c26d0cf5cbc39facb18e20bf00"
+  },
+  "windows_verify": {
+    "invocation": "verify-b7dc9062d562455ba2497a9c0141a2b6",
+    "directory": ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6",
+    "git_commit": "e98e8ce263bd1ace4989eaf857b438756c6e4ddd",
+    "native_exit_code": 0,
+    "outer_exit_code": 0,
+    "native_exit_source": "natural_exit",
+    "jobs": [
+      "lint",
+      "format",
+      "metadata",
+      "core-tests"
+    ],
+    "elapsed_seconds": 273.037676300155,
+    "selected_core_nodes": 2370,
+    "core_native_exit": 0,
+    "core_python": "3.14.8",
+    "core_pytest": "9.0.3",
+    "core_delivery_verified": true,
+    "originals": {
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/verify-timing.json": "05e68c07c5716b9df972c1898ee2b8ac67232d30d8d70a54dacf3dfa30342d64",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/lefthook.stdout": "5f0f7848cd580685501b08d623bbb05544c55ebe9c4f63861e9b2416e2e00a72",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/lefthook.stderr": "babfbf88af1467db42803269dd8d115ab7ba0b805a8cb10f33a011823b665315",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/report.json": "1867fb6060231766029d77d3acc033c6062f55a379d4bf366e69ba659c45d447",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/exit-code.txt": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/junit.xml": "46f31f2eb07713dd43d4366fefe0aea7dff4972e11cd33db9e02957182d0786f",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/summary.md": "7b7718ea2e67caac361723efcab353f5a52b7513c69f3bfa63c106f94f48102e",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/ci.py": "a57b4659c674f29cc376b3da56e027b5379a9228d79786dad755de613df96e96",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/metadata.json": "a6a762d99c11562b341300a596918f4ad97c794efe29e1eef6eaf1643050f942",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/summary.json": "0e8a9b80bf337041441d26cc7bfe045b282bc8258e97d4c53efcb8dcffa49cdd",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/pytest-reportlog.jsonl": "b25e8904bbc05d0fd4707db31c163d51b3970ae50cc8952810ba8819bca375e9",
+      ".artifacts/ip00-verify/verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/junit.xml": "46f31f2eb07713dd43d4366fefe0aea7dff4972e11cd33db9e02957182d0786f"
+    },
+    "readback": {
+      "path": ".artifacts/ip00/verify-readback.json",
+      "sha256": "76d23721b5b1ff9a37f02de5bef8d549ce82dec1380488fc8272fd270e51c429"
+    }
+  },
+  "windows_targeted": {
+    "summary": ".artifacts/pytest/20261205T034340-49b40b17/summary.json",
+    "sha256": "0a2612dc2d71441ace6335a32fb9fa0f36e582c237e0a7e5a80331677c09649a",
+    "native_exit_code": 0,
+    "selected_nodes": 12,
+    "elapsed_seconds": 30.632,
+    "python": "3.14.3",
+    "pytest": "9.0.3"
+  }
+}
