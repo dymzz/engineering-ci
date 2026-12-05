@@ -771,18 +771,16 @@ def test_v2_failed_pre_execution_pass_blocks_dependent_only_while_peer_runs(
         tests=["tests.controlled"],
         checks=["source"],
     )
-    (tmp_path / "ci-sources.toml").write_text("schema_version = 1\n", encoding="utf-8")
+    (tmp_path / "ci-sources.toml").write_text(
+        'schema_version = 1\nmanifest = "sources.json"\nacquired_roots = ["data"]\n',
+        encoding="utf-8",
+    )
     from subprocess import CompletedProcess
 
     monkeypatch.setattr(
         execution.selection,
         "run_tests",
         lambda *a, **k: pytest.fail("blocked tests started after failed prerequisite"),
-    )
-    monkeypatch.setattr(
-        execution.sources,
-        "load_config",
-        lambda p: object(),
     )
     monkeypatch.setattr(
         execution.sources,
