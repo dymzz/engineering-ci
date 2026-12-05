@@ -1,12 +1,11 @@
 """One concrete release dispatch: one POST, with a narrow duplicate-request guard."""
 
 import json
-import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 
+from .._io import ReadContract, commit_bytes, observe_bytes
 from ..github_cli import ApiError
 from . import RELEASE_CONFIG
 
@@ -29,7 +28,8 @@ def request_path(version, mode):
 def read_request(path):
     """An unreadable intent blocks another POST; no legacy state is migrated."""
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        raw = observe_bytes(path, ReadContract()).require_bytes()
+        value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
             raise TypeError
         return value
@@ -39,17 +39,8 @@ def read_request(path):
 
 def save_run(path, value):
     """Atomically attach the returned Run ID to this specific request."""
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    ) as stream:
-        temporary = Path(stream.name)
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    try:
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    raw = json.dumps(value, sort_keys=True).encode("utf-8")
+    commit_bytes(path, raw, durability="fsync_file", mode=0o600)
 
 
 def dispatch(api, identity, mode, scenario="pass", *, path=None):
@@ -71,10 +62,12 @@ def dispatch(api, identity, mode, scenario="pass", *, path=None):
         raise UncertainDispatch("dispatch_result_unknown")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump(intent, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
+        commit_bytes(
+            path,
+            json.dumps(intent, sort_keys=True).encode("utf-8"),
+            durability="fsync_file",
+            replace_policy="create_only",
+        )
     except FileExistsError as error:
         raise UncertainDispatch("dispatch_already_in_progress") from error
     body = {

@@ -4,6 +4,8 @@ import os
 import stat
 from pathlib import Path
 
+from ._io import ReadContract, observe_bytes
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -49,22 +51,14 @@ def source_file_present(root, relative):
 
 def read_source_file(root, relative):
     """Read the inspected file only while its identity and version agree."""
-    before = stat_source_file(root, relative)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(Path(root) / relative, flags), "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
-            raise SourcePathError("path_changed", Path(relative))
-        content = stream.read()
-        after = stat_source_file(root, relative)
-        if not os.path.samestat(before, after) or (
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-        ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise SourcePathError("path_changed", Path(relative))
-    return content
+    observed = observe_bytes(
+        Path(root) / relative,
+        ReadContract(follow_symlinks=False),
+        inspect=lambda: stat_source_file(root, relative),
+    )
+    if observed.status == "changed":
+        raise SourcePathError("path_changed", Path(relative)) from observed.error
+    return observed.require_bytes()
 
 
 def read_source_entry(root, relative):

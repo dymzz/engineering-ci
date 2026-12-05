@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from ._io import ReadContract, commit_bytes, observe_bytes
+
 SCANNER_VERSION = "2.6.0"
 SCANNER_ASSETS = {
     ("Linux", "x86_64"): (
@@ -39,11 +41,10 @@ class SecurityError(Exception):
 
 
 def _read(path, limit):
-    with Path(path).open("rb") as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
+    observed = observe_bytes(path, ReadContract(max_bytes=limit))
+    if observed.status == "oversized":
         raise SecurityError("input_too_large")
-    return data
+    return observed.require_bytes()
 
 
 def _name(value, category="lock_format_invalid"):
@@ -938,6 +939,5 @@ def write_bundle(output, report, raw_result):
             {"available": False, "reason": report["diagnostics"]}, indent=2
         )
     for name, content in files.items():
-        temporary = output / (name + ".tmp")
-        temporary.write_text(content + "\n", encoding="utf-8")
-        os.replace(temporary, output / name)
+        raw = (content + "\n").replace("\n", os.linesep).encode("utf-8")
+        commit_bytes(output / name, raw)

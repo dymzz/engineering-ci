@@ -7,8 +7,12 @@ path = "engineering_ci"
 depends_on = ["engineering_ci.cli"]
 
 [[modules]]
-path = "engineering_ci._paths"
+path = "engineering_ci._io"
 depends_on = []
+
+[[modules]]
+path = "engineering_ci._paths"
+depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.admission"
@@ -60,7 +64,7 @@ depends_on = ["engineering_ci.cicd_telemetry"]
 
 [[modules]]
 path = "engineering_ci.dependency_security"
-depends_on = []
+depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.execution"
@@ -88,7 +92,7 @@ depends_on = ["engineering_ci.check_contract", "engineering_ci.plan_contract", "
 
 [[modules]]
 path = "engineering_ci.hooks"
-depends_on = ["engineering_ci.hook_checks", "engineering_ci.hygiene", "engineering_ci.selection"]
+depends_on = ["engineering_ci.hook_checks", "engineering_ci.hygiene", "engineering_ci.selection", "engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.hygiene"
@@ -144,7 +148,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.release.request"
-depends_on = ["engineering_ci.github_cli", "engineering_ci.release"]
+depends_on = ["engineering_ci.github_cli", "engineering_ci.release", "engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.release.verification"
@@ -180,7 +184,7 @@ depends_on = ["engineering_ci.release.publishing", "engineering_ci.release.verif
 
 [[modules]]
 path = "engineering_ci.security_policy"
-depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci.release.verification", "engineering_ci.identity.wire"]
+depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci.release.verification", "engineering_ci.identity.wire", "engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.selection"
@@ -216,7 +220,7 @@ depends_on = ["engineering_ci.dependency_security"]
 
 [[modules]]
 path = "engineering_ci.verify_report"
-depends_on = ["engineering_ci.reconciliation", "engineering_ci.plan_contract", "engineering_ci.pytest_contracts", "engineering_ci.cicd_telemetry", "engineering_ci.execution", "engineering_ci.hooks", "engineering_ci.dagger_telemetry", "engineering_ci.hook_checks"]
+depends_on = ["engineering_ci.reconciliation", "engineering_ci.plan_contract", "engineering_ci.pytest_contracts", "engineering_ci.cicd_telemetry", "engineering_ci.execution", "engineering_ci.hooks", "engineering_ci.dagger_telemetry", "engineering_ci.hook_checks", "engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.weaver_tool"
