@@ -24,8 +24,8 @@ J 是隔离 worktree `codex/eci-182-ip00` 检出的 [e98e8ce](https://github.com
 ## 实际验收
 
 - J 上运行 `python -I -S src/engineering_ci/cli --environment <现有兼容依赖环境> verify --out .artifacts/ip00-verify`。Windows 宿主的 Lefthook 2.2.2 实际调度 lint、format、metadata 和 core-tests，四组通过。同次 Linux Dagger pytest 以 Python 3.14.8、pytest 9.0.3 选中 2,370 节点，原生和外层退出均为 0。
-- `verify report` 回读 `verify-b7dc9062d562455ba2497a9c0141a2b6`，核验两路原生 stdio、Gate 退出及九个核心文件引用。ReportLog、JUnit、Summary 和原生 gate 文件属于同一次调用。
-- 同一 J 上实跑 12 个明确的 Windows 节点，退出 0。覆盖原 Tree、合法生成目标、坏 Overlay 拒绝、生命周期、真正 exit 4、工具拒绝和实现摘要，以及外部依赖变化引起的原生退出变化。
+- [Windows 综合 Verify 原件](originals/windows-verify-b7dc9062.zip)包含调用 `verify-b7dc9062d562455ba2497a9c0141a2b6` 的封存 Receipt、两路原生 stdio、九个核心工件和同次 `verify report` 回读。原生 Gate 退出、核心 ReportLog、JUnit 和 Summary 可按机器记录中的 SHA-256 逐一核对。
+- [Windows 定向原生回归原件](originals/windows-targeted-49b40b17.zip)包含调用 `20261205T034340-49b40b17` 的 Metadata、Summary、ReportLog 和 JUnit。12 个实际完成的节点见 [机器记录](observations.json) 的 `windows_targeted.completed_node_ids`。ReportLog 中 12 个节点均通过，会话退出码为 0。覆盖原 Tree、合法生成目标、坏 Overlay 拒绝、生命周期、真正 exit 4、工具拒绝和实现摘要，以及外部依赖变化引起的原生退出变化。pytest 报告的绑定范围为 `process_local`，`source_observation` 为 `unknown`。J 的归属沿用当时的工作树和调用记录。
 - Selected Dagger 原生对照及 Index/Ref Receipt 沿用 [#176 固定原件](https://github.com/dymzz/engineering-ci/tree/3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b/docs/verification/plan-result-sharing/pr-176)。复用 [CI 47406983038](https://github.com/dymzz/engineering-ci/actions/runs/47406983038) 的同 Tree 合并验收与 [核心原件](https://github.com/dymzz/engineering-ci/actions/runs/47406983038/artifacts/15879824599)。本次新增执行核对实际 J 的 Windows 入参与同次交付。
 
 ## 未合差分和后续责任

@@ -126,7 +126,14 @@
     },
     "readback": {
       "path": ".artifacts/ip00/verify-readback.json",
-      "sha256": "76d23721b5b1ff9a37f02de5bef8d549ce82dec1380488fc8272fd270e51c429"
+      "sha256": "76d23721b5b1ff9a37f02de5bef8d549ce82dec1380488fc8272fd270e51c429",
+      "archive_member": "verify-readback.json"
+    },
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-verify-b7dc9062.zip",
+      "sha256": "148939ec8116c6947a036b347ce74b6632ff76bd6c6bd3a0137dc0d6a1945869",
+      "size_bytes": 541212,
+      "members": 13
     }
   },
   "windows_targeted": {
@@ -136,6 +143,38 @@
     "selected_nodes": 12,
     "elapsed_seconds": 30.632,
     "python": "3.14.3",
-    "pytest": "9.0.3"
+    "pytest": "9.0.3",
+    "invocation": "20261205T034340-49b40b17",
+    "completed_node_ids": [
+      "tests/test_selection.py::test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_path",
+      "tests/test_selection.py::test_immutable_pytest_consumer_keeps_verified_generated_output",
+      "tests/test_selection.py::test_bound_pytest_keeps_reports_after_source_cleanup[None]",
+      "tests/test_selection.py::test_bound_pytest_keeps_reports_after_source_cleanup[explicit reports]",
+      "tests/test_selection.py::test_bound_pytest_keeps_reports_after_source_cleanup[disabled]",
+      "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+      "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+      "tests/test_execution.py::test_pytest_native_result_retains_consumed_source[base]",
+      "tests/test_execution.py::test_pytest_native_result_retains_consumed_source[overlay]",
+      "tests/test_execution.py::test_pytest_native_result_retains_consumed_source[corrupt-overlay]",
+      "tests/test_plan_result.py::test_dagger_pytest_implementation_digest_tracks_shared_source_proof[selection]",
+      "tests/test_plan_result.py::test_dagger_pytest_implementation_digest_tracks_shared_source_proof[execution]"
+    ],
+    "report_binding_scope": "process_local",
+    "source_observation": {
+      "reason": "not_observed_by_report_plugin",
+      "status": "unknown"
+    },
+    "originals": {
+      ".artifacts/pytest/20261205T034340-49b40b17/metadata.json": "e12fa1d44b0622df4ccd91eb52c1a5d66daac1a71edcd7505b07e56b7d38085e",
+      ".artifacts/pytest/20261205T034340-49b40b17/summary.json": "0a2612dc2d71441ace6335a32fb9fa0f36e582c237e0a7e5a80331677c09649a",
+      ".artifacts/pytest/20261205T034340-49b40b17/pytest-reportlog.jsonl": "195a421e82d3de52a49baf8bcf273f3d42ac0beff7449e13c6e9bd134f922bbe",
+      ".artifacts/pytest/20261205T034340-49b40b17/junit.xml": "a3189816aca20a2ec5754882da228ee1281b99ed4829a08e8a75374f1c4ea616"
+    },
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-targeted-49b40b17.zip",
+      "sha256": "0a7bf553b21bbd4870ac9ee4cb1bb966e00a35ac9d3b74c8a5aae098515b6deb",
+      "size_bytes": 5575,
+      "members": 4
+    }
   }
 }
