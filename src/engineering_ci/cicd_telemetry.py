@@ -29,17 +29,19 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC
 from pathlib import Path
 from time import time_ns
 from urllib.parse import urlsplit
 
 from . import github_receiver
+from .identity.time import parse_instant
 
 SCHEMA_VERSION = 9
 # Historical ECI self-authored ID scheme (archived / transitional only).
@@ -213,7 +215,7 @@ def parse_time_ns(value):
     if type(value) is int:
         return value if value >= 0 else None
     if type(value) is float:
-        if value < 0:
+        if value < 0 or not math.isfinite(value):
             return None
         return int(value)
     text = str(value).strip()
@@ -222,14 +224,9 @@ def parse_time_ns(value):
     if text.isdigit():
         return int(text)
     try:
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        moment = datetime.fromisoformat(text)
-    except ValueError:
+        return parse_instant(text, assume_timezone=UTC).unix_ns
+    except (OverflowError, ValueError):
         return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return int(moment.timestamp() * 1_000_000_000)
 
 
 def map_github_result(conclusion):

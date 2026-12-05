@@ -32,7 +32,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.cicd_telemetry"
-depends_on = ["engineering_ci.github_receiver"]
+depends_on = ["engineering_ci.github_receiver", "engineering_ci.identity.time"]
 
 [[modules]]
 path = "engineering_ci.cli"
@@ -84,7 +84,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.github_receiver"
-depends_on = []
+depends_on = ["engineering_ci.identity.time"]
 
 [[modules]]
 path = "engineering_ci.hook_checks"
@@ -107,8 +107,16 @@ path = "engineering_ci.identity"
 depends_on = []
 
 [[modules]]
-path = "engineering_ci.identity.wire"
+path = "engineering_ci.identity.digest"
 depends_on = []
+
+[[modules]]
+path = "engineering_ci.identity.time"
+depends_on = []
+
+[[modules]]
+path = "engineering_ci.identity.wire"
+depends_on = ["engineering_ci.identity.digest"]
 
 [[modules]]
 path = "engineering_ci.native_producer"
@@ -140,7 +148,7 @@ depends_on = ["engineering_ci.github_cli", "engineering_ci.release", "engineerin
 
 [[modules]]
 path = "engineering_ci.release.publishing"
-depends_on = ["engineering_ci.release.version", "engineering_ci.release.registry", "engineering_ci.release", "engineering_ci.github_cli", "engineering_ci.release.manifest"]
+depends_on = ["engineering_ci.release.version", "engineering_ci.release.registry", "engineering_ci.release", "engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.release.registry"
@@ -184,15 +192,15 @@ depends_on = ["engineering_ci.release.publishing", "engineering_ci.release.verif
 
 [[modules]]
 path = "engineering_ci.security_policy"
-depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci.release.verification", "engineering_ci.identity.wire", "engineering_ci._io"]
+depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci.release.verification", "engineering_ci.identity.wire", "engineering_ci._io", "engineering_ci.identity.time"]
 
 [[modules]]
 path = "engineering_ci.selection"
-depends_on = ["engineering_ci.semconv_registry", "engineering_ci.check_contract", "engineering_ci.plan_contract", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci._paths", "engineering_ci.expected_checks", "engineering_ci.sources", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci"]
+depends_on = ["engineering_ci.semconv_registry", "engineering_ci.check_contract", "engineering_ci.plan_contract", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci._paths", "engineering_ci.expected_checks", "engineering_ci.sources", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci", "engineering_ci.identity.digest"]
 
 [[modules]]
 path = "engineering_ci.semconv_registry"
-depends_on = []
+depends_on = ["engineering_ci.identity.digest"]
 
 [[modules]]
 path = "engineering_ci.sources"

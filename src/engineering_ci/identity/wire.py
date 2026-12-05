@@ -1,12 +1,13 @@
 """Decode exact observed bytes and validate shared wire fields."""
 
-import hashlib
 import json
 import math
 import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
+
+from .digest import document_digest
 
 _REFERENCE_FIELDS = frozenset({"name", "version", "path", "sha256"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -156,4 +157,4 @@ def decode_document(
         actual = parse_version(payload.get("schema_version"), "schema")
         if actual != expected:
             raise WireError("document_version_unsupported")
-    return DecodedDocument(payload, hashlib.sha256(raw).hexdigest())
+    return DecodedDocument(payload, document_digest(raw).sha256)

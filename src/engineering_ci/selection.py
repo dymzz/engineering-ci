@@ -39,6 +39,7 @@ from engineering_ci._paths import (
     stat_source_file,
 )
 from engineering_ci.git_source import eci_source_contract
+from engineering_ci.identity.digest import DigestDomain, canonical_digest
 from engineering_ci.pytest_tool import run_pytest
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
@@ -4278,12 +4279,6 @@ def _file_binding(root, path):
     return {"path": relative, "sha256": _digest(resolved)}
 
 
-def _stable_digest(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
 def _registry_closure(root, registry_rel, manifest_rel):
     """Bind Registry directory via the existing per-file manifest contract."""
     manifest = _file_binding(root, manifest_rel)
@@ -4335,7 +4330,11 @@ def _advice_closure(root, relative):
         raise SelectionError("post_completion_advice_default_missing")
     if "cicd-error-type.rego" not in files:
         raise SelectionError("post_completion_advice_conditional_missing")
-    return {"path": adv_rel, "sha256": _stable_digest(files), "files": files}
+    return {
+        "path": adv_rel,
+        "sha256": canonical_digest(files, DigestDomain.WEAVER_ADVICE, 1).sha256,
+        "files": files,
+    }
 
 
 def _capture_span_matches(capture, span):
@@ -4391,7 +4390,7 @@ def compute_weaver_input_closure(root, weaver_config):
         },
         "expected_matchers": list(data.get("expected_matchers") or []),
     }
-    closure["sha256"] = _stable_digest(
+    closure["sha256"] = canonical_digest(
         {
             "weaver_config": closure["weaver_config"],
             "registry": {
@@ -4408,8 +4407,10 @@ def compute_weaver_input_closure(root, weaver_config):
             "otlp": otlp,
             "expectations": expectations,
             "weaver_tool": closure["weaver_tool"],
-        }
-    )
+        },
+        DigestDomain.WEAVER_CLOSURE,
+        1,
+    ).sha256
     return closure
 
 

@@ -482,13 +482,10 @@ def test_container_runtime_uses_the_same_registry_digest():
 
 
 def test_selection_registry_closure_uses_the_pinned_digest_implementation():
-    # The Plan's Registry closure digest and the pinned official tree digest
-    # must be produced by one implementation, or they drift apart silently.
-    files = _registry_files(ROOT / "tests/fixtures/weaver-cicd/registry")
-    assert selection._stable_digest(files) == semconv_registry.registry_tree_digest(
-        files
+    registry = selection._registry_closure(
+        ROOT / "tests/fixtures/weaver-cicd", "registry", "registry-sha256.json"
     )
-    assert semconv_registry.registry_tree_digest(files) == semconv_registry.TREE_SHA256
+    assert registry["sha256"] == semconv_registry.TREE_SHA256
 
 
 def _entity_required_advice(

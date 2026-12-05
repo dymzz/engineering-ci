@@ -35,6 +35,7 @@ from pathlib import Path
 from ._io import ReadContract, commit_bytes, observe_bytes
 from .github_cli import ApiError, GitHub
 from .identity import wire
+from .identity.time import evaluate_time_window, parse_instant
 from .release import manifest as release_manifest
 from .release import verification as release_verification
 
@@ -95,12 +96,9 @@ def _timestamp(value, code="policy_document_invalid"):
     if not isinstance(value, str) or len(value) > 64:
         raise PolicyError(code)
     try:
-        parsed = dt.datetime.fromisoformat(value)
-    except ValueError:
+        return parse_instant(value).utc
+    except (OverflowError, ValueError):
         raise PolicyError(code) from None
-    if parsed.tzinfo is None:
-        raise PolicyError(code)
-    return parsed.astimezone(dt.UTC)
 
 
 def _format(value):
@@ -696,9 +694,15 @@ def receive(
         raise PolicyError("policy_size_mismatch")
     if publication["policy"]["revision"] != document["revision"]:
         raise PolicyError("policy_revision_mismatch")
-    if now < _timestamp(document["not_before"]):
+    window = evaluate_time_window(
+        now,
+        _timestamp(document["not_before"]),
+        _timestamp(document["expires_at"]),
+        include_end=True,
+    )
+    if window == "before":
         raise PolicyError("policy_not_yet_valid")
-    if now > _timestamp(document["expires_at"]):
+    if window == "after":
         raise PolicyError("policy_expired")
     if document["revision"] < trust["minimum_policy_revision"]:
         raise PolicyError("policy_below_minimum")

@@ -12,6 +12,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .._io import ReadContract, observe_bytes
 from ..github_cli import ApiError, GitHub
 from ..github_cli import require_api_success as _require_api_success
 from . import RELEASE_CONFIG
@@ -259,9 +260,15 @@ def publish_release(api, tag, head, manifest, path):
 
 
 def read_json(path):
-    if path.stat().st_size > 10 * 1024 * 1024:
-        raise ValueError("Release evidence exceeds limit")
-    return json.loads(path.read_text(encoding="utf-8"))
+    text = _read_evidence(path, "Release evidence exceeds limit")
+    return json.loads(text)
+
+
+def _read_evidence(path, oversized_error):
+    observed = observe_bytes(path, ReadContract(max_bytes=10 * 1024 * 1024))
+    if observed.status == "oversized":
+        raise ValueError(oversized_error)
+    return observed.require_bytes().decode("utf-8")
 
 
 def require_evidence(directory):
@@ -298,9 +305,7 @@ def require_evidence(directory):
         raise ValueError("Required real-project security evidence unavailable")
     # The root pytest exit gates execution; this checks artifact availability only.
     xml = directory / "core/core-junit.xml"
-    if xml.stat().st_size > 10 * 1024 * 1024:
-        raise ValueError("Core JUnit exceeds limit")
-    suites = ET.fromstring(xml.read_text(encoding="utf-8"))
+    suites = ET.fromstring(_read_evidence(xml, "Core JUnit exceeds limit"))
     if not list(suites.iter("testcase")) or any(
         list(suites.iter(kind)) for kind in ("failure", "error")
     ):
