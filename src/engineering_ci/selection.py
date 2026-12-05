@@ -31,6 +31,7 @@ from engineering_ci import (
     sources,
     workflow_analysis,
 )
+from engineering_ci._io import ReadContract, observe_bytes
 from engineering_ci._paths import (
     SourcePathError,
     read_internal_linked_source,
@@ -38,6 +39,7 @@ from engineering_ci._paths import (
     read_source_file,
     stat_source_file,
 )
+from engineering_ci.configuration import binding
 from engineering_ci.git_source import eci_source_contract
 from engineering_ci.identity.digest import DigestDomain, canonical_digest
 from engineering_ci.pytest_tool import run_pytest
@@ -329,16 +331,25 @@ def _parse_config_bytes(raw):
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SelectionError("config_invalid") from None
+    return _config_from_values(value)
+
+
+def _optional_text(value, name):
+    return "" if value == "" else _text(value, name)
+
+
+def _config_from_values(value):
     unknown = set(value) - _CONFIG_KEYS
     if unknown:
         raise SelectionError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
+    version = value.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise SelectionError("config_schema_unsupported")
     tach = _text(value.get("tach", "tach.toml"), "tach")
     tests_dir = _text(value.get("tests_dir", "tests"), "tests_dir")
     src_root = _text(value.get("src_root", "src"), "src_root")
     framework = value.get("framework", "unittest")
-    if framework not in _FRAMEWORKS:
+    if not isinstance(framework, str) or framework not in _FRAMEWORKS:
         raise SelectionError("framework_unsupported")
     module_tests = value.get("module_tests", {})
     if not isinstance(module_tests, dict):
@@ -466,29 +477,17 @@ def _parse_config_bytes(raw):
     sc_inline = wf_raw.get("shellcheck_inline", True)
     if type(z_offline) is not bool or type(sc_inline) is not bool:
         raise SelectionError("workflow_checks_invalid")
-    z_persona = (
-        _text(wf_raw["zizmor_persona"], "zizmor_persona")
-        if wf_raw.get("zizmor_persona") is not None
-        else ""
-    )
+    z_persona = _optional_text(wf_raw.get("zizmor_persona", ""), "zizmor_persona")
     if z_persona not in {"", "regular", "pedantic", "auditor"}:
         raise SelectionError("workflow_checks_invalid")
     workflow_checks = WorkflowChecksConfig(
-        actionlint_config=(
-            _text(wf_raw["actionlint_config"], "actionlint_config")
-            if wf_raw.get("actionlint_config")
-            else ""
+        actionlint_config=_optional_text(
+            wf_raw.get("actionlint_config", ""), "actionlint_config"
         ),
-        shellcheck_config=(
-            _text(wf_raw["shellcheck_config"], "shellcheck_config")
-            if wf_raw.get("shellcheck_config")
-            else ""
+        shellcheck_config=_optional_text(
+            wf_raw.get("shellcheck_config", ""), "shellcheck_config"
         ),
-        zizmor_config=(
-            _text(wf_raw["zizmor_config"], "zizmor_config")
-            if wf_raw.get("zizmor_config")
-            else ""
-        ),
+        zizmor_config=_optional_text(wf_raw.get("zizmor_config", ""), "zizmor_config"),
         zizmor_persona=z_persona,
         zizmor_offline=z_offline,
         shellcheck_inline=sc_inline,
@@ -570,11 +569,11 @@ def _parse_config_bytes(raw):
 
 def load_config(path):
     """Load one consumer selection config; unknown keys are refused."""
-    try:
-        raw = Path(path).read_bytes()
-    except OSError:
-        raise SelectionError("config_missing") from None
-    return _parse_config_bytes(raw)
+    return _parse_config_bytes(
+        binding.read_config_bytes(
+            path, limit=MAX_CONFIG_BYTES, error_type=SelectionError
+        )
+    )
 
 
 def _parse_effective_profile_approvals(raw):
@@ -666,19 +665,6 @@ def _json_sha256(value):
     ).hexdigest()
 
 
-def _policy_file_scope(path, *, root=None):
-    if root is None or not path:
-        return "repo_target_tree"
-    root_resolved = Path(root).resolve()
-    raw = Path(path)
-    resolved = raw.resolve() if raw.is_absolute() else (root_resolved / raw).resolve()
-    try:
-        resolved.relative_to(root_resolved)
-        return "repo_target_tree"
-    except ValueError:
-        return "event_external"
-
-
 def _normalize_config(config):
     return {
         "schema_version": config.schema_version,
@@ -747,56 +733,58 @@ def _normalize_config(config):
     }
 
 
-def config_identity(path, config, *, root=None):
-    """Build a canonical, content-addressed identity for ci-selection.toml."""
-    resolved = Path(path)
-    if not resolved.is_absolute() and root is not None:
-        resolved = (Path(root) / resolved).resolve()
-    normalized = _normalize_config(config)
-    if resolved.is_file() and config is not None:
-        file_config = load_config(resolved)
-        if _normalize_config(file_config) != normalized:
-            raise SelectionError("config_identity_file_mismatch")
-    sha = _digest(resolved) if resolved.is_file() else _digest(path)
-    payload = {
-        "path": str(path),
+def _config_ref_digest(raw_sha, normalized):
+    return canonical_digest(
+        {"sha256": raw_sha, "normalized": normalized}, DigestDomain.SELECTION_CONFIG, 1
+    ).sha256
+
+
+def _identify_config(location, config, normalized, sha):
+    return {
+        "path": str(location.declared),
         "sha256": sha,
         "schema_version": config.schema_version,
-        "policy_scope": _policy_file_scope(path, root=root),
+        "policy_scope": location.policy_scope,
         "normalized": normalized,
-    }
-    ref_digest = hashlib.sha256(
-        json.dumps(
-            {"sha256": sha, "normalized": normalized},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    stored_path = str(path)
-    if root is not None:
-        base = Path(root).resolve()
-        try:
-            abs_resolved = resolved.resolve()
-            if abs_resolved.is_relative_to(base):
-                stored_path = abs_resolved.relative_to(base).as_posix()
-        except OSError:
-            pass
-    result = {
-        **payload,
         "effective_config_ref": {
             "name": "engineering-ci.selection",
             "version": str(config.schema_version),
-            "sha256": f"sha256:{ref_digest}",
+            "sha256": f"sha256:{_config_ref_digest(sha, normalized)}",
         },
-    }
-    if isinstance(sha, str) and len(sha) == 64:
-        result["effective_check_config_ref"] = check_contract.rule_ref(
+        "effective_check_config_ref": check_contract.rule_ref(
             "engineering-ci.selection",
             config.schema_version,
-            path=stored_path,
+            path=(
+                location.stored_path
+                if location.root is not None
+                else str(location.declared)
+            ),
             digest=sha,
-        )
-    return result
+        ),
+    }
+
+
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    SelectionError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
+
+
+def config_identity(path, config, *, root=None):
+    """Build a canonical, content-addressed identity for ci-selection.toml."""
+    return bind_config(path, config, root=root).identity
 
 
 def verify_config_identity_matches_file(identity, *, root=None, require_file=False):
@@ -826,124 +814,36 @@ def verify_config_identity_matches_file(identity, *, root=None, require_file=Fal
             if require_file:
                 raise SelectionError("config_identity_file_outside_root")
             return config
-    if _digest(candidate) != identity.get("sha256"):
-        raise SelectionError("config_identity_file_mismatch")
-    file_config = load_config(candidate)
-    if _normalize_config(file_config) != identity["normalized"]:
+    bound = bind_config(candidate, root=root)
+    if (
+        bound.identity["sha256"] != identity.get("sha256")
+        or bound.identity["normalized"] != identity["normalized"]
+    ):
         raise SelectionError("config_identity_file_mismatch")
     return config
 
 
 def config_from_identity(identity):
-    """Reconstruct a validated Config from inputs.config identity."""
+    """Restore the model carried in Selection wire."""
     if not isinstance(identity, dict):
         raise SelectionError("config_identity_invalid")
     norm = identity.get("normalized")
     if not isinstance(norm, dict):
         raise SelectionError("config_identity_invalid")
-    sha = identity.get("sha256")
     eff_ref = identity.get("effective_config_ref")
-    expected_digest = hashlib.sha256(
-        json.dumps(
-            {"sha256": sha, "normalized": norm},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    if (
-        not isinstance(eff_ref, dict)
-        or eff_ref.get("sha256") != f"sha256:{expected_digest}"
-    ):
+    try:
+        digest = _config_ref_digest(identity.get("sha256"), norm)
+    except (TypeError, ValueError) as error:
+        raise SelectionError("config_identity_invalid") from error
+    if not isinstance(eff_ref, dict) or eff_ref.get("sha256") != f"sha256:{digest}":
         raise SelectionError("config_identity_mismatch")
-    scope = norm.get("check_scope") or {}
-    commit_raw = norm.get("commit") or {}
-    select_commit_tests = commit_raw.get("select_tests", True)
-    if type(select_commit_tests) is not bool:
-        raise SelectionError("config_identity_invalid")
-    push_raw = norm.get("push") or {}
-    select_push_tests = push_raw.get("select_tests", True)
-    if type(select_push_tests) is not bool:
-        raise SelectionError("config_identity_invalid")
-    return Config(
-        schema_version=int(norm.get("schema_version", SCHEMA_VERSION)),
-        tach=str(norm.get("tach", "tach.toml")),
-        tests_dir=str(norm.get("tests_dir", "tests")),
-        src_root=str(norm.get("src_root", "src")),
-        framework=str(norm.get("framework", "unittest")),
-        escalation_files=frozenset(norm.get("escalation_files") or ()),
-        escalation_prefixes=tuple(norm.get("escalation_prefixes") or ()),
-        ignored_files=frozenset(norm.get("ignored_files") or ()),
-        ignored_prefixes=tuple(norm.get("ignored_prefixes") or ()),
-        checks=tuple(norm.get("checks") or ()),
-        module_tests={
-            str(k): tuple(v) for k, v in (norm.get("module_tests") or {}).items()
-        },
-        non_code_rules=tuple(
-            NonCodeRule(
-                prefix=r.get("prefix"),
-                exact=r.get("exact"),
-                tests=tuple(r.get("tests") or ()),
-                reason=str(r.get("reason", "non-code input")),
-            )
-            for r in (norm.get("non_code_rules") or ())
-            if isinstance(r, dict)
-        ),
-        prerequisites={
-            str(k): tuple(v) for k, v in (norm.get("prerequisites") or {}).items()
-        },
-        prerequisite_actions={
-            str(k): dict(v)
-            for k, v in (norm.get("prerequisite_actions") or {}).items()
-            if isinstance(v, dict)
-        },
-        strict_modules=bool(norm.get("strict_modules", True)),
-        coverage_required=bool(norm.get("coverage_required", False)),
-        check_scope=CheckScopeConfig(
-            docs_suffixes=tuple(scope.get("docs_suffixes") or (".md", ".html")),
-            code_prefixes=tuple(
-                scope.get("code_prefixes") or ("src/", "scripts/", "tests/")
-            ),
-            source_prefixes=tuple(
-                scope.get("source_prefixes") or ("data/", "sources/")
-            ),
-            weaver_prefixes=tuple(scope.get("weaver_prefixes") or ()),
-            workflow_prefixes=tuple(
-                scope.get("workflow_prefixes") or (".github/workflows/",)
-            ),
-            shell_prefixes=tuple(scope.get("shell_prefixes") or ()),
-        ),
-        commit=CommitPolicyConfig(select_tests=select_commit_tests),
-        push=PushPolicyConfig(
-            new_ref_baseline=push_raw.get("new_ref_baseline"),
-            target_baselines=dict(push_raw.get("target_baselines") or {}),
-            effective_profiles=tuple(push_raw.get("effective_profiles") or ()),
-            select_tests=select_push_tests,
-        ),
-        effective_profile_policy=norm.get("effective_profile"),
-        workflow_checks=WorkflowChecksConfig(
-            actionlint_config=str(
-                (norm.get("workflow_checks") or {}).get("actionlint_config") or ""
-            ),
-            shellcheck_config=str(
-                (norm.get("workflow_checks") or {}).get("shellcheck_config") or ""
-            ),
-            zizmor_config=str(
-                (norm.get("workflow_checks") or {}).get("zizmor_config") or ""
-            ),
-            zizmor_persona=str(
-                (norm.get("workflow_checks") or {}).get("zizmor_persona") or ""
-            ),
-            zizmor_offline=bool(
-                (norm.get("workflow_checks") or {}).get("zizmor_offline", True)
-            ),
-            shellcheck_inline=bool(
-                (norm.get("workflow_checks") or {}).get("shellcheck_inline", True)
-            ),
-        ),
-        dependency_edges=tuple(
-            dict(e) for e in (norm.get("dependency_edges") or ()) if isinstance(e, dict)
-        ),
-    )
+    values = {"schema_version": SCHEMA_VERSION, **norm}
+    if "checks" not in norm:
+        values["checks"] = []
+    scope = norm.get("check_scope", {})
+    if isinstance(scope, dict) and "weaver_prefixes" not in scope:
+        values["check_scope"] = {**scope, "weaver_prefixes": []}
+    return _config_from_values(values)
 
 
 def resolve_new_ref_baseline(
@@ -2618,6 +2518,18 @@ def _fallback_hygiene_config(config):
     )
 
 
+def _resolve_policy_input(root, config, path, *, model_type, binder, default_name):
+    if path is None and isinstance(config, (str, Path)):
+        path = config
+    model = config if isinstance(config, model_type) else None
+    if path is None:
+        if not (Path(root) / default_name).is_file():
+            return model, None
+        path = default_name
+    bound = binder(path, model, root=root)
+    return bound.model, bound
+
+
 def _resolve_hygiene_input(
     root,
     config,
@@ -2625,33 +2537,15 @@ def _resolve_hygiene_input(
     hygiene_config=None,
     hygiene_config_path=None,
 ):
-    root = Path(root)
-    if hygiene_config_path is not None:
-        raw_path = Path(hygiene_config_path)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = (
-            hygiene_config
-            if isinstance(hygiene_config, hygiene.Config)
-            else hygiene.load_config(resolved)
-        )
-        return loaded, hygiene.config_identity(resolved, loaded, root=root)
-    if isinstance(hygiene_config, (str, Path)):
-        raw_path = Path(hygiene_config)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = hygiene.load_config(resolved)
-        return loaded, hygiene.config_identity(resolved, loaded, root=root)
-    default_path = root / "ci-hygiene.toml"
-    if isinstance(hygiene_config, hygiene.Config):
-        identity = (
-            hygiene.config_identity(default_path, hygiene_config, root=root)
-            if default_path.is_file()
-            else None
-        )
-        return hygiene_config, identity
-    if default_path.is_file():
-        loaded = hygiene.load_config(default_path)
-        return loaded, hygiene.config_identity(default_path, loaded, root=root)
-    return _fallback_hygiene_config(config), None
+    model, bound = _resolve_policy_input(
+        root,
+        hygiene_config,
+        hygiene_config_path,
+        model_type=hygiene.Config,
+        binder=hygiene.bind_config,
+        default_name="ci-hygiene.toml",
+    )
+    return (model if model is not None else _fallback_hygiene_config(config)), bound
 
 
 def _resolve_sources_input(
@@ -2660,33 +2554,14 @@ def _resolve_sources_input(
     sources_config=None,
     sources_config_path=None,
 ):
-    root = Path(root)
-    if sources_config_path is not None:
-        raw_path = Path(sources_config_path)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = (
-            sources_config
-            if isinstance(sources_config, sources.Config)
-            else sources.load_config(resolved)
-        )
-        return loaded, sources.config_identity(resolved, loaded, root=root)
-    if isinstance(sources_config, (str, Path)):
-        raw_path = Path(sources_config)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = sources.load_config(resolved)
-        return loaded, sources.config_identity(resolved, loaded, root=root)
-    default_path = root / "ci-sources.toml"
-    if isinstance(sources_config, sources.Config):
-        identity = (
-            sources.config_identity(default_path, sources_config, root=root)
-            if default_path.is_file()
-            else None
-        )
-        return sources_config, identity
-    if default_path.is_file():
-        loaded = sources.load_config(default_path)
-        return loaded, sources.config_identity(default_path, loaded, root=root)
-    return None, None
+    return _resolve_policy_input(
+        root,
+        sources_config,
+        sources_config_path,
+        model_type=sources.Config,
+        binder=sources.bind_config,
+        default_name="ci-sources.toml",
+    )
 
 
 def source_check_applicability(
@@ -2763,7 +2638,8 @@ def _non_test_check_scopes(
     if hygiene_config is None:
         hygiene_config, _ = _resolve_hygiene_input(root, config)
     if sources_config is None and sources_identity is None:
-        sources_config, sources_identity = _resolve_sources_input(root)
+        sources_config, bound_sources = _resolve_sources_input(root)
+        sources_identity = bound_sources.identity if bound_sources is not None else None
     hygiene_scopes = hygiene.check_applicability(
         changes,
         hygiene_config,
@@ -3226,6 +3102,7 @@ def _ref_config_binding(
     sources_path=None,
     *,
     ref_action=None,
+    bound_configs=None,
 ):
     """Compare loaded policy files with the target Ref tree respecting policy scope."""
     if ref_action == "delete":
@@ -3263,32 +3140,50 @@ def _ref_config_binding(
     external_policies = []
     repo_policies = []
     for label, candidate, required in candidates:
-        candidate = candidate if candidate.is_absolute() else root / candidate
-        scope = _policy_file_scope(candidate, root=root)
+        bound = (bound_configs or {}).get(label)
+        if bound is not None:
+            if not bound.is_current():
+                raise SelectionError("config_changed_during_read")
+            location, observed = bound.location, bound.observation
+        else:
+            location = binding.ConfigLocation.resolve(candidate, root=root)
+            observed = observe_bytes(
+                location.path,
+                ReadContract(max_bytes=MAX_CONFIG_BYTES, follow_symlinks=False),
+                inspect=location.stat,
+            )
+        scope = location.policy_scope
         if scope == "event_external":
             external_policies.append(label)
             policies[label] = {
                 "slot": label,
                 "scope": "event_external",
-                "sha256": _digest(candidate) if candidate.is_file() else None,
+                "sha256": observed.sha256,
             }
             continue
-        rel = candidate.resolve().relative_to(root).as_posix()
-        if candidate.is_file():
+        rel = location.stored_path
+        if observed.status == "observed":
             repo_policies.append(rel)
             policies[rel] = {
                 "slot": label,
                 "scope": "repo_target_tree",
-                "sha256": _digest(candidate),
+                "sha256": observed.sha256,
             }
             shown = _git(root, "show", f"{tree}:{rel}")
-            if shown.returncode != 0 or shown.stdout != candidate.read_text(
-                encoding="utf-8"
-            ):
+            try:
+                local_text = (
+                    observed.require_bytes()
+                    .decode("utf-8")
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                )
+            except UnicodeError:
+                local_text = None
+            if shown.returncode != 0 or shown.stdout != local_text:
                 mismatched.append(rel)
         else:
             shown = _git(root, "show", f"{tree}:{rel}")
-            if required or shown.returncode == 0:
+            if required or shown.returncode == 0 or observed.status != "missing":
                 repo_policies.append(rel)
                 policies[rel] = {
                     "slot": label,
@@ -3743,13 +3638,15 @@ def per_ref_selections_and_scopes(
     config_path=None,
     hygiene_config_path=None,
     sources_config_path=None,
+    bound_configs=None,
 ):
     """Run independent per-ref Selection and CheckScope for each ref in a multi-ref push."""
     root = Path(root) if root is not None else Path(".")
     if hygiene_config is None:
         hygiene_config, _ = _resolve_hygiene_input(root, config)
     if sources_config is None and not isinstance(sources_identity, dict):
-        sources_config, sources_identity = _resolve_sources_input(root)
+        sources_config, bound_sources = _resolve_sources_input(root)
+        sources_identity = bound_sources.identity if bound_sources is not None else None
     per_ref_entries = []
     per_ref_scopes = []
     for index, ref in enumerate(references):
@@ -3771,6 +3668,7 @@ def per_ref_selections_and_scopes(
             hygiene_config_path,
             sources_config_path,
             ref_action=ref.get("ref_action"),
+            bound_configs=bound_configs,
         )
         if ref.get("ref_action") != "delete":
             tree = ref.get("tree")
@@ -4028,18 +3926,22 @@ def plan(
 ):
     """Machine-readable handoff shared by local CLI, Dagger and Actions."""
     root, config_path = Path(root), Path(config_path)
+    selected_config = bind_config(config_path, config, root=root)
+    config = selected_config.model
     tach_path = root / config.tach
-    loaded_hygiene, hygiene_identity = _resolve_hygiene_input(
+    loaded_hygiene, bound_hygiene = _resolve_hygiene_input(
         root,
         config,
         hygiene_config=hygiene_config,
         hygiene_config_path=hygiene_config_path,
     )
-    loaded_sources, sources_identity = _resolve_sources_input(
+    loaded_sources, bound_sources = _resolve_sources_input(
         root,
         sources_config=sources_config,
         sources_config_path=sources_config_path,
     )
+    hygiene_identity = bound_hygiene.identity if bound_hygiene is not None else None
+    sources_identity = bound_sources.identity if bound_sources is not None else None
     resolved_profile_path = None
     if effective_profile_path is not None:
         raw_prof_path = Path(effective_profile_path)
@@ -4101,7 +4003,10 @@ def plan(
     active_edges, effective_prereqs = _selected_dependency_edges(
         selection.tests, active_checks, base_prereqs, config
     )
-    declaration = {"path": str(config_path), "sha256": _digest(config_path)}
+    declaration = {
+        "path": str(config_path),
+        "sha256": selected_config.identity["sha256"],
+    }
     selected_by = (
         "full"
         if selection.full_tests
@@ -4133,6 +4038,11 @@ def plan(
             config_path=config_path,
             hygiene_config_path=hygiene_config_path,
             sources_config_path=sources_config_path,
+            bound_configs={
+                "ci-selection.toml": selected_config,
+                "ci-hygiene.toml": bound_hygiene,
+                "ci-sources.toml": bound_sources,
+            },
         )
     content_binding = (
         worktree_content_binding(root, selection.changeset.paths)
@@ -4147,6 +4057,7 @@ def plan(
         selection.changeset,
         scope,
         config_path=config_path,
+        selection_binding=selected_config,
         content_binding=content_binding,
         hygiene_config=loaded_hygiene,
         hygiene_identity=hygiene_identity,
@@ -4167,7 +4078,7 @@ def plan(
         tach_input["modules"] = list(tach_graph[0])
         tach_input["reverse"] = {k: list(v) for k, v in sorted(tach_graph[1].items())}
     tach_input["all_tests"] = list(all_tests)
-    config_id = config_identity(config_path, config, root=root)
+    config_id = dict(selected_config.identity)
     if wf_digests or any(c in _WORKFLOW_SCRIPT_CHECK_NAMES for c in config.checks):
         config_id["workflow_config_digests"] = wf_digests
     inputs_payload = {
@@ -4183,7 +4094,7 @@ def plan(
     generator_payload = {
         "name": "engineering-ci",
         "version": _version(),
-        "config_sha256": _digest(config_path),
+        "config_sha256": selected_config.identity["sha256"],
         "tach_sha256": _digest(tach_path),
     }
     if loaded_profile is not None:
@@ -4213,6 +4124,9 @@ def plan(
     }
     if per_ref_entries:
         selection_payload["per_ref"] = list(per_ref_entries)
+    for observed in (selected_config, bound_hygiene, bound_sources):
+        if observed is not None and not observed.is_current():
+            raise SelectionError("config_changed_during_read")
     return {
         "schema_version": plan_contract.PLAN_VERSION,
         "kind": PLAN_KIND,

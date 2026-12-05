@@ -28,6 +28,8 @@ from ._paths import (
     source_file_present,
     stat_source_file,
 )
+from .configuration import binding
+from .identity.digest import DigestDomain, canonical_digest
 
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-hygiene-report"
@@ -124,27 +126,31 @@ def _table(value, name, keys):
 
 
 def load_config(path):
-    path = Path(path)
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        raise HygieneError("config_missing") from None
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise HygieneError("config_too_large")
+    return _parse_config_bytes(
+        binding.read_config_bytes(path, limit=MAX_CONFIG_BYTES, error_type=HygieneError)
+    )
+
+
+def _parse_config_bytes(raw):
     try:
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise HygieneError("config_invalid") from None
+    return _config_from_values(value)
+
+
+def _config_from_values(value):
     if not isinstance(value, dict) or set(value) - _TOP_KEYS:
         raise HygieneError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
+    version = value.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise HygieneError("config_schema_unsupported")
     tach = _table(value.get("tach", {}), "tach", ("executable", "path", "external"))
     if type(tach.get("external", False)) is not bool:
         raise HygieneError("tach_invalid")
     external_enabled = tach.get("external", False)
     if "checks" in value:
-        checks = tuple(value["checks"])
+        checks = _texts(value["checks"], "checks")
     elif external_enabled:
         checks = (*_DEFAULT_CHECKS, "tach_external")
     else:
@@ -418,41 +424,43 @@ def _normalize_config(loaded):
     }
 
 
-def config_identity(path, config=None, *, root=None):
-    """Canonical config path, file digest, and normalized check-config digest."""
-    resolved = Path(path).resolve()
-    raw_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-    file_loaded = load_config(resolved)
-    loaded = file_loaded if config is None else config
-    policy_scope = "repo_target_tree"
-    stored_path = str(resolved)
-    if root is not None:
-        base = Path(root).resolve()
-        if resolved.is_relative_to(base):
-            stored_path = resolved.relative_to(base).as_posix()
-        else:
-            policy_scope = "event_external"
-    normalized = _normalize_config(loaded)
-    if config is not None and _normalize_config(file_loaded) != normalized:
-        raise HygieneError("config_identity_file_mismatch")
-    canonical = (
-        "sha256:"
-        + hashlib.sha256(
-            json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-    )
+def _identify_config(location, loaded, normalized, raw_sha):
+    digest = canonical_digest(normalized, DigestDomain.HYGIENE_CONFIG, 1).sha256
     return {
-        "path": stored_path,
+        "path": location.stored_path,
         "sha256": raw_sha,
         "schema_version": loaded.schema_version,
-        "policy_scope": policy_scope,
+        "policy_scope": location.policy_scope,
         "normalized": normalized,
         "effective_check_config_ref": {
             "name": "engineering-ci.hygiene",
             "version": str(loaded.schema_version),
-            "sha256": canonical,
+            "sha256": f"sha256:{digest}",
         },
     }
+
+
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    HygieneError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
+
+
+def config_identity(path, config=None, *, root=None):
+    """Canonical locator, observed file digest and normalized configuration."""
+    return bind_config(path, config, root=root).identity
 
 
 def config_from_identity(identity):
@@ -468,50 +476,16 @@ def config_from_identity(identity):
         or not isinstance(ref.get("sha256"), str)
     ):
         raise HygieneError("config_identity_invalid")
-    canonical = (
-        "sha256:"
-        + hashlib.sha256(
-            json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-    )
-    if canonical != ref["sha256"]:
-        raise HygieneError("config_identity_mismatch")
     try:
-        docs_raw = normalized["docs"]
-        lychee_raw = normalized["lychee"]
-        forwarding_raw = normalized["forwarding"]
-        vulture_raw = normalized["vulture"]
-        tach_raw = normalized["tach"]
-        return Config(
-            schema_version=int(normalized["schema_version"]),
-            checks=tuple(str(item) for item in normalized["checks"]),
-            docs=DocsConfig(
-                suffixes=tuple(str(s) for s in docs_raw["suffixes"]),
-                excluded_prefixes=tuple(str(p) for p in docs_raw["excluded_prefixes"]),
-            ),
-            lychee=LycheeConfig(
-                executable=str(lychee_raw["executable"]),
-                arguments=tuple(str(a) for a in lychee_raw["arguments"]),
-            ),
-            forwarding=ForwardingConfig(
-                source_prefix=str(forwarding_raw["source_prefix"]),
-            ),
-            vulture=VultureConfig(
-                executable=str(vulture_raw["executable"]),
-                paths=tuple(str(p) for p in vulture_raw["paths"]),
-                min_confidence=int(vulture_raw["min_confidence"]),
-                advisory_exit_codes=frozenset(
-                    int(c) for c in vulture_raw["advisory_exit_codes"]
-                ),
-            ),
-            tach=TachConfig(
-                executable=str(tach_raw["executable"]),
-                path=str(tach_raw["path"]),
-                external=bool(tach_raw["external"]),
-            ),
-        )
-    except (KeyError, TypeError, ValueError):
+        canonical = canonical_digest(normalized, DigestDomain.HYGIENE_CONFIG, 1).sha256
+        model = _config_from_values(normalized)
+    except (TypeError, ValueError):
         raise HygieneError("config_identity_invalid") from None
+    if ref["sha256"] != f"sha256:{canonical}":
+        raise HygieneError("config_identity_mismatch")
+    if _normalize_config(model) != normalized:
+        raise HygieneError("config_identity_invalid")
+    return model
 
 
 def _is_dependency_input(path):

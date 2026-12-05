@@ -2095,6 +2095,7 @@ def derive_expected_checks(
     source_prefixes=None,
     weaver_prefixes=None,
     selection_config=None,
+    selection_binding=None,
     per_ref_scopes=None,
     per_ref_selections=None,
     root=None,
@@ -2103,10 +2104,17 @@ def derive_expected_checks(
     """Derive Expected Checks projection (Schema v1 partial, or Schema v2 with EffectiveProfile)."""
     from engineering_ci import selection as _selection
 
-    config_digest = _file_digest(config_path)
+    config_digest = (
+        f"sha256:{selection_binding.identity['sha256']}"
+        if selection_binding is not None
+        else _file_digest(config_path)
+    )
     selection_rule = _selection_rule_ref(config_digest)
     selection_check_rule = None
-    if (
+    if selection_binding is not None:
+        selection_check_rule = selection_binding.identity["effective_check_config_ref"]
+        selection_config = selection_binding.model
+    elif (
         config_path is not None
         and isinstance(config_digest, str)
         and config_digest.startswith("sha256:")
@@ -2168,12 +2176,7 @@ def derive_expected_checks(
         and changeset.snapshot == "multi"
         and changeset.references
     ):
-        sel_cfg = selection_config
-        if sel_cfg is None and config_path is not None and Path(config_path).is_file():
-            try:
-                sel_cfg = _selection.load_config(config_path)
-            except _selection.SelectionError:
-                sel_cfg = None
+        sel_cfg = effective_sel_cfg
         if sel_cfg is not None:
             per_ref_selections, per_ref_scopes = (
                 _selection.per_ref_selections_and_scopes(

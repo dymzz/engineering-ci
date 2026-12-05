@@ -40,6 +40,14 @@ class ByteObservation:
             raise self.error
         raise OSError(self.reason or "bytes_not_materialized")
 
+    def matches_stat(self, current: os.stat_result) -> bool:
+        """Compare a fresh path observation with the stat used for these bytes."""
+        return (
+            self.status == "observed"
+            and self.identity is not None
+            and _unchanged(self.identity, current)
+        )
+
 
 def _file_version(info: os.stat_result) -> tuple[int, ...]:
     return (

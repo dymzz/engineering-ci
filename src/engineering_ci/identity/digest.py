@@ -8,7 +8,10 @@ from enum import Enum
 
 class DigestDomain(Enum):
     WIRE_DOCUMENT = "wire_document"
+    HYGIENE_CONFIG = "hygiene_config"
+    SELECTION_CONFIG = "selection_config"
     SEMCONV_REGISTRY = "semconv_registry"
+    SOURCES_CONFIG = "sources_config"
     WEAVER_ADVICE = "weaver_advice"
     WEAVER_CLOSURE = "weaver_closure"
 

@@ -16,6 +16,9 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from .configuration import binding
+from .identity.digest import DigestDomain, canonical_digest
+
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-sources-report"
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -86,20 +89,28 @@ def _texts(value, name):
 
 
 def load_config(path):
-    path = Path(path)
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        raise SourcesError("config_missing") from None
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise SourcesError("config_too_large")
+    return _parse_config_bytes(
+        binding.read_config_bytes(path, limit=MAX_CONFIG_BYTES, error_type=SourcesError)
+    )
+
+
+def _parse_config_bytes(raw):
     try:
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SourcesError("config_invalid") from None
+    return _config_from_values(value)
+
+
+def _optional_text(value, name):
+    return "" if value == "" else _text(value, name)
+
+
+def _config_from_values(value):
     if not isinstance(value, dict) or set(value) - _KEYS:
         raise SourcesError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
+    version = value.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise SourcesError("config_schema_unsupported")
     roots = _texts(value.get("acquired_roots"), "acquired_roots")
     if not roots:
@@ -114,14 +125,10 @@ def load_config(path):
     return Config(
         schema_version=SCHEMA_VERSION,
         manifest=_text(value.get("manifest"), "manifest"),
-        entries_key=_text(value.get("entries_key", ""), "entries_key")
-        if value.get("entries_key")
-        else "",
+        entries_key=_optional_text(value.get("entries_key", ""), "entries_key"),
         path_field=_text(value.get("path_field", "path"), "path_field"),
         sha256_field=_text(value.get("sha256_field", "sha256"), "sha256_field"),
-        size_field=_text(value.get("size_field", "size_bytes"), "size_field")
-        if value.get("size_field", "size_bytes")
-        else "",
+        size_field=_optional_text(value.get("size_field", "size_bytes"), "size_field"),
         acquired_roots=roots,
         exempt_paths=_texts(value.get("exempt_paths", []), "exempt_paths"),
         environment_prefixes=_texts(
@@ -152,41 +159,43 @@ def _normalize_config(loaded):
     }
 
 
-def config_identity(path, config=None, *, root=None):
-    """Canonical config path, file digest, and normalized check-config digest."""
-    resolved = Path(path).resolve()
-    raw_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-    file_loaded = load_config(resolved)
-    loaded = file_loaded if config is None else config
-    policy_scope = "repo_target_tree"
-    stored_path = str(resolved)
-    if root is not None:
-        base = Path(root).resolve()
-        if resolved.is_relative_to(base):
-            stored_path = resolved.relative_to(base).as_posix()
-        else:
-            policy_scope = "event_external"
-    normalized = _normalize_config(loaded)
-    if config is not None and _normalize_config(file_loaded) != normalized:
-        raise SourcesError("config_identity_file_mismatch")
-    canonical = (
-        "sha256:"
-        + hashlib.sha256(
-            json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-    )
+def _identify_config(location, loaded, normalized, raw_sha):
+    canonical = canonical_digest(normalized, DigestDomain.SOURCES_CONFIG, 1).sha256
     return {
-        "path": stored_path,
+        "path": location.stored_path,
         "sha256": raw_sha,
         "schema_version": loaded.schema_version,
-        "policy_scope": policy_scope,
+        "policy_scope": location.policy_scope,
         "normalized": normalized,
         "effective_check_config_ref": {
             "name": "engineering-ci.sources",
             "version": str(loaded.schema_version),
-            "sha256": canonical,
+            "sha256": f"sha256:{canonical}",
         },
     }
+
+
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    SourcesError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
+
+
+def config_identity(path, config=None, *, root=None):
+    """Canonical locator, observed file digest and normalized configuration."""
+    return bind_config(path, config, root=root).identity
 
 
 def config_from_identity(identity):
@@ -196,39 +205,19 @@ def config_from_identity(identity):
     norm = identity.get("normalized")
     if not isinstance(norm, dict):
         raise SourcesError("config_invalid")
-    if norm.get("schema_version") != SCHEMA_VERSION:
-        raise SourcesError("config_schema_unsupported")
-    roots = _texts(norm.get("acquired_roots"), "acquired_roots")
-    if not roots:
-        raise SourcesError("acquired_roots_invalid")
-    require = norm.get("require_text_unset", True)
-    require_roots = norm.get("require_acquired_roots", True)
-    environment_no_digest = norm.get("environment_requires_no_digest", True)
-    under_roots = norm.get("require_under_acquired_roots", True)
-    for flag in (require, require_roots, environment_no_digest, under_roots):
-        if type(flag) is not bool:
-            raise SourcesError("boolean_invalid")
-    return Config(
-        schema_version=SCHEMA_VERSION,
-        manifest=_text(norm.get("manifest"), "manifest"),
-        entries_key=_text(norm.get("entries_key", ""), "entries_key")
-        if norm.get("entries_key")
-        else "",
-        path_field=_text(norm.get("path_field", "path"), "path_field"),
-        sha256_field=_text(norm.get("sha256_field", "sha256"), "sha256_field"),
-        size_field=_text(norm.get("size_field", "size_bytes"), "size_field")
-        if norm.get("size_field", "size_bytes")
-        else "",
-        acquired_roots=roots,
-        exempt_paths=_texts(norm.get("exempt_paths", []), "exempt_paths"),
-        environment_prefixes=_texts(
-            norm.get("environment_prefixes", []), "environment_prefixes"
-        ),
-        require_text_unset=require,
-        require_acquired_roots=require_roots,
-        environment_requires_no_digest=environment_no_digest,
-        require_under_acquired_roots=under_roots,
-    )
+    ref = identity.get("effective_check_config_ref")
+    if ref is not None:
+        try:
+            digest = canonical_digest(norm, DigestDomain.SOURCES_CONFIG, 1).sha256
+        except (TypeError, ValueError) as error:
+            raise SourcesError("config_invalid") from error
+        if ref != {
+            "name": "engineering-ci.sources",
+            "version": str(SCHEMA_VERSION),
+            "sha256": f"sha256:{digest}",
+        }:
+            raise SourcesError("config_identity_mismatch")
+    return _config_from_values(norm)
 
 
 def _safe_path(value):
