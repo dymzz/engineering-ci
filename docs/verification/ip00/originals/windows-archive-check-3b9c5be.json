@@ -1,0 +1,32 @@
+{
+  "published_ref": "3b9c5be4c9ba9e3be5ee92e6ea14dbdfa622dc92",
+  "windows_verify": {
+    "archive_sha256": "148939ec8116c6947a036b347ce74b6632ff76bd6c6bd3a0137dc0d6a1945869",
+    "size_bytes": 541212,
+    "members_sha256": {
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/verify-timing.json": "05e68c07c5716b9df972c1898ee2b8ac67232d30d8d70a54dacf3dfa30342d64",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/lefthook.stdout": "5f0f7848cd580685501b08d623bbb05544c55ebe9c4f63861e9b2416e2e00a72",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/lefthook.stderr": "babfbf88af1467db42803269dd8d115ab7ba0b805a8cb10f33a011823b665315",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/report.json": "1867fb6060231766029d77d3acc033c6062f55a379d4bf366e69ba659c45d447",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/exit-code.txt": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/junit.xml": "46f31f2eb07713dd43d4366fefe0aea7dff4972e11cd33db9e02957182d0786f",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/summary.md": "7b7718ea2e67caac361723efcab353f5a52b7513c69f3bfa63c106f94f48102e",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/ci.py": "a57b4659c674f29cc376b3da56e027b5379a9228d79786dad755de613df96e96",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/metadata.json": "a6a762d99c11562b341300a596918f4ad97c794efe29e1eef6eaf1643050f942",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/summary.json": "0e8a9b80bf337041441d26cc7bfe045b282bc8258e97d4c53efcb8dcffa49cdd",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/pytest-reportlog.jsonl": "b25e8904bbc05d0fd4707db31c163d51b3970ae50cc8952810ba8819bca375e9",
+      "verify-b7dc9062d562455ba2497a9c0141a2b6/core-tests/pytest-invocation/junit.xml": "46f31f2eb07713dd43d4366fefe0aea7dff4972e11cd33db9e02957182d0786f",
+      "verify-readback.json": "76d23721b5b1ff9a37f02de5bef8d549ce82dec1380488fc8272fd270e51c429"
+    }
+  },
+  "windows_targeted": {
+    "archive_sha256": "0a7bf553b21bbd4870ac9ee4cb1bb966e00a35ac9d3b74c8a5aae098515b6deb",
+    "size_bytes": 5575,
+    "members_sha256": {
+      "metadata.json": "e12fa1d44b0622df4ccd91eb52c1a5d66daac1a71edcd7505b07e56b7d38085e",
+      "summary.json": "0a2612dc2d71441ace6335a32fb9fa0f36e582c237e0a7e5a80331677c09649a",
+      "pytest-reportlog.jsonl": "195a421e82d3de52a49baf8bcf273f3d42ac0beff7449e13c6e9bd134f922bbe",
+      "junit.xml": "a3189816aca20a2ec5754882da228ee1281b99ed4829a08e8a75374f1c4ea616"
+    }
+  }
+}
