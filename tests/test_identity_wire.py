@@ -11,11 +11,13 @@ from engineering_ci import (
     admission,
     check_contract,
     expected_checks,
+    hooks,
     local_actions_handoff,
     reconciliation,
     required_assessment,
     required_assessment_check,
     required_assessment_publish,
+    verify_report,
 )
 from engineering_ci.identity import wire
 
@@ -144,3 +146,17 @@ def test_versions_cannot_alias_integers_in_actual_readers(value):
         check_contract.CheckContractError, match="result_check_version_mismatch"
     ):
         check_contract._registered_definition("eci/hygiene/whitespace", value)
+
+
+@pytest.mark.parametrize("raw", [b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":Infinity}'])
+def test_verify_report_and_hooks_reject_duplicate_or_nonfinite_json(tmp_path, raw):
+    report_path = tmp_path / "report.json"
+    report_path.write_bytes(raw)
+    loaded = verify_report._load_bounded_json(report_path)
+    assert loaded["status"] == "invalid"
+
+    digest = hashlib.sha256(raw).hexdigest()
+    event_path = tmp_path / f"{digest}.json"
+    event_path.write_bytes(raw)
+    with pytest.raises(hooks.HookEventError, match="event_payload_invalid"):
+        hooks.load_event(event_path)

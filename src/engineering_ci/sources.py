@@ -18,6 +18,7 @@ from pathlib import Path
 from . import source_inventory
 from ._paths import observe_member
 from .configuration import binding
+from .configuration import wire as config_wire
 from .identity.digest import DigestDomain, canonical_digest
 
 SCHEMA_VERSION = 1
@@ -201,13 +202,11 @@ def config_identity(path, config=None, *, root=None):
 
 def config_from_identity(identity):
     """Reconstruct a Config from a persisted config_identity mapping."""
-    if not isinstance(identity, dict):
-        raise SourcesError("config_invalid")
-    norm = identity.get("normalized")
-    if not isinstance(norm, dict):
-        raise SourcesError("config_invalid")
-    ref = identity.get("effective_check_config_ref")
-    if ref is not None:
+
+    def _verify_ref(raw_identity, norm):
+        ref = raw_identity.get("effective_check_config_ref")
+        if ref is None:
+            return
         try:
             digest = canonical_digest(norm, DigestDomain.SOURCES_CONFIG, 1).sha256
         except (TypeError, ValueError) as error:
@@ -218,7 +217,14 @@ def config_from_identity(identity):
             "sha256": f"sha256:{digest}",
         }:
             raise SourcesError("config_identity_mismatch")
-    return _config_from_values(norm)
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_config_from_values,
+        error_type=SourcesError,
+        invalid_code="config_invalid",
+    )
 
 
 def _safe_path(value):

@@ -29,6 +29,7 @@ from ._paths import (
     stat_source_file,
 )
 from .configuration import binding
+from .configuration import wire as config_wire
 from .identity.digest import DigestDomain, canonical_digest
 
 SCHEMA_VERSION = 1
@@ -465,27 +466,33 @@ def config_identity(path, config=None, *, root=None):
 
 def config_from_identity(identity):
     """Reconstruct and verify a Hygiene Config from a bound Plan inputs.hygiene entry."""
-    if not isinstance(identity, dict):
-        raise HygieneError("config_identity_invalid")
-    normalized = identity.get("normalized")
-    ref = identity.get("effective_check_config_ref")
-    if (
-        not isinstance(normalized, dict)
-        or not isinstance(ref, dict)
-        or ref.get("name") != "engineering-ci.hygiene"
-        or not isinstance(ref.get("sha256"), str)
-    ):
-        raise HygieneError("config_identity_invalid")
-    try:
-        canonical = canonical_digest(normalized, DigestDomain.HYGIENE_CONFIG, 1).sha256
-        model = _config_from_values(normalized)
-    except (TypeError, ValueError):
-        raise HygieneError("config_identity_invalid") from None
-    if ref["sha256"] != f"sha256:{canonical}":
-        raise HygieneError("config_identity_mismatch")
-    if _normalize_config(model) != normalized:
-        raise HygieneError("config_identity_invalid")
-    return model
+
+    def _verify_ref(raw_identity, normalized):
+        ref = raw_identity.get("effective_check_config_ref")
+        if (
+            not isinstance(ref, dict)
+            or ref.get("name") != "engineering-ci.hygiene"
+            or not isinstance(ref.get("sha256"), str)
+        ):
+            raise HygieneError("config_identity_invalid")
+        try:
+            canonical = canonical_digest(
+                normalized, DigestDomain.HYGIENE_CONFIG, 1
+            ).sha256
+        except (TypeError, ValueError) as error:
+            raise HygieneError("config_identity_invalid") from error
+        if ref["sha256"] != f"sha256:{canonical}":
+            raise HygieneError("config_identity_mismatch")
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_config_from_values,
+        error_type=HygieneError,
+        verify_roundtrip=lambda model, normalized: (
+            _normalize_config(model) == normalized
+        ),
+    )
 
 
 def _is_dependency_input(path):

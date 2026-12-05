@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 
 from engineering_ci import hygiene, selection
 from engineering_ci._io import ReadContract, commit_bytes, observe_bytes
+from engineering_ci.identity import wire
 
 HOOKS = ("pre-commit", "pre-push")
 EVENT_SCHEMA_VERSION = 2
@@ -586,10 +587,14 @@ def load_event(path, *, max_bytes=None):
     )
     raw = observed.require_bytes()
     try:
-        event = json.loads(raw)
-    except ValueError:
+        event = wire.decode_document(
+            raw, max_bytes=len(raw) if max_bytes is None else max_bytes
+        ).payload
+    except wire.WireError as error:
+        if error.code == "document_shape_invalid":
+            raise HookEventError("event_payload_mismatch") from None
         raise HookEventError("event_payload_invalid") from None
-    if not isinstance(event, dict) or canonical_event_bytes(event) != raw:
+    if canonical_event_bytes(event) != raw:
         raise HookEventError("event_payload_mismatch")
     if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
         raise HookEventError("event_path_invalid")
@@ -648,10 +653,12 @@ def load_invocation_binding(path, *, max_bytes=None):
         oversized_error="invocation_payload_oversized",
     ).require_bytes()
     try:
-        invocation = json.loads(raw)
-    except ValueError:
+        invocation = wire.decode_document(
+            raw, max_bytes=len(raw) if max_bytes is None else max_bytes
+        ).payload
+    except wire.WireError:
         raise HookEventError("invocation_payload_invalid") from None
-    if not isinstance(invocation, dict) or canonical_event_bytes(invocation) != raw:
+    if canonical_event_bytes(invocation) != raw:
         raise HookEventError("invocation_payload_invalid")
     if (
         invocation.get("kind") != INVOCATION_KIND

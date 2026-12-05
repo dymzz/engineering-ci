@@ -2,8 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from engineering_ci import execution, hygiene, selection, sources
+from engineering_ci import execution, expected_checks, hygiene, selection, sources
 from engineering_ci.configuration import binding
+from engineering_ci.configuration import wire as config_wire
 
 
 def test_execution_reuses_bound_config_and_detects_a_later_edit(tmp_path, monkeypatch):
@@ -115,3 +116,71 @@ def test_sources_accepts_empty_field_names_with_consistent_wire_model(tmp_path):
     )
     with pytest.raises(sources.SourcesError, match="entries_key_invalid"):
         sources.bind_config(path, root=tmp_path)
+
+
+def test_restore_declared_config_separates_wire_restoration_from_live_binding(tmp_path):
+    path = tmp_path / "ci-hygiene.toml"
+    path.write_text('schema_version = 1\nchecks = ["whitespace"]\n', encoding="utf-8")
+    bound = hygiene.bind_config(path, root=tmp_path)
+
+    # Deleting the file proves restore_declared_config does not claim live disk proof.
+    path.unlink()
+    restored = config_wire.restore_declared_config_record(
+        bound.identity,
+        verify_ref=lambda _identity, _norm: None,
+        build_model=hygiene._config_from_values,
+        error_type=hygiene.HygieneError,
+    )
+    assert restored.verified_on_disk is False
+    assert restored.model == bound.model
+    assert hygiene.config_from_identity(bound.identity) == bound.model
+
+    tampered = {**bound.identity, "effective_check_config_ref": {"name": "wrong"}}
+    with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
+        hygiene.config_from_identity(tampered)
+
+
+def test_effective_profile_identity_reads_once_and_rejects_duplicate_keys(
+    tmp_path, monkeypatch
+):
+    profile = expected_checks.build_effective_profile(
+        profile_ref={"name": "repo-default", "version": "1.0.0"},
+        profile_revision="rev-1",
+        approval_source="org-governance",
+        effective_at="2026-01-01T00:00:00Z",
+        evaluated_at="2026-01-02T00:00:00Z",
+        context="pull_request",
+        action="check",
+        target="pr_head",
+        required_obligations=[],
+    )
+    profile_path = tmp_path / "ci-effective-profile.json"
+    profile_path.write_text(
+        expected_checks.json.dumps(profile, sort_keys=True), encoding="utf-8"
+    )
+
+    calls = []
+    real_observe = expected_checks.observe_bytes
+
+    def counting_observe(*args, **kwargs):
+        calls.append(args[0])
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(expected_checks, "observe_bytes", counting_observe)
+    identity = expected_checks.effective_profile_identity(profile_path, root=tmp_path)
+    assert calls == [profile_path.resolve()]
+    assert identity["profile_sha256"] == profile["profile_sha256"]
+
+    dup_path = tmp_path / "dup-profile.json"
+    dup_path.write_bytes(b'{"profile_revision":"1","profile_revision":"2"}')
+    with pytest.raises(
+        expected_checks.ExpectedError, match="effective_profile_invalid"
+    ):
+        expected_checks.load_effective_profile(dup_path)
+
+    nan_path = tmp_path / "nan-profile.json"
+    nan_path.write_bytes(b'{"schema_version":NaN}')
+    with pytest.raises(
+        expected_checks.ExpectedError, match="effective_profile_invalid"
+    ):
+        expected_checks.load_effective_profile(nan_path)

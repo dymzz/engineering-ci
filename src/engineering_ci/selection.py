@@ -38,6 +38,7 @@ from engineering_ci._paths import (
     stat_source_file,
 )
 from engineering_ci.configuration import binding
+from engineering_ci.configuration import wire as config_wire
 from engineering_ci.git_source import eci_source_contract
 from engineering_ci.identity.digest import DigestDomain, canonical_digest
 from engineering_ci.pytest_tool import run_pytest
@@ -823,25 +824,31 @@ def verify_config_identity_matches_file(identity, *, root=None, require_file=Fal
 
 def config_from_identity(identity):
     """Restore the model carried in Selection wire."""
-    if not isinstance(identity, dict):
-        raise SelectionError("config_identity_invalid")
-    norm = identity.get("normalized")
-    if not isinstance(norm, dict):
-        raise SelectionError("config_identity_invalid")
-    eff_ref = identity.get("effective_config_ref")
-    try:
-        digest = _config_ref_digest(identity.get("sha256"), norm)
-    except (TypeError, ValueError) as error:
-        raise SelectionError("config_identity_invalid") from error
-    if not isinstance(eff_ref, dict) or eff_ref.get("sha256") != f"sha256:{digest}":
-        raise SelectionError("config_identity_mismatch")
-    values = {"schema_version": SCHEMA_VERSION, **norm}
-    if "checks" not in norm:
-        values["checks"] = []
-    scope = norm.get("check_scope", {})
-    if isinstance(scope, dict) and "weaver_prefixes" not in scope:
-        values["check_scope"] = {**scope, "weaver_prefixes": []}
-    return _config_from_values(values)
+
+    def _verify_ref(raw_identity, norm):
+        eff_ref = raw_identity.get("effective_config_ref")
+        try:
+            digest = _config_ref_digest(raw_identity.get("sha256"), norm)
+        except (TypeError, ValueError) as error:
+            raise SelectionError("config_identity_invalid") from error
+        if not isinstance(eff_ref, dict) or eff_ref.get("sha256") != f"sha256:{digest}":
+            raise SelectionError("config_identity_mismatch")
+
+    def _build(norm):
+        values = {"schema_version": SCHEMA_VERSION, **norm}
+        if "checks" not in norm:
+            values["checks"] = []
+        scope = norm.get("check_scope", {})
+        if isinstance(scope, dict) and "weaver_prefixes" not in scope:
+            values["check_scope"] = {**scope, "weaver_prefixes": []}
+        return _config_from_values(values)
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_build,
+        error_type=SelectionError,
+    )
 
 
 def resolve_new_ref_baseline(

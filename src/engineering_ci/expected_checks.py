@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import check_contract, hygiene, source_inventory
+from ._io import ReadContract, observe_bytes
 from .identity import wire
 
 EXPECTED_VERSION = 1
@@ -368,22 +369,32 @@ def build_effective_profile(
     return profile
 
 
+def _observe_effective_profile(path):
+    observed = observe_bytes(Path(path), ReadContract(follow_symlinks=True))
+    if observed.status == "changed":
+        raise ExpectedError("effective_profile_changed_during_read")
+    if observed.status != "observed":
+        raise ExpectedError("effective_profile_missing")
+    return observed
+
+
+def _decode_effective_profile(path, raw, *, git=None):
+    resolved = Path(path)
+    try:
+        if resolved.suffix.lower() == ".toml":
+            loaded = tomllib.loads(raw.decode("utf-8"))
+        else:
+            loaded = wire.decode_document(raw, max_bytes=len(raw)).payload
+    except (ValueError, UnicodeError, wire.WireError):
+        raise ExpectedError("effective_profile_invalid") from None
+    return validate_effective_profile(loaded, git=git)
+
+
 def load_effective_profile(path, *, git=None):
     """Load and validate an authoritative EffectiveProfile from JSON or TOML."""
     resolved = Path(path)
-    try:
-        raw = resolved.read_bytes()
-    except OSError:
-        raise ExpectedError("effective_profile_missing") from None
-    try:
-        text = raw.decode("utf-8")
-        if resolved.suffix.lower() == ".toml":
-            loaded = tomllib.loads(text)
-        else:
-            loaded = json.loads(text)
-    except (ValueError, UnicodeError):
-        raise ExpectedError("effective_profile_invalid") from None
-    return validate_effective_profile(loaded, git=git)
+    observed = _observe_effective_profile(resolved)
+    return _decode_effective_profile(resolved, observed.require_bytes(), git=git)
 
 
 def effective_profile_identity(path=None, profile=None, *, root=None):
@@ -396,17 +407,15 @@ def effective_profile_identity(path=None, profile=None, *, root=None):
             resolved = (Path(root) / raw_path).resolve()
         else:
             resolved = raw_path.resolve()
-        try:
-            raw_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        except OSError:
-            raise ExpectedError("effective_profile_missing") from None
+        observed = _observe_effective_profile(resolved)
+        raw_sha = observed.sha256
         stored_path = str(resolved)
         if root is not None:
             base = Path(root).resolve()
             if resolved.is_relative_to(base):
                 stored_path = resolved.relative_to(base).as_posix()
         if profile is None:
-            profile = load_effective_profile(resolved)
+            profile = _decode_effective_profile(resolved, observed.require_bytes())
     if not isinstance(profile, dict):
         raise ExpectedError("effective_profile_invalid")
     validate_effective_profile(profile)

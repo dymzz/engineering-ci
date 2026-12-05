@@ -25,6 +25,7 @@ from engineering_ci import (
     reconciliation,
 )
 from engineering_ci._io import ReadContract, commit_bytes, observe_bytes
+from engineering_ci.identity import wire
 
 MAX_OUTPUT_PARSE_BYTES = 8 * 1024 * 1024
 MAX_JSON_REPORT_BYTES = 16 * 1024 * 1024
@@ -569,15 +570,9 @@ def _load_bounded_json(path: Path, *, max_bytes: int | None = None) -> dict[str,
         return out
     assert raw is not None
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "invalid", "path": str(path), "error": str(exc)}
-    if not isinstance(payload, dict):
-        return {
-            "status": "invalid",
-            "path": str(path),
-            "error": "expected JSON object",
-        }
+        payload = wire.decode_document(raw, max_bytes=limit).payload
+    except wire.WireError as exc:
+        return {"status": "invalid", "path": str(path), "error": exc.code}
     return {"status": "loaded", "path": str(path), "payload": payload, "raw": raw}
 
 
