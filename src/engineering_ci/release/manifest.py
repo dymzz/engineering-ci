@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 from ..github_cli import ApiError
+from ..providers.github import attempts as github_attempts
 from . import RELEASE_CONFIG
 from .registry import (
     ARTIFACT_NAMES,
@@ -95,13 +96,18 @@ def artifact_ids(needs):
 
 def workflow_jobs(api, run_id, attempt, head):
     jobs = pages(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
-    if any(
-        job.get("run_id") != run_id
-        or job.get("run_attempt") != attempt
-        or job.get("head_sha") != head
-        for job in jobs
-    ):
-        raise ValueError("Job does not match Run, attempt and commit")
+    try:
+        for job in jobs:
+            github_attempts.validate_job_membership(
+                job,
+                run_id=run_id,
+                run_attempt=attempt,
+                head_sha=head,
+                require_run_fields=True,
+                allow_string_ids=False,
+            )
+    except github_attempts.AttemptProviderError as error:
+        raise ValueError("Job does not match Run, attempt and commit") from error
     return jobs
 
 
@@ -296,14 +302,21 @@ def facts(directory):
 
 
 def pages(api, path, key):
-    result = []
-    for page in range(1, 21):
-        response = api(f"{path}?per_page=100&page={page}")
-        entries = response[key]
-        result.extend(entries)
-        if len(entries) < 100:
-            return result
-    raise ValueError("GitHub metadata pagination exceeds limit")
+    try:
+        result = github_attempts.paginate_provider_list(
+            api,
+            path,
+            items_key=key,
+            per_page=100,
+            max_pages=20,
+            track_total_count=False,
+            strict_limit=True,
+        )
+    except github_attempts.AttemptProviderError as error:
+        if error.code == "provider_pagination_limit_exceeded":
+            raise ValueError("GitHub metadata pagination exceeds limit") from error
+        raise ValueError(f"GitHub metadata pagination invalid: {error.code}") from error
+    return list(result.items)
 
 
 def run_context(api, repository, head, run_id, attempt, *, publication=False):
@@ -318,14 +331,22 @@ def run_context(api, repository, head, run_id, attempt, *, publication=False):
         raise ValueError("Invalid workflow identity")
     run = api(f"actions/runs/{run_id}/attempts/{attempt}")
     expected_url = f"https://github.com/{repository}/actions/runs/{run_id}"
+    try:
+        github_attempts.validate_attempt_membership(
+            run,
+            run_id=run_id,
+            run_attempt=attempt,
+            repository=repository,
+            head_sha=head,
+            allow_string_ids=False,
+        )
+    except github_attempts.AttemptProviderError as error:
+        raise ValueError("Workflow does not match verified release identity") from error
     if (
-        run["id"] != run_id
-        or run["run_attempt"] != attempt
-        or run["head_sha"] != head
-        or run["event"] != "workflow_dispatch"
-        or run["repository"]["full_name"] != repository
-        or run["html_url"] != expected_url
-        or run["path"].split("@")[0]
+        run.get("event") != "workflow_dispatch"
+        or run.get("repository", {}).get("full_name") != repository
+        or run.get("html_url") != expected_url
+        or run.get("path", "").split("@")[0]
         != f".github/workflows/{RELEASE_CONFIG['workflow']}"
         or (publication and run.get("head_branch") != RELEASE_CONFIG["branch"])
     ):

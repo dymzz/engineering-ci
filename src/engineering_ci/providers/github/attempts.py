@@ -1,0 +1,576 @@
+"""Read-only GitHub Actions Run/Attempt pagination and membership validation.
+
+This module owns the shared provider fact-observation primitives for exact
+GitHub Actions Run Attempts (X01/X05/X26/X37, F06/F07, #131 NEW-061):
+
+- ``paginate_provider_list``: bounded pagination for dict-wrapped or bare list
+  endpoints with optional ``total_count`` stability tracking and explicit
+  truncation reporting.
+- ``validate_attempt_membership``: strict Run/Attempt/Repository/SHA checks
+  rejecting boolean/float aliases.
+- ``validate_job_membership``: per-Job Run/Attempt/SHA membership validation
+  that never skips jobs missing an ``id``.
+- ``fetch_attempt_jobs``: paginated Attempt Job fetch separating pagination
+  ``completeness`` from ``membership_status`` (missing IDs are tracked
+  explicitly rather than hidden behind ``completeness == "complete"``).
+- ``fetch_attempt_snapshot``: exact ``runs/{id}/attempts/{attempt}`` plus
+  ``runs/{id}/attempts/{attempt}/jobs`` observation so reruns never mix
+  metadata and jobs across attempts.
+
+This module observes raw provider facts only; it never decides admission,
+Required Gate status, or artifact provenance authentication.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+GITHUB_JOB_STATUSES = frozenset(
+    {"queued", "in_progress", "completed", "waiting", "requested", "pending"}
+)
+DEFAULT_JOBS_PAGE_SIZE = 100
+
+
+class AttemptProviderError(ValueError):
+    """Malformed, incomplete, or mismatched GitHub provider observation."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        self.code = code
+        super().__init__(message or code)
+
+
+def _page_url(base_path: str, *, per_page: int, page: int) -> str:
+    separator = "&" if "?" in base_path else "?"
+    return f"{base_path}{separator}per_page={per_page}&page={page}"
+
+
+def _strict_positive_int(
+    value: object, code: str, *, allow_string: bool = False
+) -> int:
+    if type(value) is int and value >= 1:
+        return value
+    if allow_string and type(value) is str:
+        text = value.strip()
+        if text.isascii() and text.isdigit():
+            parsed = int(text)
+            if parsed >= 1:
+                return parsed
+    raise AttemptProviderError(code)
+
+
+def _optional_membership_int(
+    value: object, code: str, *, allow_string: bool = True
+) -> int | None:
+    if value is None:
+        return None
+    if type(value) is int:
+        return value
+    if allow_string and type(value) is str:
+        text = value.strip()
+        if text and (
+            (text.isascii() and text.isdigit())
+            or (text[0] == "-" and text[1:].isascii() and text[1:].isdigit())
+        ):
+            return int(text)
+    raise AttemptProviderError(code)
+
+
+@dataclass(frozen=True, slots=True)
+class PaginatedProviderList:
+    """Result of paginating one GitHub list endpoint."""
+
+    items: tuple[Any, ...]
+    page_count: int
+    complete: bool
+    total_count: int | None
+    pages_sha256: tuple[dict[str, Any], ...]
+    raw_pages: tuple[Any, ...]
+
+
+def paginate_provider_list(
+    fetch_page: Callable[[str], Any],
+    base_path: str,
+    *,
+    items_key: str | None = None,
+    per_page: int = DEFAULT_JOBS_PAGE_SIZE,
+    max_pages: int = 100,
+    track_total_count: bool = False,
+    strict_limit: bool = True,
+    invalid_payload_code: str = "provider_payload_invalid",
+    total_count_invalid_code: str = "provider_total_count_invalid",
+    inconsistent_code: str = "provider_snapshot_inconsistent",
+    incomplete_code: str = "provider_page_incomplete",
+    limit_exceeded_code: str = "provider_pagination_limit_exceeded",
+) -> PaginatedProviderList:
+    """Fetch bounded pages from a GitHub list endpoint.
+
+    When ``items_key`` is given, each page must be a dict containing a list at
+    ``items_key``. When ``track_total_count`` is True, every page's
+    ``total_count`` must be a strict non-negative integer that stays constant
+    across pages and equals the total number of observed items.
+    """
+    if type(per_page) is not int or per_page < 1:
+        raise AttemptProviderError("provider_per_page_invalid")
+    if type(max_pages) is not int or max_pages < 1:
+        raise AttemptProviderError("provider_max_pages_invalid")
+
+    items: list[Any] = []
+    raw_pages: list[Any] = []
+    page_digests: list[dict[str, Any]] = []
+    total_count: int | None = None
+    complete = False
+
+    for page in range(1, max_pages + 1):
+        payload = fetch_page(_page_url(base_path, per_page=per_page, page=page))
+        if items_key is not None:
+            if not isinstance(payload, dict):
+                raise AttemptProviderError(invalid_payload_code)
+            batch = payload.get(items_key)
+            if not isinstance(batch, list):
+                raise AttemptProviderError(invalid_payload_code)
+            if track_total_count:
+                page_total = payload.get("total_count")
+                if type(page_total) is not int or page_total < 0:
+                    raise AttemptProviderError(total_count_invalid_code)
+                if total_count is None:
+                    total_count = page_total
+                elif page_total != total_count:
+                    raise AttemptProviderError(inconsistent_code)
+        else:
+            if not isinstance(payload, list):
+                raise AttemptProviderError(invalid_payload_code)
+            batch = payload
+
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        page_digests.append(
+            {
+                "page": page,
+                "sha256": hashlib.sha256(canonical).hexdigest(),
+                "item_count": len(batch),
+            }
+        )
+        raw_pages.append(payload)
+        items.extend(batch)
+
+        if track_total_count and total_count is not None:
+            if len(items) >= total_count:
+                complete = True
+                break
+            if len(batch) < per_page:
+                break
+        elif len(batch) < per_page:
+            complete = True
+            break
+
+    if track_total_count and total_count is not None:
+        if len(items) != total_count:
+            raise AttemptProviderError(incomplete_code)
+        complete = True
+    elif not complete and strict_limit:
+        raise AttemptProviderError(limit_exceeded_code)
+
+    return PaginatedProviderList(
+        items=tuple(items),
+        page_count=len(page_digests),
+        complete=complete,
+        total_count=total_count,
+        pages_sha256=tuple(page_digests),
+        raw_pages=tuple(raw_pages),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptMembership:
+    """Validated Run/Attempt identity facts."""
+
+    run_id: int | str
+    run_attempt: int
+    repository: str | None = None
+    head_sha: str | None = None
+
+
+def validate_attempt_membership(
+    payload: object,
+    *,
+    run_id: int | str | None = None,
+    run_attempt: int | None = None,
+    repository: str | None = None,
+    head_sha: str | None = None,
+    allow_string_ids: bool = False,
+    allow_opaque_run_id: bool = False,
+    attempt_field: str = "run_attempt",
+    run_id_field: str = "id",
+) -> AttemptMembership:
+    """Validate that an Attempt/Run payload belongs to the exact Run and Attempt."""
+    if not isinstance(payload, Mapping):
+        raise AttemptProviderError("run_payload_invalid")
+
+    expected_run: int | str | None = None
+    if run_id is not None:
+        if allow_opaque_run_id and isinstance(run_id, str) and run_id.strip():
+            expected_run = run_id
+        else:
+            expected_run = _strict_positive_int(
+                run_id, "run_id_invalid", allow_string=allow_string_ids
+            )
+
+    expected_attempt: int | None = None
+    if run_attempt is not None:
+        expected_attempt = _strict_positive_int(
+            run_attempt, "run_attempt_invalid", allow_string=allow_string_ids
+        )
+
+    observed_repo: str | None = None
+    remote = payload.get("repository")
+    if isinstance(remote, Mapping) and isinstance(remote.get("full_name"), str):
+        observed_repo = remote["full_name"]
+    elif isinstance(payload.get("repository_full_name"), str):
+        observed_repo = payload["repository_full_name"]
+    if repository is not None:
+        if not REPOSITORY_RE.fullmatch(repository):
+            raise AttemptProviderError("repository_invalid")
+        if observed_repo is not None and observed_repo.lower() != repository.lower():
+            raise AttemptProviderError("run_repository_mismatch")
+
+    raw_run_id = payload.get(run_id_field)
+    if allow_opaque_run_id:
+        if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+            raise AttemptProviderError("run_id_invalid")
+        observed_run: int | str = raw_run_id
+    else:
+        if raw_run_id is None:
+            if expected_run is None:
+                raise AttemptProviderError("run_id_invalid")
+            observed_run = expected_run
+        else:
+            observed_run = _strict_positive_int(
+                raw_run_id, "run_id_invalid", allow_string=allow_string_ids
+            )
+    if expected_run is not None and observed_run != expected_run:
+        raise AttemptProviderError("run_id_mismatch")
+
+    raw_attempt = payload.get(attempt_field)
+    if raw_attempt is None and attempt_field == "attempt":
+        raw_attempt = payload.get("run_attempt")
+    if raw_attempt is None:
+        raise AttemptProviderError("missing_run_attempt")
+    observed_attempt = _strict_positive_int(
+        raw_attempt, "run_attempt_invalid", allow_string=allow_string_ids
+    )
+    if expected_attempt is not None and observed_attempt != expected_attempt:
+        raise AttemptProviderError("run_attempt_mismatch")
+
+    raw_head = payload.get("head_sha")
+    observed_head = raw_head if isinstance(raw_head, str) else None
+    if head_sha is not None and (
+        observed_head is None or observed_head.lower() != head_sha.lower()
+    ):
+        raise AttemptProviderError("run_head_sha_mismatch")
+
+    return AttemptMembership(
+        run_id=observed_run,
+        run_attempt=observed_attempt,
+        repository=observed_repo or repository,
+        head_sha=observed_head,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class JobMembershipResult:
+    """Per-job membership validation fact, retaining missing-ID status explicitly."""
+
+    job_id: str | None
+    has_job_id: bool
+    run_id: int | None
+    run_attempt: int | None
+    head_sha: str | None
+
+
+def validate_job_membership(
+    job: object,
+    *,
+    run_id: int,
+    run_attempt: int,
+    head_sha: str | None = None,
+    require_run_fields: bool = False,
+    require_job_id: bool = False,
+    allow_string_ids: bool = True,
+) -> JobMembershipResult:
+    """Validate one Job's Run/Attempt/SHA membership without skipping missing IDs."""
+    if not isinstance(job, Mapping):
+        raise AttemptProviderError("jobs_payload_invalid")
+    expected_run = _strict_positive_int(run_id, "run_id_invalid")
+    expected_attempt = _strict_positive_int(run_attempt, "run_attempt_invalid")
+
+    observed_run = _optional_membership_int(
+        job.get("run_id"), "job_membership_invalid", allow_string=allow_string_ids
+    )
+    if require_run_fields and observed_run is None:
+        raise AttemptProviderError("job_membership_invalid")
+    if observed_run is not None and observed_run != expected_run:
+        raise AttemptProviderError("job_run_mismatch")
+
+    observed_attempt = _optional_membership_int(
+        job.get("run_attempt"),
+        "job_membership_invalid",
+        allow_string=allow_string_ids,
+    )
+    if require_run_fields and observed_attempt is None:
+        raise AttemptProviderError("job_membership_invalid")
+    if observed_attempt is not None and observed_attempt != expected_attempt:
+        raise AttemptProviderError("job_attempt_mismatch")
+
+    raw_head = job.get("head_sha")
+    observed_head = raw_head if isinstance(raw_head, str) else None
+    if head_sha is not None and (
+        observed_head is None or observed_head.lower() != head_sha.lower()
+    ):
+        raise AttemptProviderError("job_head_sha_mismatch")
+
+    raw_job_id = job.get("id")
+    if raw_job_id is None:
+        if require_job_id:
+            raise AttemptProviderError("job_id_missing")
+        return JobMembershipResult(
+            job_id=None,
+            has_job_id=False,
+            run_id=observed_run,
+            run_attempt=observed_attempt,
+            head_sha=observed_head,
+        )
+    if isinstance(raw_job_id, bool) or not isinstance(raw_job_id, (int, str)):
+        raise AttemptProviderError("job_id_invalid")
+    job_id_text = str(raw_job_id).strip()
+    if not job_id_text:
+        raise AttemptProviderError("job_id_invalid")
+    return JobMembershipResult(
+        job_id=job_id_text,
+        has_job_id=True,
+        run_id=observed_run,
+        run_attempt=observed_attempt,
+        head_sha=observed_head,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptJobsSnapshot:
+    """Paginated Job facts with pagination completeness separated from membership."""
+
+    jobs: tuple[dict[str, Any], ...]
+    total_count: int | None
+    page_count: int
+    pages_sha256: tuple[dict[str, Any], ...]
+    raw_pages: tuple[Any, ...]
+    completeness: Literal["complete", "incomplete"]
+    membership_status: Literal["complete", "partial_missing_ids"]
+    missing_job_id_indexes: tuple[int, ...]
+
+    def as_telemetry_snapshot(self) -> dict[str, Any]:
+        """Project to the historical telemetry snapshot dict plus membership axes."""
+        return {
+            "total_count": self.total_count,
+            "page_count": self.page_count,
+            "pages_sha256": [
+                {
+                    "page": page["page"],
+                    "sha256": page["sha256"],
+                    "job_count": page["item_count"],
+                }
+                for page in self.pages_sha256
+            ],
+            "completeness": self.completeness,
+            "membership_status": self.membership_status,
+            "missing_job_id_indexes": list(self.missing_job_id_indexes),
+            "github_authenticated": False,
+            "raw_pages": list(self.raw_pages),
+        }
+
+
+def fetch_attempt_jobs(
+    api_get: Callable[[str], Any],
+    jobs_path: str,
+    *,
+    run_id: int | None = None,
+    run_attempt: int | None = None,
+    head_sha: str | None = None,
+    per_page: int = DEFAULT_JOBS_PAGE_SIZE,
+    max_pages: int = 100,
+    require_total_count: bool = True,
+    validate_statuses: bool = True,
+    require_run_fields: bool = False,
+    require_job_ids: bool = False,
+) -> AttemptJobsSnapshot:
+    """Fetch an Attempt's paginated Job list and separate completeness from membership."""
+    paginated = paginate_provider_list(
+        api_get,
+        jobs_path,
+        items_key="jobs",
+        per_page=per_page,
+        max_pages=max_pages,
+        track_total_count=require_total_count,
+        strict_limit=True,
+        invalid_payload_code="jobs_payload_invalid",
+        total_count_invalid_code="jobs_total_count_invalid",
+        inconsistent_code="jobs_snapshot_inconsistent",
+        incomplete_code="jobs_page_incomplete",
+        limit_exceeded_code="jobs_pagination_limit_exceeded",
+    )
+    seen_ids: set[str] = set()
+    missing_id_indexes: list[int] = []
+    validated_jobs: list[dict[str, Any]] = []
+
+    for index, job in enumerate(paginated.items):
+        if not isinstance(job, dict):
+            raise AttemptProviderError("jobs_payload_invalid")
+        if validate_statuses:
+            status = job.get("status")
+            if type(status) is not str or status not in GITHUB_JOB_STATUSES:
+                raise AttemptProviderError("jobs_payload_invalid")
+        if run_id is not None and run_attempt is not None:
+            membership = validate_job_membership(
+                job,
+                run_id=run_id,
+                run_attempt=run_attempt,
+                head_sha=head_sha,
+                require_run_fields=require_run_fields,
+                require_job_id=require_job_ids,
+            )
+            job_id_key = membership.job_id
+        else:
+            raw_job_id = job.get("id")
+            if raw_job_id is None:
+                if require_job_ids:
+                    raise AttemptProviderError("job_id_missing")
+                job_id_key = None
+            elif isinstance(raw_job_id, bool) or not isinstance(raw_job_id, (int, str)):
+                raise AttemptProviderError("job_id_invalid")
+            else:
+                job_id_key = str(raw_job_id)
+
+        if job_id_key is None:
+            missing_id_indexes.append(index)
+        else:
+            if job_id_key in seen_ids:
+                raise AttemptProviderError("jobs_snapshot_inconsistent")
+            seen_ids.add(job_id_key)
+        validated_jobs.append(job)
+
+    return AttemptJobsSnapshot(
+        jobs=tuple(validated_jobs),
+        total_count=paginated.total_count,
+        page_count=paginated.page_count,
+        pages_sha256=paginated.pages_sha256,
+        raw_pages=paginated.raw_pages,
+        completeness="complete" if paginated.complete else "incomplete",
+        membership_status=("partial_missing_ids" if missing_id_indexes else "complete"),
+        missing_job_id_indexes=tuple(missing_id_indexes),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptSnapshot:
+    """Exact Run Attempt metadata + Jobs snapshot bound to one Attempt."""
+
+    repository: str
+    run_id: int
+    run_attempt: int
+    run: dict[str, Any]
+    jobs: tuple[dict[str, Any], ...]
+    jobs_snapshot: AttemptJobsSnapshot
+    completeness: Literal["complete", "incomplete"]
+    membership_status: Literal["complete", "partial_missing_ids"]
+    missing_job_id_indexes: tuple[int, ...]
+
+
+def fetch_attempt_snapshot(
+    repository: str,
+    run_id: int | str,
+    *,
+    attempt: int | str | None = None,
+    api_get: Callable[[str], Any],
+    path_prefix: str | None = None,
+    head_sha: str | None = None,
+    per_page: int = DEFAULT_JOBS_PAGE_SIZE,
+    max_job_pages: int = 100,
+    require_total_count: bool = True,
+    validate_statuses: bool = True,
+    require_run_fields: bool = False,
+    require_job_ids: bool = False,
+    allow_string_ids: bool = False,
+) -> AttemptSnapshot:
+    """Fetch exact Attempt metadata and its exact paginated Jobs (F06/X01/#131)."""
+    if not isinstance(repository, str) or not REPOSITORY_RE.fullmatch(repository):
+        raise AttemptProviderError("repository_invalid")
+    resolved_run_id = _strict_positive_int(
+        run_id, "run_id_invalid", allow_string=allow_string_ids
+    )
+    prefix = (
+        f"repos/{repository}/"
+        if path_prefix is None
+        else (
+            path_prefix
+            if not path_prefix or path_prefix.endswith("/")
+            else path_prefix + "/"
+        )
+    )
+
+    if attempt is None:
+        latest = api_get(f"{prefix}actions/runs/{resolved_run_id}")
+        if not isinstance(latest, dict):
+            raise AttemptProviderError("run_payload_invalid")
+        raw_attempt = latest.get("run_attempt")
+        if raw_attempt is None:
+            raise AttemptProviderError("missing_run_attempt")
+        resolved_attempt = _strict_positive_int(
+            raw_attempt, "run_attempt_invalid", allow_string=allow_string_ids
+        )
+    else:
+        resolved_attempt = _strict_positive_int(
+            attempt, "run_attempt_invalid", allow_string=allow_string_ids
+        )
+
+    attempt_path = f"{prefix}actions/runs/{resolved_run_id}/attempts/{resolved_attempt}"
+    run_payload = api_get(attempt_path)
+    validate_attempt_membership(
+        run_payload,
+        run_id=resolved_run_id,
+        run_attempt=resolved_attempt,
+        repository=repository,
+        head_sha=head_sha,
+        allow_string_ids=allow_string_ids,
+    )
+    assert isinstance(run_payload, dict)
+
+    jobs_snapshot = fetch_attempt_jobs(
+        api_get,
+        f"{attempt_path}/jobs",
+        run_id=resolved_run_id,
+        run_attempt=resolved_attempt,
+        head_sha=head_sha,
+        per_page=per_page,
+        max_pages=max_job_pages,
+        require_total_count=require_total_count,
+        validate_statuses=validate_statuses,
+        require_run_fields=require_run_fields,
+        require_job_ids=require_job_ids,
+    )
+    return AttemptSnapshot(
+        repository=repository,
+        run_id=resolved_run_id,
+        run_attempt=resolved_attempt,
+        run=run_payload,
+        jobs=jobs_snapshot.jobs,
+        jobs_snapshot=jobs_snapshot,
+        completeness=jobs_snapshot.completeness,
+        membership_status=jobs_snapshot.membership_status,
+        missing_job_id_indexes=jobs_snapshot.missing_job_id_indexes,
+    )

@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import check_contract, expected_checks, selection
+from .providers.github import attempts as github_attempts
 
 KIND = "engineering-ci-terminal-expected-binding"
 VERSION = 1
@@ -741,10 +742,19 @@ def _normalize_completed_run(value):
     """Separate completed Run/Attempt/Terminal proof — not part of Expected."""
     if not isinstance(value, dict):
         raise TerminalExpectedError("terminal_completed_run_invalid")
-    run_id = _text(value.get("run_id"), "terminal_completed_run_id_invalid")
-    attempt = value.get("attempt", value.get("run_attempt"))
-    if type(attempt) is not int or attempt < 1:
-        raise TerminalExpectedError("terminal_completed_run_attempt_invalid")
+    try:
+        membership = github_attempts.validate_attempt_membership(
+            value,
+            allow_opaque_run_id=True,
+            run_id_field="run_id",
+            attempt_field="attempt",
+        )
+    except github_attempts.AttemptProviderError as error:
+        if error.code == "run_id_invalid":
+            raise TerminalExpectedError("terminal_completed_run_id_invalid") from None
+        raise TerminalExpectedError("terminal_completed_run_attempt_invalid") from None
+    run_id = membership.run_id
+    attempt = membership.run_attempt
     result = _text(value.get("result"), "terminal_completed_run_result_invalid")
     status = value.get("status", "completed")
     if status != "completed":

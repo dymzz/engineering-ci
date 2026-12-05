@@ -40,7 +40,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.cicd_telemetry"
-depends_on = ["engineering_ci.github_receiver", "engineering_ci.identity.time"]
+depends_on = ["engineering_ci.github_receiver", "engineering_ci.identity.time", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.cli"
@@ -64,7 +64,7 @@ depends_on = ["engineering_ci.configuration.binding"]
 
 [[modules]]
 path = "engineering_ci.cli.download"
-depends_on = ["engineering_ci.github_cli"]
+depends_on = ["engineering_ci.github_cli", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.cli.release"
@@ -151,6 +151,18 @@ path = "engineering_ci.powershell_analysis"
 depends_on = []
 
 [[modules]]
+path = "engineering_ci.providers"
+depends_on = []
+
+[[modules]]
+path = "engineering_ci.providers.github"
+depends_on = []
+
+[[modules]]
+path = "engineering_ci.providers.github.attempts"
+depends_on = []
+
+[[modules]]
 path = "engineering_ci.pytest_contracts"
 depends_on = []
 
@@ -164,7 +176,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.release.manifest"
-depends_on = ["engineering_ci.github_cli", "engineering_ci.release", "engineering_ci.release.publishing", "engineering_ci.release.registry"]
+depends_on = ["engineering_ci.github_cli", "engineering_ci.release", "engineering_ci.release.publishing", "engineering_ci.release.registry", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.release.publishing"
@@ -180,7 +192,7 @@ depends_on = ["engineering_ci.github_cli", "engineering_ci.release", "engineerin
 
 [[modules]]
 path = "engineering_ci.release.verification"
-depends_on = ["engineering_ci.release.publishing", "engineering_ci.release.manifest", "engineering_ci.release.version"]
+depends_on = ["engineering_ci.release.publishing", "engineering_ci.release.manifest", "engineering_ci.release.version", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.release.version"
@@ -200,7 +212,7 @@ depends_on = ["engineering_ci.required_assessment"]
 
 [[modules]]
 path = "engineering_ci.required_assessment_protection"
-depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.github_cli"]
+depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.github_cli", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.required_assessment_publish"
@@ -208,7 +220,7 @@ depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.identi
 
 [[modules]]
 path = "engineering_ci.required_assessment_release"
-depends_on = ["engineering_ci.release.publishing", "engineering_ci.release.verification", "engineering_ci.github_cli", "engineering_ci.release.registry", "engineering_ci.required_assessment", "engineering_ci.release.manifest"]
+depends_on = ["engineering_ci.release.publishing", "engineering_ci.release.verification", "engineering_ci.github_cli", "engineering_ci.release.registry", "engineering_ci.required_assessment", "engineering_ci.release.manifest", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.security_policy"
@@ -232,7 +244,7 @@ depends_on = ["engineering_ci.identity.digest", "engineering_ci.configuration.bi
 
 [[modules]]
 path = "engineering_ci.terminal_expected"
-depends_on = ["engineering_ci.selection", "engineering_ci.check_contract", "engineering_ci.expected_checks"]
+depends_on = ["engineering_ci.selection", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.tools"
@@ -244,7 +256,7 @@ depends_on = ["engineering_ci.git_source", "engineering_ci._paths"]
 
 [[modules]]
 path = "engineering_ci.tools.performance"
-depends_on = []
+depends_on = ["engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.tools.security"

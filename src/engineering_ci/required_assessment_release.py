@@ -25,6 +25,7 @@ from datetime import datetime
 
 from . import required_assessment
 from .github_cli import ApiError
+from .providers.github import attempts as github_attempts
 from .release import manifest as release_manifest
 from .release import publishing as release_publishing
 from .release import registry as release_registry
@@ -197,18 +198,52 @@ def _bind_manifest_run(manifest, context):
     if binding == "same_run":
         if manifest["mode"] != context["mode"]:
             reasons.append("release_manifest_mode_mismatch")
-        if workflow.get("run_id") != context["run_id"]:
-            reasons.append("release_manifest_run_mismatch")
-        if workflow.get("run_attempt") != context["run_attempt"]:
+        try:
+            github_attempts.validate_attempt_membership(
+                workflow,
+                run_id=context["run_id"],
+                run_attempt=context["run_attempt"],
+                run_id_field="run_id",
+            )
+        except github_attempts.AttemptProviderError as error:
+            if error.code in {"run_id_mismatch", "run_id_invalid"}:
+                reasons.append("release_manifest_run_mismatch")
+            elif error.code in {
+                "run_attempt_mismatch",
+                "run_attempt_invalid",
+                "missing_run_attempt",
+            }:
+                reasons.append("release_manifest_attempt_mismatch")
+        if (
+            "release_manifest_attempt_mismatch" not in reasons
+            and workflow.get("run_attempt") != context["run_attempt"]
+        ):
             reasons.append("release_manifest_attempt_mismatch")
         return reasons, None
     # validation → publication across Runs
     identity = context["validation_identity"]
     if manifest["mode"] != "validation":
         reasons.append("release_handoff_manifest_not_validation")
-    if workflow.get("run_id") != identity["run_id"]:
-        reasons.append("release_handoff_validation_run_mismatch")
-    if workflow.get("run_attempt") != identity["run_attempt"]:
+    try:
+        github_attempts.validate_attempt_membership(
+            workflow,
+            run_id=identity["run_id"],
+            run_attempt=identity["run_attempt"],
+            run_id_field="run_id",
+        )
+    except github_attempts.AttemptProviderError as error:
+        if error.code in {"run_id_mismatch", "run_id_invalid"}:
+            reasons.append("release_handoff_validation_run_mismatch")
+        elif error.code in {
+            "run_attempt_mismatch",
+            "run_attempt_invalid",
+            "missing_run_attempt",
+        }:
+            reasons.append("release_handoff_validation_attempt_mismatch")
+    if (
+        "release_handoff_validation_attempt_mismatch" not in reasons
+        and workflow.get("run_attempt") != identity["run_attempt"]
+    ):
         reasons.append("release_handoff_validation_attempt_mismatch")
     # Distinct *Run* identity — same Run / different Attempt is not cross-Run.
     if context["run_id"] == identity["run_id"]:

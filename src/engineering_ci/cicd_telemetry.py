@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 
 from . import github_receiver
 from .identity.time import parse_instant
+from .providers.github import attempts as github_attempts
 
 SCHEMA_VERSION = 9
 # Historical ECI self-authored ID scheme (archived / transitional only).
@@ -3195,103 +3196,36 @@ def _jobs_path_page(base_path, page):
 
 
 def fetch_attempt_jobs(api_get, jobs_path):
-    """Fetch the complete Job list for one Attempt using GitHub pagination.
+    """Fetch the complete Job list for one Attempt using shared GitHub pagination.
 
     Validates page ``total_count`` stability and Job ID uniqueness across the
-    snapshot. Duplicate IDs or shifting totals refuse the snapshot rather than
-    silently deduplicating (PR #80 P2-2).
+    snapshot, while keeping pagination ``completeness`` separate from
+    ``membership_status`` when jobs omit an ``id`` (F07).
     """
-    page = 1
-    jobs = []
-    total_count = None
-    page_digests = []
-    raw_pages = []
-    while True:
-        payload = api_get(_jobs_path_page(jobs_path, page))
-        if not isinstance(payload, dict):
-            raise TelemetryError("jobs_payload_invalid")
-        batch = payload.get("jobs")
-        if not isinstance(batch, list):
-            raise TelemetryError("jobs_payload_invalid")
-        page_total = payload.get("total_count")
-        # bool is an int subclass; only a real non-negative int is a total.
-        if type(page_total) is not int or page_total < 0:
-            raise TelemetryError("jobs_total_count_invalid")
-        if total_count is None:
-            total_count = page_total
-        elif page_total != total_count:
-            raise TelemetryError("jobs_snapshot_inconsistent")
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        page_digests.append(
-            {
-                "page": page,
-                "sha256": hashlib.sha256(canonical).hexdigest(),
-                "job_count": len(batch),
-            }
+    try:
+        snapshot = github_attempts.fetch_attempt_jobs(
+            api_get,
+            jobs_path,
+            per_page=_JOBS_PAGE_SIZE,
+            require_total_count=True,
+            validate_statuses=True,
         )
-        raw_pages.append(payload)
-        jobs.extend(batch)
-        if len(jobs) >= total_count:
-            break
-        if len(batch) < _JOBS_PAGE_SIZE:
-            break
-        page += 1
-    if len(jobs) != total_count:
-        raise TelemetryError("jobs_page_incomplete")
-    seen_ids = set()
-    for job in jobs:
-        if not isinstance(job, dict):
-            raise TelemetryError("jobs_payload_invalid")
-        status = job.get("status")
-        if type(status) is not str or status not in _GITHUB_JOB_STATUSES:
-            raise TelemetryError("jobs_payload_invalid")
-        job_id = job.get("id")
-        if job_id is None:
-            continue
-        key = str(job_id)
-        if key in seen_ids:
-            raise TelemetryError("jobs_snapshot_inconsistent")
-        seen_ids.add(key)
-    return jobs, {
-        "total_count": total_count,
-        "page_count": len(page_digests),
-        "pages_sha256": page_digests,
-        "completeness": "complete",
-        "github_authenticated": False,
-        "raw_pages": raw_pages,
-    }
-
-
-def _membership_int(value):
-    """Parse a provided Run/Attempt membership field.
-
-    ``None`` means the API omitted the field. A present value that is not an
-    integer, or not decimal text, is ``job_membership_invalid`` rather than an
-    omission.
-    """
-    if value is None:
-        return None
-    if type(value) is int:
-        return value
-    if type(value) is str:
-        text = value.strip()
-        if text and (text.isdigit() or (text[0] == "-" and text[1:].isdigit())):
-            return int(text)
-    raise TelemetryError("job_membership_invalid")
+    except github_attempts.AttemptProviderError as error:
+        raise TelemetryError(error.code) from None
+    return list(snapshot.jobs), snapshot.as_telemetry_snapshot()
 
 
 def _validate_job_membership(job, *, run_id, run_attempt):
-    """Check provided Job run_id/run_attempt against the fetched Attempt.
-
-    Missing Job ID does not skip this check. Absent membership fields are not
-    invented into a conflict.
-    """
-    observed_run = _membership_int(job.get("run_id"))
-    if observed_run is not None and observed_run != run_id:
-        raise TelemetryError("job_run_mismatch")
-    observed_attempt = _membership_int(job.get("run_attempt"))
-    if observed_attempt is not None and observed_attempt != run_attempt:
-        raise TelemetryError("job_attempt_mismatch")
+    """Check provided Job run_id/run_attempt against the fetched Attempt."""
+    try:
+        github_attempts.validate_job_membership(
+            job,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            allow_string_ids=True,
+        )
+    except github_attempts.AttemptProviderError as error:
+        raise TelemetryError(error.code) from None
 
 
 def fetch_github_run_job(
@@ -3313,65 +3247,28 @@ def fetch_github_run_job(
 
     Coverage denominators use the raw paginated snapshot: completed Jobs are
     counted by ``status == "completed"`` without requiring an ID. Missing IDs
-    become omissions located by source index (PR #80 P2-1).
+    become omissions located by source index (PR #80 P2-1), and are tracked
+    separately via ``membership_status`` (F07).
 
     Optional ``event_*`` values from workflow_run are compared to the Attempt
     API payload; conflicts refuse the fetch rather than trust the event alone.
     """
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository or ""):
-        raise TelemetryError("repository_invalid")
-    if type(run_id) is not int:
-        try:
-            run_id = int(run_id)
-        except (TypeError, ValueError):
-            raise TelemetryError("run_id_invalid") from None
-    if run_id <= 0:
-        raise TelemetryError("run_id_invalid")
-    if attempt is not None:
-        if type(attempt) is not int:
-            try:
-                attempt = int(attempt)
-            except (TypeError, ValueError):
-                raise TelemetryError("run_attempt_invalid") from None
-        if attempt <= 0:
-            raise TelemetryError("run_attempt_invalid")
     api_get = gh_api_get if api_get is None else api_get
+    try:
+        snapshot = github_attempts.fetch_attempt_snapshot(
+            repository,
+            run_id,
+            attempt=attempt,
+            api_get=api_get,
+            per_page=_JOBS_PAGE_SIZE,
+            require_total_count=True,
+            validate_statuses=True,
+            allow_string_ids=True,
+        )
+    except github_attempts.AttemptProviderError as error:
+        raise TelemetryError(error.code) from None
 
-    if attempt is None:
-        latest = api_get(f"repos/{repository}/actions/runs/{run_id}")
-        if not isinstance(latest, dict):
-            raise TelemetryError("run_payload_invalid")
-        run_attempt = latest.get("run_attempt")
-        if run_attempt is None:
-            raise TelemetryError("missing_run_attempt")
-        if type(run_attempt) is not int:
-            try:
-                run_attempt = int(run_attempt)
-            except (TypeError, ValueError):
-                raise TelemetryError("run_attempt_invalid") from None
-    else:
-        run_attempt = attempt
-
-    run = api_get(f"repos/{repository}/actions/runs/{run_id}/attempts/{run_attempt}")
-    if not isinstance(run, dict):
-        raise TelemetryError("run_payload_invalid")
-    remote = run.get("repository")
-    full_name = remote.get("full_name") if isinstance(remote, dict) else None
-    full_name = full_name or run.get("repository_full_name")
-    if full_name and full_name.lower() != repository.lower():
-        raise TelemetryError("run_repository_mismatch")
-    if run.get("id") is not None and int(run["id"]) != run_id:
-        raise TelemetryError("run_id_mismatch")
-    observed_attempt = run.get("run_attempt")
-    if observed_attempt is None:
-        raise TelemetryError("missing_run_attempt")
-    if type(observed_attempt) is not int:
-        try:
-            observed_attempt = int(observed_attempt)
-        except (TypeError, ValueError):
-            raise TelemetryError("run_attempt_invalid") from None
-    if observed_attempt != run_attempt:
-        raise TelemetryError("run_attempt_mismatch")
+    run = snapshot.run
     api_status = run.get("status") if isinstance(run.get("status"), str) else None
     api_conclusion = (
         run.get("conclusion") if isinstance(run.get("conclusion"), str) else None
@@ -3384,12 +3281,9 @@ def fetch_github_run_job(
     if event_head_sha and api_head and event_head_sha.lower() != api_head.lower():
         raise TelemetryError("event_api_head_sha_conflict")
 
-    jobs_path = f"repos/{repository}/actions/runs/{run_id}/attempts/{run_attempt}/jobs"
-    jobs, jobs_snapshot = fetch_attempt_jobs(api_get, jobs_path)
+    jobs = list(snapshot.jobs)
+    jobs_snapshot = snapshot.jobs_snapshot.as_telemetry_snapshot()
     raw_pages = jobs_snapshot.pop("raw_pages")
-    for job in jobs:
-        if isinstance(job, dict):
-            _validate_job_membership(job, run_id=run_id, run_attempt=run_attempt)
     jobs_observed_total = len(jobs)
     completed_indexes = [
         index

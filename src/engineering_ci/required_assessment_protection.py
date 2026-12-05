@@ -25,6 +25,7 @@ import re
 from urllib.parse import quote
 
 from .github_cli import ApiError, GitHub
+from .providers.github import attempts as github_attempts
 from .required_assessment_check import CHECK_NAME
 
 PROTECTION_KIND = "engineering-ci-required-assessment-protection"
@@ -79,26 +80,50 @@ def _as_list(value):
     return []
 
 
+class _ProtectionPageStop(Exception):
+    def __init__(self, status, page):
+        self.status = status
+        self.page = page
+        super().__init__(status)
+
+
 def _paginate(github, base_path, *, per_page=_PER_PAGE, max_pages=_MAX_PAGES):
     """Fetch all pages for a list endpoint.
 
     Returns ``(visibility, items, complete)``. Incomplete pagination or a
     mid-stream read failure never claims a negative configuration proof.
     """
-    items = []
-    for page in range(1, max_pages + 1):
-        path = f"{base_path}?per_page={per_page}&page={page}"
-        status, payload = _get(github, path)
-        if page == 1 and status != "ok":
-            return status, [], False
+    collected = []
+    page_counter = 0
+
+    def fetch_page(page_path):
+        nonlocal page_counter
+        page_counter += 1
+        status, payload = _get(github, page_path)
         if status != "ok":
-            return "error", items, False
+            raise _ProtectionPageStop(status, page_counter)
         if not isinstance(payload, list):
-            return "error", items, False
-        items.extend(payload)
-        if len(payload) < per_page:
-            return "ok", items, True
-    return "ok", items, False
+            raise _ProtectionPageStop("error", page_counter)
+        collected.extend(payload)
+        return payload
+
+    try:
+        paginated = github_attempts.paginate_provider_list(
+            fetch_page,
+            base_path,
+            items_key=None,
+            per_page=per_page,
+            max_pages=max_pages,
+            track_total_count=False,
+            strict_limit=False,
+        )
+    except _ProtectionPageStop as stop:
+        if stop.page == 1:
+            return stop.status, [], False
+        return "error", collected, False
+    except github_attempts.AttemptProviderError:
+        return "error", collected, False
+    return "ok", list(paginated.items), paginated.complete
 
 
 def _required_check(context, app_id, strict):

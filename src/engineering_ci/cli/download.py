@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from ..github_cli import ApiError, GitHub, positive_id, repository
+from ..providers.github import attempts as github_attempts
 
 
 def api(repo, path):
@@ -16,17 +17,23 @@ def api(repo, path):
 
 
 def pages(repository, path, key, query=api):
-    values = []
-    for page in range(1, 101):
-        batch = query(repository, f"{path}?per_page=100&page={page}")[key]
-        if not isinstance(batch, list):
-            raise TypeError("GitHub returned an invalid list")
-        values.extend(batch)
-        if len(batch) < 100:
-            return values
-    raise ValueError(
-        "Too many entries for the interactive menu; use an explicit workflow/Run ID"
-    )
+    try:
+        paginated = github_attempts.paginate_provider_list(
+            lambda page_path: query(repository, page_path),
+            path,
+            items_key=key,
+            per_page=100,
+            max_pages=100,
+            track_total_count=False,
+            strict_limit=True,
+        )
+    except github_attempts.AttemptProviderError as error:
+        if error.code == "provider_pagination_limit_exceeded":
+            raise ValueError(
+                "Too many entries for the interactive menu; use an explicit workflow/Run ID"
+            ) from error
+        raise TypeError("GitHub returned an invalid list") from error
+    return list(paginated.items)
 
 
 def choose(values, title, label, ask=input, write=print, *, all_option=False):
