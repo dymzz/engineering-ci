@@ -1,8 +1,11 @@
 """Source-checkout paths shared by local checks and release operations."""
 
+import hashlib
 import os
 import stat
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ._io import ReadContract, observe_bytes
 
@@ -18,8 +21,7 @@ class SourcePathError(OSError):
         self.component = component
 
 
-def stat_source_file(root, relative):
-    """Inspect a repository-relative regular file without traversing links."""
+def _inspect_source_path(root, relative):
     path = Path(relative)
     if path.anchor or not path.parts or ".." in path.parts:
         raise SourcePathError("invalid_path", path)
@@ -33,9 +35,135 @@ def stat_source_file(root, relative):
             raise SourcePathError("link", Path(*path.parts[:index]))
         if index < len(path.parts) and not stat.S_ISDIR(info.st_mode):
             raise NotADirectoryError(current)
-    if not stat.S_ISREG(info.st_mode):
-        raise SourcePathError("non_regular", path)
     return info
+
+
+def stat_source_file(root, relative):
+    """Inspect a repository-relative regular file without traversing links."""
+    info = _inspect_source_path(root, relative)
+    if not stat.S_ISREG(info.st_mode):
+        raise SourcePathError("non_regular", Path(relative))
+    return info
+
+
+@dataclass(frozen=True, slots=True)
+class MemberObservation:
+    path: str
+    status: str
+    kind: str | None = None
+    mode: int | None = None
+    sha256: str | None = None
+    length: int | None = None
+    raw: bytes | None = None
+    links: tuple[tuple[str, bytes], ...] = ()
+    target_path: str | None = None
+    reason: str | None = None
+
+
+def _same_link(path, before, target):
+    after = path.lstat()
+    return (
+        os.path.samestat(before, after)
+        and before.st_mode == after.st_mode
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+        and os.fsencode(os.readlink(path)) == target
+    )
+
+
+def _observe_link(root, relative, component, policy, include_bytes):
+    link_path = root / component
+    links = ()
+    path = relative.as_posix()
+    try:
+        info = link_path.lstat()
+        target = os.fsencode(os.readlink(link_path))
+        if not _same_link(link_path, info, target):
+            raise SourcePathError("path_changed", component)
+        links = ((component.as_posix(), target),)
+        mode = stat.S_IMODE(info.st_mode)
+        kind = "junction" if link_path.is_junction() else "link"
+        resolved = None
+        if policy == "internal":
+            raw, resolved, observed_links = read_internal_linked_source(root, relative)
+            if not observed_links or observed_links[0] != links[0]:
+                raise SourcePathError("path_changed", component)
+            links = tuple(observed_links)
+        elif policy == "literal" and relative == component:
+            raw = target
+        else:
+            return MemberObservation(
+                path, "unmaterialized", kind, mode, links=links, reason="link"
+            )
+        return MemberObservation(
+            path,
+            "present",
+            kind,
+            mode,
+            hashlib.sha256(raw).hexdigest(),
+            len(raw),
+            raw if include_bytes else None,
+            links,
+            resolved,
+        )
+    except (OSError, RuntimeError) as error:
+        reason = getattr(error, "kind", "read_error")
+        status = "changed" if reason == "path_changed" else "unreadable"
+        return MemberObservation(path, status, links=links, reason=reason)
+
+
+def observe_member(
+    root,
+    relative,
+    *,
+    link_policy: Literal["literal", "internal", "refuse"] = "literal",
+    include_bytes: bool = False,
+) -> MemberObservation:
+    """Observe a Source member and keep absence, links, and read failures distinct."""
+    root, relative = Path(root), Path(relative)
+    path = relative.as_posix()
+    if link_policy not in {"literal", "internal", "refuse"}:
+        raise ValueError("unsupported Source link policy")
+    observed = observe_bytes(
+        root / relative,
+        ReadContract(follow_symlinks=False, include_bytes=include_bytes),
+        inspect=lambda: _inspect_source_path(root, relative),
+    )
+    if (
+        observed.status == "unavailable"
+        and isinstance(observed.error, SourcePathError)
+        and observed.error.kind == "link"
+    ):
+        return _observe_link(
+            root, relative, observed.error.component, link_policy, include_bytes
+        )
+    info = observed.identity
+    if observed.status == "observed":
+        return MemberObservation(
+            path,
+            "present",
+            "file",
+            stat.S_IMODE(info.st_mode),
+            observed.sha256,
+            observed.length,
+            observed.raw,
+        )
+    if observed.reason == "non_regular" and info is not None:
+        kind = "directory" if stat.S_ISDIR(info.st_mode) else "special"
+        return MemberObservation(path, "present", kind, stat.S_IMODE(info.st_mode))
+    reason = getattr(observed.error, "kind", observed.reason)
+    status = (
+        "invalid"
+        if reason == "invalid_path"
+        else {"missing": "missing", "changed": "changed"}.get(
+            observed.status, "unreadable"
+        )
+    )
+    if info is not None and stat.S_ISREG(info.st_mode):
+        return MemberObservation(
+            path, status, "file", stat.S_IMODE(info.st_mode), reason=reason
+        )
+    return MemberObservation(path, status, reason=reason)
 
 
 def source_file_present(root, relative):
@@ -68,7 +196,12 @@ def read_source_entry(root, relative):
     except SourcePathError as error:
         if error.kind != "link" or error.component != Path(relative):
             raise
-        return os.fsencode(os.readlink(Path(root) / relative)), True
+        member = _observe_link(
+            Path(root), Path(relative), error.component, "literal", True
+        )
+        if member.raw is None:
+            raise SourcePathError(member.reason, error.component) from error
+        return member.raw, True
 
 
 def read_internal_linked_source(
@@ -115,13 +248,7 @@ def read_internal_linked_source(
             content = read_source_file(root, current)
             for component, raw_target, before in links:
                 link_path = root / component
-                after = link_path.lstat()
-                if (
-                    not os.path.samestat(before, after)
-                    or before.st_mtime_ns != after.st_mtime_ns
-                    or before.st_ctime_ns != after.st_ctime_ns
-                    or os.fsencode(os.readlink(link_path)) != raw_target
-                ):
+                if not _same_link(link_path, before, raw_target):
                     raise SourcePathError("path_changed", component)
             return (
                 content,

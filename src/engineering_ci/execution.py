@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -33,10 +32,11 @@ from . import (
     plan_contract,
     security_policy,
     selection,
+    source_inventory,
     sources,
     workflow_analysis,
 )
-from ._paths import SourcePathError, source_file_present
+from ._paths import source_file_present
 from .configuration import binding
 
 SCHEMA_VERSION = 1
@@ -342,7 +342,7 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
             source_tree_id = git.get("source_tree_id")
             if not execution_tree or not index_tree or not source_tree_id:
                 return False, "dagger_export_index_source_unverified", execution_tree
-            if selection.directory_content_id(root) != source_tree_id:
+            if selection.directory_content_id_for(root, git) != source_tree_id:
                 return False, "source_tree_mismatch", execution_tree
             # This proves only the exported bytes. Git-dependent checks still
             # need the actual comparison baseline and object database.
@@ -397,7 +397,7 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
         if not has_git_root:
             source_tree_id = git.get("source_tree_id")
             if source_tree_id:
-                if selection.directory_content_id(root) != source_tree_id:
+                if selection.directory_content_id_for(root, git) != source_tree_id:
                     return False, "source_tree_mismatch", expected_tree
                 return True, None, expected_tree
             in_parent_repo = False
@@ -1323,7 +1323,7 @@ def _workflow_tree_materialization(git, root, tree, check_name, authority):
             check_name,
             {"tree": tree, "source_tree_id": content_id},
         )
-        and selection.directory_content_id(root) == content_id
+        and selection.directory_content_id_for(root, git) == content_id
     ):
         return content_id
     return None
@@ -3268,13 +3268,22 @@ def _profile_reference(plan, *, root=None, execution_context=None, profile_ref=N
     is_dagger = execution_context == "dagger_export"
     try:
         if root is not None:
+            git = plan.get("git") or {}
+            source_tree_id = git.get("source_tree_id")
+            needs_content_proof = is_dagger or (
+                bool(source_tree_id) and selection._resolve_git_dir(root) is None
+            )
+            if (
+                isinstance(expected_block, dict)
+                and needs_content_proof
+                and (
+                    not isinstance(source_tree_id, str)
+                    or not source_tree_id
+                    or not selection.protected_source_content_matches(root, git)
+                )
+            ):
+                return None
             if is_dagger:
-                source_tree_id = (plan.get("git") or {}).get("source_tree_id")
-                if isinstance(expected_block, dict):
-                    if not isinstance(source_tree_id, str) or not source_tree_id:
-                        return None
-                    if selection.directory_content_id(root) != source_tree_id:
-                        return None
                 require_file = cfg_decl.get("policy_scope") == "repo_target_tree"
                 sel_cfg = selection.verify_config_identity_matches_file(
                     cfg_decl, root=root, require_file=require_file
@@ -3285,7 +3294,7 @@ def _profile_reference(plan, *, root=None, execution_context=None, profile_ref=N
                 )
         else:
             sel_cfg = selection.config_from_identity(cfg_decl)
-    except (OSError, selection.SelectionError):
+    except (OSError, ValueError):
         return None
 
     if (
@@ -3457,10 +3466,10 @@ def _closure_paths_for_check(
     paths: set[str] = set()
     for p in (plan.get("git") or {}).get("changed_paths") or ():
         if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(p.replace("\\", "/"))
+            paths.add(source_inventory.member_path(p))
     for p in (item or {}).get("inputs") or ():
         if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(p.replace("\\", "/"))
+            paths.add(source_inventory.member_path(p))
     for p in artifact_paths or ():
         if isinstance(p, str) and p and source_file_present(resolved_root, p):
             paths.add(p.replace("\\", "/"))
@@ -3526,104 +3535,50 @@ def _closure_paths_for_check(
     return sorted(paths)
 
 
-def _all_source_entries(root):
-    """Enumerate every materialized member under root without following links."""
-    resolved_root = Path(root).resolve()
-    if not resolved_root.is_dir():
-        return None
-    members = []
-
-    def _walk(directory, prefix):
-        try:
-            with os.scandir(directory) as iterator:
-                entries = sorted(iterator, key=lambda item: item.name)
-        except OSError:
-            return False
-        for entry in entries:
-            name = entry.name
-            if not prefix and name == ".git":
-                continue
-            rel = f"{prefix}/{name}" if prefix else name
-            try:
-                info = os.lstat(entry.path)
-            except OSError:
-                return False
-            is_link = stat.S_ISLNK(info.st_mode) or bool(
-                getattr(info, "st_file_attributes", 0)
-                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-            )
-            if is_link:
-                members.append(rel)
-            elif stat.S_ISDIR(info.st_mode):
-                if not _walk(entry.path, rel):
-                    return False
-            else:
-                members.append(rel)
-        return True
-
-    if not _walk(resolved_root, ""):
-        return None
-    return sorted(set(members))
-
-
-def _tree_files_for_snapshot(plan, root, execution_context):
+def _inventory_for_snapshot(plan, root, execution_context):
     git = plan.get("git") or {}
     snapshot = str(git.get("snapshot") or "worktree")
-    if execution_context == "host" and selection._resolve_git_dir(root) is not None:
-        if snapshot == "index":
-            env = (
-                {"GIT_INDEX_FILE": str(Path(git["index_file"]).resolve())}
-                if git.get("index_file")
-                else None
-            )
-            listed = selection._git(root, "ls-files", "-z", env=env)
-            if listed.returncode != 0:
-                return None
-            return sorted({p for p in listed.stdout.split("\0") if p})
-        if snapshot in {"commit", "push", "pr_merge"}:
-            tree_oid = (
-                git.get("execution_tree") or git.get("tree") or git.get("merge_tree")
-            )
-            if not tree_oid:
-                return None
-            listed = selection._git(
-                root, "ls-tree", "-r", "--name-only", "-z", tree_oid
-            )
-            if listed.returncode != 0:
-                return None
-            return sorted(p for p in listed.stdout.split("\0") if p)
-    source_tree_id = git.get("source_tree_id")
-    if _is_hex64(source_tree_id):
+    if execution_context == "host" and (Path(root) / ".git").exists():
         try:
-            actual_tree_id = selection.directory_content_id(root)
-        except (OSError, SourcePathError):
+            locator = git_source.locate_source(
+                root,
+                snapshot=snapshot,
+                tree=git.get("execution_tree")
+                or git.get("tree")
+                or git.get("merge_tree"),
+                index_file=git.get("index_file") if snapshot == "index" else None,
+            )
+        except (OSError, ValueError):
             return None
-        if actual_tree_id != source_tree_id:
-            return None
-        return _all_source_entries(root)
+        return source_inventory.observe_git_view(
+            git_source.observe_git_members(locator)
+        )
+    source_tree_id = git.get("source_tree_id")
+    if not _is_hex64(source_tree_id):
+        return None
+    try:
+        version = source_inventory.content_version(git)
+        inventory = source_inventory.observe_members(root, legacy=version == 1)
+        if source_inventory.content_id(inventory, version=version) == source_tree_id:
+            return inventory
+    except OSError:
+        pass
     return None
 
 
-def _relative_view_entries(root_path):
-    """Map non-.git relative POSIX paths to ('file', sha256) or ('symlink', link)."""
-    root = Path(root_path).resolve()
+def _relative_view_entries(root):
+    inventory = source_inventory.observe_members(root, exclude_nested_git_dirs=True)
+    if inventory.status != "complete":
+        return None
     entries = {}
-    for current, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        cur_path = Path(current)
-        for d in list(dirnames):
-            dp = cur_path / d
-            if dp.is_symlink():
-                rel = dp.relative_to(root).as_posix()
-                entries[rel] = ("symlink", os.readlink(dp))
-                dirnames.remove(d)
-        for f in sorted(filenames):
-            fp = cur_path / f
-            rel = fp.relative_to(root).as_posix()
-            if fp.is_symlink():
-                entries[rel] = ("symlink", os.readlink(fp))
-            elif fp.is_file():
-                entries[rel] = ("file", hashlib.sha256(fp.read_bytes()).hexdigest())
+    for member in inventory.leaves:
+        if member.kind == "file":
+            entries[member.path] = ("file", member.sha256)
+        elif member.kind in {"link", "junction"} and member.links:
+            kind = "symlink" if member.kind == "link" else "junction"
+            entries[member.path] = (kind, os.fsdecode(member.links[0][1]))
+        else:
+            return None
     return entries
 
 
@@ -3648,6 +3603,8 @@ def _verify_consumer_view_closure(base_path, view_path, generated_refs):
         gen_files.update(checked.get("files") or ())
     base_entries = _relative_view_entries(base_root)
     view_entries = _relative_view_entries(view_root)
+    if base_entries is None or view_entries is None:
+        return False
     for rel, view_val in view_entries.items():
         if rel in gen_files:
             continue
@@ -3689,10 +3646,13 @@ def _prepare_source_snapshots(
     snapshot = str(git.get("snapshot") or "worktree")
     base_path = Path(base_root) if base_root is not None else Path(root)
     if snapshot in {"index", "commit", "push", "pr_merge"}:
-        tree_files = _tree_files_for_snapshot(plan, base_path, execution_context)
-        if tree_files:
-            binding = selection.worktree_content_binding(
-                base_path, tree_files, require_files=True
+        inventory = _inventory_for_snapshot(plan, base_path, execution_context)
+        native = inventory.git_members if inventory is not None else None
+        if inventory is not None and (native is None or native.status == "complete"):
+            members = inventory.leaves if native is None else inventory.members
+            tree_files = [member.path for member in members]
+            binding = source_inventory.content_binding(
+                dataclasses.replace(inventory, members=members), require_files=True
             )
             snapshots = {
                 "kind": "full",
@@ -3722,14 +3682,22 @@ def _prepare_source_snapshots(
                 elif (
                     execution_context == "host" or git_root is not None
                 ) and _is_git_oid(tree):
-                    content_id = selection.tree_content_id(base_path, tree)
+                    version = source_inventory.content_version(git)
+                    content_id = selection.tree_content_id(
+                        base_path, tree, version=version
+                    )
                     if (
                         content_id
-                        and selection.directory_content_id(base_path) == content_id
+                        and selection.directory_content_id_for(base_path, git)
+                        == content_id
                     ):
                         snapshots["workflow_tree_content_id"] = content_id
             return snapshots
-        return {"kind": "unproven"}
+        return (
+            {"kind": "unproven", "reason": native.reason}
+            if native is not None
+            else {"kind": "unproven"}
+        )
     per_check = {}
     for item in selected or ():
         name = item.get("name")
@@ -3810,7 +3778,8 @@ def _verified_check_source_ref(
             or config_input.get("policy_scope") == "event_external"
             or (name == "zizmor" and not workflow_config.get("zizmor_offline", True))
             or item.get("target_source_problem")
-            or selection.directory_content_id(base_path) != workflow_tree
+            or selection.directory_content_id_for(base_path, plan["git"])
+            != workflow_tree
         ):
             return None
     elif (
@@ -3885,7 +3854,8 @@ def _verified_check_source_ref(
         elif (
             execution_context == "dagger_export"
             and git.get("source_tree_id")
-            and selection.directory_content_id(base_path) != git["source_tree_id"]
+            and selection.directory_content_id_for(base_path, git)
+            != git["source_tree_id"]
         ):
             return None
         after = selection.worktree_content_binding(base_path, files, require_files=True)
@@ -4028,7 +3998,7 @@ def _closed_tree_check(
         or root != base_path
         or git.get("snapshot") not in {"index", "commit", "push", "pr_merge"}
         or not git.get("source_tree_id")
-        or selection.directory_content_id(root) != git["source_tree_id"]
+        or selection.directory_content_id_for(root, git) != git["source_tree_id"]
     ):
         return False
     if name == "forwarding":
@@ -4066,28 +4036,10 @@ def _snapshot_binding_for_check(snapshots, check_name):
 
 
 def _subset_digest_from_binding(binding, subset_paths, *, absent_paths=()):
-    """Digest a path subset using an existing snapshot binding's path hashes.
-
-    Uses the same canonical encoding as ``selection.worktree_content_binding`` so
-    the subset digest and full-closure digest describe one effective input view.
-    """
-    if not isinstance(binding, dict) or not isinstance(binding.get("paths"), dict):
-        return None
-    if not subset_paths:
-        return None
-    paths = binding["paths"]
-    absent = {str(item).replace("\\", "/") for item in (absent_paths or ())}
-    entries = {}
-    for path in sorted({str(item).replace("\\", "/") for item in subset_paths}):
-        if path in paths:
-            entries[path] = paths[path]
-        elif path in absent:
-            entries[path] = None
-        else:
-            return None
-    return hashlib.sha256(
-        json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    projected = source_inventory.project_member_binding(
+        binding, subset_paths, proved_deleted=absent_paths
+    )
+    return None if projected is None else projected["digest"]
 
 
 def _verified_deleted_scope(
@@ -4112,18 +4064,18 @@ def _verified_deleted_scope(
         return ()
     git = plan.get("git") or {}
     declared_deleted = {
-        str(path).replace("\\", "/")
+        source_inventory.member_path(path)
         for path in (git.get("deleted_paths") or ())
         if isinstance(path, str) and path
     }
     snapshot = str(git.get("snapshot") or "worktree")
     exp_scope = {
-        str(path).replace("\\", "/")
+        source_inventory.member_path(path)
         for path in (expected_source.get("verified_input_scope") or ())
         if isinstance(path, str) and path
     }
     res_scope = {
-        str(path).replace("\\", "/")
+        source_inventory.member_path(path)
         for path in (resolved_source.get("verified_input_scope") or ())
         if isinstance(path, str) and path
     }
@@ -4140,7 +4092,8 @@ def _verified_deleted_scope(
         if not candidates:
             return ()
         tree_files = {
-            str(path).replace("\\", "/") for path in (snapshots.get("files") or ())
+            source_inventory.member_path(path)
+            for path in (snapshots.get("files") or ())
         }
         return tuple(
             path
@@ -4153,7 +4106,7 @@ def _verified_deleted_scope(
     content_binding = git.get("content_binding") or {}
     binding_paths = content_binding.get("paths")
     unverified_binding = {
-        str(path).replace("\\", "/")
+        source_inventory.member_path(path)
         for path in (content_binding.get("unverified_paths") or ())
         if isinstance(path, str) and path
     }
@@ -4182,14 +4135,14 @@ def _overlay_intersects_subset(overlay_paths, subset_paths):
     }
     hits = []
     for raw in subset_paths or ():
-        path = str(raw).replace("\\", "/").rstrip("/")
+        path = source_inventory.member_path(raw).rstrip("/")
         if any(
             path == overlay
             or path.startswith(overlay + "/")
             or overlay.startswith(path + "/")
             for overlay in overlays
         ):
-            hits.append(str(raw).replace("\\", "/"))
+            hits.append(source_inventory.member_path(raw))
     return tuple(sorted(hits))
 
 
@@ -6101,16 +6054,12 @@ def _check_source_content_binding(source_snapshots, check_name, source):
         or not isinstance(binding.get("paths"), dict)
     ):
         return None
-    sub_digest = _subset_digest_from_binding(binding, source["verified_input_scope"])
-    if sub_digest is None or sub_digest != source.get("content_digest"):
+    projected = source_inventory.project_member_binding(
+        binding, source["verified_input_scope"]
+    )
+    if projected is None or projected["digest"] != source.get("content_digest"):
         return None
-    return {
-        "algorithm": "sha256-paths",
-        "digest": sub_digest,
-        "paths": {
-            path: binding["paths"][path] for path in source["verified_input_scope"]
-        },
-    }
+    return projected
 
 
 def _decorate_checks(
@@ -6454,9 +6403,19 @@ def _test_consumer_view(source, *, artifacts):
 
 def test_source_members(root):
     """Hash regular members of the observed test Source."""
-    if files := _all_source_entries(root):
-        return selection.worktree_content_binding(root, files, require_files=True)
-    return None
+    inventory = source_inventory.observe_members(root, link_policy="refuse")
+    if (
+        inventory.status == "unavailable"
+        or not inventory.leaves
+        or any(
+            reason in {"directory_unreadable", "directory_changed"}
+            for _, reason in inventory.issues
+        )
+    ):
+        return None
+    return source_inventory.content_binding(
+        dataclasses.replace(inventory, members=inventory.leaves), require_files=True
+    )
 
 
 def test_source_reference(plan, *, kind, content_id, binding):
@@ -6499,9 +6458,11 @@ def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
             return {**proof, "source_equivalence_status": reason, "refusal": reason}
         proof["source_equivalence_status"] = "verified_consumer_view"
     try:
-        base_id = selection.directory_content_id(base)
+        base_id = selection.directory_content_id_for(base, plan["git"])
         view_id = (
-            selection.directory_content_id(checkout) if base != checkout else base_id
+            selection.directory_content_id_for(checkout, plan["git"])
+            if base != checkout
+            else base_id
         )
     except OSError as error:
         proof["source_metadata_error"] = str(error)

@@ -8,7 +8,6 @@ Knowledge-specific source semantics stay in that consumer's configuration.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -16,6 +15,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import source_inventory
+from ._paths import observe_member
 from .configuration import binding
 from .identity.digest import DigestDomain, canonical_digest
 
@@ -230,10 +231,9 @@ def _safe_path(value):
     return path
 
 
-def _manifest(config, root):
-    path = root / config.manifest
+def _manifest(config, raw):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeError):
         raise SourcesError("manifest_unreadable") from None
     if config.entries_key:
@@ -247,9 +247,9 @@ def _manifest(config, root):
     return data
 
 
-def _entries(config, root):
+def _entries(config, raw):
     expected, failures = {}, []
-    for entry in _manifest(config, root):
+    for entry in _manifest(config, raw):
         if not isinstance(entry, dict):
             failures.append(
                 {"code": "entry_invalid", "path": None, "detail": "not an object"}
@@ -383,8 +383,11 @@ def _attributes(paths, root, runner):
 
 def reconcile(config, *, root, runner=_run):
     """Compare the declared manifest with actual files and native Git attributes."""
-    root = Path(root)
-    if not (root / config.manifest).is_file():
+    root = Path(root).resolve()
+    manifest = observe_member(
+        root, config.manifest, link_policy="internal", include_bytes=True
+    )
+    if manifest.status == "missing" or manifest.kind in {"directory", "special"}:
         expected, failures = (
             {},
             [
@@ -397,7 +400,9 @@ def reconcile(config, *, root, runner=_run):
         )
     else:
         try:
-            expected, failures = _entries(config, root)
+            if manifest.raw is None:
+                raise SourcesError("manifest_unreadable")
+            expected, failures = _entries(config, manifest.raw)
         except SourcesError as error:
             expected, failures = (
                 {},
@@ -407,42 +412,93 @@ def reconcile(config, *, root, runner=_run):
     actual = set()
     for directory in config.acquired_roots:
         base = root / directory
-        if not base.is_dir():
+        try:
+            logical = base.relative_to(root)
+            resolved = base.resolve(strict=True)
+            if ".." in logical.parts or not resolved.is_relative_to(root):
+                raise ValueError
+        except FileNotFoundError:
             if config.require_acquired_roots:
                 failures.append(
                     {"code": "root_missing", "path": directory, "detail": "not found"}
                 )
             continue
-        for path in base.rglob("*"):
-            if path.is_file():
-                actual.add(path.relative_to(root).as_posix())
-    actual = {
-        path
-        for path in actual
-        if path not in exempt
-        and not any(path.startswith(prefix) for prefix in config.environment_prefixes)
-    }
+        except ValueError:
+            failures.append(
+                {
+                    "code": "root_outside_source",
+                    "path": directory,
+                    "detail": "outside Source",
+                }
+            )
+            continue
+        except (OSError, RuntimeError):
+            failures.append(
+                {"code": "root_unreadable", "path": directory, "detail": "read failed"}
+            )
+            continue
+        inventory = source_inventory.discover_members(resolved, exclude_root_git=False)
+        if inventory.status == "unavailable" and inventory.issues == (
+            (".", "root_not_directory"),
+        ):
+            if config.require_acquired_roots:
+                failures.append(
+                    {"code": "root_missing", "path": directory, "detail": "not found"}
+                )
+            continue
+        for path, reason in inventory.issues:
+            failures.append(
+                {
+                    "code": "unreadable",
+                    "path": (logical / path).as_posix(),
+                    "detail": reason,
+                }
+            )
+        for member in inventory.leaves:
+            path = (logical / member.path).as_posix()
+            if path in exempt or any(
+                path.startswith(prefix) for prefix in config.environment_prefixes
+            ):
+                continue
+            if member.kind == "file":
+                actual.add(path)
+            elif member.kind == "link":
+                try:
+                    target = (root / path).resolve(strict=True)
+                    if not target.is_relative_to(root):
+                        raise ValueError
+                    if target.is_file():
+                        actual.add(path)
+                except FileNotFoundError:
+                    continue
+                except (OSError, RuntimeError, ValueError):
+                    failures.append(
+                        {
+                            "code": "unreadable",
+                            "path": path,
+                            "detail": "link unavailable",
+                        }
+                    )
     existing_expected = []
     for path, (sha, size) in sorted(expected.items()):
         if any(path.startswith(prefix) for prefix in config.environment_prefixes):
             continue
-        file = root / path
-        if not file.is_file():
+        member = observe_member(root, path, link_policy="internal")
+        if member.status == "missing" or member.kind in {"directory", "special"}:
             failures.append({"code": "missing", "path": path, "detail": "not found"})
             continue
-        existing_expected.append(path)
-        try:
-            content = file.read_bytes()
-        except OSError:
+        if member.kind in {"file", "link"}:
+            existing_expected.append(path)
+        if member.status != "present" or member.sha256 is None:
             failures.append(
                 {"code": "unreadable", "path": path, "detail": "read failed"}
             )
             continue
-        if size is not None and len(content) != size:
+        if size is not None and member.length != size:
             failures.append(
-                {"code": "size", "path": path, "detail": f"{len(content)} != {size}"}
+                {"code": "size", "path": path, "detail": f"{member.length} != {size}"}
             )
-        actual_sha = hashlib.sha256(content).hexdigest()
+        actual_sha = member.sha256
         if actual_sha != sha:
             failures.append(
                 {"code": "digest", "path": path, "detail": f"{actual_sha} != {sha}"}

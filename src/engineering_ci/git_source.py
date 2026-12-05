@@ -41,6 +41,57 @@ class GitMember(NamedTuple):
         return os.fsdecode(self.raw_path)
 
 
+class SourceLocator(NamedTuple):
+    logical_root: Path
+    git_dir: Path
+    common_dir: Path
+    object_format: str
+    snapshot: str
+    tree: str | None
+    index_file: Path
+    materialized_root: Path
+    policy_scope: str = "repo_target_tree"
+
+
+class GitMembers(NamedTuple):
+    locator: SourceLocator
+    members: tuple[GitMember, ...]
+    status: str
+    reason: str | None = None
+
+
+class GitChange(NamedTuple):
+    raw_path: bytes
+    change: str
+
+    @property
+    def path(self):
+        try:
+            return os.fsdecode(self.raw_path)
+        except UnicodeError:
+            return None
+
+
+class GitChanges(NamedTuple):
+    members: tuple[GitChange, ...]
+    complete: bool
+    exit_code: int | None
+
+    @property
+    def paths(self):
+        return tuple(
+            sorted({member.path for member in self.members if member.path is not None})
+        )
+
+    @property
+    def deleted_paths(self):
+        if not self.complete:
+            return ()
+        return tuple(
+            sorted({member.path for member in self.members if member.change == "D"})
+        )
+
+
 def _member_records(raw, command):
     if raw and not raw.endswith(b"\0"):
         raise GitSourceError(f"{command} listing is not NUL-terminated")
@@ -111,12 +162,253 @@ def _git(root, *args, env=None, data=None, stdin=None, stdout=subprocess.PIPE):
     return result.stdout
 
 
+def _change_output(root, command, env):
+    settings = {**os.environ, **(env or {}), "GIT_NO_LAZY_FETCH": "1"}
+    try:
+        result = _run(root, "--no-replace-objects", *command, env=settings)
+    except OSError:
+        return [], None, False
+    raw = result.stdout
+    return (
+        raw.split(b"\0")[:-1],
+        result.returncode,
+        (result.returncode == 0 and (not raw or raw.endswith(b"\0"))),
+    )
+
+
+def observe_changes(root, *comparison, env=None):
+    """Read changed and deleted names from the same native Git diff."""
+    fields, exit_code, complete = _change_output(
+        root, ("diff", "--no-renames", "--name-status", "-z", *comparison), env
+    )
+    members = []
+    if len(fields) % 2:
+        complete = False
+    for status, path in zip(fields[::2], fields[1::2], strict=False):
+        if status not in {b"A", b"D", b"M", b"T", b"U", b"X", b"B"} or not path:
+            complete = False
+            continue
+        member = GitChange(path, status.decode("ascii"))
+        members.append(member)
+        if member.path is None or status in {b"U", b"X"}:
+            complete = False
+    return GitChanges(tuple(members), complete, exit_code)
+
+
+def observe_worktree_changes(root, *, env=None):
+    """Read the native working status without changing filename bytes."""
+    fields, exit_code, complete = _change_output(
+        root, ("status", "--porcelain=v1", "-z", "--untracked-files=all"), env
+    )
+    members = []
+    index = 0
+    unmerged = {b"DD", b"AU", b"UD", b"UA", b"DU", b"AA", b"UU"}
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if len(field) < 4 or field[2:3] != b" ":
+            complete = False
+            continue
+        status = field[:2]
+        if any(code not in b" MADRCUT?!" for code in status):
+            complete = False
+            continue
+        members.append(GitChange(field[3:], status.decode("ascii")))
+        if status in unmerged:
+            complete = False
+        if b"R" in status or b"C" in status:
+            if index >= len(fields) or not fields[index]:
+                complete = False
+            else:
+                members.append(GitChange(fields[index], status.decode("ascii")))
+                index += 1
+    if any(member.path is None for member in members):
+        complete = False
+    return GitChanges(tuple(members), complete, exit_code)
+
+
 def _clean_git_env():
     return {
         key: value
         for key, value in os.environ.items()
         if not key.upper().startswith("GIT_")
     }
+
+
+def locate_source(
+    root, *, snapshot, tree=None, index_file=None, materialized_root=None
+):
+    """Bind the requested snapshot to its native repository and physical checkout."""
+    if snapshot not in {"index", "worktree", "commit", "push", "pr_merge"}:
+        raise GitSourceError("source_snapshot_unsupported")
+    root = Path(root).resolve()
+    values = os.fsdecode(
+        _git(
+            root,
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--git-path",
+            "index",
+            "--show-object-format",
+            env=_clean_git_env(),
+        )
+    ).splitlines()
+    if len(values) != 5 or Path(values[0]).resolve() != root:
+        raise GitSourceError("source_git_root_mismatch")
+    git_dir, common_dir, native_index = map(Path, values[1:4])
+    object_format = values[4]
+    if object_format not in _OBJECT_FORMATS.values():
+        raise GitSourceError("checkout_object_format_unsupported")
+    if tree is not None and (
+        not isinstance(tree, str)
+        or not _OBJECT_ID.fullmatch(tree)
+        or _OBJECT_FORMATS[len(tree)] != object_format
+    ):
+        raise GitSourceError("source_tree_invalid")
+    index = Path(index_file) if index_file is not None else native_index
+    return SourceLocator(
+        root,
+        git_dir.resolve(),
+        common_dir.resolve(),
+        object_format,
+        snapshot,
+        tree,
+        (root / index).resolve(),
+        Path(materialized_root).resolve() if materialized_root is not None else root,
+    )
+
+
+def observe_git_members(locator, paths=(), *, include_trees=False):
+    """List literal native Git members while retaining failed and unmerged states."""
+    env = _clean_git_env()
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    from_index = locator.snapshot in {"index", "worktree"}
+    if from_index:
+        env["GIT_INDEX_FILE"] = str(locator.index_file)
+        operation = ("ls-files", "--stage", "-z")
+    elif locator.tree is not None:
+        operation = ("ls-tree", "-r", "-z", "--full-tree")
+        if include_trees:
+            operation += ("-t",)
+        operation += (locator.tree,)
+    else:
+        return GitMembers(locator, (), "unavailable", "source_tree_missing")
+
+    def index_version():
+        try:
+            info = locator.index_file.stat()
+        except FileNotFoundError:
+            return None
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    try:
+        prior_index = index_version() if from_index else None
+        result = _run(
+            locator.logical_root,
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            *operation,
+            "--",
+            *paths,
+            env=env,
+        )
+        if result.returncode:
+            return GitMembers(
+                locator, (), "unavailable", f"git_{operation[0]}_{result.returncode}"
+            )
+        members = (
+            parse_index_members(result.stdout)
+            if from_index
+            else parse_tree_members(result.stdout, include_trees=include_trees)
+        )
+        if from_index and index_version() != prior_index:
+            return GitMembers(locator, members, "partial", "index_changed")
+    except (OSError, ValueError):
+        return GitMembers(locator, (), "unavailable", "git_members_unreadable")
+    if any(
+        _OBJECT_FORMATS[len(member.oid)] != locator.object_format for member in members
+    ):
+        return GitMembers(
+            locator, members, "partial", "git_member_object_format_mismatch"
+        )
+    if from_index and any(member.stage != 0 for member in members):
+        return GitMembers(locator, members, "partial", "index_unmerged")
+    return GitMembers(locator, members, "complete")
+
+
+def read_blob_facts(observation):
+    """Read and hash the exact raw Git blobs named by a complete Tree listing."""
+    if observation.status != "complete":
+        raise GitSourceError(observation.reason or "git_members_unreadable")
+    if any(member.kind != "blob" for member in observation.members):
+        raise GitSourceError("checkout_gitlink_requires_source")
+    ids = dict.fromkeys(member.oid for member in observation.members)
+    if not ids:
+        return {}
+    locator = observation.locator
+    env = _clean_git_env()
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    with tempfile.TemporaryFile() as requests, tempfile.TemporaryFile() as errors:
+        requests.write(("\n".join(ids) + "\n").encode("ascii"))
+        requests.seek(0)
+        with (
+            subprocess.Popen(
+                ["git", "--no-replace-objects", "cat-file", "--batch"],
+                cwd=locator.logical_root,
+                env=env,
+                stdin=requests,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+            ) as git,
+            git.stdout as stream,
+        ):
+            facts = {}
+            for oid in ids:
+                facts[oid] = _read_blob_fact(stream, oid, locator.object_format)
+            if stream.read(1):
+                raise GitSourceError("git_blob_batch_extra_output")
+            exit_code = git.wait()
+        if exit_code:
+            errors.seek(0)
+            diagnostic = errors.read(4096).decode("utf-8", errors="replace").strip()
+            raise GitSourceError(f"git cat-file ({exit_code}): {diagnostic}")
+    return facts
+
+
+def _read_blob_fact(stream, oid, object_format):
+    header = stream.readline(128)
+    fields = header.split()
+    if (
+        not header.endswith(b"\n")
+        or len(fields) != 3
+        or fields[:2] != [oid.encode("ascii"), b"blob"]
+        or not fields[2].isdigit()
+    ):
+        raise GitSourceError("git_blob_unavailable")
+    size = left = int(fields[2])
+    git_hash = hashlib.new(
+        object_format, f"blob {size}\0".encode("ascii"), usedforsecurity=False
+    )
+    raw_hash = hashlib.sha256()
+    while left:
+        raw = stream.read(min(left, 1024 * 1024))
+        if not raw:
+            raise GitSourceError("git_blob_truncated")
+        left -= len(raw)
+        git_hash.update(raw)
+        raw_hash.update(raw)
+    if stream.read(1) != b"\n" or git_hash.hexdigest() != oid:
+        raise GitSourceError("git_blob_content_mismatch")
+    return size, raw_hash.hexdigest()
 
 
 def _git_common_dir(root, *, env):
@@ -281,7 +573,7 @@ def registered_worktree(checkout, candidate):
 
 def _verify_files(worktree, records, object_format):
     # Source preflight also loads this file before binding the package.
-    from engineering_ci._paths import read_source_entry
+    from engineering_ci._paths import observe_member
 
     seen = set()
     for member in parse_tree_members(records):
@@ -301,11 +593,13 @@ def _verify_files(worktree, records, object_format):
             raise GitSourceError("checkout_gitlink_requires_source")
         if path.is_symlink() != (member.mode == "120000"):
             raise GitSourceError("checkout_member_mode_mismatch")
-        try:
-            content, literal_link = read_source_entry(worktree, relative)
-        except OSError as error:
-            raise GitSourceError("checkout_member_unavailable") from error
-        if literal_link != (member.mode == "120000"):
+        observed = observe_member(worktree, relative, include_bytes=True)
+        content = observed.raw
+        if content is None or observed.status != "present":
+            raise GitSourceError("checkout_member_unavailable")
+        if (observed.kind == "link") != (
+            member.mode == "120000"
+        ) or observed.kind == "junction":
             raise GitSourceError("checkout_member_mode_mismatch")
         header = f"blob {len(content)}\0".encode("ascii")
         digest = hashlib.new(object_format, header, usedforsecurity=False)

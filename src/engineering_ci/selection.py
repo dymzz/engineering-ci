@@ -28,15 +28,13 @@ from engineering_ci import (
     hygiene,
     plan_contract,
     semconv_registry,
+    source_inventory,
     sources,
     workflow_analysis,
 )
 from engineering_ci._io import ReadContract, observe_bytes
 from engineering_ci._paths import (
-    SourcePathError,
-    read_internal_linked_source,
     read_source_entry,
-    read_source_file,
     stat_source_file,
 )
 from engineering_ci.configuration import binding
@@ -1017,24 +1015,6 @@ def _resolve(root, ref):
     return result.stdout.strip() or None
 
 
-def _parse_porcelain(data):
-    paths, tokens, index = [], data.split("\0"), 0
-    while index < len(tokens):
-        token = tokens[index]
-        if not token:
-            index += 1
-            continue
-        status, path = token[:2], token[3:]
-        if path:
-            paths.append(path)
-        if ("R" in status or "C" in status) and index + 1 < len(tokens):
-            index += 1
-            if tokens[index]:
-                paths.append(tokens[index])
-        index += 1
-    return paths
-
-
 def _tree_of(root, commit):
     result = _git(root, "rev-parse", "--verify", f"{commit}^{{tree}}")
     return result.stdout.strip() or None if result.returncode == 0 else None
@@ -1055,96 +1035,48 @@ def unborn_index_base(root, *, base="HEAD"):
 
 
 def worktree_content_binding(root, paths, *, require_files=False):
-    """Bind regular bytes, requiring each listed member for an immutable snapshot."""
-    root = Path(root).resolve()
-    entries = {}
-    unverified_paths = []
-    link_bindings = {}
-    for path in sorted({str(item).replace("\\", "/") for item in paths}):
-        try:
-            entries[path] = hashlib.sha256(read_source_file(root, path)).hexdigest()
-        except (FileNotFoundError, NotADirectoryError):
-            entries[path] = None
-            if require_files:
-                unverified_paths.append(path)
-        except SourcePathError as error:
-            entries[path] = None
-            unverified_paths.append(path)
-            if error.kind == "link":
-                try:
-                    raw = os.fsencode(os.readlink(root / error.component))
-                    link_bindings[path] = {
-                        "components": [
-                            {
-                                "path": error.component.as_posix(),
-                                "sha256": hashlib.sha256(raw).hexdigest(),
-                            }
-                        ]
-                    }
-                    if not require_files:
-                        content, target, links = read_internal_linked_source(root, path)
-                        entries[path] = hashlib.sha256(content).hexdigest()
-                        link_bindings[path] = {
-                            "components": [
-                                {
-                                    "path": component,
-                                    "sha256": hashlib.sha256(raw_target).hexdigest(),
-                                }
-                                for component, raw_target in links
-                            ],
-                            "target_path": target,
-                        }
-                except (OSError, RuntimeError):
-                    pass
-        except OSError:
-            entries[path] = None
-            unverified_paths.append(path)
-    payload = (
-        {"paths": entries, "unverified_paths": unverified_paths}
-        if unverified_paths
-        else entries
+    """Bind the actual member bytes for a requested Source scope."""
+    inventory = source_inventory.observe_members(
+        root, paths, link_policy="refuse" if require_files else "internal"
     )
-    if link_bindings:
-        payload["link_bindings"] = link_bindings
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    binding = {"algorithm": "sha256-paths", "digest": digest, "paths": entries}
-    if unverified_paths:
-        binding["unverified_paths"] = unverified_paths
-    if link_bindings:
-        binding["link_bindings"] = link_bindings
-    return binding
+    return source_inventory.content_binding(inventory, require_files=require_files)
 
 
-def directory_content_id(root):
-    """Bind file bytes and literal link entries in a materialized Source."""
-    root = Path(root).resolve()
-    digest = hashlib.sha256()
-    paths = []
-    for directory, subdirs, names in root.walk():
-        if directory == root:
-            subdirs[:] = [name for name in subdirs if name != ".git"]
-            names = [name for name in names if name != ".git"]
-        for name in subdirs[:]:
-            if (directory / name).is_junction():
-                subdirs.remove(name)
-                names.append(name)
-        paths.extend((directory / name).relative_to(root).as_posix() for name in names)
-    for relative in sorted(paths):
-        try:
-            content, link = read_source_entry(root, relative)
-        except SourcePathError as error:
-            if error.kind == "non_regular":
-                continue
-            raise
-        if link:
-            digest.update(b"\0symlink\0")
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(content)
-        digest.update(b"\0")
-    return digest.hexdigest()
+def directory_content_id(root, *, version=1):
+    """Read a materialized Source using the declared content identity version."""
+    inventory = source_inventory.observe_members(root, legacy=version == 1)
+    return source_inventory.content_id(inventory, version=version)
+
+
+def directory_content_id_for(root, declaration):
+    return directory_content_id(
+        root, version=source_inventory.content_version(declaration)
+    )
+
+
+def protected_source_content_matches(root, declaration):
+    """Require current framing or independent native Tree bytes for a legacy identity."""
+    version = source_inventory.content_version(declaration)
+    observed = source_inventory.observe_members(root, legacy=version == 1)
+    if source_inventory.content_id(observed, version=version) != declaration.get(
+        "source_tree_id"
+    ):
+        return False
+    if version == source_inventory.MEMBER_CONTENT_VERSION:
+        return True
+    tree = (
+        declaration.get("execution_tree")
+        or declaration.get("tree")
+        or declaration.get("index_tree")
+        or declaration.get("merge_tree")
+    )
+    return bool(tree) and tree_content_id(
+        root, tree, version=source_inventory.MEMBER_CONTENT_VERSION
+    ) == (
+        source_inventory.content_id(
+            observed, version=source_inventory.MEMBER_CONTENT_VERSION
+        )
+    )
 
 
 ZERO_OID = "0" * 40
@@ -1172,31 +1104,18 @@ def _resolve_git_dir(root):
     return git_dir if git_dir.is_dir() else None
 
 
-def _diff_deleted_paths(root, *diff_args, env=None):
-    result = _git(
-        root,
-        "diff",
-        "--no-renames",
-        "--diff-filter=D",
-        "--name-only",
-        "-z",
-        *diff_args,
-        env=env,
-    )
-    if result.returncode != 0:
-        return ()
-    return tuple(sorted({path for path in result.stdout.split("\0") if path}))
-
-
-def tree_content_id(root, tree):
-    """Content id for a Git tree, matching directory_content_id on a raw checkout."""
+def tree_content_id(root, tree, *, version=1):
+    """Content identity of a Git tree in the selected wire version."""
+    version = source_inventory.content_version({"source_tree_id_version": version})
     root = Path(root).resolve()
-    if _resolve_git_dir(root) is None:
-        return None
     try:
+        if version == source_inventory.MEMBER_CONTENT_VERSION:
+            return source_inventory.git_content_id(root, tree)
+        if _resolve_git_dir(root) is None:
+            return None
         with git_source.raw_checkout(root, tree) as (worktree, _env, _format):
-            return directory_content_id(worktree)
-    except git_source.GitSourceError:
+            return directory_content_id(worktree, version=version)
+    except (OSError, git_source.GitSourceError):
         return None
 
 
@@ -1518,17 +1437,7 @@ def _push_changeset(
         ref_action = "force_update" if force_push else "update"
         base_label = before or ""
         baseline_status = "resolved"
-    diff = _git(
-        root,
-        "diff",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        before_commit,
-        after_commit,
-    )
-    paths = [path for path in diff.stdout.split("\0") if path]
-    deleted = _diff_deleted_paths(root, before_commit, after_commit)
+    diff = git_source.observe_changes(root, before_commit, after_commit, "--")
     return ChangeSet(
         root=root,
         base_ref=base_label,
@@ -1536,13 +1445,13 @@ def _push_changeset(
         base_commit=before_commit,
         head_commit=after_commit,
         tree=target_tree,
-        paths=tuple(sorted(set(paths))),
+        paths=diff.paths,
         worktree_dirty=False,
-        complete=diff.returncode == 0,
-        error=None if diff.returncode == 0 else "push_diff_failed",
+        complete=diff.complete,
+        error=None if diff.complete else "push_diff_failed",
         snapshot="push",
-        deleted_paths=deleted,
-        deleted_paths_resolved=True,
+        deleted_paths=diff.deleted_paths,
+        deleted_paths_resolved=diff.complete,
         ref_action=ref_action,
         object_type=obj_type,
         force_push=force_push,
@@ -1627,15 +1536,7 @@ def changeset(
             snapshot=mode,
         )
     if mode == "commit":
-        diff = _git(
-            root, "diff", "--no-renames", "--name-only", "-z", base_commit, head_commit
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, base_commit, head_commit)
-            if diff.returncode == 0
-            else ()
-        )
+        diff = git_source.observe_changes(root, base_commit, head_commit, "--")
         return ChangeSet(
             root,
             base,
@@ -1643,12 +1544,13 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
+            diff.paths,
             False,
-            diff.returncode == 0,
-            None if diff.returncode == 0 else "diff_failed",
+            diff.complete,
+            None if diff.complete else "diff_failed",
             snapshot="commit",
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
         )
     if mode == "index":
         baseline = base_commit or base_tree
@@ -1660,33 +1562,11 @@ def changeset(
         write_tree = _git(root, "write-tree", env=index_env)
         index_tree = write_tree.stdout.strip() if write_tree.returncode == 0 else None
         comparison = (baseline, index_tree) if index_tree else ("--cached", baseline)
-        diff = _git(
-            root,
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            *comparison,
-            "--",
-            env=index_env,
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, *comparison, "--", env=index_env)
-            if diff.returncode == 0
-            else ()
-        )
-        status = _git(
-            root,
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            env=index_env,
-        )
+        diff = git_source.observe_changes(root, *comparison, "--", env=index_env)
+        status = git_source.observe_worktree_changes(root, env=index_env)
         if index_tree is None:
             refusal = "index_tree_unavailable"
-        elif diff.returncode != 0:
+        elif not diff.complete:
             refusal = "index_diff_failed"
         else:
             refusal = index_source_refusal(root, index_tree, index_file=index_file)
@@ -1697,17 +1577,18 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
-            bool(status.stdout) if status.returncode == 0 else False,
-            diff.returncode == 0 and refusal is None,
-            refusal or (None if diff.returncode == 0 else "diff_failed"),
+            diff.paths,
+            bool(status.members),
+            diff.complete and refusal is None,
+            refusal,
             snapshot="index",
             index_tree=index_tree,
             index_file=str(Path(index_file).resolve())
             if index_file is not None
             else None,
             source_refusal=refusal,
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
             base_tree=base_tree,
             baseline_status="unborn" if base_tree is not None else None,
         )
@@ -1744,21 +1625,7 @@ def changeset(
                 snapshot="pr_merge",
                 base_tip=base_tip,
             )
-        diff = _git(
-            root,
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            base_tip,
-            merge_tree,
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, base_tip, merge_tree)
-            if diff.returncode == 0
-            else ()
-        )
+        diff = git_source.observe_changes(root, base_tip, merge_tree, "--")
         return ChangeSet(
             root,
             base,
@@ -1766,14 +1633,15 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
+            diff.paths,
             False,
-            diff.returncode == 0,
-            None if diff.returncode == 0 else "diff_failed",
+            diff.complete,
+            None if diff.complete else "diff_failed",
             snapshot="pr_merge",
             merge_tree=merge_tree,
             base_tip=base_tip,
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
         )
     if mode != "worktree":
         return ChangeSet(
@@ -1789,23 +1657,16 @@ def changeset(
             "snapshot_mode_unsupported",
             snapshot=mode,
         )
-    diff = _git(
-        root, "diff", "--no-renames", "--name-only", "-z", base_commit, head_commit
-    )
-    paths = (
-        [path for path in diff.stdout.split("\0") if path]
-        if diff.returncode == 0
-        else []
-    )
-    complete = diff.returncode == 0
+    diff = git_source.observe_changes(root, base_commit, head_commit, "--")
+    paths = set(diff.paths)
+    complete = diff.complete
     error = None if complete else "diff_failed"
     worktree_dirty = False
     if include_worktree and head_commit == _resolve(root, "HEAD"):
-        status = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
-        if status.returncode == 0:
-            worktree_dirty = bool(status.stdout)
-            paths.extend(_parse_porcelain(status.stdout))
-        else:
+        status = git_source.observe_worktree_changes(root)
+        worktree_dirty = bool(status.members)
+        paths.update(status.paths)
+        if not status.complete:
             complete, error = False, "worktree_unresolved"
     return ChangeSet(
         root=root,
@@ -1814,7 +1675,7 @@ def changeset(
         base_commit=base_commit,
         head_commit=head_commit,
         tree=tree,
-        paths=tuple(sorted(set(paths))),
+        paths=tuple(sorted(paths)),
         worktree_dirty=worktree_dirty,
         complete=complete,
         error=error,
@@ -2321,7 +2182,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Git input could not be resolved: {changes.error}",
             root=root,
         )
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     if not paths:
         return Selection(
             changeset=changes,
@@ -2357,7 +2218,10 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Tach input unavailable: {error.code}",
             root=root,
         )
-    deleted_set = {_normalized(item) for item in getattr(changes, "deleted_paths", ())}
+    deleted_set = {
+        source_inventory.member_path(item)
+        for item in getattr(changes, "deleted_paths", ())
+    }
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
 
@@ -2587,7 +2451,7 @@ def source_check_applicability(
             "inputs": [],
             "reason": "git input is incomplete; full applicability unknown",
         }
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     source_prefixes = list(config.check_scope.source_prefixes)
     exact_source_files = {"ci-sources.toml"}
     if sources_config is not None:
@@ -2648,7 +2512,7 @@ def _non_test_check_scopes(
         code_prefixes=config.check_scope.code_prefixes,
     )
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     scopes = [hygiene_scopes[name] for name in hygiene.effective_checks(hygiene_config)]
     scopes.append(
         source_check_applicability(
@@ -2816,7 +2680,7 @@ def workflow_script_check_scopes(
     """Per-check applicability for actionlint, shellcheck, workflow_shellcheck and zizmor."""
     scopes = []
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     wf_prefixes = config.check_scope.workflow_prefixes
     sh_prefixes = config.check_scope.shell_prefixes
     wf_cfg = config.workflow_checks
@@ -3256,6 +3120,7 @@ def _ref_source_snapshot(
     config,
     entry,
     sources_identity=None,
+    content_version=1,
 ):
     """Build a tamper-evident per-Ref source snapshot bound to the target tree."""
     tree = ref.get("tree")
@@ -3268,7 +3133,7 @@ def _ref_source_snapshot(
     if ref_action == "delete":
         source_origin = "ref_deleted"
     elif tree and _git(root, "cat-file", "-e", f"{tree}^{{tree}}").returncode == 0:
-        source_tree_id = tree_content_id(root, tree)
+        source_tree_id = tree_content_id(root, tree, version=content_version)
         source_origin = "git_target_tree" if source_tree_id else "unverifiable"
         cat = _git(root, "cat-file", "-p", f"{tree}:{_normalized(config.tach)}")
         if cat.returncode == 0:
@@ -3295,6 +3160,11 @@ def _ref_source_snapshot(
         "source_origin": source_origin,
         "target_tree": tree,
         "source_tree_id": source_tree_id,
+        **(
+            {"source_tree_id_version": content_version}
+            if source_tree_id and content_version != 1
+            else {}
+        ),
         "ref_action": ref_action,
         "tach_path": config.tach,
         "tach_sha256": tach_sha256,
@@ -3396,6 +3266,10 @@ def verify_per_ref_source_snapshot(
         tree_id = snap.get("source_tree_id")
         if not isinstance(tree_id, str) or len(tree_id) != 64:
             raise SelectionError("expected_per_ref_source_unverifiable")
+        try:
+            source_inventory.content_version(snap)
+        except ValueError as error:
+            raise SelectionError("expected_per_ref_source_unverifiable") from error
         tests_modules = snap.get("tests_modules")
         if (
             not isinstance(tests_modules, list)
@@ -3517,7 +3391,11 @@ def verify_materialized_source_snapshot(
     mat_path = Path(materialized_root)
     if not mat_path.is_dir():
         raise SelectionError("expected_per_ref_source_unverifiable")
-    if directory_content_id(mat_path) != snap.get("source_tree_id"):
+    try:
+        matches = directory_content_id_for(mat_path, snap) == snap.get("source_tree_id")
+    except OSError as error:
+        raise SelectionError("expected_per_ref_source_unverifiable") from error
+    if not matches:
         raise SelectionError("expected_per_ref_source_unverifiable")
     config_binding = sel_entry.get("config_source_binding") or {}
     if config_binding.get("status") == "verified":
@@ -3639,6 +3517,7 @@ def per_ref_selections_and_scopes(
     hygiene_config_path=None,
     sources_config_path=None,
     bound_configs=None,
+    content_version=1,
 ):
     """Run independent per-ref Selection and CheckScope for each ref in a multi-ref push."""
     root = Path(root) if root is not None else Path(".")
@@ -3770,6 +3649,7 @@ def per_ref_selections_and_scopes(
             config=config,
             entry=entry,
             sources_identity=sources_identity,
+            content_version=content_version,
         )
         per_ref_entries.append(entry)
         per_ref_scopes.append(ref_scope)
@@ -3976,7 +3856,7 @@ def plan(
         except ValueError:
             prof_rel = None
         if prof_rel is not None and prof_rel in {
-            _normalized(p) for p in selection.changeset.paths
+            source_inventory.member_path(p) for p in selection.changeset.paths
         }:
             profile_changed = True
     scope = _check_scope(
@@ -4043,6 +3923,7 @@ def plan(
                 "ci-hygiene.toml": bound_hygiene,
                 "ci-sources.toml": bound_sources,
             },
+            content_version=source_inventory.MEMBER_CONTENT_VERSION,
         )
     content_binding = (
         worktree_content_binding(root, selection.changeset.paths)
@@ -4161,10 +4042,15 @@ def plan(
             "non_check_obligations": list(selection.changeset.non_check_obligations),
             "content_binding": content_binding,
             "source_tree_id": (
-                tree_content_id(root, selection.changeset.execution_tree)
+                tree_content_id(
+                    root,
+                    selection.changeset.execution_tree,
+                    version=source_inventory.MEMBER_CONTENT_VERSION,
+                )
                 if selection.changeset.execution_tree
                 else None
             ),
+            "source_tree_id_version": source_inventory.MEMBER_CONTENT_VERSION,
         },
         "selection": selection_payload,
         "check_scope": scope,
@@ -4590,7 +4476,7 @@ def validate_post_completion_binding(plan, root):
             return result
     source_tree_id = (plan.get("git") or {}).get("source_tree_id")
     if source_tree_id:
-        source_digest = directory_content_id(root)
+        source_digest = directory_content_id_for(root, plan["git"])
         result["source_digest"] = source_digest
         if source_digest != source_tree_id:
             result["reason"] = "source_tree_mismatch"

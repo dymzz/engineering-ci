@@ -18,6 +18,10 @@ import tempfile
 import threading
 from pathlib import Path, PurePosixPath
 
+from . import source_inventory
+from ._io import ReadContract, observe_bytes
+from ._paths import observe_member
+
 # Single authority for pinned workflow/shell/security tool versions.
 ACTIONLINT_WRAPPER = "1.7.12.25"
 ACTIONLINT_VERSION = "1.7.12"
@@ -189,7 +193,7 @@ def _skip_target_part(part):
 
 
 def _target_path(path: str) -> str:
-    path = _relative_path("workflow target", path).replace("\\", "/")
+    path = source_inventory.member_path(_relative_path("workflow target", path))
     relative = PurePosixPath(path).as_posix()
     if (
         relative.startswith("-")
@@ -221,7 +225,17 @@ def _inspect_target(root, path, admitted, *, hash_bytes=True):
             return None, "workflow_target_outside_root"
         if not target.is_file():
             return None, "workflow_target_not_file"
-        digest = _file_sha256(target) if hash_bytes or grant is not None else None
+        digest = None
+        if hash_bytes or grant is not None:
+            if internal:
+                member = observe_member(root, resolved, link_policy="refuse")
+                if member.status != "present" or member.kind != "file":
+                    return None, "workflow_target_unreadable"
+                digest = member.sha256
+            else:
+                digest = _file_sha256(target)
+        if (root / logical).resolve(strict=True) != target:
+            return None, "workflow_target_unreadable"
         if grant is not None and digest != grant["sha256"]:
             return None, "workflow_target_digest_mismatch"
     except FileNotFoundError:
@@ -237,8 +251,12 @@ def _inspect_target(root, path, admitted, *, hash_bytes=True):
 
 
 def _file_sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    observed = observe_bytes(
+        path, ReadContract(follow_symlinks=False, include_bytes=False)
+    )
+    if observed.status != "observed":
+        raise OSError(observed.reason) from observed.error
+    return observed.sha256
 
 
 def _discover_targets(root, prefixes, matches, *, problems, admitted_external_targets):
@@ -286,35 +304,34 @@ def _discover_targets(root, prefixes, matches, *, problems, admitted_external_ta
                 problems[relative] = "workflow_target_unreadable"
             continue
 
-        def walk_error(_error, relative=relative):
-            if problems is not None:
-                problems[relative] = "workflow_target_unreadable"
-
-        for current, dirs, files in os.walk(directory, onerror=walk_error):
-            parent = Path(current)
-            alias = Path(relative) / parent.relative_to(directory)
-            descend = []
-            for name in dirs:
-                child = parent / name
-                if _skip_target_part(name):
-                    continue
-                if not child.is_symlink() and not child.is_junction():
-                    descend.append(name)
-                    continue
-                if problems is not None:
-                    try:
+        inventory = source_inventory.discover_members(
+            directory, skip_name=_skip_target_part
+        )
+        if problems is not None:
+            for path, _ in inventory.issues:
+                problems[(Path(relative) / path).as_posix()] = (
+                    "workflow_target_unreadable"
+                )
+        for member in inventory.leaves:
+            alias = (Path(relative) / member.path).as_posix()
+            child = directory / member.path
+            try:
+                alias_directory = member.kind == "junction" or (
+                    member.kind == "link" and child.is_dir()
+                )
+                if alias_directory:
+                    if problems is not None:
                         inside = child.resolve(strict=True).is_relative_to(base)
-                        reason = (
+                        problems[alias] = (
                             "workflow_target_directory_alias"
                             if inside
                             else "workflow_target_outside_root"
                         )
-                    except (OSError, RuntimeError):
-                        reason = "workflow_target_unreadable"
-                    problems[(alias / name).as_posix()] = reason
-            dirs[:] = descend
-            for name in files:
-                inspect((alias / name).as_posix())
+                else:
+                    inspect(alias)
+            except (OSError, RuntimeError):
+                if problems is not None:
+                    problems[alias] = "workflow_target_unreadable"
     return sorted(found)
 
 

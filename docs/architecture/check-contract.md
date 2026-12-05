@@ -631,11 +631,12 @@ exits and the resulting Report) is recorded in
   created; the controlled table lives in `check_contract`.
 - Dagger `execute-plan` forwards verified `profile_ref` only when `Plan`
   carries a verified `EffectiveProfile` (`expected_checks`, `inputs.effective_profile`,
-  `generator.effective_profile_sha256`), `git.source_tree_id` matches
-  `directory_content_id(root)`, and `repo_target_tree` config matches disk;
-  `dagger_export` still does not claim Host index parity (`identity_only`/narrowed)
-  and Dagger `tach-check`/`lychee-check` keep their ad-hoc JSON. Three-entry-point
-  parity is not claimed.
+  `generator.effective_profile_sha256`), the directory matches its declared
+  content version, and `repo_target_tree` config matches disk. A version 1
+  directory identity also requires matching version 2 evidence from the
+  native Git Tree.
+  Dagger-exported Host results use `identity_only` or narrowed Source scopes.
+  Dagger `tach-check` and `lychee-check` use their existing JSON formats.
 - For a Dagger-exported `index`, `whitespace` can prove its own Source closure.
   Native Git compares the captured baseline tree and Index tree using the target
   tree's attributes, a fresh Git configuration and the exported object store.

@@ -403,8 +403,9 @@ def test_plan_emits_content_binding_and_source_tree_id(repo):
     )
     assert commit_plan["git"]["execution_tree"]
     assert commit_plan["git"]["source_tree_id"]
+    assert commit_plan["git"]["source_tree_id_version"] == 2
     assert commit_plan["git"]["source_tree_id"] == selection.tree_content_id(
-        path, commit_plan["git"]["execution_tree"]
+        path, commit_plan["git"]["execution_tree"], version=2
     )
 
 

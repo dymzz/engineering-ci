@@ -41,7 +41,7 @@ import hashlib
 import json
 import re
 
-from . import check_contract, reconciliation
+from . import check_contract, reconciliation, source_inventory
 from .identity import wire
 
 ADMISSION_KIND = "engineering-ci-evidence-admission"
@@ -838,32 +838,17 @@ def _verified_path_digests(raw_result, report=None):
     if binding is None:
         return "none", None
     scope = sorted(source.get("verified_input_scope") or ())
-    if (
-        not isinstance(binding, dict)
-        or binding.get("algorithm") != "sha256-paths"
-        or not isinstance(binding.get("paths"), dict)
-        or not scope
-        or not source.get("content_digest")
-    ):
+    projected = source_inventory.project_member_binding(binding, scope)
+    if projected is None:
         return "invalid", None
-    paths = binding["paths"]
-    subset = {}
-    for item in scope:
-        norm = str(item).replace("\\", "/")
-        sha = _normalize_sha256_hex(paths.get(item, paths.get(norm)))
-        if sha is None:
-            return "invalid", None
-        subset[norm] = sha
-    recomputed = hashlib.sha256(
-        json.dumps(subset, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    recomputed = projected["digest"]
     if recomputed != _normalize_sha256_hex(source.get("content_digest")):
         return "invalid", None
     if binding.get("digest") is not None and (
         _normalize_sha256_hex(binding.get("digest")) != recomputed
     ):
         return "invalid", None
-    return "ok", subset
+    return "ok", projected["paths"]
 
 
 def _prerequisite_source_mismatch(

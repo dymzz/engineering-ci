@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from pathlib import Path, PureWindowsPath
 
-from . import check_contract
+from . import check_contract, source_inventory
 
 PLAN_KIND = "engineering-ci-selection-plan"
 PLAN_VERSION = 2
@@ -313,6 +313,10 @@ def _validate_consumer_fields(value, chosen, git):
             raise PlanError("git_invalid")
     if git.get("snapshot") is not None and git["snapshot"] not in GIT_SNAPSHOTS:
         raise PlanError("git_snapshot_unsupported")
+    try:
+        source_inventory.content_version(git)
+    except ValueError as error:
+        raise PlanError("source_tree_id_version_invalid") from error
     unborn_baseline = (
         git.get("base_tree") is not None or git.get("baseline_status") == "unborn"
     )

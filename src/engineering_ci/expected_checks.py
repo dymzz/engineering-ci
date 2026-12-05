@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import check_contract, hygiene
+from . import check_contract, hygiene, source_inventory
 from .identity import wire
 
 EXPECTED_VERSION = 1
@@ -2568,6 +2568,7 @@ def verify_per_ref_source_handoff(
                     or None,
                     sources_config_path=(inputs_block.get("sources") or {}).get("path")
                     or None,
+                    content_version=source_inventory.content_version(plan["git"]),
                 )
             )
             if sel_per_ref != recomputed_sel_entries:
@@ -2758,6 +2759,7 @@ def _validate_per_ref(
                     config_path=cfg_path_str,
                     hygiene_config_path=hyg_path_str,
                     sources_config_path=src_path_str,
+                    content_version=source_inventory.content_version(plan["git"]),
                 )
             )
             if (
