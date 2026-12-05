@@ -23,6 +23,7 @@ import json
 import re
 from datetime import datetime
 
+from .authority import records as authority_records
 from .identity import wire
 
 HANDOFF_KIND = "engineering-ci-local-actions-handoff"
@@ -210,67 +211,14 @@ def _normalize_execution_boundary(value):
 
 
 def _normalize_producer_authorization(value):
-    if not isinstance(value, dict):
-        raise LocalActionsHandoffError("handoff_producer_authorization_invalid")
-    raw_scope = value.get("scope")
-    if not isinstance(raw_scope, dict):
-        raise LocalActionsHandoffError("handoff_authorization_scope_invalid")
-    unknown_scope = set(raw_scope) - _CONSUMER_SCOPE_REQUIRED - _CONSUMER_SCOPE_OPTIONAL
-    if unknown_scope:
-        raise LocalActionsHandoffError("handoff_authorization_scope_invalid")
-    raw_check_ids = raw_scope.get("check_ids")
-    if not isinstance(raw_check_ids, (list, tuple)) or not raw_check_ids:
-        raise LocalActionsHandoffError("handoff_authorization_scope_invalid")
-    normalized_check_ids = []
-    for item in raw_check_ids:
-        check_id = _text(item, "handoff_authorization_scope_invalid")
-        if check_id not in normalized_check_ids:
-            normalized_check_ids.append(check_id)
-    phase = raw_scope.get("phase")
-    if phase is not None:
-        phase = _text(phase, "handoff_authorization_scope_invalid")
-    scope = {
-        "action": _text(
-            raw_scope.get("action"),
-            "handoff_authorization_scope_invalid",
-        ),
-        "target_ref": _text(
-            raw_scope.get("target_ref"),
-            "handoff_authorization_scope_invalid",
-        ),
-        "phase": phase,
-        "check_ids": normalized_check_ids,
-    }
-    for key in _CONSUMER_SCOPE_OPTIONAL:
-        if raw_scope.get(key) is not None:
-            scope[key] = _text(
-                raw_scope.get(key), "handoff_authorization_scope_invalid"
-            )
-    record = {
-        "authority_ref": _evidence_ref(
-            value.get("authority_ref"), "handoff_authority_ref_invalid"
-        ),
-        "producer_ref": _evidence_ref(
-            value.get("producer_ref"), "handoff_producer_ref_invalid"
-        ),
-        "scope": scope,
-        "valid_from": _optional_datetime(
-            value.get("valid_from"), "handoff_authorization_valid_from_invalid"
-        ),
-        "valid_until": _optional_datetime(
-            value.get("valid_until"), "handoff_authorization_valid_until_invalid"
-        ),
-        "revoked_at": _optional_datetime(
-            value.get("revoked_at"), "handoff_authorization_revoked_at_invalid"
-        ),
-    }
-    if (
-        record["valid_from"] is not None
-        and record["valid_until"] is not None
-        and record["valid_until"] < record["valid_from"]
-    ):
-        raise LocalActionsHandoffError("handoff_authorization_window_invalid")
-    return record
+    try:
+        return authority_records.parse_grant(
+            value,
+            scope_required=_CONSUMER_SCOPE_REQUIRED,
+            scope_optional=_CONSUMER_SCOPE_OPTIONAL,
+        )
+    except authority_records.AuthorityError as error:
+        raise LocalActionsHandoffError(error.code) from None
 
 
 def build_local_handoff_package(
@@ -295,26 +243,7 @@ def build_local_handoff_package(
         "status": "candidate",
         "issuer_ref": _evidence_ref(issuer_ref, "handoff_issuer_ref_invalid"),
         "execution_boundary": _normalize_execution_boundary(execution_boundary),
-        "producer_authorization": {
-            "authority_ref": authorization["authority_ref"],
-            "producer_ref": authorization["producer_ref"],
-            "scope": copy.deepcopy(authorization["scope"]),
-            "valid_from": (
-                authorization["valid_from"].isoformat()
-                if authorization["valid_from"] is not None
-                else None
-            ),
-            "valid_until": (
-                authorization["valid_until"].isoformat()
-                if authorization["valid_until"] is not None
-                else None
-            ),
-            "revoked_at": (
-                authorization["revoked_at"].isoformat()
-                if authorization["revoked_at"] is not None
-                else None
-            ),
-        },
+        "producer_authorization": _authorization_record(authorization),
         "transport_ref": _optional_evidence_ref(
             transport_ref, "handoff_transport_ref_invalid"
         ),
@@ -418,17 +347,15 @@ def validate_local_handoff_package(package):
 
 def _authorization_active_at(authorization, *, instant, expired_code, not_yet_code):
     """Return whether the grant covers ``instant`` (revocation checked separately)."""
-    if (
-        authorization["valid_from"] is not None
-        and instant < authorization["valid_from"]
-    ):
-        return False, not_yet_code
-    if (
-        authorization["valid_until"] is not None
-        and instant > authorization["valid_until"]
-    ):
-        return False, expired_code
-    return True, None
+    evaluation = authority_records.evaluate_validity(
+        as_of=instant,
+        valid_from=authorization["valid_from"],
+        valid_until=authorization["valid_until"],
+        include_end=True,
+        not_yet_code=not_yet_code,
+        expired_code=expired_code,
+    )
+    return evaluation.active, evaluation.reason
 
 
 def _normalize_consumer_scope(value):
@@ -441,58 +368,18 @@ def _normalize_consumer_scope(value):
     without the other, an unknown context/target, or pairing a Release
     Context/Action with an ``event_head`` target is rejected.
     """
-    if not isinstance(value, dict):
-        raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
-    allowed = _CONSUMER_SCOPE_REQUIRED | _CONSUMER_SCOPE_OPTIONAL | _CONSUMER_SCOPE_META
-    unknown = set(value) - allowed
-    if unknown:
-        raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
-    missing = _CONSUMER_SCOPE_REQUIRED - set(value)
-    if missing:
-        raise LocalActionsHandoffError("handoff_consumer_scope_incomplete")
-    check_ids = value.get("check_ids")
-    if not isinstance(check_ids, (list, tuple)) or not check_ids:
-        raise LocalActionsHandoffError("handoff_consumer_check_set_missing")
-    normalized_checks = []
-    for item in check_ids:
-        text = _text(item, "handoff_consumer_check_id_invalid")
-        if text not in normalized_checks:
-            normalized_checks.append(text)
-    record = {
-        "action": _text(value.get("action"), "handoff_consumer_scope_invalid"),
-        "target_ref": _text(value.get("target_ref"), "handoff_consumer_scope_invalid"),
-        "phase": _text(value.get("phase"), "handoff_consumer_scope_invalid"),
-        "check_ids": normalized_checks,
-    }
-    for key in _CONSUMER_SCOPE_OPTIONAL | {"context", "target"}:
-        if value.get(key) is not None:
-            record[key] = _text(value.get(key), "handoff_consumer_scope_invalid")
-    has_context = "context" in record
-    has_target = "target" in record
-    if has_context != has_target:
-        raise LocalActionsHandoffError("handoff_consumer_context_incomplete")
-    if has_context:
-        if record["context"] not in FORMAL_EVENT_CONTEXTS:
-            raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
-        if record["target"] not in FORMAL_CONSUMER_TARGETS:
-            raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
-        if (record["context"] == "release" or record["action"] == "release") and record[
-            "target"
-        ] in EVENT_HEAD_CONSUMER_TARGETS:
-            raise LocalActionsHandoffError("handoff_release_requires_candidate_target")
-    raw_required = value.get("required_subjects")
-    if raw_required is not None:
-        if not isinstance(raw_required, (list, tuple)):
-            raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
-        required_subjects = []
-        for field in raw_required:
-            text = _text(field, "handoff_consumer_scope_invalid")
-            if text not in _CONSUMER_SCOPE_OPTIONAL:
-                raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
-            if text not in required_subjects:
-                required_subjects.append(text)
-        record["required_subjects"] = required_subjects
-    return record
+    try:
+        return authority_records.parse_consumer_scope(
+            value,
+            scope_required=_CONSUMER_SCOPE_REQUIRED,
+            scope_optional=_CONSUMER_SCOPE_OPTIONAL,
+            scope_meta=_CONSUMER_SCOPE_META,
+            formal_contexts=FORMAL_EVENT_CONTEXTS,
+            formal_targets=FORMAL_CONSUMER_TARGETS,
+            event_head_targets=EVENT_HEAD_CONSUMER_TARGETS,
+        )
+    except authority_records.AuthorityError as error:
+        raise LocalActionsHandoffError(error.code) from None
 
 
 def build_event_consumer_scope(
@@ -749,26 +636,7 @@ def _unbound_subject_reasons(authorization, consumer_scope, payload, authority_b
 
 
 def _authorization_record(authorization):
-    return {
-        "authority_ref": authorization["authority_ref"],
-        "producer_ref": authorization["producer_ref"],
-        "scope": copy.deepcopy(authorization["scope"]),
-        "valid_from": (
-            authorization["valid_from"].isoformat()
-            if authorization["valid_from"] is not None
-            else None
-        ),
-        "valid_until": (
-            authorization["valid_until"].isoformat()
-            if authorization["valid_until"] is not None
-            else None
-        ),
-        "revoked_at": (
-            authorization["revoked_at"].isoformat()
-            if authorization["revoked_at"] is not None
-            else None
-        ),
-    }
+    return authority_records.serialize_grant(authorization)
 
 
 def verify_local_handoff(
@@ -799,6 +667,7 @@ def verify_local_handoff(
     execution boundaries never verify.
     """
     validate_local_handoff_package(package)
+    package_snapshot = copy.deepcopy(package)
     _flag(require_formal_consumer_scope, "handoff_formal_scope_flag_invalid")
     if not isinstance(handoff_policy, dict):
         raise LocalActionsHandoffError("handoff_policy_invalid")
@@ -858,14 +727,27 @@ def verify_local_handoff(
     executed_at = None
     if issuer_authority is None:
         blocking.append("issuer_authority_missing")
-    elif issuer_authority(package) is not True:
-        blocking.append("issuer_authority_rejected")
+    else:
+        issuer_request = authority_records.bind_authority_request(
+            "handoff_issuer",
+            subject_ref=package_snapshot["handoff_ref"],
+            context=package_snapshot,
+        )
+        issuer_decision = authority_records.validate_authority_decision(
+            issuer_authority,
+            issuer_request,
+            allow_bool=True,
+            rejected_reason="issuer_authority_rejected",
+            error_reason="issuer_authority_rejected",
+        )
+        if issuer_decision.status != "accepted":
+            blocking.append("issuer_authority_rejected")
 
     if execution_authority is None:
         blocking.append("execution_authority_missing")
     else:
         executed_at, exec_reason = _resolve_authenticated_execution_time(
-            execution_authority(package), package
+            execution_authority(copy.deepcopy(package_snapshot)), package_snapshot
         )
         if exec_reason is not None:
             blocking.append(exec_reason)
@@ -875,19 +757,29 @@ def verify_local_handoff(
     if authorization_authority is None:
         blocking.append("authorization_authority_missing")
     else:
-        auth_context = {
-            "package": package,
-            "handoff_ref": package["handoff_ref"],
-            "consumer_scope": copy.deepcopy(consumer),
-            "consumer_scope_ref": consumer_scope_ref,
-            "producer_authorization": _authorization_record(authorization),
-            "evaluated_at": evaluated.isoformat(),
-            "executed_at": executed_at.isoformat() if executed_at is not None else None,
-        }
-        auth_decision = authorization_authority(auth_context)
+        auth_request = authority_records.bind_authority_request(
+            "handoff_authorization",
+            subject_ref=package_snapshot["handoff_ref"],
+            scope_ref=consumer_scope_ref,
+            evaluated_at=evaluated.isoformat(),
+            context={
+                "package": package_snapshot,
+                "handoff_ref": package_snapshot["handoff_ref"],
+                "consumer_scope": copy.deepcopy(consumer),
+                "consumer_scope_ref": consumer_scope_ref,
+                "producer_authorization": _authorization_record(authorization),
+                "evaluated_at": evaluated.isoformat(),
+                "executed_at": (
+                    executed_at.isoformat() if executed_at is not None else None
+                ),
+            },
+        )
+        auth_decision = authorization_authority(
+            copy.deepcopy(auth_request.context_snapshot)
+        )
         if not _accept_authorization_authority_decision(
             auth_decision,
-            handoff_ref=package["handoff_ref"],
+            handoff_ref=package_snapshot["handoff_ref"],
             consumer_scope_ref=consumer_scope_ref,
             consumer_scope=consumer,
         ):
@@ -895,7 +787,7 @@ def verify_local_handoff(
         else:
             authority_bound = _authority_bound_subjects(
                 auth_decision,
-                handoff_ref=package["handoff_ref"],
+                handoff_ref=package_snapshot["handoff_ref"],
                 consumer_scope_ref=consumer_scope_ref,
                 consumer_scope=consumer,
             )
@@ -981,10 +873,10 @@ def verify_local_handoff(
         admitted_for_t1a = True
         materials = {
             "authorized_check_ids": list(authorized_checks),
-            "reports": copy.deepcopy(package["payload"]["reports"]),
-            "job_receipts": copy.deepcopy(package["payload"]["job_receipts"]),
-            "result_ids": list(package["payload"]["result_ids"]),
-            "source_digests": list(package["payload"]["source_digests"]),
+            "reports": copy.deepcopy(package_snapshot["payload"]["reports"]),
+            "job_receipts": copy.deepcopy(package_snapshot["payload"]["job_receipts"]),
+            "result_ids": list(package_snapshot["payload"]["result_ids"]),
+            "source_digests": list(package_snapshot["payload"]["source_digests"]),
         }
 
     if provenance_authenticated:

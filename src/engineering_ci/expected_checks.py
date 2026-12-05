@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 from . import check_contract, hygiene, source_inventory
 from ._io import ReadContract, observe_bytes
+from .authority import records as authority_records
 from .identity import wire
 
 EXPECTED_VERSION = 1
@@ -724,18 +725,16 @@ def validate_effective_profile(profile, *, git=None):
     return profile
 
 
-def _policy_approval(config_policy, approval_digest):
-    if not isinstance(config_policy, list):
-        return config_policy
-    matches = [
-        approval
-        for approval in config_policy
-        if isinstance(approval, dict)
-        and approval.get("approval_digest") == approval_digest
-    ]
-    if len(matches) != 1:
-        raise ExpectedError("effective_profile_authority_untrusted")
-    return matches[0]
+def _policy_approval(config_policy, approval_digest, *, phase=None):
+    try:
+        return authority_records.lookup_effective_profile_approval(
+            config_policy,
+            approval_digest,
+            phase=phase,
+            untrusted_code="effective_profile_authority_untrusted",
+        )
+    except authority_records.AuthorityError as error:
+        raise ExpectedError(error.code) from None
 
 
 def _verify_profile_authority(
@@ -748,7 +747,11 @@ def _verify_profile_authority(
 ):
     """Verify whether EffectiveProfile authority is proven against governed repository rules/policy."""
     binding = profile.get("approval_binding") or {}
-    config_policy = _policy_approval(config_policy, binding.get("approval_digest"))
+    config_policy = _policy_approval(
+        config_policy,
+        binding.get("approval_digest"),
+        phase=profile.get("phase"),
+    )
     declared_domain = binding.get("declared_domain") or {}
     gov = profile.get("governed_rules")
     if gov is None and isinstance(declared_domain, dict):

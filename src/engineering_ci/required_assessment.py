@@ -43,6 +43,7 @@ from datetime import datetime
 
 from . import admission as evidence_admission
 from . import expected_checks, reconciliation
+from .authority import records as authority_records
 from .identity import wire
 
 UNIVERSE_KIND = "engineering-ci-required-obligations"
@@ -1220,16 +1221,12 @@ def _applicable_to_matches(applicable_to, *, universe, entry, scope, current_pha
 
 
 def _origin_trace(value, code, *, required=True):
-    if value is None and not required:
-        return None
-    if not isinstance(value, dict):
-        raise RequiredAssessmentError(code)
-    return {
-        "run_ref": _text(value.get("run_ref"), code),
-        "attempt_ref": _text(value.get("attempt_ref"), code),
-        "runner_ref": _text(value.get("runner_ref"), code),
-        "result_origin": _text(value.get("result_origin"), code),
-    }
+    try:
+        return authority_records.parse_origin_ref(
+            value, code=code, required=required, strip_check=True
+        )
+    except authority_records.AuthorityError as error:
+        raise RequiredAssessmentError(error.code) from None
 
 
 def _coverage_entry(key, value):
@@ -1743,81 +1740,16 @@ def _authority_fact(universe, evaluated_at):
 
 def _verify_phase_authority(scope, universe, phase_authority):
     """Verify a phase-bearing Expected scope via an independent Phase Authority."""
-    phase = scope.get("phase")
-    if phase is None:
-        return None, None
-    if phase_authority is None:
-        return (
-            None,
-            "expected_phase_unverified"
-            if scope.get("phase_status") == "unverified"
-            else "expected_phase_proof_unverified",
-        )
-    if not callable(phase_authority):
-        raise RequiredAssessmentError("phase_authority_invalid")
-    if scope.get("phase_status") != "verified":
-        return None, "expected_phase_unverified"
-    profile_sha256 = scope["effective_profile"]["profile_sha256"]
-    raw_proof = scope.get("phase_proof")
-    if raw_proof is None:
-        return None, "expected_phase_proof_unverified"
     try:
-        proof = expected_checks.validate_phase_proof(
-            raw_proof,
-            scope_id=scope["scope_id"],
-            expected_set_ref=scope["expected_set_ref"],
-            phase=phase,
-            profile_sha256=profile_sha256,
+        return authority_records._verify_phase_authority(
+            scope,
+            universe,
+            phase_authority,
+            validate_phase_proof=expected_checks.validate_phase_proof,
+            projection_evaluation=_projection_evaluation(universe),
         )
-    except expected_checks.ExpectedError:
-        return None, "expected_phase_proof_invalid"
-    context = {
-        "scope_id": scope["scope_id"],
-        "expected_set_ref": scope["expected_set_ref"],
-        "phase": phase,
-        "profile_sha256": profile_sha256,
-        "universe_ref": universe["universe_ref"],
-        "phase_proof": copy.deepcopy(proof),
-        "proof_ref": proof["proof_ref"],
-        "evaluation": _projection_evaluation(universe),
-    }
-    try:
-        decision = phase_authority(context)
-    except (KeyError, RuntimeError, TypeError, ValueError):
-        return None, "expected_phase_authority_error"
-    if not isinstance(decision, dict) or (
-        decision.get("status") != "verified"
-        or decision.get("scope_id") != scope["scope_id"]
-        or decision.get("expected_set_ref") != scope["expected_set_ref"]
-        or decision.get("phase") != phase
-        or decision.get("profile_sha256") != profile_sha256
-        or decision.get("universe_ref") != universe["universe_ref"]
-        or decision.get("proof_ref") != proof["proof_ref"]
-    ):
-        return None, "expected_phase_authority_rejected"
-    try:
-        issuer_ref = _evidence_ref(
-            decision.get("issuer_ref"), "expected_phase_authority_rejected"
-        )
-        verification_ref = _evidence_ref(
-            decision.get("verification_ref"), "expected_phase_authority_rejected"
-        )
-    except RequiredAssessmentError:
-        return None, "expected_phase_authority_rejected"
-    return (
-        {
-            "status": "verified",
-            "scope_id": scope["scope_id"],
-            "expected_set_ref": scope["expected_set_ref"],
-            "phase": phase,
-            "profile_sha256": profile_sha256,
-            "universe_ref": universe["universe_ref"],
-            "proof_ref": proof["proof_ref"],
-            "issuer_ref": copy.deepcopy(issuer_ref),
-            "verification_ref": copy.deepcopy(verification_ref),
-        },
-        None,
-    )
+    except authority_records.AuthorityError as error:
+        raise RequiredAssessmentError(error.code) from None
 
 
 def _verify_universe_authority(
@@ -1830,97 +1762,18 @@ def _verify_universe_authority(
     universe_verified=True,
 ):
     """Verify the Obligations Universe issuer and governance closure authority."""
-    if universe_authority is None:
-        if contract_sample:
-            return None, None
-        return None, "universe_issuer_authority_missing"
-    if not callable(universe_authority):
-        raise RequiredAssessmentError("universe_authority_invalid")
-    profile = universe["profile"]
-    profile_sha256 = profile["profile_sha256"]
-    governance = universe["governance_domain"]
-    context = {
-        "universe_ref": universe["universe_ref"],
-        "profile": copy.deepcopy(profile),
-        "profile_sha256": profile_sha256,
-        "authority": {
-            "status": universe["authority"]["status"],
-            "source_ref": copy.deepcopy(universe["authority"]["source_ref"]),
-            "approved_at": universe["authority"]["approved_at"].isoformat(),
-            "effective_at": universe["authority"]["effective_at"].isoformat(),
-            "evaluated_at": universe["authority"]["evaluated_at"].isoformat(),
-        },
-        "governance_domain": copy.deepcopy(governance),
-        "evaluation": _projection_evaluation(universe),
-        "scope_id": scope["scope_id"],
-        "expected_set_ref": scope["expected_set_ref"],
-    }
     try:
-        decision = universe_authority(context)
-    except (KeyError, RuntimeError, TypeError, ValueError):
-        return None, "universe_issuer_error"
-    if not isinstance(decision, dict) or (
-        decision.get("status") != "verified"
-        or decision.get("universe_ref") != universe["universe_ref"]
-        or decision.get("profile_sha256") != profile_sha256
-        or decision.get("scope_id") != scope["scope_id"]
-        or decision.get("expected_set_ref") != scope["expected_set_ref"]
-        or (
-            decision.get("profile_ref") is not None
-            and decision.get("profile_ref") != profile["profile_ref"]
+        return authority_records._verify_universe_authority(
+            universe,
+            scope,
+            universe_authority,
+            projection_evaluation=_projection_evaluation(universe),
+            contract_sample=contract_sample,
+            authority_verified=authority_verified,
+            universe_verified=universe_verified,
         )
-        or (
-            decision.get("profile_revision") is not None
-            and decision.get("profile_revision") != profile["profile_revision"]
-        )
-        or (
-            decision.get("approval_source") is not None
-            and decision.get("approval_source") != profile["approval_source"]
-        )
-        or (
-            decision.get("approval_digest") is not None
-            and decision.get("approval_digest") != profile["approval_digest"]
-        )
-        or (
-            decision.get("authority_source_ref") is not None
-            and decision.get("authority_source_ref")
-            != universe["authority"]["source_ref"]
-        )
-        or (
-            decision.get("closure_ref") is not None
-            and decision.get("closure_ref") != governance["closure_ref"]
-        )
-    ):
-        return None, "universe_issuer_unverified"
-    try:
-        issuer_ref = _evidence_ref(
-            decision.get("issuer_ref"), "universe_issuer_unverified"
-        )
-        verification_ref = _evidence_ref(
-            decision.get("verification_ref"), "universe_issuer_unverified"
-        )
-    except RequiredAssessmentError:
-        return None, "universe_issuer_unverified"
-    if not authority_verified or not universe_verified:
-        return None, None
-    return (
-        {
-            "status": "verified",
-            "universe_ref": universe["universe_ref"],
-            "profile_ref": copy.deepcopy(profile["profile_ref"]),
-            "profile_revision": profile["profile_revision"],
-            "approval_source": profile["approval_source"],
-            "profile_sha256": profile_sha256,
-            "approval_digest": profile["approval_digest"],
-            "authority_source_ref": copy.deepcopy(universe["authority"]["source_ref"]),
-            "closure_ref": copy.deepcopy(governance["closure_ref"]),
-            "scope_id": scope["scope_id"],
-            "expected_set_ref": scope["expected_set_ref"],
-            "issuer_ref": copy.deepcopy(issuer_ref),
-            "verification_ref": copy.deepcopy(verification_ref),
-        },
-        None,
-    )
+    except authority_records.AuthorityError as error:
+        raise RequiredAssessmentError(error.code) from None
 
 
 def authenticate_obligations_universe(

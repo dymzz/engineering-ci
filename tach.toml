@@ -16,7 +16,15 @@ depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.admission"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.reconciliation", "engineering_ci.execution", "engineering_ci.identity.wire", "engineering_ci.source_inventory"]
+depends_on = ["engineering_ci.check_contract", "engineering_ci.reconciliation", "engineering_ci.execution", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
+
+[[modules]]
+path = "engineering_ci.authority"
+depends_on = []
+
+[[modules]]
+path = "engineering_ci.authority.records"
+depends_on = ["engineering_ci.identity.time", "engineering_ci.identity.wire"]
 
 [[modules]]
 path = "engineering_ci.check_contract"
@@ -84,7 +92,7 @@ depends_on = ["engineering_ci.native_producer", "engineering_ci.workflow_analysi
 
 [[modules]]
 path = "engineering_ci.expected_checks"
-depends_on = ["engineering_ci.hygiene", "engineering_ci.check_contract", "engineering_ci.workflow_analysis", "engineering_ci.selection", "engineering_ci.sources", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci._io"]
+depends_on = ["engineering_ci.hygiene", "engineering_ci.check_contract", "engineering_ci.workflow_analysis", "engineering_ci.selection", "engineering_ci.sources", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci._io", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.git_source"
@@ -112,7 +120,7 @@ depends_on = ["engineering_ci.check_contract", "engineering_ci.git_source", "eng
 
 [[modules]]
 path = "engineering_ci.local_actions_handoff"
-depends_on = ["engineering_ci.identity.wire"]
+depends_on = ["engineering_ci.identity.wire", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.identity"
@@ -180,7 +188,7 @@ depends_on = ["engineering_ci._paths"]
 
 [[modules]]
 path = "engineering_ci.required_assessment"
-depends_on = ["engineering_ci.admission", "engineering_ci.expected_checks", "engineering_ci.reconciliation", "engineering_ci.identity.wire"]
+depends_on = ["engineering_ci.admission", "engineering_ci.expected_checks", "engineering_ci.reconciliation", "engineering_ci.identity.wire", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.required_assessment_check"
@@ -196,7 +204,7 @@ depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.github
 
 [[modules]]
 path = "engineering_ci.required_assessment_publish"
-depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.identity.wire"]
+depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.identity.wire", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.required_assessment_release"
@@ -208,7 +216,7 @@ depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "e
 
 [[modules]]
 path = "engineering_ci.selection"
-depends_on = ["engineering_ci.semconv_registry", "engineering_ci.check_contract", "engineering_ci.plan_contract", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci._paths", "engineering_ci.expected_checks", "engineering_ci.sources", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci", "engineering_ci.identity.digest", "engineering_ci.configuration.binding", "engineering_ci.configuration.wire", "engineering_ci._io", "engineering_ci.source_inventory"]
+depends_on = ["engineering_ci.semconv_registry", "engineering_ci.check_contract", "engineering_ci.plan_contract", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci._paths", "engineering_ci.expected_checks", "engineering_ci.sources", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci", "engineering_ci.identity.digest", "engineering_ci.configuration.binding", "engineering_ci.configuration.wire", "engineering_ci._io", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.semconv_registry"

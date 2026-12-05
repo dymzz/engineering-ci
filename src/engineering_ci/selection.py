@@ -37,6 +37,7 @@ from engineering_ci._paths import (
     read_source_entry,
     stat_source_file,
 )
+from engineering_ci.authority import records as authority_records
 from engineering_ci.configuration import binding
 from engineering_ci.configuration import wire as config_wire
 from engineering_ci.git_source import eci_source_contract
@@ -581,8 +582,12 @@ def _parse_effective_profile_approvals(raw):
     if not raw or any(not isinstance(item, dict) for item in raw):
         raise SelectionError("effective_profile_policy_invalid")
     approvals = [_parse_effective_profile_policy(item) for item in raw]
-    if len({item["approval_digest"] for item in approvals}) != len(approvals):
-        raise SelectionError("effective_profile_policy_duplicate_approval")
+    try:
+        authority_records.index_effective_profile_approvals(
+            approvals, duplicate_code="effective_profile_policy_duplicate_approval"
+        )
+    except authority_records.AuthorityError as error:
+        raise SelectionError(error.code) from None
     return approvals
 
 
