@@ -2,26 +2,44 @@
 
 [#182](https://github.com/dymzz/engineering-ci/issues/182) 交付供 [#183](https://github.com/dymzz/engineering-ci/issues/183) 使用的实际候选 J。固定设计输入见 [#181](https://github.com/dymzz/engineering-ci/issues/181) 的 v1.1.1 原包，SHA-256 为 `2b954ba59e0e5df38093e952cb4bd29bcf6285373a455f5ec870cd742bd9c448`。按 §29.4 和 `metadata.v111.effective.ip00_design_handoff` 对账。实际 Git 引用、净差分和证据摘要见 [observations.json](observations.json)。
 
-[PR #190 的复审回执](https://github.com/dymzz/engineering-ci/pull/190#pullrequestreview-6202989499)明确允许 J 作为 #183 的实施基线。#182 的完整验收按 F01-R1 核对合成原件、定向回归的归属和独立读回。#183 的公共合同及运行时验收由 #183 单独结算。
+[PR #190 的最新复审回执](https://github.com/dymzz/engineering-ci/pull/190#pullrequestreview-6204799445)以 `c62b051` 为锚点，确认 J 可作为 #183 实施基线并核销 F02。F01-R1 和 F10 的修订与原件如下，等候 #182 复核。
+
+## F01-R1 与 F10 修订
+
+**使用范围。** [Windows 复审原件包](originals/windows-review-e9e7d6f.zip)对应修复候选 [e9e7d6f](https://github.com/dymzz/engineering-ci/commit/e9e7d6f5f2588964f96fa26ef123d03cadf17bf7)，Tree `4153eb558b9619500449451676973af9b7ba0184`。受管 Overlay 验证覆盖 `source_members`，报告记录 `source_limit=input_closure_not_proven`。完整输入闭包、严格 Expected 与跨次复用各需独立证据。综合 Windows Verify 和 #176 Actions 的原件仍锚定下文的历史 J。
+
+### F01-R1 受管环境与物化 Overlay
+
+- 通过 Windows 标准 Python CLI 执行 Select 和 Execute。夹具使用 `e9e7d6f` 的实际 `pyproject.toml`、`uv.lock`、受管 Source 声明和报告插件。原件中的夹具 Git bundle 保留基线与目标 Tree，`fixture-inputs.json` 记录对应文件的字节摘要与删除项。
+- 启动器 argv 实际包含物化视图的 `uv.lock` 和原检出路径。相同调用内，pytest 以现有依赖-only uv 环境的 Python 3.14.3、pytest 9.0.3 执行 `tests/test_consume.py::test_materialized_managed_overlay`。进程观察核对了实际 cwd、解释器、前缀、锁字节、候选导入位置、生成后的 `payload.txt`，以及忽略别名和已删除模块均未进入消费视图。
+- `f01-managed/execute.stdout.json` 保留原始 Execute Report，`invocation/` 保留同次 Metadata、Summary、ReportLog、JUnit 和进程观察。pytest 原生、启动器外层和 Execute 退出均为 0。首次探针在报告插件取走目录变量后抛出 `KeyError`，退出 1。修正探针的记录位置后复跑同一实现和环境，发布包对应通过的调用。
+- 旧 `overlay-j/` 的独立消费者调用继续证明该入口语义。忽略的显式测试路径被拒绝、生成目标有效交付的既有对照沿用 J 的 12 个节点及 #176 原件。新增的同次 Report 衔接 #173、#66、#52、#86 的 X02 义务，也供 #167 AC11 与 #178 按实际范围复用。
+
+### F10 原生测试的实现身份
+
+- [Host Execute](../../../src/engineering_ci/execution.py) 与 [Dagger 结果适配](../../../.dagger/src/engineering_ci_module/native_results.py) 共用实际 Source 读取器的实现来源，摘要包含 `_paths.py`。Host 保留锁定 pytest 启动器和 Git 源码辅助文件，Dagger 纳入其实际 Source 过滤规则。两处沿用 [native_producer](../../../src/engineering_ci/native_producer.py) 的摘要构造，在 Source 核验前读摘要并在原生调用后复核。
+- 读取不可用或调用期间来源变化时，报告继续保留原生退出，实现身份不可用于 Admission。Windows 定向 pytest 共 29 个节点通过，覆盖读取行为变化、旧批准键失配及调用期间变化。Dagger 适配用例使用测试替身。该 pytest Report 的绑定范围为 `process_local`，Source 观察为 `unknown`，候选检出归属另由原件中的执行前后 Git 记录证明。
+- 锁定 Ruff 检查通过。Lefthook Index 的 `forwarding` 和 `whitespace` 通过，`index-hook/receipt.json` 的对账状态为 `matched`。对应命令、两个原生报告目录、Index Receipt 和 ZIP 成员校验均可从[原件包](originals/windows-review-e9e7d6f.zip)读取。
+- 关系变更归 #182 X02 与本次回执两个 Finding。通用 ImplementationKey 和批准索引由 [#183 IP06.A1](https://github.com/dymzz/engineering-ci/issues/183) 承接，完整 NativeInvocation 生命周期由 [#185 IP07.B1](https://github.com/dymzz/engineering-ci/issues/185) 承接。下一步是按本次原件复核 #182 的两个验收项。
 
 ## 实际候选
 
 J 是隔离 worktree `codex/eci-182-ip00` 检出的 [e98e8ce](https://github.com/dymzz/engineering-ci/commit/e98e8ce263bd1ace4989eaf857b438756c6e4ddd)，Tree 为 `6d2d9fdeb295e388ddbf8237f968029dc82c8864`。该提交合入已验收的 #176，两个父提交分别是 `6e23eba` 和 `3b7ab34`。#175 的实际合并提交 `4ccc55f` 已在祖先链中。J 的父提交和 Tree 与 #176 最终 CI 的真实合并候选 `682de9f` 一致。
 
-设计冻结的 `3bfc090`、`1dcece1`、`69519dd` 是历史比较对象。对各自真实 merge-base 比较后，文件交集为六处。J 相对 `3bfc090` 的累计文本净差分为 +9,874/-1,163，包含继承的实现、测试及文档。IP00 本次的交付差分为候选证据与交接，生产代码净差分为零。
+设计冻结的 `3bfc090`、`1dcece1`、`69519dd` 是历史比较对象。对各自真实 merge-base 比较后，文件交集为六处。J 相对 `3bfc090` 的累计文本净差分为 +9,874/-1,163，包含继承的实现、测试及文档。首轮 IP00 证据交付到 `c62b051` 时生产代码净差分为零，F10 的实现修订从 `e9e7d6f` 开始。
 
 以已留存的 `git show --remerge-diff 54e8021` 核对实际合成。三处冲突是 `selection.py`、`execution.py`、`guides/common-tasks.md`。Dagger 的 `main.py`、测试和属性规则也按交集逐一核对。[合成原件包](originals/git-synthesis-54e8021.zip)含 `accepted-merge-resolution.patch`、六路径差分、逐路径 `numstat`、原始 Git 对账和 `SHA256SUMS`。10 个既有 patch 与 numstat 的字节均与交接记录相符。
 
 | 实际冲突 | J 上的保留位置和退出路径 |
 | --- | --- |
 | `selection.py` | [`run_tests`](../../../src/engineering_ci/selection.py#L4783) 同时保留 `source_checkout` 与 `source_overlay`，先验证并物化 Index 或 Tree，再由 [`_host_pytest_targets`](../../../src/engineering_ci/selection.py#L4755) 选出实际目标。pytest 转到绑定的 launcher，旧合成中的直接 `python -m pytest` 路径退出。 |
-| `execution.py` | 有生成依赖边的 [`selection.run_tests` 调用](../../../src/engineering_ci/execution.py#L7087)同时传入原检出和实际消费视图选项。[`_observe_test_source`](../../../src/engineering_ci/execution.py#L6632)记录消费对象，[`_record_test_execution`](../../../src/engineering_ci/execution.py#L6697)保存原生退出和拒绝。[`_finalize_report`](../../../src/engineering_ci/execution.py#L7243)使用实际框架的实现来源，退出了给非 pytest 一律加 pytest launcher 摘要的分支。 |
+| `execution.py` | 有生成依赖边的 [`selection.run_tests` 调用](https://github.com/dymzz/engineering-ci/blob/e98e8ce263bd1ace4989eaf857b438756c6e4ddd/src/engineering_ci/execution.py#L7087)同时传入原检出和实际消费视图选项。J 上的 `_observe_test_source` 记录消费对象，`_record_test_execution` 保存原生退出和拒绝。`_finalize_report` 使用实际框架的实现来源，退出了给非 pytest 一律加 pytest launcher 摘要的分支。 |
 | `guides/common-tasks.md` | [Tach 定向命令](../../../guides/common-tasks.md#本仓-tach-与受影响测试)保留 `select --validate-tach`、检查 Plan 再执行的流程。Selection 和 Execute 均从[受管 Python 入口](../../../src/engineering_ci/cli/__main__.py)进入，指南中依赖外部安装的 `uv run engineering-ci select` 与裸 `engineering-ci execute` 示例退出。 |
 
 | 交集路径 | J 上的实际保留、退出和引用 |
 | --- | --- |
 | [selection.py](../../../src/engineering_ci/selection.py#L4783) | `run_tests` 拒绝不匹配的 Index/Tree，物化 Tree，再接入已验证的 Overlay。目标由 `pytest_target_identity` 和 `_host_pytest_targets` 从绑定 Source 解析。实际 cwd、Source、适用锁和映射后的导入路径交给 #175 launcher。早期 #176 的 Host 直启 `python -m pytest` 路径已退出，unittest 保持原生调用。 |
-| [execution.py](../../../src/engineering_ci/execution.py#L7073) | 有/无依赖边的两处 `run_tests` 调用接入同一个 `_record_test_execution`。[`_observe_test_source`](../../../src/engineering_ci/execution.py#L6632) 在清理前记录实际消费视图，[`_finalize_report`](../../../src/engineering_ci/execution.py#L7243) 消费同次观察及生成输入引用。原生退出、拒绝、未确认完成各自归类。 |
+| [J 上的 execution.py](https://github.com/dymzz/engineering-ci/blob/e98e8ce263bd1ace4989eaf857b438756c6e4ddd/src/engineering_ci/execution.py#L7073) | 有/无依赖边的两处 `run_tests` 调用接入同一个 `_record_test_execution`。`_observe_test_source` 在清理前记录实际消费视图，`_finalize_report` 消费同次观察及生成输入引用。原生退出、拒绝、未确认完成各自归类。 |
 | [Dagger main.py](../../../.dagger/src/engineering_ci_module/main.py#L1430) | `_run_pytest` 使用容器自己的 Source、uv 和原生选择参数。依据后续 F09 裁决，在容器中复用独立启动记录协议。Host 的 `run_pytest` 包装和路径仍归 Host。实现摘要包含实际调用的 `execution.py`。 |
 | [test_selection.py](../../../tests/test_selection.py#L1829) | 合成保留受管工具就绪、独立消费者路径及 argv、忽略别名、合法生成目标及 cleanup 后报告交付。跨文件补充真正 pytest exit 4、工具拒绝、实际消费视图和 Dagger 实现摘要。 |
 | [.gitattributes](../../../.gitattributes) | 壳入口强制 LF。Tach 原生配置和原始验证包分别绑定明示字节。实际 `git check-attr` 读到 `scripts/engineering-ci.sh` 为 LF，#176 的 Dagger 证据 tar.gz 为 `-text`。 |
@@ -64,6 +82,8 @@ python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/ip00/f
 | J 实施基线 | `e98e8ce` | `6d2d9fd` | `6e23eba`、`3b7ab34` |
 | #176 核心 Job 实际检出 | `682de9f` | `6d2d9fd` | `6e23eba`、`3b7ab34` |
 | #190 被审证据提交 | `3b9c5be` | `82380d9` | `568812c` |
+| 最新回执锚点 | `c62b051` | `abdb4f7` | `3b9c5be` |
+| F10 修复及 F01-R1 验证候选 | `e9e7d6f` | `4153eb5` | `c62b051` |
 
 [Git 对象与 CI Attempt 对照](originals/ci-attempt-47406983038-1.json)保存完整标识、实际命令和核心 Job 的 checkout 日志片段。Run `47406983038` Attempt 1 的 API head 为 `3b7ab34`，核心 `sync-tool-tests` 实际检出 `682de9f`。五个 Job 的结论均为 success。J 与 `682de9f` 的相同 Tree 和父提交支持适用源码证据复用。Windows 本地 Verify、定向 pytest 和该 CI Attempt 各自保留自己的调用身份。
 

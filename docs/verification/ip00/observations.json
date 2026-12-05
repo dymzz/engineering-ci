@@ -247,5 +247,56 @@
       "outer_exit_code": 1,
       "pytest_native_exit_code": 0
     }
+  },
+  "review_6204799445": {
+    "review": "https://github.com/dymzz/engineering-ci/pull/190#pullrequestreview-6204799445",
+    "reviewed_head": "c62b0519b426618b6df547c95cb2a2e3a9c5a451",
+    "candidate": "e9e7d6f5f2588964f96fa26ef123d03cadf17bf7",
+    "candidate_tree": "4153eb558b9619500449451676973af9b7ba0184",
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-review-e9e7d6f.zip",
+      "sha256": "e8f2751d5c4aeeb258f856f47e5810698de9a3f534b46501ed4a55a7621e0065",
+      "size_bytes": 258666,
+      "members": 38,
+      "manifest_member": "SHA256SUMS"
+    },
+    "managed_overlay": {
+      "proof_member": "f01-managed/focused-proof.json",
+      "fixture_commit": "b7459477ed6efdc9634fdc2d377d5c75c7aa6b1b",
+      "fixture_tree": "058f2fdf2ded91ec1fff8ca8173a827bff03689e",
+      "lock_sha256": "307e9665e09991ce8a9ef8192e8893a1ea14b3586ef8eabf21b525c77cb24bb3",
+      "source_scope": "source_members",
+      "source_limit": "input_closure_not_proven",
+      "generated_input_sha256": "e0cb800a5ccda4cb1b2ad7990de082aaa1e40e771898c0bcb28fcb23c261e422",
+      "fixture_ignored_members": [
+        "src/engineering_ci/ip00_retired.py",
+        "tests.test_consume/test_wrong.py"
+      ],
+      "invocation": "20261206T020152-8c14e842",
+      "node": "tests/test_consume.py::test_materialized_managed_overlay",
+      "native_exit_code": 0,
+      "launcher_outer_exit_code": 0,
+      "execute_exit_code": 0
+    },
+    "implementation_regressions": {
+      "host_implementation": {
+        "implementation_id": "engineering-ci/host/tests",
+        "implementation_sha256": "a2dd23cc5c6a2513240dec57229d0d1f2e3b60e49cb312ff3526a05e2d02b910",
+        "implementation_version": "1"
+      },
+      "invocation": "20261206T020044-1e280c0a",
+      "summary_member": "f10-targeted/invocation/summary.json",
+      "completed_nodes": 29,
+      "native_exit_code": 0,
+      "invocation_binding_scope": "process_local",
+      "source_observation": {
+        "reason": "not_observed_by_report_plugin",
+        "status": "unknown"
+      },
+      "dagger_scope": "adapter regressions using test doubles",
+      "index_invocation": "invocation:511e0d75ba9f420d9f1c98322a9fa335",
+      "index_receipt_member": "index-hook/receipt.json",
+      "index_receipt_status": "matched"
+    }
   }
 }
