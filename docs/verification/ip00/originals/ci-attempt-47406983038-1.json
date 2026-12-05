@@ -1,0 +1,118 @@
+{
+  "joint_source": {
+    "commit": "e98e8ce263bd1ace4989eaf857b438756c6e4ddd",
+    "tree": "6d2d9fdeb295e388ddbf8237f968029dc82c8864",
+    "parents": [
+      "6e23ebac8ad92f6818bea2986efb0996ab86399e",
+      "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b"
+    ],
+    "command": [
+      "git",
+      "show",
+      "-s",
+      "--format=%H %T %P",
+      "e98e8ce263bd1ace4989eaf857b438756c6e4ddd"
+    ]
+  },
+  "reviewed_evidence_head": {
+    "commit": "3b9c5be4c9ba9e3be5ee92e6ea14dbdfa622dc92",
+    "tree": "82380d9298fdf951bb30815af63f44aafd5fd591",
+    "parents": [
+      "568812cc06c392e699aaf60e2e0ea64c5503a950"
+    ],
+    "command": [
+      "git",
+      "show",
+      "-s",
+      "--format=%H %T %P",
+      "3b9c5be4c9ba9e3be5ee92e6ea14dbdfa622dc92"
+    ]
+  },
+  "ci_merge_candidate": {
+    "commit": "682de9fc3a8e2c935d315be5970262c4478df801",
+    "tree": "6d2d9fdeb295e388ddbf8237f968029dc82c8864",
+    "parents": [
+      "6e23ebac8ad92f6818bea2986efb0996ab86399e",
+      "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b"
+    ],
+    "url": "https://github.com/dymzz/engineering-ci/commit/682de9fc3a8e2c935d315be5970262c4478df801"
+  },
+  "ci_run_attempt": {
+    "id": 47406983038,
+    "run_attempt": 1,
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "head_sha": "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b",
+    "head_branch": "codex/eci-162-a2-adoption",
+    "run_started_at": "2026-12-04T19:18:51Z",
+    "html_url": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038"
+  },
+  "jobs": [
+    {
+      "id": 145300058225,
+      "name": "change-applicability / candidate scope",
+      "run_attempt": 1,
+      "head_sha": "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b",
+      "conclusion": "success",
+      "html_url": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038/job/145300058225"
+    },
+    {
+      "id": 145300058679,
+      "name": "dagger-native-telemetry / a1-gate",
+      "run_attempt": 1,
+      "head_sha": "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b",
+      "conclusion": "success",
+      "html_url": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038/job/145300058679"
+    },
+    {
+      "id": 145300221776,
+      "name": "version-metadata",
+      "run_attempt": 1,
+      "head_sha": "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b",
+      "conclusion": "success",
+      "html_url": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038/job/145300221776"
+    },
+    {
+      "id": 145300221806,
+      "name": "sync-tool-tests",
+      "run_attempt": 1,
+      "head_sha": "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b",
+      "conclusion": "success",
+      "html_url": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038/job/145300221806"
+    },
+    {
+      "id": 145300221838,
+      "name": "python-ci / checks",
+      "run_attempt": 1,
+      "head_sha": "3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b",
+      "conclusion": "success",
+      "html_url": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038/job/145300221838"
+    }
+  ],
+  "core_checkout": {
+    "job_id": 145300221806,
+    "command": [
+      "gh",
+      "run",
+      "view",
+      "47406983038",
+      "--repo",
+      "dymzz/engineering-ci",
+      "--attempt",
+      "1",
+      "--job",
+      "145300221806",
+      "--log"
+    ],
+    "actual_head": "682de9fc3a8e2c935d315be5970262c4478df801",
+    "native_log_excerpt": [
+      "sync-tool-tests\tRun actions/checkout@v7.0.1\t2026-12-04T19:19:19.7000893Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +682de9fc3a8e2c935d315be5970262c4478df801:refs/remotes/pull/176/merge",
+      "sync-tool-tests\tRun actions/checkout@v7.0.1\t2026-12-04T19:19:21.0136779Z [command]/usr/bin/git log -1 --format=%H",
+      "sync-tool-tests\tRun actions/checkout@v7.0.1\t2026-12-04T19:19:21.0157420Z 682de9fc3a8e2c935d315be5970262c4478df801"
+    ]
+  },
+  "same_tree": true,
+  "same_parents": true,
+  "assertion_scope": "Git source equivalence for applicable evidence reuse"
+}
