@@ -2,6 +2,7 @@
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -20,6 +21,7 @@ from engineering_ci import (
     pytest_tool,
     reconciliation,
     selection,
+    source_inventory,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2822,6 +2824,91 @@ def test_execute_fingerprints_the_pytest_git_path_filter(repo, tmp_path, monkeyp
     assert (
         original_impl["implementation_sha256"] != changed_impl["implementation_sha256"]
     )
+    approved = {
+        **original_impl,
+        "check_id": original["check_id"],
+        "definition_version": original["definition_version"],
+    }
+    policy = {"approved_implementations": [approved]}
+    assert (
+        admission._approved_implementation(policy, original, original_impl) == approved
+    )
+    assert admission._approved_implementation(policy, changed, changed_impl) is None
+
+
+@pytest.mark.parametrize("during_execution", [False, True], ids=["before", "during"])
+def test_execute_observes_the_source_member_reader(
+    repo, tmp_path, monkeypatch, during_execution
+):
+    root, head = repo
+    tree = run(root, "rev-parse", "HEAD^{tree}").strip()
+    value = plan(
+        ["tests/test_pkg.py"],
+        framework="pytest",
+        git={"snapshot": "commit", "head_commit": head, "execution_tree": tree},
+    )
+    helper = tmp_path / "_paths.py"
+    source = Path(_paths.__file__).read_text(encoding="utf-8").encode()
+    helper.write_bytes(source)
+    monkeypatch.setattr(_paths, "__file__", str(helper))
+    original = execution.execute(value, root=root)["tests"]
+    assert original["exit_code"] == 0, original
+    assert original["source_ref"]["scope_kind"] == "source_members"
+
+    changed_source = source.replace(
+        b"            observed.sha256,\n",
+        (
+            b"            hashlib.sha256((observed.sha256 or '').encode() "
+            b"+ b'changed member bytes').hexdigest(),\n"
+        ),
+        1,
+    )
+    assert changed_source != source
+    if during_execution:
+        run_native = selection.run_tests
+
+        def change_after_native(*args, **kwargs):
+            code = run_native(*args, **kwargs)
+            helper.write_bytes(changed_source)
+            return code
+
+        monkeypatch.setattr(selection, "run_tests", change_after_native)
+    else:
+        helper.write_bytes(changed_source)
+        spec = importlib.util.spec_from_file_location(
+            "engineering_ci._paths_tampered", helper
+        )
+        tampered = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tampered)
+        monkeypatch.setattr(
+            source_inventory,
+            "observe_member",
+            tampered.observe_member,
+        )
+
+    changed = execution.execute(value, root=root)["tests"]
+    assert changed["native_result"]["native_exit_code"] == 0, changed
+    if during_execution:
+        assert changed["source_ref"] == original["source_ref"]
+        assert changed["implementation_observation"] == "changed_during_execution"
+        with pytest.raises(
+            admission._EvidenceFailure, match="verification_implementation_missing"
+        ):
+            admission._implementation(changed)
+        return
+
+    assert (
+        changed["source_ref"]["content_digest"]
+        != original["source_ref"]["content_digest"]
+    )
+    key = "engineering_ci/_paths.py"
+    assert (
+        changed["implementation_sources"][key]
+        == hashlib.sha256(changed_source).hexdigest()
+    )
+    original_impl = original["verification_implementation"]
+    changed_impl = changed["verification_implementation"]
+    assert original_impl != changed_impl
     approved = {
         **original_impl,
         "check_id": original["check_id"],

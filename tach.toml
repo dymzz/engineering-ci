@@ -76,7 +76,7 @@ depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.execution"
-depends_on = ["engineering_ci.native_producer", "engineering_ci.workflow_analysis", "engineering_ci.plan_contract", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci._paths", "engineering_ci.git_source", "engineering_ci.sources", "engineering_ci.selection", "engineering_ci.security_policy", "engineering_ci.hygiene", "engineering_ci", "engineering_ci.configuration.binding", "engineering_ci.source_inventory"]
+depends_on = ["engineering_ci.native_producer", "engineering_ci.workflow_analysis", "engineering_ci.plan_contract", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci._io", "engineering_ci._paths", "engineering_ci.git_source", "engineering_ci.sources", "engineering_ci.selection", "engineering_ci.security_policy", "engineering_ci.hygiene", "engineering_ci", "engineering_ci.configuration.binding", "engineering_ci.source_inventory"]
 
 [[modules]]
 path = "engineering_ci.expected_checks"

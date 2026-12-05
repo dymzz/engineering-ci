@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from engineering_ci import check_contract, plan_contract, weaver_tool
+from engineering_ci import _paths, admission, check_contract, plan_contract, weaver_tool
 from engineering_ci import execution as host_execution
 
 MODULE = Path(__file__).resolve().parents[1] / ".dagger/src/engineering_ci_module"
@@ -589,6 +589,7 @@ def test_artifact_identity_query_failure_keeps_completed_native_test_exit(module
             "unittest",
             ["tests.test_native"],
             artifacts=UnavailableIdentity(),
+            implementation_before=adapter.implementation("tests"),
         )
     )
     assert item["status"] == "failed" and item["exit_code"] == 1
@@ -2333,13 +2334,24 @@ def _plan_git_identity(snapshot):
     }
 
 
-@pytest.mark.parametrize("module_name", ["selection", "execution"])
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "selection",
+        "execution",
+        "_io",
+        "_paths",
+        "git_source",
+        "source_inventory",
+        "ci_check_inputs",
+    ],
+)
 def test_dagger_pytest_implementation_digest_tracks_shared_source_proof(
     modules, monkeypatch, tmp_path, module_name
 ):
     _, collector = modules
     adapter = _ContractNativeDouble(collector).adapter
-    module = getattr(adapter, module_name)
+    module = importlib.import_module("engineering_ci." + module_name)
     source = Path(module.__file__)
     original, original_sources = adapter.implementation("tests")
     name = f"engineering_ci/{module_name}.py"
@@ -2354,6 +2366,48 @@ def test_dagger_pytest_implementation_digest_tracks_shared_source_proof(
     assert {
         key for key in original_sources if original_sources[key] != changed_sources[key]
     } == {name}
+    definition = check_contract.definition_for("pytest")
+    check = {
+        "check_id": definition.check_id,
+        "definition_version": definition.definition_version,
+    }
+    approved = {**check, **original}
+    policy = {"approved_implementations": [approved]}
+    assert admission._approved_implementation(policy, check, original) == approved
+    assert admission._approved_implementation(policy, check, changed) is None
+
+
+def test_dagger_retains_native_exit_if_implementation_changes(
+    modules, monkeypatch, tmp_path
+):
+    _, collector = modules
+    helper = tmp_path / "_paths.py"
+    helper.write_bytes(Path(_paths.__file__).read_bytes())
+    monkeypatch.setattr(_paths, "__file__", str(helper))
+
+    class ChangedImplementation(_ContractNativeDouble):
+        async def _run_pytest(self, source, version, target, *, _targets):
+            result = await super()._run_pytest(
+                source, version, target, _targets=_targets
+            )
+            with helper.open("ab") as stream:
+                stream.write(b"\n# source changed during native pytest\n")
+            return result
+
+    native = ChangedImplementation(collector)
+    result, _ = asyncio.run(
+        collector._tests(
+            native, MemoryDirectory(), ["tests.test_native"], "pytest", "3.14"
+        )
+    )
+    item = result["tests"]
+    assert native.test_invocations == 1
+    assert item["native_result"]["native_exit_code"] == 0
+    assert item["implementation_observation"] == "changed_during_execution"
+    with pytest.raises(
+        admission._EvidenceFailure, match="verification_implementation_missing"
+    ):
+        admission._implementation(item)
 
 
 def _assert_native_source_identity(report, git):

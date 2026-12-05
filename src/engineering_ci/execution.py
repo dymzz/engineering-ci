@@ -24,6 +24,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import (
+    _io,
+    _paths,
     check_contract,
     expected_checks,
     git_source,
@@ -6499,9 +6501,36 @@ def _blocked_consumer_entry(name, selected_status, reason, blocked_by):
     }
 
 
-def _record_test_execution(report, native, exit_code, *, generated_inputs=()):
+def test_source_implementation_files():
+    """Source observation and member readers used by Host and Dagger tests."""
+    return {
+        "engineering_ci/_io.py": Path(_io.__file__),
+        "engineering_ci/_paths.py": Path(_paths.__file__),
+        "engineering_ci/execution.py": Path(__file__),
+        "engineering_ci/git_source.py": Path(git_source.__file__),
+        "engineering_ci/selection.py": Path(selection.__file__),
+        "engineering_ci/source_inventory.py": Path(source_inventory.__file__),
+    }
+
+
+def _host_test_implementation(framework):
+    files = test_source_implementation_files()
+    if framework == "pytest":
+        from engineering_ci import pytest_tool
+
+        files.update(pytest_tool.implementation_sources())
+    return native_producer.implementation("engineering-ci/host/tests", files)
+
+
+def _run_reported_tests(report, tests, *, framework, generated_inputs=(), **options):
     from engineering_ci import pytest_tool
 
+    read_implementation = functools.partial(_host_test_implementation, framework)
+    before = native_producer.read_test_implementation(read_implementation)
+    native = {}
+    exit_code = selection.run_tests(
+        tests, framework=framework, capture=native, **options
+    )
     report["native_stdout"] = native.get("stdout", "")
     report["native_stderr"] = native.get("stderr", "")
     launch = native.get("launch")
@@ -6521,9 +6550,12 @@ def _record_test_execution(report, native, exit_code, *, generated_inputs=()):
             "exit_code": exit_code,
         }
     )
-    report["tests"] = {**verdict, "observation": native}
+    item = report["tests"] = {**verdict, "observation": native}
+    item["verification_implementation"] = native_producer.retain_test_implementation(
+        item, before, native_producer.read_test_implementation(read_implementation)
+    )
     if generated_inputs:
-        report["tests"]["generated_input_refs"] = generated_inputs
+        item["generated_input_refs"] = generated_inputs
     return verdict["status"] == "unknown"
 
 
@@ -6871,7 +6903,6 @@ def _execute_with_dependencies(
                 "blocked_by": test_blocked_by,
             }
         else:
-            native = {}
             test_options = {}
             generated_refs = generated_input_refs(closure_records, {"kind": "tests"})
             if test_files:
@@ -6889,7 +6920,8 @@ def _execute_with_dependencies(
                 else None
             )
             try:
-                exit_code = selection.run_tests(
+                test_refused = _run_reported_tests(
+                    report,
                     tests,
                     root=root,
                     framework=framework,
@@ -6900,12 +6932,12 @@ def _execute_with_dependencies(
                     else None,
                     index_file=plan["git"].get("index_file"),
                     junit_path=junit_path,
-                    capture=native,
                     full_suite=bool(chosen.get("full_tests")),
                     source_checkout=root.resolve(),
                     observe_source=functools.partial(
                         _observe_test_source, plan, generated_inputs=generated_refs
                     ),
+                    generated_inputs=generated_refs,
                     **test_options,
                 )
             finally:
@@ -6913,9 +6945,6 @@ def _execute_with_dependencies(
                     os.environ.pop("ENGINEERING_CI_ARTIFACT_DIR", None)
                 else:
                     os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = previous_env
-            test_refused = _record_test_execution(
-                report, native, exit_code, generated_inputs=generated_refs
-            )
 
     checks_out = [check_cache[item.get("name")] for item in selected]
     omitted = omitted_hygiene_checks(
@@ -7052,21 +7081,6 @@ def _finalize_report(report, *, plan, root):
         observation = tests["observation"]
         actual = observation.get("execution_source_kind", "worktree")
         consumed_source = (observation.get("source_delivery") or {}).get("source_ref")
-        implementation_sources = {
-            "engineering_ci/execution.py": Path(__file__),
-            "engineering_ci/selection.py": Path(selection.__file__),
-        }
-        if report["framework"] == "pytest":
-            from engineering_ci import pytest_tool
-
-            implementation_sources.update(pytest_tool.implementation_sources())
-        elif actual.startswith("materialized_git_tree"):
-            implementation_sources["engineering_ci/git_source.py"] = Path(
-                git_source.__file__
-            )
-        impl, hashes = native_producer.implementation(
-            "engineering-ci/host/tests", implementation_sources
-        )
         native_producer.test_check(
             tests,
             framework=report["framework"],
@@ -7075,7 +7089,7 @@ def _finalize_report(report, *, plan, root):
             source=consumed_source
             or native_producer.source_reference(report.get("plan"), actual=actual),
             context=report["execution_identity"],
-            impl=impl,
+            impl=tests["verification_implementation"],
             origin=origin,
             artifact_prefix=None,
             generated_inputs=tests.get("generated_input_refs") or (),
@@ -7087,7 +7101,6 @@ def _finalize_report(report, *, plan, root):
                 source=consumed_source,
             ),
         )
-        tests["implementation_sources"] = hashes
         report["checks"].append({"name": report["framework"], **tests})
     delivery = report.get("artifact_delivery")
     if isinstance(delivery, dict):
@@ -7481,7 +7494,6 @@ def execute(
 
     test_refused = False
     if tests:
-        native = {}
         test_expected_tree = (
             expected_tree
             if (
@@ -7490,7 +7502,8 @@ def execute(
             )
             else None
         )
-        exit_code = selection.run_tests(
+        test_refused = _run_reported_tests(
+            report,
             tests,
             root=root,
             framework=framework,
@@ -7501,12 +7514,10 @@ def execute(
             else None,
             index_file=plan["git"].get("index_file"),
             junit_path=junit_path,
-            capture=native,
             full_suite=bool(chosen.get("full_tests")),
             source_checkout=root.resolve(),
             observe_source=functools.partial(_observe_test_source, plan),
         )
-        test_refused = _record_test_execution(report, native, exit_code)
     else:
         report["tests"] = {"status": "not_executed", "exit_code": 3}
 

@@ -391,9 +391,13 @@ async def _tests(
 ):
     """Use the existing pytest computation, or native unittest, exactly once."""
     from engineering_ci import execution as host_execution
+    from engineering_ci import native_producer
 
     from . import native_results, tooling
 
+    implementation_before = native_producer.read_test_implementation(
+        native_results.implementation, "tests"
+    )
     source_excludes = (
         tooling.GIT_CONTEXT_EXCLUDES
         if binding_root is not None
@@ -475,6 +479,7 @@ async def _tests(
             framework,
             targets,
             artifacts=files,
+            implementation_before=implementation_before,
             context=context,
             plan=plan,
             generated_inputs=generated_inputs,
@@ -577,6 +582,7 @@ async def _tests(
         framework,
         targets,
         artifacts=files,
+        implementation_before=implementation_before,
         context=context,
         plan=plan,
         generated_inputs=generated_inputs,

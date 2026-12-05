@@ -76,7 +76,11 @@
     "sha": "682de9fc3a8e2c935d315be5970262c4478df801",
     "tree": "6d2d9fdeb295e388ddbf8237f968029dc82c8864",
     "ci_run": "https://github.com/dymzz/engineering-ci/actions/runs/47406983038",
-    "selected_dagger_and_hook_originals": "https://github.com/dymzz/engineering-ci/tree/3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b/docs/verification/plan-result-sharing/pr-176"
+    "selected_dagger_and_hook_originals": "https://github.com/dymzz/engineering-ci/tree/3b7ab34bc5f27008dabc2e2658d8c37b9daedc2b/docs/verification/plan-result-sharing/pr-176",
+    "identity_readback": {
+      "path": "docs/verification/ip00/originals/ci-attempt-47406983038-1.json",
+      "sha256": "978ec9b3caf6de4537e0809a39e7a97091d34ac9fa1384e38898c7b4cf873b61"
+    }
   },
   "raw_git_artifacts": {
     ".artifacts/ip00/175-advance-intersection.numstat": "ffaa23243d48ba85a829b29bace73207da3bc9558795f1901919ea5ae2b34a47",
@@ -126,7 +130,14 @@
     },
     "readback": {
       "path": ".artifacts/ip00/verify-readback.json",
-      "sha256": "76d23721b5b1ff9a37f02de5bef8d549ce82dec1380488fc8272fd270e51c429"
+      "sha256": "76d23721b5b1ff9a37f02de5bef8d549ce82dec1380488fc8272fd270e51c429",
+      "archive_member": "verify-readback.json"
+    },
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-verify-b7dc9062.zip",
+      "sha256": "148939ec8116c6947a036b347ce74b6632ff76bd6c6bd3a0137dc0d6a1945869",
+      "size_bytes": 541212,
+      "members": 13
     }
   },
   "windows_targeted": {
@@ -136,6 +147,156 @@
     "selected_nodes": 12,
     "elapsed_seconds": 30.632,
     "python": "3.14.3",
-    "pytest": "9.0.3"
+    "pytest": "9.0.3",
+    "invocation": "20261205T034340-49b40b17",
+    "completed_node_ids": [
+      "tests/test_selection.py::test_bound_pytest_target_ignores_local_alias_but_refuses_ignored_explicit_path",
+      "tests/test_selection.py::test_immutable_pytest_consumer_keeps_verified_generated_output",
+      "tests/test_selection.py::test_bound_pytest_keeps_reports_after_source_cleanup[None]",
+      "tests/test_selection.py::test_bound_pytest_keeps_reports_after_source_cleanup[explicit reports]",
+      "tests/test_selection.py::test_bound_pytest_keeps_reports_after_source_cleanup[disabled]",
+      "tests/test_execution.py::test_execute_keeps_native_pytest_exit_four",
+      "tests/test_execution.py::test_execute_keeps_native_check_on_pytest_tool_refusal",
+      "tests/test_execution.py::test_pytest_native_result_retains_consumed_source[base]",
+      "tests/test_execution.py::test_pytest_native_result_retains_consumed_source[overlay]",
+      "tests/test_execution.py::test_pytest_native_result_retains_consumed_source[corrupt-overlay]",
+      "tests/test_plan_result.py::test_dagger_pytest_implementation_digest_tracks_shared_source_proof[selection]",
+      "tests/test_plan_result.py::test_dagger_pytest_implementation_digest_tracks_shared_source_proof[execution]"
+    ],
+    "report_binding_scope": "process_local",
+    "source_observation": {
+      "reason": "not_observed_by_report_plugin",
+      "status": "unknown"
+    },
+    "originals": {
+      ".artifacts/pytest/20261205T034340-49b40b17/metadata.json": "e12fa1d44b0622df4ccd91eb52c1a5d66daac1a71edcd7505b07e56b7d38085e",
+      ".artifacts/pytest/20261205T034340-49b40b17/summary.json": "0a2612dc2d71441ace6335a32fb9fa0f36e582c237e0a7e5a80331677c09649a",
+      ".artifacts/pytest/20261205T034340-49b40b17/pytest-reportlog.jsonl": "195a421e82d3de52a49baf8bcf273f3d42ac0beff7449e13c6e9bd134f922bbe",
+      ".artifacts/pytest/20261205T034340-49b40b17/junit.xml": "a3189816aca20a2ec5754882da228ee1281b99ed4829a08e8a75374f1c4ea616"
+    },
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-targeted-49b40b17.zip",
+      "sha256": "0a7bf553b21bbd4870ac9ee4cb1bb966e00a35ac9d3b74c8a5aae098515b6deb",
+      "size_bytes": 5575,
+      "members": 4
+    },
+    "original_outer_command": {
+      "path": "docs/verification/ip00/originals/windows-targeted-49b40b17-command.json",
+      "sha256": "ac7e091a8cff1679a023e573f689c4654d51daf80a1d405af1cc00f5304688a9"
+    },
+    "requested_environment": "C:/Users/Aurola/AppData/Local/Temp/eci-175-verify-76f047e",
+    "historical_git_context": {
+      "kind": "worktree_reflog_context",
+      "last_head_before_pytest_configure": {
+        "commit": "e98e8ce263bd1ace4989eaf857b438756c6e4ddd",
+        "recorded_at": "2026-12-05T03:39:35+08:00"
+      },
+      "first_head_after_pytest_configure": {
+        "commit": "e148910d2bda783ae8b6615765f9059c6725ade0",
+        "recorded_at": "2026-12-05T03:51:28+08:00"
+      },
+      "dirty_state_at_invocation": null,
+      "actual_executable_and_prefix_recorded_by_this_invocation": false
+    }
+  },
+  "raw_git_archive": {
+    "path": "docs/verification/ip00/originals/git-synthesis-54e8021.zip",
+    "sha256": "3d458a9e2957e08732bf054ac3b0fb08443070232a679c96f75fbf04cd3ce547",
+    "size_bytes": 779360,
+    "members_sha256": {
+      "175-advance-intersection.numstat": "ffaa23243d48ba85a829b29bace73207da3bc9558795f1901919ea5ae2b34a47",
+      "175-advance-intersection.patch": "8207b7124cbc9535ed5cd1c2a50328da36289e62542958456a3580de6403f475",
+      "176-advance-intersection.numstat": "275c30f3ba007a25d6279197c18df87bc58372109a29b21785fb201dd8eb7371",
+      "176-advance-intersection.patch": "adff715e0b5a3957e859e13d8c1cdcf502e794ad90bc4829147434d05eaef6cc",
+      "accepted-merge-resolution.patch": "e9150452b92238acfce6bd760ba6fab4bf2a1ec4e2431940ad618e4d87524419",
+      "design-to-j.numstat": "87903d0f15d5a6b2bbb3aaa2ff9f57c13f3483ae7cf39b16484419a86519875b",
+      "design-to-j.patch": "fd07c485849f9ee7c13ad788b46aa3d61e292cf3df7394df876fa2cda48ed579",
+      "git-reconciliation.json": "816ae4dad7d507fb3ed9dc12ba4ad5501efc784bdec718c3e51027da4c923969",
+      "intersection-at-j.numstat": "3f8c451514441c36ebcf46149f2cd56a83a6b05afd38add1832aa6aaca90d5ee",
+      "intersection-at-j.patch": "7a65aea5cc9a5f44633f8f6bffaa12de71d68284c4ef1fefeceb296f979d2d71",
+      "join-to-j.numstat": "5cfe0ce76d01d92875b292e463b793ee82cab0179ac1f4750c3cb2e209c45f81",
+      "join-to-j.patch": "c2547e9ebf69645989a852b4e8b23484154570c26d0cf5cbc39facb18e20bf00"
+    }
+  },
+  "windows_originals_readback": {
+    "verified_published_head": "3b9c5be4c9ba9e3be5ee92e6ea14dbdfa622dc92",
+    "zip_bytes_and_members": {
+      "path": "docs/verification/ip00/originals/windows-archive-check-3b9c5be.json",
+      "sha256": "a1b06c8c56bbc2467aa3e9a1b9302221d2ccc194c275f52a634689f0b8ff36df"
+    },
+    "native_readback": {
+      "path": "docs/verification/ip00/originals/windows-native-readback-3b9c5be.json",
+      "sha256": "a736fbd78e4e367453018426261b50f55ac714ea692560f7eec267e67e6bdd2f"
+    }
+  },
+  "windows_host_source_evidence": {
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-host-source-evidence.zip",
+      "sha256": "90ae318adb9042f7e561fe5564493295f8f363833ee599669abb5abd9a071e36",
+      "members": 27,
+      "size_bytes": 43952,
+      "manifest_member": "SHA256SUMS"
+    },
+    "overlay_native_proof_member": "overlay-j/focused-proof.json",
+    "native_execution_limit": "input_closure_not_proven",
+    "head": "e98e8ce263bd1ace4989eaf857b438756c6e4ddd",
+    "historical_host_implementation_sha256": "95bbad575464b8ae04999c53bdc86af2959f312f918a71c4531120d1c8ff3d50",
+    "overlay_implementation_sha256": "95bbad575464b8ae04999c53bdc86af2959f312f918a71c4531120d1c8ff3d50",
+    "initial_fixture_failure": {
+      "reason": "hygiene_config_read_failed",
+      "outer_exit_code": 1,
+      "pytest_native_exit_code": 0
+    }
+  },
+  "review_6204799445": {
+    "review": "https://github.com/dymzz/engineering-ci/pull/190#pullrequestreview-6204799445",
+    "reviewed_head": "c62b0519b426618b6df547c95cb2a2e3a9c5a451",
+    "candidate": "e9e7d6f5f2588964f96fa26ef123d03cadf17bf7",
+    "candidate_tree": "4153eb558b9619500449451676973af9b7ba0184",
+    "archive": {
+      "path": "docs/verification/ip00/originals/windows-review-e9e7d6f.zip",
+      "sha256": "e8f2751d5c4aeeb258f856f47e5810698de9a3f534b46501ed4a55a7621e0065",
+      "size_bytes": 258666,
+      "members": 38,
+      "manifest_member": "SHA256SUMS"
+    },
+    "managed_overlay": {
+      "proof_member": "f01-managed/focused-proof.json",
+      "fixture_commit": "b7459477ed6efdc9634fdc2d377d5c75c7aa6b1b",
+      "fixture_tree": "058f2fdf2ded91ec1fff8ca8173a827bff03689e",
+      "lock_sha256": "307e9665e09991ce8a9ef8192e8893a1ea14b3586ef8eabf21b525c77cb24bb3",
+      "source_scope": "source_members",
+      "source_limit": "input_closure_not_proven",
+      "generated_input_sha256": "e0cb800a5ccda4cb1b2ad7990de082aaa1e40e771898c0bcb28fcb23c261e422",
+      "fixture_ignored_members": [
+        "src/engineering_ci/ip00_retired.py",
+        "tests.test_consume/test_wrong.py"
+      ],
+      "invocation": "20261206T020152-8c14e842",
+      "node": "tests/test_consume.py::test_materialized_managed_overlay",
+      "native_exit_code": 0,
+      "launcher_outer_exit_code": 0,
+      "execute_exit_code": 0
+    },
+    "implementation_regressions": {
+      "host_implementation": {
+        "implementation_id": "engineering-ci/host/tests",
+        "implementation_sha256": "a2dd23cc5c6a2513240dec57229d0d1f2e3b60e49cb312ff3526a05e2d02b910",
+        "implementation_version": "1"
+      },
+      "invocation": "20261206T020044-1e280c0a",
+      "summary_member": "f10-targeted/invocation/summary.json",
+      "completed_nodes": 29,
+      "native_exit_code": 0,
+      "invocation_binding_scope": "process_local",
+      "source_observation": {
+        "reason": "not_observed_by_report_plugin",
+        "status": "unknown"
+      },
+      "dagger_scope": "adapter regressions using test doubles",
+      "index_invocation": "invocation:511e0d75ba9f420d9f1c98322a9fa335",
+      "index_receipt_member": "index-hook/receipt.json",
+      "index_receipt_status": "matched"
+    }
   }
 }

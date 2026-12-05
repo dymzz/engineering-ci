@@ -53,6 +53,26 @@ def implementation(identity, files):
     return ref, hashes
 
 
+def read_test_implementation(read, *args):
+    try:
+        return read(*args)
+    except OSError:
+        return None, {}
+
+
+def retain_test_implementation(item, before, after):
+    """Attribute a native result only when both implementation reads agree."""
+    impl, hashes = before
+    if impl is None or after[0] is None:
+        item["implementation_observation"] = "unavailable"
+    elif before != after:
+        item["implementation_observation"] = "changed_during_execution"
+    else:
+        item["implementation_sources"] = hashes
+        return impl
+    return None
+
+
 def source_reference(plan=None, *, actual="dagger_directory"):
     """Retain target identity, without claiming #66 input-closure proof."""
     git = (plan or {}).get("git") or {}
