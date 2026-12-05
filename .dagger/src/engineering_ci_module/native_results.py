@@ -5,11 +5,11 @@ from pathlib import Path
 
 from engineering_ci import (
     check_contract,
+    ci_check_inputs,
     execution,
     native_producer,
     pytest_contracts,
     pytest_tool,
-    selection,
 )
 
 
@@ -34,10 +34,10 @@ def implementation(kind):
     )
     files = {"dagger/" + name: root / name for name in names}
     if kind != "weaver":
-        files["engineering_ci/execution.py"] = Path(execution.__file__)
+        files.update(execution.test_source_implementation_files())
+        files["engineering_ci/ci_check_inputs.py"] = Path(ci_check_inputs.__file__)
         files["engineering_ci/pytest_contracts.py"] = Path(pytest_contracts.__file__)
         files["engineering_ci/pytest_tool.py"] = Path(pytest_tool.__file__)
-        files["engineering_ci/selection.py"] = Path(selection.__file__)
     return native_producer.implementation("engineering-ci/dagger/" + kind, files)
 
 
@@ -151,6 +151,7 @@ async def test_result(
     targets,
     *,
     artifacts,
+    implementation_before,
     context=None,
     plan=None,
     generated_inputs=(),
@@ -228,8 +229,12 @@ async def test_result(
     observation.update(invocation or {})
     if item.get("status") in {"unknown", "not_executed"} and invocation:
         item["observation"] = observation
-    impl, hashes = implementation("tests")
-    enriched = native_producer.test_check(
+    impl = native_producer.retain_test_implementation(
+        item,
+        implementation_before,
+        native_producer.read_test_implementation(implementation, "tests"),
+    )
+    return native_producer.test_check(
         item,
         framework=framework,
         targets=targets,
@@ -241,5 +246,3 @@ async def test_result(
         plan_authorized=True if plan is not None else None,
         binding=effective_binding,
     )
-    enriched["implementation_sources"] = hashes
-    return enriched
