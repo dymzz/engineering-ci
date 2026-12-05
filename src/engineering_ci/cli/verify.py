@@ -4,20 +4,18 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
 import sys
 import sysconfig
-import tomllib
 from contextlib import suppress
 from importlib import metadata
 from pathlib import Path
 from time import perf_counter, time_ns
 from uuid import uuid4
 
-from engineering_ci.git_source import eci_source_contract, enclosing_git_checkout
+from engineering_ci import tool_environment
 from engineering_ci.verify_report import (
     VERIFY_CORE_FILES,
     _collect_config_tree,
@@ -37,158 +35,71 @@ _TIMING_BOUNDARIES = {
 
 
 def _launcher_identity(path: str) -> tuple[Path, str]:
-    """Identify a Python launcher by its resolved bin directory and filename.
-
-    Resolves directory symlinks (so aliases of the same venv match) without
-    dereferencing the launcher binary itself (so distinct POSIX venvs that
-    symlink the same base Python interpreter remain distinct).
-    """
-    launcher = Path(os.path.abspath(path))
-    name = launcher.name.casefold() if os.name == "nt" else launcher.name
-    return launcher.parent.resolve(), name
+    """Identify a Python launcher by its resolved bin directory and filename."""
+    return tool_environment.launcher_identity(path)
 
 
 def _lefthook_binary(*, allow_external=True):
-    if allow_external:
-        bound = os.environ.get("ECI_BOUND_LEFTHOOK")
-        bound_python = os.environ.get("ECI_BOUND_PYTHON")
-        if (
-            bound
-            and bound_python
-            and _launcher_identity(bound_python) == _launcher_identity(sys.executable)
-        ):
-            candidate = Path(bound)
-            if candidate.is_file():
-                return str(candidate)
-            raise FileNotFoundError(f"bound lefthook executable not found: {bound}")
-    names = ("lefthook.exe", "lefthook") if os.name == "nt" else ("lefthook",)
-    # A virtual environment can link its Python launcher to the base interpreter.
-    sibling_dir = Path(sys.executable).parent
-    for name in names:
-        candidate = sibling_dir / name
-        if candidate.is_file() and (
-            allow_external or candidate.resolve().parent == sibling_dir.resolve()
-        ):
-            return str(candidate)
-    if not allow_external:
-        raise FileNotFoundError(f"lefthook is not available in {sibling_dir}")
-    resolved = shutil.which("lefthook")
-    if resolved:
-        return resolved
-    raise FileNotFoundError("lefthook executable not found")
+    return tool_environment.resolve_tool_binary(
+        "lefthook",
+        python_executable=sys.executable,
+        allow_external=allow_external,
+        bound_tool_env="ECI_BOUND_LEFTHOOK",
+        bound_python_env="ECI_BOUND_PYTHON",
+        environ=os.environ,
+        which=shutil.which,
+    )
 
 
 def _managed_verify_root() -> Path | None:
-    cwd = Path.cwd().resolve()
-    root = enclosing_git_checkout(cwd) or cwd
-    managed, error = eci_source_contract(root)
-    if error:
-        raise ValueError(error)
-    if not managed:
-        return None
-    if Path(__file__).resolve() != root / "src/engineering_ci/cli/verify.py":
-        raise ValueError(f"bind PYTHONPATH to the candidate source at {root / 'src'}")
-    return root
+    bound = tool_environment.bind_environment(
+        cwd=Path.cwd(),
+        python_executable=sys.executable,
+        prefix=sys.prefix,
+        environ=os.environ,
+        require_venv=False,
+        check_uv_env_agreement=False,
+        verify_source_composition=False,
+        expected_module_file=__file__,
+        expected_module_relpath="src/engineering_ci/cli/verify.py",
+    )
+    return bound.project_root if bound.managed_eci_source else None
 
 
 def _required_lefthook(root: Path) -> tuple[str, str]:
     # The host tool must be ready even when the candidate lock needs diagnosis.
-    with (root / "pyproject.toml").open("rb") as manifest:
-        dev = tomllib.load(manifest).get("dependency-groups", {}).get("dev", [])
-    pattern = re.compile(r"lefthook\s*==\s*([\w.+!-]+)", re.IGNORECASE)
-    pins = {
-        match[1]
-        for requirement in dev
-        if isinstance(requirement, str)
-        and (match := pattern.fullmatch(requirement.strip()))
-    }
-    if len(pins) == 1:
-        return pins.pop(), "pyproject.toml"
-
-    lock_path = root / "uv.lock"
-    try:
-        with lock_path.open("rb") as lock:
-            packages = tomllib.load(lock).get("package", [])
-    except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
-        raise ValueError(f"cannot read the Lefthook pin from {lock_path}") from exc
-    versions = {
-        package["version"]
-        for package in packages
-        if isinstance(package, dict)
-        and package.get("name") == "lefthook"
-        and isinstance(package.get("version"), str)
-    }
-    if len(versions) != 1:
-        raise ValueError(
-            f"cannot identify a single locked Lefthook version in {lock_path}"
-        )
-    return versions.pop(), "uv.lock"
+    return tool_environment.required_tool_version(
+        root, "lefthook", display_name="Lefthook"
+    )
 
 
 def _managed_lefthook(root: Path) -> tuple[str, str]:
-    prefix = Path(sys.prefix).resolve()
-    selected = os.environ.get("UV_PROJECT_ENVIRONMENT")
-    bin_dir = Path(sys.executable).parent.resolve()
-    if not (prefix / "pyvenv.cfg").is_file() or bin_dir.parent != prefix:
-        raise ValueError(
-            f"Verify requires a prepared dependency environment: {sys.prefix}"
-        )
-    if selected and (root / selected).resolve() != prefix:
-        raise ValueError(
-            f"UV_PROJECT_ENVIRONMENT={selected} disagrees with sys.prefix={prefix}"
-        )
-
-    clean_env = {**os.environ, "PYTHONPATH": ""}
-    try:
-        subprocess.check_output(
-            (
-                sys.executable,
-                "-P",
-                "-X",
-                "utf8",
-                str(Path(__file__).parents[1] / "git_source.py"),
-                "check-environment",
-            ),
-            stdin=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-            env=clean_env,
-        )
-    except subprocess.CalledProcessError as exc:
-        detail = exc.output.decode("utf-8", errors="replace").strip()
-        raise ValueError(
-            f"incompatible source-development environment: {detail}"
-        ) from exc
-
-    executable = _lefthook_binary(allow_external=False)
-    sites = {
-        str(path)
-        for key in ("purelib", "platlib")
-        if (path := Path(sysconfig.get_path(key)).resolve()).is_relative_to(prefix)
-    }
-    expected, pin_file = _required_lefthook(root)
-    dist = next(metadata.distributions(name="lefthook", path=sites), None)
-    if dist is None or dist.version != expected:
-        installed = dist.version if dist else "missing"
-        raise ValueError(
-            f"Lefthook distribution: {pin_file} requires {expected}, found {installed} in {prefix}"
-        )
-    if not shutil.which("dagger"):
-        raise FileNotFoundError("dagger is not available on PATH")
-
-    actual = (
-        subprocess.check_output(
-            (executable, "version"),
-            stdin=subprocess.DEVNULL,
-            env=clean_env,
-        )
-        .decode("utf-8")
-        .strip()
+    bound = tool_environment.bind_environment(
+        project_root=root,
+        python_executable=sys.executable,
+        prefix=sys.prefix,
+        environ=os.environ,
+        require_venv=True,
+        check_uv_env_agreement=True,
+        verify_source_composition=True,
+        git_source_script=Path(__file__).parents[1] / "git_source.py",
+        check_output=subprocess.check_output,
     )
-    if actual != expected:
-        raise ValueError(
-            f"Lefthook executable: {pin_file} requires {expected}, {executable} reports {actual}"
-        )
-    return executable, actual
+    ready = tool_environment.require_ready_tool(
+        bound,
+        "lefthook",
+        display_name="Lefthook",
+        version_args=("version",),
+        require_companion_bins=("dagger",),
+        allow_external=False,
+        environ=os.environ,
+        tool_binary_resolver=lambda: _lefthook_binary(allow_external=False),
+        check_output=subprocess.check_output,
+        which=shutil.which,
+        distributions_lookup=metadata.distributions,
+        sysconfig_get_path=sysconfig.get_path,
+    )
+    return ready.executable, ready.actual_version
 
 
 def _native_output(path):

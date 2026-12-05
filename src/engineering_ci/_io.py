@@ -182,7 +182,7 @@ def commit_bytes(
                     if durability == "fsync_file":
                         raise
         if replace_policy == "replace":
-            os.replace(temporary, path)
+            temporary.replace(path)
         elif os.name == "nt":
             os.rename(temporary, path)
         else:
