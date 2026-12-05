@@ -11,6 +11,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 
 class GitSourceError(ValueError):
@@ -18,21 +19,92 @@ class GitSourceError(ValueError):
 
 
 _OBJECT_FORMATS = {40: "sha1", 64: "sha256"}
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_MEMBER_KINDS = {
+    "040000": "tree",
+    "100644": "blob",
+    "100755": "blob",
+    "120000": "blob",
+    "160000": "commit",
+}
 
 
-def _run(root, *args, env=None, data=None):
+class GitMember(NamedTuple):
+    raw_path: bytes
+    mode: str
+    kind: str
+    oid: str
+    stage: int | None = None
+
+    @property
+    def path(self) -> str:
+        return os.fsdecode(self.raw_path)
+
+
+def _member_records(raw, command):
+    if raw and not raw.endswith(b"\0"):
+        raise GitSourceError(f"{command} listing is not NUL-terminated")
+    for record in raw.split(b"\0")[:-1]:
+        meta, separator, raw_path = record.partition(b"\t")
+        if not separator or not raw_path:
+            raise GitSourceError(f"{command} record missing path")
+        fields = meta.decode("ascii").split(" ")
+        if len(fields) != 3:
+            raise GitSourceError(f"{command} record missing member fields")
+        yield raw_path, fields
+
+
+def parse_tree_members(
+    raw: bytes, *, include_trees: bool = False
+) -> tuple[GitMember, ...]:
+    """Decode the exact members listed by native `git ls-tree -z`."""
+    entries = {}
+    kinds = {"blob", "commit", "tree"} if include_trees else {"blob", "commit"}
+    for raw_path, (mode, kind, oid) in _member_records(raw, "ls-tree"):
+        if kind not in kinds or not _OBJECT_ID.fullmatch(oid):
+            raise GitSourceError("ls-tree record is not a valid Git member")
+        if _MEMBER_KINDS.get(mode) != kind:
+            raise GitSourceError("ls-tree mode does not match the entry type")
+        if raw_path in entries:
+            raise GitSourceError("ls-tree duplicate path")
+        entries[raw_path] = GitMember(raw_path, mode, kind, oid)
+    return tuple(entries.values())
+
+
+def parse_index_members(raw: bytes) -> tuple[GitMember, ...]:
+    """Decode native `git ls-files --stage -z`, including every conflict stage."""
+    entries = {}
+    for raw_path, (mode, oid, stage) in _member_records(raw, "ls-files"):
+        kind = _MEMBER_KINDS.get(mode)
+        if (
+            kind is None
+            or not _OBJECT_ID.fullmatch(oid)
+            or stage not in {"0", "1", "2", "3"}
+        ):
+            raise GitSourceError("ls-files record is not a valid Index member")
+        index_stage = int(stage)
+        key = (raw_path, index_stage)
+        if key in entries:
+            raise GitSourceError("ls-files duplicate path and stage")
+        entries[key] = GitMember(raw_path, mode, kind, oid, index_stage)
+    return tuple(entries.values())
+
+
+def _run(root, *args, env=None, data=None, stdin=None, stdout=subprocess.PIPE):
     return subprocess.run(
         ["git", *args],
         cwd=root,
         env=env,
         input=data,
-        capture_output=True,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
         check=False,
     )
 
 
-def _git(root, *args, env=None, data=None):
-    result = _run(root, *args, env=env, data=data)
+def _git(root, *args, env=None, data=None, stdin=None, stdout=subprocess.PIPE):
+    result = _run(root, *args, env=env, data=data, stdin=stdin, stdout=stdout)
     if result.returncode:
         diagnostic = result.stderr.decode("utf-8", errors="replace").strip()
         raise GitSourceError(f"git {args[0]} ({result.returncode}): {diagnostic}")
@@ -208,33 +280,37 @@ def registered_worktree(checkout, candidate):
 
 
 def _verify_files(worktree, records, object_format):
+    # Source preflight also loads this file before binding the package.
+    from engineering_ci._paths import read_source_entry
+
     seen = set()
-    for record in records.split(b"\0"):
-        if not record:
-            continue
-        fields, raw_path = record.split(b"\t", 1)
-        mode, kind, oid = fields.split(b" ")
-        relative = Path(os.fsdecode(raw_path))
+    for member in parse_tree_members(records):
+        relative = Path(member.path)
         path = worktree / relative
-        if relative.is_absolute() or not path.resolve().is_relative_to(worktree):
+        if (
+            relative.anchor
+            or ".." in relative.parts
+            or not path.resolve().is_relative_to(worktree)
+        ):
             raise GitSourceError("checkout_member_outside_source")
         key = os.path.normcase(relative)
         if key in seen:
             raise GitSourceError("checkout_member_path_collision")
         seen.add(key)
-        if kind != b"blob":
+        if member.kind != "blob":
             raise GitSourceError("checkout_gitlink_requires_source")
-        if mode == b"120000" and path.is_symlink():
-            content = os.fsencode(os.readlink(path))
-        elif mode in (b"100644", b"100755") and not path.is_symlink():
-            if not path.is_file():
-                raise GitSourceError("checkout_member_unavailable")
-            content = path.read_bytes()
-        else:
+        if path.is_symlink() != (member.mode == "120000"):
+            raise GitSourceError("checkout_member_mode_mismatch")
+        try:
+            content, literal_link = read_source_entry(worktree, relative)
+        except OSError as error:
+            raise GitSourceError("checkout_member_unavailable") from error
+        if literal_link != (member.mode == "120000"):
             raise GitSourceError("checkout_member_mode_mismatch")
         header = f"blob {len(content)}\0".encode("ascii")
-        digest = hashlib.new(object_format, header + content, usedforsecurity=False)
-        if digest.hexdigest().encode("ascii") != oid:
+        digest = hashlib.new(object_format, header, usedforsecurity=False)
+        digest.update(content)
+        if digest.hexdigest() != member.oid:
             raise GitSourceError("checkout_member_content_mismatch")
 
 
@@ -338,12 +414,11 @@ def add_git_context(source, destination, git):
     objects.update(roots)
     for root in roots:
         records = _git(source, "ls-tree", "-r", "-t", "-z", root)
-        for record in records.split(b"\0"):
-            if record:
-                _, kind, oid = record.partition(b"\t")[0].split(b" ")
-                if kind != b"commit":
-                    objects.add(oid.decode("ascii"))
+        for member in parse_tree_members(records, include_trees=True):
+            if member.kind != "commit":
+                objects.add(member.oid)
     object_format = _git(source, "rev-parse", "--show-object-format").decode().strip()
+    destination_env = _clean_git_env()
     _git(
         destination,
         "init",
@@ -351,10 +426,14 @@ def add_git_context(source, destination, git):
         "--template=",
         "--initial-branch=source",
         f"--object-format={object_format}",
+        env=destination_env,
     )
     membership = ("\n".join(sorted(objects)) + "\n").encode("ascii")
-    pack = destination / ".git" / "objects" / "pack" / "pack"
-    _git(source, "pack-objects", str(pack), data=membership)
+    # Git indexes the pack in the destination object store, which may be on another volume.
+    with tempfile.TemporaryFile(dir=destination / ".git" / "objects") as pack:
+        _git(source, "pack-objects", "--stdout", data=membership, stdout=pack)
+        pack.seek(0)
+        _git(destination, "index-pack", "--stdin", stdin=pack, env=destination_env)
     if git.get("head_commit"):
         _git(
             destination,
@@ -364,8 +443,9 @@ def add_git_context(source, destination, git):
             "--no-deref",
             "HEAD",
             git["head_commit"],
+            env=destination_env,
         )
-    _git(destination, "read-tree", tree)
+    _git(destination, "read-tree", tree, env=destination_env)
 
 
 @contextmanager

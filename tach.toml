@@ -76,7 +76,7 @@ depends_on = ["engineering_ci.hygiene", "engineering_ci.check_contract", "engine
 
 [[modules]]
 path = "engineering_ci.git_source"
-depends_on = []
+depends_on = ["engineering_ci._paths"]
 
 [[modules]]
 path = "engineering_ci.github_cli"

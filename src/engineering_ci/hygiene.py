@@ -213,15 +213,20 @@ def load_config(path):
 
 def _run(argv, root, data=None):
     clean_env = {k: v for k, v in os.environ.items() if k != "SHELLCHECK_OPTS"}
+    member_listing = (
+        tuple(argv[:2]) in {("git", "ls-tree"), ("git", "ls-files")} and "-z" in argv
+    )
     try:
-        return subprocess.run(
+        result = subprocess.run(
             [str(item) for item in argv],
             cwd=root,
             env=clean_env,
-            input=data,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            input=data.encode("utf-8")
+            if member_listing and isinstance(data, str)
+            else data,
+            text=not member_listing,
+            encoding=None if member_listing else "utf-8",
+            errors=None if member_listing else "replace",
             capture_output=True,
             check=False,
         )
@@ -229,6 +234,11 @@ def _run(argv, root, data=None):
         return subprocess.CompletedProcess(
             argv, 127, "", f"Command not found: {argv[0]}"
         )
+    if member_listing:
+        result.raw_stdout = result.stdout
+        result.stdout = result.stdout.decode("utf-8", errors="replace")
+        result.stderr = result.stderr.decode("utf-8", errors="replace")
+    return result
 
 
 def _bounded(value):
@@ -716,35 +726,9 @@ def _git_blob_oid(content, object_id_length):
     return hashlib.sha256(header + content).hexdigest()
 
 
-def _parse_ls_tree_z(stdout):
-    """Map each full path from ``git ls-tree -r -z`` to ``(mode, type, oid)``.
-
-    Membership is the tree record itself. A path is absent only when no record
-    matches that path exactly; a listed blob oid can still be missing from the
-    object database.
-    """
-    if stdout and not stdout.endswith("\0"):
-        raise ValueError("ls-tree listing is not NUL-terminated")
-    entries = {}
-    for record in stdout.split("\0"):
-        if not record:
-            continue
-        meta, separator, path = record.partition("\t")
-        if not separator or not path:
-            raise ValueError("ls-tree record missing path")
-        pieces = meta.split(" ")
-        if len(pieces) != 3:
-            raise ValueError("ls-tree record missing mode/type/oid")
-        mode, kind, oid = pieces
-        if kind not in {"blob", "commit"} or not _GIT_OID.fullmatch(oid):
-            raise ValueError("ls-tree record is not a blob or gitlink")
-        modes = _REGULAR_GIT_MODES | {"120000"} if kind == "blob" else {"160000"}
-        if mode not in modes:
-            raise ValueError("ls-tree mode does not match the entry type")
-        if path in entries:
-            raise ValueError("ls-tree duplicate path")
-        entries[path] = (mode, kind, oid)
-    return entries
+def _member_output(result):
+    raw = getattr(result, "raw_stdout", None)
+    return os.fsencode(result.stdout) if raw is None else raw
 
 
 def _forwarding_base_tree(base, probe, observation):
@@ -776,7 +760,10 @@ def _forwarding_tree_entries(tree_id, probe, observation, *, side="base"):
     if listed.returncode != 0:
         return None, f"{side}_tree_unavailable"
     try:
-        return _parse_ls_tree_z(listed.stdout), None
+        members = git_source.parse_tree_members(_member_output(listed))
+        return {
+            member.path: (member.mode, member.kind, member.oid) for member in members
+        }, None
     except ValueError as error:
         observation["tree_parse_error"] = str(error)
         return None, f"{side}_tree_listing_invalid"
@@ -785,22 +772,15 @@ def _forwarding_tree_entries(tree_id, probe, observation, *, side="base"):
 def _forwarding_index_links(probe):
     """Keep tracked symlink mode even on checkouts with core.symlinks=false."""
     result = probe("ls-files", "--stage", "-z")
-    if result.returncode != 0 or (result.stdout and not result.stdout.endswith("\0")):
+    if result.returncode != 0:
         return None
-    links = {}
-    for record in result.stdout.split("\0")[:-1]:
-        meta, separator, path = record.partition("\t")
-        pieces = meta.split(" ")
-        if not separator or not path or len(pieces) != 3:
-            return None
-        mode, oid, stage = pieces
-        if mode not in _REGULAR_GIT_MODES | {"120000", "160000", "040000"} or (
-            not _GIT_OID.fullmatch(oid) or stage not in {"0", "1", "2", "3"}
-        ):
-            return None
-        if mode == "120000":
-            links[path] = oid
-    return links
+    try:
+        members = git_source.parse_index_members(_member_output(result))
+    except ValueError:
+        return None
+    if any(member.stage != 0 for member in members):
+        return None
+    return {member.path: member.oid for member in members if member.mode == "120000"}
 
 
 def _observe_forwarding_path_error(root, observation, error):
