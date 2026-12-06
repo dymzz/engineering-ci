@@ -577,6 +577,23 @@ class EngineeringCi:
             .stdout()
         )
 
+    @function
+    @check
+    async def pyright_contracts(
+        self,
+        source: Annotated[
+            dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
+        ],
+    ) -> None:
+        """Check this repository's public Source and Native Result boundaries."""
+        report = json.loads(
+            await self.python_pyright(
+                source, "3.14", scan_path="", config="pyproject.toml"
+            )
+        )
+        if report["outcome"] != "clean":
+            raise RuntimeError(static.findings_summary(report))
+
     async def _repository_tests(self, source):
         return await self._run_pytest(
             source,
@@ -1090,13 +1107,6 @@ class EngineeringCi:
             dependency_packages=dependency_packages,
             system_packages=("libatomic1",) if tool == "pyright" else (),
         )
-        if tool == "pyright":
-            # Libatomic1 is installed on the base image in _uv_container before
-            # mounting source; caching the Node download avoids repeat fetches.
-            container = container.with_mounted_cache(
-                "/root/.cache/pyright-python",
-                dag.cache_volume("engineering-ci-pyright-node"),
-            )
         result = container.with_exec(
             static.runner_prefix(tool, policy["pinned_version"])
             + static.ARGUMENTS[tool](policy, native_output),
@@ -1357,6 +1367,7 @@ class EngineeringCi:
     ) -> str:
         """Type-check with Pyright in its own environment, reading consumer config.
 
+        Pass an empty scan_path to use the project's configured include roots.
         The scanner itself runs isolated from the consumer's dependencies, while
         import resolution defaults to the environment this check already synced.
         Unresolved imports are kept as diagnostics and reported as an explicit

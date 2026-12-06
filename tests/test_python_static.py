@@ -96,10 +96,14 @@ class PinnedVersionsTests(unittest.TestCase):
         for tool, version in static.SCANNER_VERSIONS.items():
             with self.subTest(tool=tool):
                 self.assertRegex(version, r"^\d+\.\d+(\.\d+)?$")
-                self.assertEqual(
-                    static.runner_prefix(tool, version),
-                    ["uvx", "--from", f"{tool}=={version}", tool],
-                )
+                expected = ["uvx", "--from", f"{tool}=={version}", tool]
+                if tool == "pyright":
+                    expected[2:3] = [
+                        f"pyright[nodejs]=={version}",
+                        "--with",
+                        f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}",
+                    ]
+                self.assertEqual(static.runner_prefix(tool, version), expected)
 
     def test_runner_cannot_drift_from_the_pinned_version(self):
         with self.assertRaises(ValueError):
@@ -190,6 +194,13 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(arguments.count("--outputjson"), 1)
         self.assertEqual(arguments[-1], "src")
         self.assertIn("/workspace/.venv/bin/python", arguments)
+
+    def test_pyright_uses_configured_roots_without_an_explicit_scan_path(self):
+        policy = static.pyright_policy(scan_path="", config="pyproject.toml")
+        self.assertEqual(
+            static.pyright_arguments(policy),
+            ["--outputjson", "--project", "pyproject.toml"],
+        )
 
     def test_deptry_keeps_native_root_semantics(self):
         self.assertEqual(
@@ -667,11 +678,6 @@ class StdoutJsonChannelTests(unittest.TestCase):
         class FakeContainer:
             def __init__(self, payload_by_tool):
                 self._payload = payload_by_tool
-                self.mounted_caches = []
-
-            def with_mounted_cache(self, target, *args, **kwargs):
-                self.mounted_caches.append(target)
-                return self
 
             def with_exec(self, args, **kwargs):
                 calls.append(list(args))
@@ -757,9 +763,6 @@ class StdoutJsonChannelTests(unittest.TestCase):
                     mock_uv.call_args.kwargs.get("system_packages"),
                     ("libatomic1",),
                 )
-                self.assertIn(
-                    "/root/.cache/pyright-python", pyright_container.mounted_caches
-                )
                 self.assertEqual(rep_pyright["outcome"], "findings")
                 self.assertTrue(rep_pyright["native_json_available"])
                 self.assertEqual(
@@ -768,6 +771,7 @@ class StdoutJsonChannelTests(unittest.TestCase):
                 self.assertEqual(rep_pyright["findings"][0]["rule"], "reportReturnType")
                 self.assertEqual(len(calls), 1)
                 self.assertIn("--outputjson", calls[0])
+                self.assertIn(f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}", calls[0])
 
                 # Pylint stdout JSON:
                 calls.clear()
@@ -785,7 +789,6 @@ class StdoutJsonChannelTests(unittest.TestCase):
                         )
                     )
                 self.assertEqual(mock_uv.call_args.kwargs.get("system_packages"), ())
-                self.assertEqual(pylint_container.mounted_caches, [])
                 self.assertEqual(rep_pylint["outcome"], "findings")
                 self.assertEqual(rep_pylint["reason"], "duplicate_code_found")
                 self.assertTrue(rep_pylint["native_json_available"])
