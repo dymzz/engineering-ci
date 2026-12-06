@@ -28,17 +28,20 @@ from engineering_ci import (
     hygiene,
     plan_contract,
     semconv_registry,
+    source_inventory,
     sources,
     workflow_analysis,
 )
+from engineering_ci._io import ReadContract, observe_bytes
 from engineering_ci._paths import (
-    SourcePathError,
-    read_internal_linked_source,
     read_source_entry,
-    read_source_file,
     stat_source_file,
 )
+from engineering_ci.authority import records as authority_records
+from engineering_ci.configuration import binding
+from engineering_ci.configuration import wire as config_wire
 from engineering_ci.git_source import eci_source_contract
+from engineering_ci.identity.digest import DigestDomain, canonical_digest
 from engineering_ci.pytest_tool import run_pytest
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
@@ -328,16 +331,25 @@ def _parse_config_bytes(raw):
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SelectionError("config_invalid") from None
+    return _config_from_values(value)
+
+
+def _optional_text(value, name):
+    return "" if value == "" else _text(value, name)
+
+
+def _config_from_values(value):
     unknown = set(value) - _CONFIG_KEYS
     if unknown:
         raise SelectionError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
+    version = value.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise SelectionError("config_schema_unsupported")
     tach = _text(value.get("tach", "tach.toml"), "tach")
     tests_dir = _text(value.get("tests_dir", "tests"), "tests_dir")
     src_root = _text(value.get("src_root", "src"), "src_root")
     framework = value.get("framework", "unittest")
-    if framework not in _FRAMEWORKS:
+    if not isinstance(framework, str) or framework not in _FRAMEWORKS:
         raise SelectionError("framework_unsupported")
     module_tests = value.get("module_tests", {})
     if not isinstance(module_tests, dict):
@@ -465,29 +477,17 @@ def _parse_config_bytes(raw):
     sc_inline = wf_raw.get("shellcheck_inline", True)
     if type(z_offline) is not bool or type(sc_inline) is not bool:
         raise SelectionError("workflow_checks_invalid")
-    z_persona = (
-        _text(wf_raw["zizmor_persona"], "zizmor_persona")
-        if wf_raw.get("zizmor_persona") is not None
-        else ""
-    )
+    z_persona = _optional_text(wf_raw.get("zizmor_persona", ""), "zizmor_persona")
     if z_persona not in {"", "regular", "pedantic", "auditor"}:
         raise SelectionError("workflow_checks_invalid")
     workflow_checks = WorkflowChecksConfig(
-        actionlint_config=(
-            _text(wf_raw["actionlint_config"], "actionlint_config")
-            if wf_raw.get("actionlint_config")
-            else ""
+        actionlint_config=_optional_text(
+            wf_raw.get("actionlint_config", ""), "actionlint_config"
         ),
-        shellcheck_config=(
-            _text(wf_raw["shellcheck_config"], "shellcheck_config")
-            if wf_raw.get("shellcheck_config")
-            else ""
+        shellcheck_config=_optional_text(
+            wf_raw.get("shellcheck_config", ""), "shellcheck_config"
         ),
-        zizmor_config=(
-            _text(wf_raw["zizmor_config"], "zizmor_config")
-            if wf_raw.get("zizmor_config")
-            else ""
-        ),
+        zizmor_config=_optional_text(wf_raw.get("zizmor_config", ""), "zizmor_config"),
         zizmor_persona=z_persona,
         zizmor_offline=z_offline,
         shellcheck_inline=sc_inline,
@@ -569,11 +569,11 @@ def _parse_config_bytes(raw):
 
 def load_config(path):
     """Load one consumer selection config; unknown keys are refused."""
-    try:
-        raw = Path(path).read_bytes()
-    except OSError:
-        raise SelectionError("config_missing") from None
-    return _parse_config_bytes(raw)
+    return _parse_config_bytes(
+        binding.read_config_bytes(
+            path, limit=MAX_CONFIG_BYTES, error_type=SelectionError
+        )
+    )
 
 
 def _parse_effective_profile_approvals(raw):
@@ -582,8 +582,12 @@ def _parse_effective_profile_approvals(raw):
     if not raw or any(not isinstance(item, dict) for item in raw):
         raise SelectionError("effective_profile_policy_invalid")
     approvals = [_parse_effective_profile_policy(item) for item in raw]
-    if len({item["approval_digest"] for item in approvals}) != len(approvals):
-        raise SelectionError("effective_profile_policy_duplicate_approval")
+    try:
+        authority_records.index_effective_profile_approvals(
+            approvals, duplicate_code="effective_profile_policy_duplicate_approval"
+        )
+    except authority_records.AuthorityError as error:
+        raise SelectionError(error.code) from None
     return approvals
 
 
@@ -665,19 +669,6 @@ def _json_sha256(value):
     ).hexdigest()
 
 
-def _policy_file_scope(path, *, root=None):
-    if root is None or not path:
-        return "repo_target_tree"
-    root_resolved = Path(root).resolve()
-    raw = Path(path)
-    resolved = raw.resolve() if raw.is_absolute() else (root_resolved / raw).resolve()
-    try:
-        resolved.relative_to(root_resolved)
-        return "repo_target_tree"
-    except ValueError:
-        return "event_external"
-
-
 def _normalize_config(config):
     return {
         "schema_version": config.schema_version,
@@ -746,56 +737,58 @@ def _normalize_config(config):
     }
 
 
-def config_identity(path, config, *, root=None):
-    """Build a canonical, content-addressed identity for ci-selection.toml."""
-    resolved = Path(path)
-    if not resolved.is_absolute() and root is not None:
-        resolved = (Path(root) / resolved).resolve()
-    normalized = _normalize_config(config)
-    if resolved.is_file() and config is not None:
-        file_config = load_config(resolved)
-        if _normalize_config(file_config) != normalized:
-            raise SelectionError("config_identity_file_mismatch")
-    sha = _digest(resolved) if resolved.is_file() else _digest(path)
-    payload = {
-        "path": str(path),
+def _config_ref_digest(raw_sha, normalized):
+    return canonical_digest(
+        {"sha256": raw_sha, "normalized": normalized}, DigestDomain.SELECTION_CONFIG, 1
+    ).sha256
+
+
+def _identify_config(location, config, normalized, sha):
+    return {
+        "path": str(location.declared),
         "sha256": sha,
         "schema_version": config.schema_version,
-        "policy_scope": _policy_file_scope(path, root=root),
+        "policy_scope": location.policy_scope,
         "normalized": normalized,
-    }
-    ref_digest = hashlib.sha256(
-        json.dumps(
-            {"sha256": sha, "normalized": normalized},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    stored_path = str(path)
-    if root is not None:
-        base = Path(root).resolve()
-        try:
-            abs_resolved = resolved.resolve()
-            if abs_resolved.is_relative_to(base):
-                stored_path = abs_resolved.relative_to(base).as_posix()
-        except OSError:
-            pass
-    result = {
-        **payload,
         "effective_config_ref": {
             "name": "engineering-ci.selection",
             "version": str(config.schema_version),
-            "sha256": f"sha256:{ref_digest}",
+            "sha256": f"sha256:{_config_ref_digest(sha, normalized)}",
         },
-    }
-    if isinstance(sha, str) and len(sha) == 64:
-        result["effective_check_config_ref"] = check_contract.rule_ref(
+        "effective_check_config_ref": check_contract.rule_ref(
             "engineering-ci.selection",
             config.schema_version,
-            path=stored_path,
+            path=(
+                location.stored_path
+                if location.root is not None
+                else str(location.declared)
+            ),
             digest=sha,
-        )
-    return result
+        ),
+    }
+
+
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    SelectionError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
+
+
+def config_identity(path, config, *, root=None):
+    """Build a canonical, content-addressed identity for ci-selection.toml."""
+    return bind_config(path, config, root=root).identity
 
 
 def verify_config_identity_matches_file(identity, *, root=None, require_file=False):
@@ -825,123 +818,41 @@ def verify_config_identity_matches_file(identity, *, root=None, require_file=Fal
             if require_file:
                 raise SelectionError("config_identity_file_outside_root")
             return config
-    if _digest(candidate) != identity.get("sha256"):
-        raise SelectionError("config_identity_file_mismatch")
-    file_config = load_config(candidate)
-    if _normalize_config(file_config) != identity["normalized"]:
+    bound = bind_config(candidate, root=root)
+    declared = binding.DeclaredConfig.from_input(identity)
+    if bound.identity["sha256"] != declared.sha256 or not declared.matches_model(
+        bound.identity, include_scope=require_file
+    ):
         raise SelectionError("config_identity_file_mismatch")
     return config
 
 
 def config_from_identity(identity):
-    """Reconstruct a validated Config from inputs.config identity."""
-    if not isinstance(identity, dict):
-        raise SelectionError("config_identity_invalid")
-    norm = identity.get("normalized")
-    if not isinstance(norm, dict):
-        raise SelectionError("config_identity_invalid")
-    sha = identity.get("sha256")
-    eff_ref = identity.get("effective_config_ref")
-    expected_digest = hashlib.sha256(
-        json.dumps(
-            {"sha256": sha, "normalized": norm},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    if (
-        not isinstance(eff_ref, dict)
-        or eff_ref.get("sha256") != f"sha256:{expected_digest}"
-    ):
-        raise SelectionError("config_identity_mismatch")
-    scope = norm.get("check_scope") or {}
-    commit_raw = norm.get("commit") or {}
-    select_commit_tests = commit_raw.get("select_tests", True)
-    if type(select_commit_tests) is not bool:
-        raise SelectionError("config_identity_invalid")
-    push_raw = norm.get("push") or {}
-    select_push_tests = push_raw.get("select_tests", True)
-    if type(select_push_tests) is not bool:
-        raise SelectionError("config_identity_invalid")
-    return Config(
-        schema_version=int(norm.get("schema_version", SCHEMA_VERSION)),
-        tach=str(norm.get("tach", "tach.toml")),
-        tests_dir=str(norm.get("tests_dir", "tests")),
-        src_root=str(norm.get("src_root", "src")),
-        framework=str(norm.get("framework", "unittest")),
-        escalation_files=frozenset(norm.get("escalation_files") or ()),
-        escalation_prefixes=tuple(norm.get("escalation_prefixes") or ()),
-        ignored_files=frozenset(norm.get("ignored_files") or ()),
-        ignored_prefixes=tuple(norm.get("ignored_prefixes") or ()),
-        checks=tuple(norm.get("checks") or ()),
-        module_tests={
-            str(k): tuple(v) for k, v in (norm.get("module_tests") or {}).items()
-        },
-        non_code_rules=tuple(
-            NonCodeRule(
-                prefix=r.get("prefix"),
-                exact=r.get("exact"),
-                tests=tuple(r.get("tests") or ()),
-                reason=str(r.get("reason", "non-code input")),
-            )
-            for r in (norm.get("non_code_rules") or ())
-            if isinstance(r, dict)
-        ),
-        prerequisites={
-            str(k): tuple(v) for k, v in (norm.get("prerequisites") or {}).items()
-        },
-        prerequisite_actions={
-            str(k): dict(v)
-            for k, v in (norm.get("prerequisite_actions") or {}).items()
-            if isinstance(v, dict)
-        },
-        strict_modules=bool(norm.get("strict_modules", True)),
-        coverage_required=bool(norm.get("coverage_required", False)),
-        check_scope=CheckScopeConfig(
-            docs_suffixes=tuple(scope.get("docs_suffixes") or (".md", ".html")),
-            code_prefixes=tuple(
-                scope.get("code_prefixes") or ("src/", "scripts/", "tests/")
-            ),
-            source_prefixes=tuple(
-                scope.get("source_prefixes") or ("data/", "sources/")
-            ),
-            weaver_prefixes=tuple(scope.get("weaver_prefixes") or ()),
-            workflow_prefixes=tuple(
-                scope.get("workflow_prefixes") or (".github/workflows/",)
-            ),
-            shell_prefixes=tuple(scope.get("shell_prefixes") or ()),
-        ),
-        commit=CommitPolicyConfig(select_tests=select_commit_tests),
-        push=PushPolicyConfig(
-            new_ref_baseline=push_raw.get("new_ref_baseline"),
-            target_baselines=dict(push_raw.get("target_baselines") or {}),
-            effective_profiles=tuple(push_raw.get("effective_profiles") or ()),
-            select_tests=select_push_tests,
-        ),
-        effective_profile_policy=norm.get("effective_profile"),
-        workflow_checks=WorkflowChecksConfig(
-            actionlint_config=str(
-                (norm.get("workflow_checks") or {}).get("actionlint_config") or ""
-            ),
-            shellcheck_config=str(
-                (norm.get("workflow_checks") or {}).get("shellcheck_config") or ""
-            ),
-            zizmor_config=str(
-                (norm.get("workflow_checks") or {}).get("zizmor_config") or ""
-            ),
-            zizmor_persona=str(
-                (norm.get("workflow_checks") or {}).get("zizmor_persona") or ""
-            ),
-            zizmor_offline=bool(
-                (norm.get("workflow_checks") or {}).get("zizmor_offline", True)
-            ),
-            shellcheck_inline=bool(
-                (norm.get("workflow_checks") or {}).get("shellcheck_inline", True)
-            ),
-        ),
-        dependency_edges=tuple(
-            dict(e) for e in (norm.get("dependency_edges") or ()) if isinstance(e, dict)
-        ),
+    """Restore the model carried in Selection wire."""
+
+    def _verify_ref(raw_identity, norm):
+        eff_ref = raw_identity.get("effective_config_ref")
+        try:
+            digest = _config_ref_digest(raw_identity.get("sha256"), norm)
+        except (TypeError, ValueError) as error:
+            raise SelectionError("config_identity_invalid") from error
+        if not isinstance(eff_ref, dict) or eff_ref.get("sha256") != f"sha256:{digest}":
+            raise SelectionError("config_identity_mismatch")
+
+    def _build(norm):
+        values = {"schema_version": SCHEMA_VERSION, **norm}
+        if "checks" not in norm:
+            values["checks"] = []
+        scope = norm.get("check_scope", {})
+        if isinstance(scope, dict) and "weaver_prefixes" not in scope:
+            values["check_scope"] = {**scope, "weaver_prefixes": []}
+        return _config_from_values(values)
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_build,
+        error_type=SelectionError,
     )
 
 
@@ -1116,24 +1027,6 @@ def _resolve(root, ref):
     return result.stdout.strip() or None
 
 
-def _parse_porcelain(data):
-    paths, tokens, index = [], data.split("\0"), 0
-    while index < len(tokens):
-        token = tokens[index]
-        if not token:
-            index += 1
-            continue
-        status, path = token[:2], token[3:]
-        if path:
-            paths.append(path)
-        if ("R" in status or "C" in status) and index + 1 < len(tokens):
-            index += 1
-            if tokens[index]:
-                paths.append(tokens[index])
-        index += 1
-    return paths
-
-
 def _tree_of(root, commit):
     result = _git(root, "rev-parse", "--verify", f"{commit}^{{tree}}")
     return result.stdout.strip() or None if result.returncode == 0 else None
@@ -1154,96 +1047,79 @@ def unborn_index_base(root, *, base="HEAD"):
 
 
 def worktree_content_binding(root, paths, *, require_files=False):
-    """Bind regular bytes, requiring each listed member for an immutable snapshot."""
-    root = Path(root).resolve()
-    entries = {}
-    unverified_paths = []
-    link_bindings = {}
-    for path in sorted({str(item).replace("\\", "/") for item in paths}):
-        try:
-            entries[path] = hashlib.sha256(read_source_file(root, path)).hexdigest()
-        except (FileNotFoundError, NotADirectoryError):
-            entries[path] = None
-            if require_files:
-                unverified_paths.append(path)
-        except SourcePathError as error:
-            entries[path] = None
-            unverified_paths.append(path)
-            if error.kind == "link":
-                try:
-                    raw = os.fsencode(os.readlink(root / error.component))
-                    link_bindings[path] = {
-                        "components": [
-                            {
-                                "path": error.component.as_posix(),
-                                "sha256": hashlib.sha256(raw).hexdigest(),
-                            }
-                        ]
-                    }
-                    if not require_files:
-                        content, target, links = read_internal_linked_source(root, path)
-                        entries[path] = hashlib.sha256(content).hexdigest()
-                        link_bindings[path] = {
-                            "components": [
-                                {
-                                    "path": component,
-                                    "sha256": hashlib.sha256(raw_target).hexdigest(),
-                                }
-                                for component, raw_target in links
-                            ],
-                            "target_path": target,
-                        }
-                except (OSError, RuntimeError):
-                    pass
-        except OSError:
-            entries[path] = None
-            unverified_paths.append(path)
-    payload = (
-        {"paths": entries, "unverified_paths": unverified_paths}
-        if unverified_paths
-        else entries
+    """Bind the actual member bytes for a requested Source scope."""
+    inventory = source_inventory.observe_members(
+        root, paths, link_policy="refuse" if require_files else "internal"
     )
-    if link_bindings:
-        payload["link_bindings"] = link_bindings
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    binding = {"algorithm": "sha256-paths", "digest": digest, "paths": entries}
-    if unverified_paths:
-        binding["unverified_paths"] = unverified_paths
-    if link_bindings:
-        binding["link_bindings"] = link_bindings
-    return binding
+    return source_inventory.content_binding(inventory, require_files=require_files)
 
 
-def directory_content_id(root):
-    """Bind file bytes and literal link entries in a materialized Source."""
-    root = Path(root).resolve()
-    digest = hashlib.sha256()
-    paths = []
-    for directory, subdirs, names in root.walk():
-        if directory == root:
-            subdirs[:] = [name for name in subdirs if name != ".git"]
-            names = [name for name in names if name != ".git"]
-        for name in subdirs[:]:
-            if (directory / name).is_junction():
-                subdirs.remove(name)
-                names.append(name)
-        paths.extend((directory / name).relative_to(root).as_posix() for name in names)
-    for relative in sorted(paths):
-        try:
-            content, link = read_source_entry(root, relative)
-        except SourcePathError as error:
-            if error.kind == "non_regular":
-                continue
-            raise
-        if link:
-            digest.update(b"\0symlink\0")
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(content)
-        digest.update(b"\0")
-    return digest.hexdigest()
+def directory_content_id(root, *, version=1):
+    """Read a materialized Source using the declared content identity version."""
+    inventory = source_inventory.observe_members(root, legacy=version == 1)
+    return source_inventory.content_id(inventory, version=version)
+
+
+def directory_content_id_for(root, declaration):
+    return directory_content_id(
+        root, version=source_inventory.content_version(declaration)
+    )
+
+
+def verify_protected_source_content(root, declaration, *, git_root=None):
+    """Observe Source once and verify declared digest plus v2 protected proof.
+
+    Returns ``(ok, reason, observed_digest, inventory)`` so callers reuse the
+    same observation for digest reporting, failure classification, and member
+    inventory projection without re-walking or re-reading the Source.
+    """
+    if not isinstance(declaration, dict):
+        return False, "source_tree_mismatch", None, None
+    try:
+        version = source_inventory.content_version(declaration)
+    except ValueError:
+        return False, "source_tree_mismatch", None, None
+    declared = declaration.get("source_tree_id")
+    if not isinstance(declared, str) or not declared:
+        return False, "source_tree_mismatch", None, None
+    try:
+        observed = source_inventory.observe_members(root, legacy=version == 1)
+        observed_digest = source_inventory.content_id(observed, version=version)
+    except (OSError, ValueError):
+        return False, "source_tree_mismatch", None, None
+    if observed_digest != declared:
+        return False, "source_tree_mismatch", observed_digest, observed
+    if version == source_inventory.MEMBER_CONTENT_VERSION:
+        return True, None, observed_digest, observed
+    tree = (
+        declaration.get("execution_tree")
+        or declaration.get("tree")
+        or declaration.get("target_tree")
+        or declaration.get("index_tree")
+        or declaration.get("merge_tree")
+    )
+    if not tree:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    expected_v2 = tree_content_id(
+        git_root or root, tree, version=source_inventory.MEMBER_CONTENT_VERSION
+    )
+    if not expected_v2:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    try:
+        actual_v2 = source_inventory.content_id(
+            observed, version=source_inventory.MEMBER_CONTENT_VERSION
+        )
+    except (OSError, ValueError):
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    if expected_v2 != actual_v2:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    return True, None, observed_digest, observed
+
+
+def protected_source_content_matches(root, declaration, *, git_root=None):
+    """Require current v2 framing or independent native Tree v2 proof for a legacy v1 declaration."""
+    ok, _, _, _ = verify_protected_source_content(root, declaration, git_root=git_root)
+    return ok
 
 
 ZERO_OID = "0" * 40
@@ -1271,31 +1147,18 @@ def _resolve_git_dir(root):
     return git_dir if git_dir.is_dir() else None
 
 
-def _diff_deleted_paths(root, *diff_args, env=None):
-    result = _git(
-        root,
-        "diff",
-        "--no-renames",
-        "--diff-filter=D",
-        "--name-only",
-        "-z",
-        *diff_args,
-        env=env,
-    )
-    if result.returncode != 0:
-        return ()
-    return tuple(sorted({path for path in result.stdout.split("\0") if path}))
-
-
-def tree_content_id(root, tree):
-    """Content id for a Git tree, matching directory_content_id on a raw checkout."""
+def tree_content_id(root, tree, *, version=1):
+    """Content identity of a Git tree in the selected wire version."""
+    version = source_inventory.content_version({"source_tree_id_version": version})
     root = Path(root).resolve()
-    if _resolve_git_dir(root) is None:
-        return None
     try:
+        if version == source_inventory.MEMBER_CONTENT_VERSION:
+            return source_inventory.git_content_id(root, tree)
+        if _resolve_git_dir(root) is None:
+            return None
         with git_source.raw_checkout(root, tree) as (worktree, _env, _format):
-            return directory_content_id(worktree)
-    except git_source.GitSourceError:
+            return directory_content_id(worktree, version=version)
+    except (OSError, git_source.GitSourceError):
         return None
 
 
@@ -1467,7 +1330,7 @@ def ref_changeset(root, ref):
         tree=None if is_delete else ref.get("tree"),
         paths=()
         if not isinstance(raw_paths, (list, tuple))
-        else tuple(str(p).replace("\\", "/") for p in raw_paths),
+        else tuple(str(p) for p in raw_paths),
         worktree_dirty=False,
         complete=True if is_delete else ref_complete,
         error=ref.get("error")
@@ -1475,7 +1338,7 @@ def ref_changeset(root, ref):
         snapshot="push",
         deleted_paths=()
         if not isinstance(raw_deleted, (list, tuple))
-        else tuple(str(p).replace("\\", "/") for p in raw_deleted),
+        else tuple(str(p) for p in raw_deleted),
         deleted_paths_resolved="deleted_paths" in ref,
         ref_action=ref_action,
         object_type=ref.get("object_type"),
@@ -1617,17 +1480,7 @@ def _push_changeset(
         ref_action = "force_update" if force_push else "update"
         base_label = before or ""
         baseline_status = "resolved"
-    diff = _git(
-        root,
-        "diff",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        before_commit,
-        after_commit,
-    )
-    paths = [path for path in diff.stdout.split("\0") if path]
-    deleted = _diff_deleted_paths(root, before_commit, after_commit)
+    diff = git_source.observe_changes(root, before_commit, after_commit, "--")
     return ChangeSet(
         root=root,
         base_ref=base_label,
@@ -1635,13 +1488,13 @@ def _push_changeset(
         base_commit=before_commit,
         head_commit=after_commit,
         tree=target_tree,
-        paths=tuple(sorted(set(paths))),
+        paths=diff.paths,
         worktree_dirty=False,
-        complete=diff.returncode == 0,
-        error=None if diff.returncode == 0 else "push_diff_failed",
+        complete=diff.complete,
+        error=None if diff.complete else "push_diff_failed",
         snapshot="push",
-        deleted_paths=deleted,
-        deleted_paths_resolved=True,
+        deleted_paths=diff.deleted_paths,
+        deleted_paths_resolved=diff.complete,
         ref_action=ref_action,
         object_type=obj_type,
         force_push=force_push,
@@ -1726,15 +1579,7 @@ def changeset(
             snapshot=mode,
         )
     if mode == "commit":
-        diff = _git(
-            root, "diff", "--no-renames", "--name-only", "-z", base_commit, head_commit
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, base_commit, head_commit)
-            if diff.returncode == 0
-            else ()
-        )
+        diff = git_source.observe_changes(root, base_commit, head_commit, "--")
         return ChangeSet(
             root,
             base,
@@ -1742,12 +1587,13 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
+            diff.paths,
             False,
-            diff.returncode == 0,
-            None if diff.returncode == 0 else "diff_failed",
+            diff.complete,
+            None if diff.complete else "diff_failed",
             snapshot="commit",
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
         )
     if mode == "index":
         baseline = base_commit or base_tree
@@ -1759,33 +1605,11 @@ def changeset(
         write_tree = _git(root, "write-tree", env=index_env)
         index_tree = write_tree.stdout.strip() if write_tree.returncode == 0 else None
         comparison = (baseline, index_tree) if index_tree else ("--cached", baseline)
-        diff = _git(
-            root,
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            *comparison,
-            "--",
-            env=index_env,
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, *comparison, "--", env=index_env)
-            if diff.returncode == 0
-            else ()
-        )
-        status = _git(
-            root,
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            env=index_env,
-        )
+        diff = git_source.observe_changes(root, *comparison, "--", env=index_env)
+        status = git_source.observe_worktree_changes(root, env=index_env)
         if index_tree is None:
             refusal = "index_tree_unavailable"
-        elif diff.returncode != 0:
+        elif not diff.complete:
             refusal = "index_diff_failed"
         else:
             refusal = index_source_refusal(root, index_tree, index_file=index_file)
@@ -1796,17 +1620,18 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
-            bool(status.stdout) if status.returncode == 0 else False,
-            diff.returncode == 0 and refusal is None,
-            refusal or (None if diff.returncode == 0 else "diff_failed"),
+            diff.paths,
+            bool(status.members),
+            diff.complete and refusal is None,
+            refusal,
             snapshot="index",
             index_tree=index_tree,
             index_file=str(Path(index_file).resolve())
             if index_file is not None
             else None,
             source_refusal=refusal,
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
             base_tree=base_tree,
             baseline_status="unborn" if base_tree is not None else None,
         )
@@ -1843,21 +1668,7 @@ def changeset(
                 snapshot="pr_merge",
                 base_tip=base_tip,
             )
-        diff = _git(
-            root,
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            base_tip,
-            merge_tree,
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, base_tip, merge_tree)
-            if diff.returncode == 0
-            else ()
-        )
+        diff = git_source.observe_changes(root, base_tip, merge_tree, "--")
         return ChangeSet(
             root,
             base,
@@ -1865,14 +1676,15 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
+            diff.paths,
             False,
-            diff.returncode == 0,
-            None if diff.returncode == 0 else "diff_failed",
+            diff.complete,
+            None if diff.complete else "diff_failed",
             snapshot="pr_merge",
             merge_tree=merge_tree,
             base_tip=base_tip,
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
         )
     if mode != "worktree":
         return ChangeSet(
@@ -1888,23 +1700,16 @@ def changeset(
             "snapshot_mode_unsupported",
             snapshot=mode,
         )
-    diff = _git(
-        root, "diff", "--no-renames", "--name-only", "-z", base_commit, head_commit
-    )
-    paths = (
-        [path for path in diff.stdout.split("\0") if path]
-        if diff.returncode == 0
-        else []
-    )
-    complete = diff.returncode == 0
+    diff = git_source.observe_changes(root, base_commit, head_commit, "--")
+    paths = set(diff.paths)
+    complete = diff.complete
     error = None if complete else "diff_failed"
     worktree_dirty = False
     if include_worktree and head_commit == _resolve(root, "HEAD"):
-        status = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
-        if status.returncode == 0:
-            worktree_dirty = bool(status.stdout)
-            paths.extend(_parse_porcelain(status.stdout))
-        else:
+        status = git_source.observe_worktree_changes(root)
+        worktree_dirty = bool(status.members)
+        paths.update(status.paths)
+        if not status.complete:
             complete, error = False, "worktree_unresolved"
     return ChangeSet(
         root=root,
@@ -1913,7 +1718,7 @@ def changeset(
         base_commit=base_commit,
         head_commit=head_commit,
         tree=tree,
-        paths=tuple(sorted(set(paths))),
+        paths=tuple(sorted(paths)),
         worktree_dirty=worktree_dirty,
         complete=complete,
         error=error,
@@ -2420,7 +2225,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Git input could not be resolved: {changes.error}",
             root=root,
         )
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     if not paths:
         return Selection(
             changeset=changes,
@@ -2456,7 +2261,10 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Tach input unavailable: {error.code}",
             root=root,
         )
-    deleted_set = {_normalized(item) for item in getattr(changes, "deleted_paths", ())}
+    deleted_set = {
+        source_inventory.member_path(item)
+        for item in getattr(changes, "deleted_paths", ())
+    }
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
 
@@ -2617,6 +2425,18 @@ def _fallback_hygiene_config(config):
     )
 
 
+def _resolve_policy_input(root, config, path, *, model_type, binder, default_name):
+    if path is None and isinstance(config, (str, Path)):
+        path = config
+    model = config if isinstance(config, model_type) else None
+    if path is None:
+        if not (Path(root) / default_name).is_file():
+            return model, None
+        path = default_name
+    bound = binder(path, model, root=root)
+    return bound.model, bound
+
+
 def _resolve_hygiene_input(
     root,
     config,
@@ -2624,33 +2444,15 @@ def _resolve_hygiene_input(
     hygiene_config=None,
     hygiene_config_path=None,
 ):
-    root = Path(root)
-    if hygiene_config_path is not None:
-        raw_path = Path(hygiene_config_path)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = (
-            hygiene_config
-            if isinstance(hygiene_config, hygiene.Config)
-            else hygiene.load_config(resolved)
-        )
-        return loaded, hygiene.config_identity(resolved, loaded, root=root)
-    if isinstance(hygiene_config, (str, Path)):
-        raw_path = Path(hygiene_config)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = hygiene.load_config(resolved)
-        return loaded, hygiene.config_identity(resolved, loaded, root=root)
-    default_path = root / "ci-hygiene.toml"
-    if isinstance(hygiene_config, hygiene.Config):
-        identity = (
-            hygiene.config_identity(default_path, hygiene_config, root=root)
-            if default_path.is_file()
-            else None
-        )
-        return hygiene_config, identity
-    if default_path.is_file():
-        loaded = hygiene.load_config(default_path)
-        return loaded, hygiene.config_identity(default_path, loaded, root=root)
-    return _fallback_hygiene_config(config), None
+    model, bound = _resolve_policy_input(
+        root,
+        hygiene_config,
+        hygiene_config_path,
+        model_type=hygiene.Config,
+        binder=hygiene.bind_config,
+        default_name="ci-hygiene.toml",
+    )
+    return (model if model is not None else _fallback_hygiene_config(config)), bound
 
 
 def _resolve_sources_input(
@@ -2659,33 +2461,14 @@ def _resolve_sources_input(
     sources_config=None,
     sources_config_path=None,
 ):
-    root = Path(root)
-    if sources_config_path is not None:
-        raw_path = Path(sources_config_path)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = (
-            sources_config
-            if isinstance(sources_config, sources.Config)
-            else sources.load_config(resolved)
-        )
-        return loaded, sources.config_identity(resolved, loaded, root=root)
-    if isinstance(sources_config, (str, Path)):
-        raw_path = Path(sources_config)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = sources.load_config(resolved)
-        return loaded, sources.config_identity(resolved, loaded, root=root)
-    default_path = root / "ci-sources.toml"
-    if isinstance(sources_config, sources.Config):
-        identity = (
-            sources.config_identity(default_path, sources_config, root=root)
-            if default_path.is_file()
-            else None
-        )
-        return sources_config, identity
-    if default_path.is_file():
-        loaded = sources.load_config(default_path)
-        return loaded, sources.config_identity(default_path, loaded, root=root)
-    return None, None
+    return _resolve_policy_input(
+        root,
+        sources_config,
+        sources_config_path,
+        model_type=sources.Config,
+        binder=sources.bind_config,
+        default_name="ci-sources.toml",
+    )
 
 
 def source_check_applicability(
@@ -2711,7 +2494,7 @@ def source_check_applicability(
             "inputs": [],
             "reason": "git input is incomplete; full applicability unknown",
         }
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     source_prefixes = list(config.check_scope.source_prefixes)
     exact_source_files = {"ci-sources.toml"}
     if sources_config is not None:
@@ -2762,7 +2545,8 @@ def _non_test_check_scopes(
     if hygiene_config is None:
         hygiene_config, _ = _resolve_hygiene_input(root, config)
     if sources_config is None and sources_identity is None:
-        sources_config, sources_identity = _resolve_sources_input(root)
+        sources_config, bound_sources = _resolve_sources_input(root)
+        sources_identity = bound_sources.identity if bound_sources is not None else None
     hygiene_scopes = hygiene.check_applicability(
         changes,
         hygiene_config,
@@ -2771,7 +2555,7 @@ def _non_test_check_scopes(
         code_prefixes=config.check_scope.code_prefixes,
     )
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     scopes = [hygiene_scopes[name] for name in hygiene.effective_checks(hygiene_config)]
     scopes.append(
         source_check_applicability(
@@ -2939,7 +2723,7 @@ def workflow_script_check_scopes(
     """Per-check applicability for actionlint, shellcheck, workflow_shellcheck and zizmor."""
     scopes = []
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [_normalized(path) for path in changes.paths]
+    paths = [source_inventory.member_path(path) for path in changes.paths]
     wf_prefixes = config.check_scope.workflow_prefixes
     sh_prefixes = config.check_scope.shell_prefixes
     wf_cfg = config.workflow_checks
@@ -3225,6 +3009,7 @@ def _ref_config_binding(
     sources_path=None,
     *,
     ref_action=None,
+    bound_configs=None,
 ):
     """Compare loaded policy files with the target Ref tree respecting policy scope."""
     if ref_action == "delete":
@@ -3262,32 +3047,77 @@ def _ref_config_binding(
     external_policies = []
     repo_policies = []
     for label, candidate, required in candidates:
-        candidate = candidate if candidate.is_absolute() else root / candidate
-        scope = _policy_file_scope(candidate, root=root)
+        bound = (bound_configs or {}).get(label)
+        if bound is not None:
+            if not bound.is_current():
+                raise SelectionError("config_changed_during_read")
+            location, observed = bound.location, bound.observation
+        else:
+            location = binding.ConfigLocation.resolve(candidate, root=root)
+            observed = observe_bytes(
+                location.path,
+                ReadContract(max_bytes=MAX_CONFIG_BYTES, follow_symlinks=False),
+                inspect=location.stat,
+            )
+        scope = location.policy_scope
         if scope == "event_external":
             external_policies.append(label)
             policies[label] = {
                 "slot": label,
                 "scope": "event_external",
-                "sha256": _digest(candidate) if candidate.is_file() else None,
+                "sha256": observed.sha256,
             }
             continue
-        rel = candidate.resolve().relative_to(root).as_posix()
-        if candidate.is_file():
+        rel = location.stored_path
+        if observed.status == "observed":
             repo_policies.append(rel)
-            policies[rel] = {
+            raw_bytes = observed.require_bytes()
+            shown = git_source._run(root, "show", f"{tree}:{rel}")
+            target_tree_sha256 = (
+                hashlib.sha256(shown.stdout).hexdigest()
+                if shown.returncode == 0
+                else None
+            )
+            try:
+                local_text = (
+                    raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                )
+                normalized_text_sha256 = hashlib.sha256(
+                    local_text.encode("utf-8")
+                ).hexdigest()
+            except UnicodeError:
+                local_text = None
+                normalized_text_sha256 = None
+            target_text = None
+            if shown.returncode == 0:
+                try:
+                    target_text = (
+                        shown.stdout.decode("utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                except UnicodeError:
+                    target_text = None
+            policy_record = {
                 "slot": label,
                 "scope": "repo_target_tree",
-                "sha256": _digest(candidate),
+                "sha256": observed.sha256,
             }
-            shown = _git(root, "show", f"{tree}:{rel}")
-            if shown.returncode != 0 or shown.stdout != candidate.read_text(
-                encoding="utf-8"
+            if target_tree_sha256 is not None:
+                policy_record["target_tree_sha256"] = target_tree_sha256
+            if normalized_text_sha256 is not None:
+                policy_record["normalized_text_sha256"] = normalized_text_sha256
+            policies[rel] = policy_record
+            if (
+                shown.returncode != 0
+                or local_text is None
+                or target_text is None
+                or target_text != local_text
             ):
                 mismatched.append(rel)
         else:
             shown = _git(root, "show", f"{tree}:{rel}")
-            if required or shown.returncode == 0:
+            if required or shown.returncode == 0 or observed.status != "missing":
                 repo_policies.append(rel)
                 policies[rel] = {
                     "slot": label,
@@ -3360,6 +3190,7 @@ def _ref_source_snapshot(
     config,
     entry,
     sources_identity=None,
+    content_version=1,
 ):
     """Build a tamper-evident per-Ref source snapshot bound to the target tree."""
     tree = ref.get("tree")
@@ -3372,7 +3203,7 @@ def _ref_source_snapshot(
     if ref_action == "delete":
         source_origin = "ref_deleted"
     elif tree and _git(root, "cat-file", "-e", f"{tree}^{{tree}}").returncode == 0:
-        source_tree_id = tree_content_id(root, tree)
+        source_tree_id = tree_content_id(root, tree, version=content_version)
         source_origin = "git_target_tree" if source_tree_id else "unverifiable"
         cat = _git(root, "cat-file", "-p", f"{tree}:{_normalized(config.tach)}")
         if cat.returncode == 0:
@@ -3399,6 +3230,11 @@ def _ref_source_snapshot(
         "source_origin": source_origin,
         "target_tree": tree,
         "source_tree_id": source_tree_id,
+        **(
+            {"source_tree_id_version": content_version}
+            if source_tree_id and content_version != 1
+            else {}
+        ),
         "ref_action": ref_action,
         "tach_path": config.tach,
         "tach_sha256": tach_sha256,
@@ -3500,6 +3336,10 @@ def verify_per_ref_source_snapshot(
         tree_id = snap.get("source_tree_id")
         if not isinstance(tree_id, str) or len(tree_id) != 64:
             raise SelectionError("expected_per_ref_source_unverifiable")
+        try:
+            source_inventory.content_version(snap)
+        except ValueError as error:
+            raise SelectionError("expected_per_ref_source_unverifiable") from error
         tests_modules = snap.get("tests_modules")
         if (
             not isinstance(tests_modules, list)
@@ -3621,7 +3461,7 @@ def verify_materialized_source_snapshot(
     mat_path = Path(materialized_root)
     if not mat_path.is_dir():
         raise SelectionError("expected_per_ref_source_unverifiable")
-    if directory_content_id(mat_path) != snap.get("source_tree_id"):
+    if not protected_source_content_matches(mat_path, snap):
         raise SelectionError("expected_per_ref_source_unverifiable")
     config_binding = sel_entry.get("config_source_binding") or {}
     if config_binding.get("status") == "verified":
@@ -3633,13 +3473,48 @@ def verify_materialized_source_snapshot(
                 continue
             pol_file = mat_path / rel_key
             expected_sha = pol_info.get("sha256")
-            if not pol_file.is_file() or not expected_sha:
+            expected_target_sha = pol_info.get("target_tree_sha256")
+            expected_norm_text_sha = pol_info.get("normalized_text_sha256")
+            if not expected_sha and not expected_target_sha:
                 raise SelectionError("expected_per_ref_source_unverifiable")
-            lf_sha = hashlib.sha256(
-                pol_file.read_text(encoding="utf-8").encode("utf-8")
-            ).hexdigest()
-            if _digest(pol_file) != expected_sha and lf_sha != expected_sha:
+            observed = observe_bytes(pol_file, ReadContract(max_bytes=MAX_CONFIG_BYTES))
+            if observed.status != "observed" or observed.raw is None:
                 raise SelectionError("expected_per_ref_source_unverifiable")
+            if expected_target_sha is not None:
+                # Separate raw Git ODB target-tree identity from legal UTF-8 LF
+                # text equivalence so CRLF checkout -> raw LF materialization
+                # and LF checkout -> CRLF checkout verify symmetrically.
+                if observed.sha256 != expected_target_sha:
+                    if not expected_norm_text_sha:
+                        raise SelectionError("expected_per_ref_source_unverifiable")
+                    try:
+                        lf_text = (
+                            observed.raw.decode("utf-8")
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")
+                        )
+                    except UnicodeError as error:
+                        raise SelectionError(
+                            "expected_per_ref_source_unverifiable"
+                        ) from error
+                    lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
+                    if lf_sha != expected_norm_text_sha:
+                        raise SelectionError("expected_per_ref_source_unverifiable")
+            elif observed.sha256 != expected_sha:
+                # Legacy per-ref snapshot without separated target/text digests.
+                try:
+                    lf_text = (
+                        observed.raw.decode("utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                except UnicodeError as error:
+                    raise SelectionError(
+                        "expected_per_ref_source_unverifiable"
+                    ) from error
+                lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
+                if lf_sha != expected_sha:
+                    raise SelectionError("expected_per_ref_source_unverifiable")
     mat_tach = mat_path / sel_cfg.tach
     tg = None
     if mat_tach.is_file():
@@ -3742,13 +3617,16 @@ def per_ref_selections_and_scopes(
     config_path=None,
     hygiene_config_path=None,
     sources_config_path=None,
+    bound_configs=None,
+    content_version=1,
 ):
     """Run independent per-ref Selection and CheckScope for each ref in a multi-ref push."""
     root = Path(root) if root is not None else Path(".")
     if hygiene_config is None:
         hygiene_config, _ = _resolve_hygiene_input(root, config)
     if sources_config is None and not isinstance(sources_identity, dict):
-        sources_config, sources_identity = _resolve_sources_input(root)
+        sources_config, bound_sources = _resolve_sources_input(root)
+        sources_identity = bound_sources.identity if bound_sources is not None else None
     per_ref_entries = []
     per_ref_scopes = []
     for index, ref in enumerate(references):
@@ -3770,6 +3648,7 @@ def per_ref_selections_and_scopes(
             hygiene_config_path,
             sources_config_path,
             ref_action=ref.get("ref_action"),
+            bound_configs=bound_configs,
         )
         if ref.get("ref_action") != "delete":
             tree = ref.get("tree")
@@ -3871,6 +3750,7 @@ def per_ref_selections_and_scopes(
             config=config,
             entry=entry,
             sources_identity=sources_identity,
+            content_version=content_version,
         )
         per_ref_entries.append(entry)
         per_ref_scopes.append(ref_scope)
@@ -4027,18 +3907,22 @@ def plan(
 ):
     """Machine-readable handoff shared by local CLI, Dagger and Actions."""
     root, config_path = Path(root), Path(config_path)
+    selected_config = bind_config(config_path, config, root=root)
+    config = selected_config.model
     tach_path = root / config.tach
-    loaded_hygiene, hygiene_identity = _resolve_hygiene_input(
+    loaded_hygiene, bound_hygiene = _resolve_hygiene_input(
         root,
         config,
         hygiene_config=hygiene_config,
         hygiene_config_path=hygiene_config_path,
     )
-    loaded_sources, sources_identity = _resolve_sources_input(
+    loaded_sources, bound_sources = _resolve_sources_input(
         root,
         sources_config=sources_config,
         sources_config_path=sources_config_path,
     )
+    hygiene_identity = bound_hygiene.identity if bound_hygiene is not None else None
+    sources_identity = bound_sources.identity if bound_sources is not None else None
     resolved_profile_path = None
     if effective_profile_path is not None:
         raw_prof_path = Path(effective_profile_path)
@@ -4073,7 +3957,7 @@ def plan(
         except ValueError:
             prof_rel = None
         if prof_rel is not None and prof_rel in {
-            _normalized(p) for p in selection.changeset.paths
+            source_inventory.member_path(p) for p in selection.changeset.paths
         }:
             profile_changed = True
     scope = _check_scope(
@@ -4100,7 +3984,10 @@ def plan(
     active_edges, effective_prereqs = _selected_dependency_edges(
         selection.tests, active_checks, base_prereqs, config
     )
-    declaration = {"path": str(config_path), "sha256": _digest(config_path)}
+    declaration = {
+        "path": str(config_path),
+        "sha256": selected_config.identity["sha256"],
+    }
     selected_by = (
         "full"
         if selection.full_tests
@@ -4132,6 +4019,12 @@ def plan(
             config_path=config_path,
             hygiene_config_path=hygiene_config_path,
             sources_config_path=sources_config_path,
+            bound_configs={
+                "ci-selection.toml": selected_config,
+                "ci-hygiene.toml": bound_hygiene,
+                "ci-sources.toml": bound_sources,
+            },
+            content_version=source_inventory.MEMBER_CONTENT_VERSION,
         )
     content_binding = (
         worktree_content_binding(root, selection.changeset.paths)
@@ -4146,6 +4039,7 @@ def plan(
         selection.changeset,
         scope,
         config_path=config_path,
+        selection_binding=selected_config,
         content_binding=content_binding,
         hygiene_config=loaded_hygiene,
         hygiene_identity=hygiene_identity,
@@ -4166,7 +4060,7 @@ def plan(
         tach_input["modules"] = list(tach_graph[0])
         tach_input["reverse"] = {k: list(v) for k, v in sorted(tach_graph[1].items())}
     tach_input["all_tests"] = list(all_tests)
-    config_id = config_identity(config_path, config, root=root)
+    config_id = dict(selected_config.identity)
     if wf_digests or any(c in _WORKFLOW_SCRIPT_CHECK_NAMES for c in config.checks):
         config_id["workflow_config_digests"] = wf_digests
     inputs_payload = {
@@ -4182,7 +4076,7 @@ def plan(
     generator_payload = {
         "name": "engineering-ci",
         "version": _version(),
-        "config_sha256": _digest(config_path),
+        "config_sha256": selected_config.identity["sha256"],
         "tach_sha256": _digest(tach_path),
     }
     if loaded_profile is not None:
@@ -4212,6 +4106,9 @@ def plan(
     }
     if per_ref_entries:
         selection_payload["per_ref"] = list(per_ref_entries)
+    for observed in (selected_config, bound_hygiene, bound_sources):
+        if observed is not None and not observed.is_current():
+            raise SelectionError("config_changed_during_read")
     return {
         "schema_version": plan_contract.PLAN_VERSION,
         "kind": PLAN_KIND,
@@ -4246,10 +4143,15 @@ def plan(
             "non_check_obligations": list(selection.changeset.non_check_obligations),
             "content_binding": content_binding,
             "source_tree_id": (
-                tree_content_id(root, selection.changeset.execution_tree)
+                tree_content_id(
+                    root,
+                    selection.changeset.execution_tree,
+                    version=source_inventory.MEMBER_CONTENT_VERSION,
+                )
                 if selection.changeset.execution_tree
                 else None
             ),
+            "source_tree_id_version": source_inventory.MEMBER_CONTENT_VERSION,
         },
         "selection": selection_payload,
         "check_scope": scope,
@@ -4276,12 +4178,6 @@ def _file_binding(root, path):
     if not resolved.is_file():
         raise SelectionError("post_completion_input_missing")
     return {"path": relative, "sha256": _digest(resolved)}
-
-
-def _stable_digest(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _registry_closure(root, registry_rel, manifest_rel):
@@ -4335,7 +4231,11 @@ def _advice_closure(root, relative):
         raise SelectionError("post_completion_advice_default_missing")
     if "cicd-error-type.rego" not in files:
         raise SelectionError("post_completion_advice_conditional_missing")
-    return {"path": adv_rel, "sha256": _stable_digest(files), "files": files}
+    return {
+        "path": adv_rel,
+        "sha256": canonical_digest(files, DigestDomain.WEAVER_ADVICE, 1).sha256,
+        "files": files,
+    }
 
 
 def _capture_span_matches(capture, span):
@@ -4391,7 +4291,7 @@ def compute_weaver_input_closure(root, weaver_config):
         },
         "expected_matchers": list(data.get("expected_matchers") or []),
     }
-    closure["sha256"] = _stable_digest(
+    closure["sha256"] = canonical_digest(
         {
             "weaver_config": closure["weaver_config"],
             "registry": {
@@ -4408,8 +4308,10 @@ def compute_weaver_input_closure(root, weaver_config):
             "otlp": otlp,
             "expectations": expectations,
             "weaver_tool": closure["weaver_tool"],
-        }
-    )
+        },
+        DigestDomain.WEAVER_CLOSURE,
+        1,
+    ).sha256
     return closure
 
 
@@ -4675,7 +4577,7 @@ def validate_post_completion_binding(plan, root):
             return result
     source_tree_id = (plan.get("git") or {}).get("source_tree_id")
     if source_tree_id:
-        source_digest = directory_content_id(root)
+        source_digest = directory_content_id_for(root, plan["git"])
         result["source_digest"] = source_digest
         if source_digest != source_tree_id:
             result["reason"] = "source_tree_mismatch"

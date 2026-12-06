@@ -245,7 +245,9 @@ async def _verify_pre_execution_source_closure(
                         source_ref = execution.test_source_reference(
                             plan,
                             kind="dagger_directory",
-                            content_id=selection.directory_content_id(view),
+                            content_id=selection.directory_content_id_for(
+                                view, plan["git"]
+                            ),
                             binding=execution.test_source_members(view),
                         )
                     except OSError as error:
@@ -1162,8 +1164,8 @@ async def _execute_dag(
     )
     selected_by_name = {item.get("name"): item for item in selected_checks}
     run_instance = report["execution_identity"]["execution_ref"]
-    report["source_handoff"]["before_host_content_id"] = selection.directory_content_id(
-        directory
+    report["source_handoff"]["before_host_content_id"] = (
+        selection.directory_content_id_for(directory, value["git"])
     )
     loop = asyncio.get_running_loop()
     scratch_root = Path.cwd().resolve()
@@ -1823,7 +1825,7 @@ async def _execute_dag(
             "native_branches": native_branches,
             "origin_execution_attributed": False,
         }
-        after_host = selection.directory_content_id(directory)
+        after_host = selection.directory_content_id_for(directory, value["git"])
         report["source_handoff"]["host_result_ids"] = [
             result["result_id"]
             for check in report["checks"]
@@ -1951,11 +1953,18 @@ async def execute(
             exported_directory = await native_results.directory_reference(source)
         except Exception as error:  # noqa: BLE001 - retain exported run when optional directory identity fails
             exported_directory = {"status": "unavailable", "reason": str(error)}
-        exported_content_id = selection.directory_content_id(directory)
         if source_tree_id and execution_tree:
+            tree_verified, failure_reason, exported_content_id, _ = (
+                selection.verify_protected_source_content(directory, git)
+            )
             source_digest = exported_content_id
-            tree_verified = source_digest == source_tree_id
-            source_tree_state = "verified" if tree_verified else "failed"
+            source_tree_state = (
+                "verified"
+                if tree_verified
+                else "unverified"
+                if failure_reason == "source_tree_v1_proof_insufficient"
+                else "failed"
+            )
             if not tree_verified:
                 return make_result(
                     {
@@ -1964,7 +1973,7 @@ async def execute(
                         "plan_declaration_consistent": declaration_consistent,
                         "source_binding_verified": "unknown",
                         "status": "not_executed",
-                        "reason": "source_tree_mismatch",
+                        "reason": failure_reason or "source_tree_mismatch",
                         "exit_code": 4,
                         "tree_verified": False,
                         "source_tree_verified": source_tree_state,
@@ -1976,6 +1985,11 @@ async def execute(
                     },
                     artifacts,
                 )
+        else:
+            try:
+                exported_content_id = selection.directory_content_id_for(directory, git)
+            except (OSError, ValueError):
+                exported_content_id = None
         report = {
             "kind": execution.REPORT_KIND,
             "schema_version": execution.SCHEMA_VERSION,
@@ -2061,7 +2075,7 @@ async def execute(
                 execution_context="dagger_export",
             )
             report["source_handoff"]["before_host_content_id"] = (
-                selection.directory_content_id(directory)
+                selection.directory_content_id_for(directory, git)
             )
             host = (
                 await asyncio.to_thread(
@@ -2127,7 +2141,7 @@ async def execute(
                     }
                     for name in prerequisites
                 ]
-            after_host = selection.directory_content_id(directory)
+            after_host = selection.directory_content_id_for(directory, git)
             report["source_handoff"]["after_host_content_id"] = after_host
             if after_host != exported_content_id:
                 report.update(

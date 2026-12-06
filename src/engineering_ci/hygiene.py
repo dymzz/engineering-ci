@@ -28,6 +28,9 @@ from ._paths import (
     source_file_present,
     stat_source_file,
 )
+from .configuration import binding
+from .configuration import wire as config_wire
+from .identity.digest import DigestDomain, canonical_digest
 
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-hygiene-report"
@@ -124,27 +127,31 @@ def _table(value, name, keys):
 
 
 def load_config(path):
-    path = Path(path)
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        raise HygieneError("config_missing") from None
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise HygieneError("config_too_large")
+    return _parse_config_bytes(
+        binding.read_config_bytes(path, limit=MAX_CONFIG_BYTES, error_type=HygieneError)
+    )
+
+
+def _parse_config_bytes(raw):
     try:
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise HygieneError("config_invalid") from None
+    return _config_from_values(value)
+
+
+def _config_from_values(value):
     if not isinstance(value, dict) or set(value) - _TOP_KEYS:
         raise HygieneError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
+    version = value.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise HygieneError("config_schema_unsupported")
     tach = _table(value.get("tach", {}), "tach", ("executable", "path", "external"))
     if type(tach.get("external", False)) is not bool:
         raise HygieneError("tach_invalid")
     external_enabled = tach.get("external", False)
     if "checks" in value:
-        checks = tuple(value["checks"])
+        checks = _texts(value["checks"], "checks")
     elif external_enabled:
         checks = (*_DEFAULT_CHECKS, "tach_external")
     else:
@@ -213,15 +220,20 @@ def load_config(path):
 
 def _run(argv, root, data=None):
     clean_env = {k: v for k, v in os.environ.items() if k != "SHELLCHECK_OPTS"}
+    member_listing = (
+        tuple(argv[:2]) in {("git", "ls-tree"), ("git", "ls-files")} and "-z" in argv
+    )
     try:
-        return subprocess.run(
+        result = subprocess.run(
             [str(item) for item in argv],
             cwd=root,
             env=clean_env,
-            input=data,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            input=data.encode("utf-8")
+            if member_listing and isinstance(data, str)
+            else data,
+            text=not member_listing,
+            encoding=None if member_listing else "utf-8",
+            errors=None if member_listing else "replace",
             capture_output=True,
             check=False,
         )
@@ -229,6 +241,11 @@ def _run(argv, root, data=None):
         return subprocess.CompletedProcess(
             argv, 127, "", f"Command not found: {argv[0]}"
         )
+    if member_listing:
+        result.raw_stdout = result.stdout
+        result.stdout = result.stdout.decode("utf-8", errors="replace")
+        result.stderr = result.stderr.decode("utf-8", errors="replace")
+    return result
 
 
 def _bounded(value):
@@ -408,100 +425,74 @@ def _normalize_config(loaded):
     }
 
 
-def config_identity(path, config=None, *, root=None):
-    """Canonical config path, file digest, and normalized check-config digest."""
-    resolved = Path(path).resolve()
-    raw_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-    file_loaded = load_config(resolved)
-    loaded = file_loaded if config is None else config
-    policy_scope = "repo_target_tree"
-    stored_path = str(resolved)
-    if root is not None:
-        base = Path(root).resolve()
-        if resolved.is_relative_to(base):
-            stored_path = resolved.relative_to(base).as_posix()
-        else:
-            policy_scope = "event_external"
-    normalized = _normalize_config(loaded)
-    if config is not None and _normalize_config(file_loaded) != normalized:
-        raise HygieneError("config_identity_file_mismatch")
-    canonical = (
-        "sha256:"
-        + hashlib.sha256(
-            json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-    )
+def _identify_config(location, loaded, normalized, raw_sha):
+    digest = canonical_digest(normalized, DigestDomain.HYGIENE_CONFIG, 1).sha256
     return {
-        "path": stored_path,
+        "path": location.stored_path,
         "sha256": raw_sha,
         "schema_version": loaded.schema_version,
-        "policy_scope": policy_scope,
+        "policy_scope": location.policy_scope,
         "normalized": normalized,
         "effective_check_config_ref": {
             "name": "engineering-ci.hygiene",
             "version": str(loaded.schema_version),
-            "sha256": canonical,
+            "sha256": f"sha256:{digest}",
         },
     }
 
 
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    HygieneError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
+
+
+def config_identity(path, config=None, *, root=None):
+    """Canonical locator, observed file digest and normalized configuration."""
+    return bind_config(path, config, root=root).identity
+
+
 def config_from_identity(identity):
     """Reconstruct and verify a Hygiene Config from a bound Plan inputs.hygiene entry."""
-    if not isinstance(identity, dict):
-        raise HygieneError("config_identity_invalid")
-    normalized = identity.get("normalized")
-    ref = identity.get("effective_check_config_ref")
-    if (
-        not isinstance(normalized, dict)
-        or not isinstance(ref, dict)
-        or ref.get("name") != "engineering-ci.hygiene"
-        or not isinstance(ref.get("sha256"), str)
-    ):
-        raise HygieneError("config_identity_invalid")
-    canonical = (
-        "sha256:"
-        + hashlib.sha256(
-            json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+
+    def _verify_ref(raw_identity, normalized):
+        ref = raw_identity.get("effective_check_config_ref")
+        if (
+            not isinstance(ref, dict)
+            or ref.get("name") != "engineering-ci.hygiene"
+            or not isinstance(ref.get("sha256"), str)
+        ):
+            raise HygieneError("config_identity_invalid")
+        try:
+            canonical = canonical_digest(
+                normalized, DigestDomain.HYGIENE_CONFIG, 1
+            ).sha256
+        except (TypeError, ValueError) as error:
+            raise HygieneError("config_identity_invalid") from error
+        if ref["sha256"] != f"sha256:{canonical}":
+            raise HygieneError("config_identity_mismatch")
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_config_from_values,
+        error_type=HygieneError,
+        verify_roundtrip=lambda model, normalized: (
+            _normalize_config(model) == normalized
+        ),
     )
-    if canonical != ref["sha256"]:
-        raise HygieneError("config_identity_mismatch")
-    try:
-        docs_raw = normalized["docs"]
-        lychee_raw = normalized["lychee"]
-        forwarding_raw = normalized["forwarding"]
-        vulture_raw = normalized["vulture"]
-        tach_raw = normalized["tach"]
-        return Config(
-            schema_version=int(normalized["schema_version"]),
-            checks=tuple(str(item) for item in normalized["checks"]),
-            docs=DocsConfig(
-                suffixes=tuple(str(s) for s in docs_raw["suffixes"]),
-                excluded_prefixes=tuple(str(p) for p in docs_raw["excluded_prefixes"]),
-            ),
-            lychee=LycheeConfig(
-                executable=str(lychee_raw["executable"]),
-                arguments=tuple(str(a) for a in lychee_raw["arguments"]),
-            ),
-            forwarding=ForwardingConfig(
-                source_prefix=str(forwarding_raw["source_prefix"]),
-            ),
-            vulture=VultureConfig(
-                executable=str(vulture_raw["executable"]),
-                paths=tuple(str(p) for p in vulture_raw["paths"]),
-                min_confidence=int(vulture_raw["min_confidence"]),
-                advisory_exit_codes=frozenset(
-                    int(c) for c in vulture_raw["advisory_exit_codes"]
-                ),
-            ),
-            tach=TachConfig(
-                executable=str(tach_raw["executable"]),
-                path=str(tach_raw["path"]),
-                external=bool(tach_raw["external"]),
-            ),
-        )
-    except (KeyError, TypeError, ValueError):
-        raise HygieneError("config_identity_invalid") from None
 
 
 def _is_dependency_input(path):
@@ -556,10 +547,10 @@ def check_applicability(changes, config, *, root=None, full=False, code_prefixes
             }
             for name in names
         }
-    paths = sorted({path.replace("\\", "/") for path in changes.paths})
+    paths = sorted({str(path) for path in changes.paths})
     generated_paths = sorted(
         {
-            path.replace("\\", "/")
+            str(path)
             for path in getattr(changes, "generated_paths", ())
             if isinstance(path, str) and path.strip()
         }
@@ -716,35 +707,9 @@ def _git_blob_oid(content, object_id_length):
     return hashlib.sha256(header + content).hexdigest()
 
 
-def _parse_ls_tree_z(stdout):
-    """Map each full path from ``git ls-tree -r -z`` to ``(mode, type, oid)``.
-
-    Membership is the tree record itself. A path is absent only when no record
-    matches that path exactly; a listed blob oid can still be missing from the
-    object database.
-    """
-    if stdout and not stdout.endswith("\0"):
-        raise ValueError("ls-tree listing is not NUL-terminated")
-    entries = {}
-    for record in stdout.split("\0"):
-        if not record:
-            continue
-        meta, separator, path = record.partition("\t")
-        if not separator or not path:
-            raise ValueError("ls-tree record missing path")
-        pieces = meta.split(" ")
-        if len(pieces) != 3:
-            raise ValueError("ls-tree record missing mode/type/oid")
-        mode, kind, oid = pieces
-        if kind not in {"blob", "commit"} or not _GIT_OID.fullmatch(oid):
-            raise ValueError("ls-tree record is not a blob or gitlink")
-        modes = _REGULAR_GIT_MODES | {"120000"} if kind == "blob" else {"160000"}
-        if mode not in modes:
-            raise ValueError("ls-tree mode does not match the entry type")
-        if path in entries:
-            raise ValueError("ls-tree duplicate path")
-        entries[path] = (mode, kind, oid)
-    return entries
+def _member_output(result):
+    raw = getattr(result, "raw_stdout", None)
+    return os.fsencode(result.stdout) if raw is None else raw
 
 
 def _forwarding_base_tree(base, probe, observation):
@@ -776,7 +741,10 @@ def _forwarding_tree_entries(tree_id, probe, observation, *, side="base"):
     if listed.returncode != 0:
         return None, f"{side}_tree_unavailable"
     try:
-        return _parse_ls_tree_z(listed.stdout), None
+        members = git_source.parse_tree_members(_member_output(listed))
+        return {
+            member.path: (member.mode, member.kind, member.oid) for member in members
+        }, None
     except ValueError as error:
         observation["tree_parse_error"] = str(error)
         return None, f"{side}_tree_listing_invalid"
@@ -785,22 +753,15 @@ def _forwarding_tree_entries(tree_id, probe, observation, *, side="base"):
 def _forwarding_index_links(probe):
     """Keep tracked symlink mode even on checkouts with core.symlinks=false."""
     result = probe("ls-files", "--stage", "-z")
-    if result.returncode != 0 or (result.stdout and not result.stdout.endswith("\0")):
+    if result.returncode != 0:
         return None
-    links = {}
-    for record in result.stdout.split("\0")[:-1]:
-        meta, separator, path = record.partition("\t")
-        pieces = meta.split(" ")
-        if not separator or not path or len(pieces) != 3:
-            return None
-        mode, oid, stage = pieces
-        if mode not in _REGULAR_GIT_MODES | {"120000", "160000", "040000"} or (
-            not _GIT_OID.fullmatch(oid) or stage not in {"0", "1", "2", "3"}
-        ):
-            return None
-        if mode == "120000":
-            links[path] = oid
-    return links
+    try:
+        members = git_source.parse_index_members(_member_output(result))
+    except ValueError:
+        return None
+    if any(member.stage != 0 for member in members):
+        return None
+    return {member.path: member.oid for member in members if member.mode == "120000"}
 
 
 def _observe_forwarding_path_error(root, observation, error):
@@ -1192,10 +1153,10 @@ def _tach_external(root, runner, config, applicable):
 def run(changes, config, *, root, runner=_run, full=False, code_prefixes=None):
     """Run the configured checks once and return native evidence."""
     root = Path(root)
-    paths = [path.replace("\\", "/") for path in changes.paths]
+    paths = [str(path) for path in changes.paths]
     generated = sorted(
         {
-            path.replace("\\", "/")
+            str(path)
             for path in getattr(changes, "generated_paths", ())
             if isinstance(path, str) and path.strip()
         }

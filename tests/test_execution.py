@@ -2,9 +2,9 @@
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import os
-import runpy
 import shutil
 import stat
 import subprocess
@@ -21,6 +21,7 @@ from engineering_ci import (
     pytest_tool,
     reconciliation,
     selection,
+    source_inventory,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1913,7 +1914,10 @@ def test_dagger_index_binding_requires_matching_export(tmp_path):
         )
 
     assert binding() == (False, "dagger_export_index_source_unverified", tree)
-    git["source_tree_id"] = selection.directory_content_id(tmp_path)
+    git["source_tree_id"] = selection.directory_content_id(tmp_path, version=1)
+    assert binding() == (False, "source_tree_v1_proof_insufficient", tree)
+    git["source_tree_id_version"] = 2
+    git["source_tree_id"] = selection.directory_content_id(tmp_path, version=2)
     assert binding() == (True, None, tree)
     source.write_bytes(b"working copy project\n")
     assert binding() == (False, "source_tree_mismatch", tree)
@@ -2855,10 +2859,14 @@ def test_execute_observes_the_source_member_reader(
     assert original["source_ref"]["scope_kind"] == "source_members"
 
     changed_source = source.replace(
-        b"    return content\n",
-        b"    return content + b'changed member bytes'\n",
+        b"            observed.sha256,\n",
+        (
+            b"            hashlib.sha256((observed.sha256 or '').encode() "
+            b"+ b'changed member bytes').hexdigest(),\n"
+        ),
         1,
     )
+    assert changed_source != source
     if during_execution:
         run_native = selection.run_tests
 
@@ -2870,10 +2878,15 @@ def test_execute_observes_the_source_member_reader(
         monkeypatch.setattr(selection, "run_tests", change_after_native)
     else:
         helper.write_bytes(changed_source)
+        spec = importlib.util.spec_from_file_location(
+            "engineering_ci._paths_tampered", helper
+        )
+        tampered = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tampered)
         monkeypatch.setattr(
-            selection,
-            "read_source_file",
-            runpy.run_path(str(helper))["read_source_file"],
+            source_inventory,
+            "observe_member",
+            tampered.observe_member,
         )
 
     changed = execution.execute(value, root=root)["tests"]
@@ -4173,7 +4186,8 @@ def test_a2_index_and_commit_produce_full_input_closure_byte_tree(repo):
     )
     closed_checks = {"whitespace", "forwarding", "docs", "tach"}
     index_members_verified = (
-        selection.directory_content_id(path) == idx_plan["git"]["source_tree_id"]
+        selection.directory_content_id_for(path, idx_plan["git"])
+        == idx_plan["git"]["source_tree_id"]
     )
     idx_report = execution.execute(idx_plan, root=path, runner=FakeRunner())
 
@@ -4195,7 +4209,8 @@ def test_a2_index_and_commit_produce_full_input_closure_byte_tree(repo):
         },
     )
     commit_members_verified = (
-        selection.directory_content_id(path) == cmt_plan["git"]["source_tree_id"]
+        selection.directory_content_id_for(path, cmt_plan["git"])
+        == cmt_plan["git"]["source_tree_id"]
     )
     cmt_report = execution.execute(cmt_plan, root=path, runner=FakeRunner())
     for report, members_verified in (
@@ -4289,12 +4304,39 @@ def test_a1_profile_reference_fail_closed_converged_contract(repo):
         )
         is None
     )
-    dagger_plan["git"]["source_tree_id"] = selection.directory_content_id(path)
+    dagger_plan["git"]["source_tree_id"] = selection.directory_content_id_for(
+        path, dagger_plan["git"]
+    )
     assert (
         execution._profile_reference(
             dagger_plan, root=path, execution_context="dagger_export"
         )
         == prof_ref
+    )
+    legacy = json.loads(json.dumps(dagger_plan))
+    legacy["git"].pop("source_tree_id_version")
+    legacy["git"]["source_tree_id"] = selection.directory_content_id(path, version=1)
+    assert (
+        execution._profile_reference(
+            legacy, root=path, execution_context="dagger_export"
+        )
+        is None
+    )
+    materialized = path.parent / "git-free protected export"
+    shutil.copytree(path, materialized, ignore=shutil.ignore_patterns(".git"))
+    current = execution._rebased_consumer_plan(dagger_plan, path)
+    historical = execution._rebased_consumer_plan(legacy, path)
+    assert (
+        execution._profile_reference(
+            current, root=materialized, execution_context="host"
+        )
+        == prof_ref
+    )
+    assert (
+        execution._profile_reference(
+            historical, root=materialized, execution_context="host"
+        )
+        is None
     )
     dagger_plan["git"]["source_tree_id"] = "0" * 64
     assert (
@@ -5881,6 +5923,7 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
                 "tree": tree_oid,
                 "execution_tree": tree_oid,
                 "source_tree_id": source_tree_id,
+                "source_tree_id_version": 2,
                 "changed_paths": list(changed),
                 "deleted_paths": list(deleted),
             },
@@ -5914,7 +5957,7 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
     (mat_dir / "src" / "keep.py").write_text("KEEP = 1\n", encoding="utf-8")
     make_directory_link(mat_dir / "dirlink", mat_dir / "src")
 
-    cid = selection.directory_content_id(mat_dir)
+    cid = selection.directory_content_id(mat_dir, version=2)
     changed_paths = ["dirlink", "src/keep.py", "src/gone.py"]
     forged_plan = _whitespace_plan(
         mat_dir / "ci-hygiene.toml",
@@ -6020,8 +6063,8 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
     shutil.copytree(
         sym_repo, sym_export, symlinks=True, ignore=shutil.ignore_patterns(".git")
     )
-    sym_cid = selection.directory_content_id(sym_export)
-    assert sym_cid == selection.tree_content_id(sym_repo, head_tree)
+    sym_cid = selection.directory_content_id(sym_export, version=2)
+    assert sym_cid == selection.tree_content_id(sym_repo, head_tree, version=2)
 
     sym_plan = _whitespace_plan(
         sym_export / "ci-hygiene.toml",
@@ -6120,18 +6163,18 @@ def test_host_git_snapshot_retains_unmaterialized_and_unreadable_members(
         != "matched"
     )
 
-    # Inject deterministic PermissionError at selection.read_source_file for
+    # Inject a deterministic read failure at the member observation boundary for
     # `src/pkg/sub.py` after restoring it on disk: Git member stays retained,
     # marked in `unverified_paths`, refused as strong closure, and refused as deleted.
     run(path, "checkout", "--", "src/pkg/sub.py")
-    real_read_source_file = selection.read_source_file
+    real_inspect_source_path = _paths._inspect_source_path
 
     def _deny_sub(root, relative):
         if Path(relative).as_posix() == "src/pkg/sub.py":
             raise PermissionError("simulated unreadable member")
-        return real_read_source_file(root, relative)
+        return real_inspect_source_path(root, relative)
 
-    monkeypatch.setattr(selection, "read_source_file", _deny_sub)
+    monkeypatch.setattr(_paths, "_inspect_source_path", _deny_sub)
     unreadable_snaps = execution._prepare_source_snapshots(
         forged, [], root=path, execution_context="host"
     )

@@ -20,6 +20,7 @@ relationships only. Maintenance rules: [documentation conventions](../convention
 | Python | adopted | runtime | [python](integrations/python.md#python) |
 | uv and uv_build | adopted | build, development, CI | [python](integrations/python.md#uv-and-uv_build) |
 | pytest | adopted | development, CI | [python](integrations/python.md#pytest) |
+| Hypothesis | adopted | wire contract properties in the development test suite | [python](integrations/python.md#hypothesis) |
 | pytest-cov | adopted | development, CI | [python](integrations/python.md#pytest-cov) |
 | Dagger engine and module | adopted | CI, PR check graph, container execution | [dagger](integrations/dagger.md#dagger-engine-and-module) |
 | Dagger Python SDK and packaging | adopted | CI module runtime | [dagger](integrations/dagger.md#dagger-python-sdk-and-packaging) |

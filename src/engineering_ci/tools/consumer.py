@@ -11,14 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from .. import git_source
+from .. import tool_environment
 from .._paths import ROOT
 
 
@@ -29,48 +28,6 @@ class SyncError(Exception):
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
-def _resolved_optional_path(raw: str | os.PathLike[str] | None) -> Path | None:
-    if not raw or not str(raw).strip():
-        return None
-    try:
-        return Path(raw).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-
-def _is_eci_owned_path(raw_path: str, *, source: Path, consumer: Path) -> bool:
-    """Return whether ``raw_path`` points inside ECI's checkout family rather than ``consumer``."""
-    candidate = _resolved_optional_path(raw_path)
-    if candidate is None:
-        return False
-    if candidate == consumer or candidate.is_relative_to(consumer):
-        return False
-    if candidate == source or candidate.is_relative_to(source):
-        return True
-    checkout = git_source.enclosing_git_checkout(candidate)
-    if checkout is None:
-        return False
-    return checkout == source or git_source.shared_git_common_dir(source, checkout)
-
-
-def _matching_env_keys(env: Mapping[str, str], target: str) -> list[str]:
-    if os.name == "nt":
-        upper = target.upper()
-        return [key for key in env if key.upper() == upper]
-    return [target] if target in env else []
-
-
-def _is_host_session_path(
-    resolved: Path, *, active_prefix: Path | None, consumer: Path
-) -> bool:
-    """Return whether ``resolved`` is this tool's host env, not a consumer target."""
-    return (
-        active_prefix is not None
-        and resolved == active_prefix
-        and not (resolved == consumer or resolved.is_relative_to(consumer))
-    )
-
-
 def consumer_subprocess_env(
     source: Path,
     consumer: Path,
@@ -78,109 +35,14 @@ def consumer_subprocess_env(
 ) -> dict[str, str]:
     """Strip inherited ECI session env bindings while preserving intentional consumer targets.
 
-    The active interpreter prefix is the host environment running this tool, so a
-    shared environment resolving to that prefix is stripped even when it lives
-    outside the ECI checkout family. Any other ``UV_PROJECT_ENVIRONMENT`` path
-    remains the consumer's intentional target.
+    Delegates to ``tool_environment.project_invocation_env`` (mode ``consumer_isolation``).
     """
-    env = dict(os.environ if base_env is None else base_env)
-    src_root = source.resolve()
-    cons_root = consumer.resolve()
-    stripped_envs: list[Path] = []
-    kept_uv_env: Path | None = None
-    active_prefix = (
-        _resolved_optional_path(sys.prefix)
-        if sys.prefix != getattr(sys, "base_prefix", sys.prefix)
-        else None
-    )
-
-    for target in (
-        "ECI_BOUND_PYTHON",
-        "ECI_BOUND_LEFTHOOK",
-        "ECI_BOUND_WORKTREE_SH",
-        "ECI_BOUND_ENV_SH",
-        "ECI_BOUND_PROJECT_SH",
-        "ECI_BOUND_UV_PROJECT",
-        "ECI_BOUND_UV_ENV",
-        "ECI_BOUND_HOOK_PREFLIGHT",
-    ):
-        for key in _matching_env_keys(env, target):
-            env.pop(key, None)
-
-    for target in ("UV_PROJECT", "UV_PROJECT_ENVIRONMENT"):
-        for key in _matching_env_keys(env, target):
-            val = env.get(key)
-            if val and _is_eci_owned_path(val, source=src_root, consumer=cons_root):
-                env.pop(key, None)
-                if target == "UV_PROJECT_ENVIRONMENT":
-                    resolved_env = _resolved_optional_path(val)
-                    if resolved_env is not None and resolved_env not in stripped_envs:
-                        stripped_envs.append(resolved_env)
-            elif target == "UV_PROJECT_ENVIRONMENT" and val:
-                resolved_env = _resolved_optional_path(val)
-                if resolved_env is not None and _is_host_session_path(
-                    resolved_env, active_prefix=active_prefix, consumer=cons_root
-                ):
-                    env.pop(key, None)
-                    if resolved_env not in stripped_envs:
-                        stripped_envs.append(resolved_env)
-                else:
-                    kept_uv_env = resolved_env
-
-    for key in _matching_env_keys(env, "VIRTUAL_ENV"):
-        venv_val = env.get(key)
-        if not venv_val:
-            continue
-        resolved_venv = _resolved_optional_path(venv_val)
-        implicit_out_of_repo_eci = (
-            resolved_venv is not None
-            and _is_host_session_path(
-                resolved_venv, active_prefix=active_prefix, consumer=cons_root
-            )
-            and resolved_venv != kept_uv_env
-        )
-        if (
-            _is_eci_owned_path(venv_val, source=src_root, consumer=cons_root)
-            or (resolved_venv is not None and resolved_venv in stripped_envs)
-            or implicit_out_of_repo_eci
-        ):
-            env.pop(key, None)
-            if resolved_venv is not None and resolved_venv not in stripped_envs:
-                stripped_envs.append(resolved_venv)
-
-    for key in _matching_env_keys(env, "PYTHONPATH"):
-        pypath = env.get(key)
-        if pypath is None:
-            continue
-        kept_entries = [
-            item
-            for item in pypath.split(os.pathsep)
-            if item
-            and not _is_eci_owned_path(item, source=src_root, consumer=cons_root)
-        ]
-        if kept_entries:
-            env[key] = os.pathsep.join(kept_entries)
-        else:
-            env.pop(key, None)
-
-    if stripped_envs:
-        stripped_bin_dirs = {
-            sub.resolve()
-            for venv_dir in stripped_envs
-            for sub in (venv_dir / "Scripts", venv_dir / "bin")
-        }
-        for key in _matching_env_keys(env, "PATH"):
-            raw_path = env.get(key)
-            if not raw_path:
-                continue
-            kept_path = [
-                item
-                for item in raw_path.split(os.pathsep)
-                if item and _resolved_optional_path(item) not in stripped_bin_dirs
-            ]
-            env[key] = os.pathsep.join(kept_path)
-
-    return env
+    return tool_environment.project_invocation_env(
+        base_env,
+        mode="consumer_isolation",
+        source_root=source,
+        consumer_root=consumer,
+    ).to_dict()
 
 
 def command(

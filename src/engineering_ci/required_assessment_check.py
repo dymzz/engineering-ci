@@ -23,6 +23,7 @@ from copy import deepcopy
 
 from . import required_assessment
 from .github_cli import ApiError
+from .identity import wire
 
 PUBLICATION_KIND = "engineering-ci-required-assessment-check"
 PUBLICATION_VERSION = 1
@@ -47,7 +48,6 @@ ALLOWED_EVENTS = frozenset({"pull_request", "push", "merge_group", "workflow_dis
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_EVIDENCE_REF_FIELDS = frozenset({"name", "version", "path", "sha256"})
 
 
 class RequiredAssessmentCheckError(ValueError):
@@ -92,18 +92,12 @@ def _internal_ref(value, code):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - _EVIDENCE_REF_FIELDS:
-        raise RequiredAssessmentCheckError(code)
-    record = {
-        "name": _text(value.get("name"), code),
-        "version": _text(value.get("version"), code),
-        "sha256": _text(value.get("sha256"), code).lower(),
-    }
-    if not re.fullmatch(r"[0-9a-f]{64}", record["sha256"]):
-        raise RequiredAssessmentCheckError(code)
-    if value.get("path") is not None:
-        record["path"] = _text(value.get("path"), code)
-    return record
+    try:
+        return wire.parse_evidence_ref(
+            value, wire.EvidenceReferenceKind.NORMALIZED
+        ).as_dict()
+    except wire.WireError as error:
+        raise RequiredAssessmentCheckError(code) from error
 
 
 def _optional_evidence_ref(value, code):

@@ -34,6 +34,13 @@ Inventory: [technology](../technology.md). Up: [Integrations](README.md).
 - **Verify:** `dagger check --engineering-ci --check=tests`
 - **Verified:** 2026-10-14 @ `963d809a295f`
 
+## Hypothesis
+
+The `dev` group pins Hypothesis in [pyproject.toml](../../../pyproject.toml).
+The [wire properties](../../../tests/test_identity_wire.py) exercise nested
+JSON, observed byte digests, and the existing reference grammars through
+the pytest entry and their real consumer boundaries.
+
 ## pytest-cov
 
 - **Status:** adopted

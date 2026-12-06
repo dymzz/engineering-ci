@@ -8,13 +8,18 @@ Knowledge-specific source semantics stay in that consumer's configuration.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import source_inventory
+from ._paths import observe_member
+from .configuration import binding
+from .configuration import wire as config_wire
+from .identity.digest import DigestDomain, canonical_digest
 
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-sources-report"
@@ -86,20 +91,28 @@ def _texts(value, name):
 
 
 def load_config(path):
-    path = Path(path)
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        raise SourcesError("config_missing") from None
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise SourcesError("config_too_large")
+    return _parse_config_bytes(
+        binding.read_config_bytes(path, limit=MAX_CONFIG_BYTES, error_type=SourcesError)
+    )
+
+
+def _parse_config_bytes(raw):
     try:
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SourcesError("config_invalid") from None
+    return _config_from_values(value)
+
+
+def _optional_text(value, name):
+    return "" if value == "" else _text(value, name)
+
+
+def _config_from_values(value):
     if not isinstance(value, dict) or set(value) - _KEYS:
         raise SourcesError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
+    version = value.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise SourcesError("config_schema_unsupported")
     roots = _texts(value.get("acquired_roots"), "acquired_roots")
     if not roots:
@@ -114,14 +127,10 @@ def load_config(path):
     return Config(
         schema_version=SCHEMA_VERSION,
         manifest=_text(value.get("manifest"), "manifest"),
-        entries_key=_text(value.get("entries_key", ""), "entries_key")
-        if value.get("entries_key")
-        else "",
+        entries_key=_optional_text(value.get("entries_key", ""), "entries_key"),
         path_field=_text(value.get("path_field", "path"), "path_field"),
         sha256_field=_text(value.get("sha256_field", "sha256"), "sha256_field"),
-        size_field=_text(value.get("size_field", "size_bytes"), "size_field")
-        if value.get("size_field", "size_bytes")
-        else "",
+        size_field=_optional_text(value.get("size_field", "size_bytes"), "size_field"),
         acquired_roots=roots,
         exempt_paths=_texts(value.get("exempt_paths", []), "exempt_paths"),
         environment_prefixes=_texts(
@@ -152,82 +161,69 @@ def _normalize_config(loaded):
     }
 
 
-def config_identity(path, config=None, *, root=None):
-    """Canonical config path, file digest, and normalized check-config digest."""
-    resolved = Path(path).resolve()
-    raw_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-    file_loaded = load_config(resolved)
-    loaded = file_loaded if config is None else config
-    policy_scope = "repo_target_tree"
-    stored_path = str(resolved)
-    if root is not None:
-        base = Path(root).resolve()
-        if resolved.is_relative_to(base):
-            stored_path = resolved.relative_to(base).as_posix()
-        else:
-            policy_scope = "event_external"
-    normalized = _normalize_config(loaded)
-    if config is not None and _normalize_config(file_loaded) != normalized:
-        raise SourcesError("config_identity_file_mismatch")
-    canonical = (
-        "sha256:"
-        + hashlib.sha256(
-            json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-    )
+def _identify_config(location, loaded, normalized, raw_sha):
+    canonical = canonical_digest(normalized, DigestDomain.SOURCES_CONFIG, 1).sha256
     return {
-        "path": stored_path,
+        "path": location.stored_path,
         "sha256": raw_sha,
         "schema_version": loaded.schema_version,
-        "policy_scope": policy_scope,
+        "policy_scope": location.policy_scope,
         "normalized": normalized,
         "effective_check_config_ref": {
             "name": "engineering-ci.sources",
             "version": str(loaded.schema_version),
-            "sha256": canonical,
+            "sha256": f"sha256:{canonical}",
         },
     }
 
 
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    SourcesError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
+
+
+def config_identity(path, config=None, *, root=None):
+    """Canonical locator, observed file digest and normalized configuration."""
+    return bind_config(path, config, root=root).identity
+
+
 def config_from_identity(identity):
     """Reconstruct a Config from a persisted config_identity mapping."""
-    if not isinstance(identity, dict):
-        raise SourcesError("config_invalid")
-    norm = identity.get("normalized")
-    if not isinstance(norm, dict):
-        raise SourcesError("config_invalid")
-    if norm.get("schema_version") != SCHEMA_VERSION:
-        raise SourcesError("config_schema_unsupported")
-    roots = _texts(norm.get("acquired_roots"), "acquired_roots")
-    if not roots:
-        raise SourcesError("acquired_roots_invalid")
-    require = norm.get("require_text_unset", True)
-    require_roots = norm.get("require_acquired_roots", True)
-    environment_no_digest = norm.get("environment_requires_no_digest", True)
-    under_roots = norm.get("require_under_acquired_roots", True)
-    for flag in (require, require_roots, environment_no_digest, under_roots):
-        if type(flag) is not bool:
-            raise SourcesError("boolean_invalid")
-    return Config(
-        schema_version=SCHEMA_VERSION,
-        manifest=_text(norm.get("manifest"), "manifest"),
-        entries_key=_text(norm.get("entries_key", ""), "entries_key")
-        if norm.get("entries_key")
-        else "",
-        path_field=_text(norm.get("path_field", "path"), "path_field"),
-        sha256_field=_text(norm.get("sha256_field", "sha256"), "sha256_field"),
-        size_field=_text(norm.get("size_field", "size_bytes"), "size_field")
-        if norm.get("size_field", "size_bytes")
-        else "",
-        acquired_roots=roots,
-        exempt_paths=_texts(norm.get("exempt_paths", []), "exempt_paths"),
-        environment_prefixes=_texts(
-            norm.get("environment_prefixes", []), "environment_prefixes"
-        ),
-        require_text_unset=require,
-        require_acquired_roots=require_roots,
-        environment_requires_no_digest=environment_no_digest,
-        require_under_acquired_roots=under_roots,
+
+    def _verify_ref(raw_identity, norm):
+        ref = raw_identity.get("effective_check_config_ref")
+        if ref is None:
+            return
+        try:
+            digest = canonical_digest(norm, DigestDomain.SOURCES_CONFIG, 1).sha256
+        except (TypeError, ValueError) as error:
+            raise SourcesError("config_invalid") from error
+        if ref != {
+            "name": "engineering-ci.sources",
+            "version": str(SCHEMA_VERSION),
+            "sha256": f"sha256:{digest}",
+        }:
+            raise SourcesError("config_identity_mismatch")
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_config_from_values,
+        error_type=SourcesError,
+        invalid_code="config_invalid",
     )
 
 
@@ -241,10 +237,9 @@ def _safe_path(value):
     return path
 
 
-def _manifest(config, root):
-    path = root / config.manifest
+def _manifest(config, raw):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeError):
         raise SourcesError("manifest_unreadable") from None
     if config.entries_key:
@@ -258,9 +253,9 @@ def _manifest(config, root):
     return data
 
 
-def _entries(config, root):
+def _entries(config, raw):
     expected, failures = {}, []
-    for entry in _manifest(config, root):
+    for entry in _manifest(config, raw):
         if not isinstance(entry, dict):
             failures.append(
                 {"code": "entry_invalid", "path": None, "detail": "not an object"}
@@ -394,8 +389,11 @@ def _attributes(paths, root, runner):
 
 def reconcile(config, *, root, runner=_run):
     """Compare the declared manifest with actual files and native Git attributes."""
-    root = Path(root)
-    if not (root / config.manifest).is_file():
+    root = Path(root).resolve()
+    manifest = observe_member(
+        root, config.manifest, link_policy="internal", include_bytes=True
+    )
+    if manifest.status == "missing" or manifest.kind in {"directory", "special"}:
         expected, failures = (
             {},
             [
@@ -408,7 +406,9 @@ def reconcile(config, *, root, runner=_run):
         )
     else:
         try:
-            expected, failures = _entries(config, root)
+            if manifest.raw is None:
+                raise SourcesError("manifest_unreadable")
+            expected, failures = _entries(config, manifest.raw)
         except SourcesError as error:
             expected, failures = (
                 {},
@@ -418,42 +418,93 @@ def reconcile(config, *, root, runner=_run):
     actual = set()
     for directory in config.acquired_roots:
         base = root / directory
-        if not base.is_dir():
+        try:
+            logical = base.relative_to(root)
+            resolved = base.resolve(strict=True)
+            if ".." in logical.parts or not resolved.is_relative_to(root):
+                raise ValueError
+        except FileNotFoundError:
             if config.require_acquired_roots:
                 failures.append(
                     {"code": "root_missing", "path": directory, "detail": "not found"}
                 )
             continue
-        for path in base.rglob("*"):
-            if path.is_file():
-                actual.add(path.relative_to(root).as_posix())
-    actual = {
-        path
-        for path in actual
-        if path not in exempt
-        and not any(path.startswith(prefix) for prefix in config.environment_prefixes)
-    }
+        except ValueError:
+            failures.append(
+                {
+                    "code": "root_outside_source",
+                    "path": directory,
+                    "detail": "outside Source",
+                }
+            )
+            continue
+        except (OSError, RuntimeError):
+            failures.append(
+                {"code": "root_unreadable", "path": directory, "detail": "read failed"}
+            )
+            continue
+        inventory = source_inventory.discover_members(resolved, exclude_root_git=False)
+        if inventory.status == "unavailable" and inventory.issues == (
+            (".", "root_not_directory"),
+        ):
+            if config.require_acquired_roots:
+                failures.append(
+                    {"code": "root_missing", "path": directory, "detail": "not found"}
+                )
+            continue
+        for path, reason in inventory.issues:
+            failures.append(
+                {
+                    "code": "unreadable",
+                    "path": (logical / path).as_posix(),
+                    "detail": reason,
+                }
+            )
+        for member in inventory.leaves:
+            path = (logical / member.path).as_posix()
+            if path in exempt or any(
+                path.startswith(prefix) for prefix in config.environment_prefixes
+            ):
+                continue
+            if member.kind == "file":
+                actual.add(path)
+            elif member.kind == "link":
+                try:
+                    target = (root / path).resolve(strict=True)
+                    if not target.is_relative_to(root):
+                        raise ValueError
+                    if target.is_file():
+                        actual.add(path)
+                except FileNotFoundError:
+                    continue
+                except (OSError, RuntimeError, ValueError):
+                    failures.append(
+                        {
+                            "code": "unreadable",
+                            "path": path,
+                            "detail": "link unavailable",
+                        }
+                    )
     existing_expected = []
     for path, (sha, size) in sorted(expected.items()):
         if any(path.startswith(prefix) for prefix in config.environment_prefixes):
             continue
-        file = root / path
-        if not file.is_file():
+        member = observe_member(root, path, link_policy="internal")
+        if member.status == "missing" or member.kind in {"directory", "special"}:
             failures.append({"code": "missing", "path": path, "detail": "not found"})
             continue
-        existing_expected.append(path)
-        try:
-            content = file.read_bytes()
-        except OSError:
+        if member.kind in {"file", "link"}:
+            existing_expected.append(path)
+        if member.status != "present" or member.sha256 is None:
             failures.append(
                 {"code": "unreadable", "path": path, "detail": "read failed"}
             )
             continue
-        if size is not None and len(content) != size:
+        if size is not None and member.length != size:
             failures.append(
-                {"code": "size", "path": path, "detail": f"{len(content)} != {size}"}
+                {"code": "size", "path": path, "detail": f"{member.length} != {size}"}
             )
-        actual_sha = hashlib.sha256(content).hexdigest()
+        actual_sha = member.sha256
         if actual_sha != sha:
             failures.append(
                 {"code": "digest", "path": path, "detail": f"{actual_sha} != {sha}"}

@@ -43,6 +43,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from engineering_ci import hygiene, selection
+from engineering_ci._io import ReadContract, commit_bytes, observe_bytes
+from engineering_ci.identity import wire
 
 HOOKS = ("pre-commit", "pre-push")
 EVENT_SCHEMA_VERSION = 2
@@ -550,43 +552,53 @@ def event_payload_ref(event):
 
 def event_path(root, event):
     """Return the content-addressed Event file under the Git directory."""
-    digest = hashlib.sha256(canonical_event_bytes(event)).hexdigest()
-    return _git_dir(root) / "eci-hooks" / "events" / f"{digest}.json"
+    return _event_store_path(_git_dir(root), event_payload_ref(event))
 
 
-def _read_payload_bytes(path, *, max_bytes=None, symlink_error, oversized_error):
+def _event_store_path(git_dir, payload_ref):
+    digest = payload_ref.removeprefix("sha256:")
+    return git_dir / "eci-hooks" / "events" / f"{digest}.json"
+
+
+def _observe_payload(path, *, max_bytes, symlink_error, oversized_error):
     """Read an Event/Invocation file using an optional strict stream ceiling."""
-    if max_bytes is None:
-        return path.read_bytes()
-    if path.is_symlink():
+    if max_bytes is not None and max_bytes <= 0:
+        if path.is_symlink():
+            raise HookEventError(symlink_error)
+        raise HookEventError(oversized_error)
+    observed = observe_bytes(
+        path, ReadContract(max_bytes=max_bytes, follow_symlinks=max_bytes is None)
+    )
+    if observed.reason == "link":
         raise HookEventError(symlink_error)
-    if max_bytes <= 0:
+    if observed.status == "oversized":
         raise HookEventError(oversized_error)
-    with path.open("rb") as stream:
-        raw = stream.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        raise HookEventError(oversized_error)
-    return raw
+    return observed
 
 
 def load_event(path, *, max_bytes=None):
     """Read an Event and verify canonical bytes plus its filename identity."""
     path = Path(path)
-    raw = _read_payload_bytes(
+    observed = _observe_payload(
         path,
         max_bytes=max_bytes,
         symlink_error="event_path_invalid",
         oversized_error="event_payload_oversized",
     )
+    raw = observed.require_bytes()
     try:
-        event = json.loads(raw)
-    except ValueError:
+        event = wire.decode_document(
+            raw, max_bytes=len(raw) if max_bytes is None else max_bytes
+        ).payload
+    except wire.WireError as error:
+        if error.code == "document_shape_invalid":
+            raise HookEventError("event_payload_mismatch") from None
         raise HookEventError("event_payload_invalid") from None
-    if not isinstance(event, dict) or canonical_event_bytes(event) != raw:
+    if canonical_event_bytes(event) != raw:
         raise HookEventError("event_payload_mismatch")
     if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
         raise HookEventError("event_path_invalid")
-    if hashlib.sha256(raw).hexdigest() != path.stem:
+    if observed.sha256 != path.stem:
         raise HookEventError("event_payload_mismatch")
     return event
 
@@ -634,17 +646,19 @@ def load_invocation_binding(path, *, max_bytes=None):
     both Invocation and Event reads share that strict byte ceiling.
     """
     path = Path(path)
-    raw = _read_payload_bytes(
+    raw = _observe_payload(
         path,
         max_bytes=max_bytes,
         symlink_error="invocation_path_invalid",
         oversized_error="invocation_payload_oversized",
-    )
+    ).require_bytes()
     try:
-        invocation = json.loads(raw)
-    except ValueError:
+        invocation = wire.decode_document(
+            raw, max_bytes=len(raw) if max_bytes is None else max_bytes
+        ).payload
+    except wire.WireError:
         raise HookEventError("invocation_payload_invalid") from None
-    if not isinstance(invocation, dict) or canonical_event_bytes(invocation) != raw:
+    if canonical_event_bytes(invocation) != raw:
         raise HookEventError("invocation_payload_invalid")
     if (
         invocation.get("kind") != INVOCATION_KIND
@@ -661,7 +675,7 @@ def load_invocation_binding(path, *, max_bytes=None):
     if hook not in HOOKS or event.get("hook") != hook:
         raise HookEventError("invocation_hook_mismatch")
     payload_ref = invocation.get("event_payload_ref")
-    if event_payload_ref(event) != payload_ref:
+    if f"sha256:{event_path.stem}" != payload_ref:
         raise HookEventError("invocation_event_mismatch")
     return InvocationBinding(
         invocation_ref=expected_ref,
@@ -709,41 +723,18 @@ def _write_private_file(path, payload):
     with suppress(OSError):
         os.chmod(path.parent, 0o700)
     for attempt in range(5):
-        temporary = None
         try:
-            with tempfile.NamedTemporaryFile(
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                dir=path.parent,
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            with suppress(OSError):
-                os.chmod(temporary, 0o600)
-            try:
-                os.replace(temporary, path)
-            except OSError as error:
-                if path.exists():
-                    try:
-                        if path.read_bytes() == payload:
-                            return path
-                    except OSError:
-                        pass
-                if attempt == 4:
-                    raise HookEventError("event_publish_failed") from error
-                time.sleep(0.02 * (attempt + 1))
-                continue
+            commit_bytes(path, payload, durability="fsync_file", mode=0o600)
+        except OSError as error:
+            if observe_bytes(path, ReadContract()).raw == payload:
+                return path
+            if attempt == 4:
+                raise HookEventError("event_publish_failed") from error
+            time.sleep(0.02 * (attempt + 1))
+        else:
             with suppress(OSError):
                 os.chmod(path, 0o600)
             return path
-        finally:
-            if temporary is not None and temporary.exists():
-                with suppress(OSError):
-                    temporary.unlink()
-    raise HookEventError("event_publish_failed")
 
 
 def _invocation_path(git_dir, invocation_id):
@@ -760,9 +751,11 @@ def persist_event(root, event):
     git_dir = _git_dir(root)
     with _capture_lock(git_dir):
         payload = canonical_event_bytes(event)
-        target = event_path(root, event)
-        if target.exists():
-            if target.read_bytes() != payload:
+        payload_ref = _digest_bytes(payload)
+        target = _event_store_path(git_dir, payload_ref)
+        existing = observe_bytes(target, ReadContract())
+        if existing.status != "missing":
+            if existing.require_bytes() != payload:
                 raise HookEventError("event_payload_conflict")
             with suppress(OSError):
                 os.chmod(target, 0o600)
@@ -779,7 +772,7 @@ def persist_event(root, event):
             "schema_version": INVOCATION_SCHEMA_VERSION,
             "kind": INVOCATION_KIND,
             "invocation_ref": invocation_ref,
-            "event_payload_ref": event_payload_ref(event),
+            "event_payload_ref": payload_ref,
             "event_file": event_file,
             "hook": event.get("hook"),
         }
