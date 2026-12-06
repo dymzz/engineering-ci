@@ -77,6 +77,7 @@ class _MatrixExecution:
 # Where _uv_container leaves the consumer's own locked environment. Pyright
 # reads it for import resolution while its own packages stay isolated.
 _PROJECT_ENVIRONMENT = "/workspace/.venv/bin/python"
+_PYRIGHT_SYSTEM_PACKAGES = ("nodejs",)
 _DEPTRY_JSON = "/tmp/engineering-ci-deptry.json"
 # Filter historical VCS/venv/cache noise before CLI upload on single-view
 # execution entrypoints; workflow cross-check scanners, Weaver, and Plan keep
@@ -1105,7 +1106,9 @@ class EngineeringCi:
             python_version,
             git_token=git_token,
             dependency_packages=dependency_packages,
-            system_packages=("libatomic1",) if tool == "pyright" else (),
+            # The base is Debian trixie. Pyright can use its installed Node
+            # directly, so scanner startup does not download a second runtime.
+            system_packages=_PYRIGHT_SYSTEM_PACKAGES if tool == "pyright" else (),
         )
         result = container.with_exec(
             static.runner_prefix(tool, policy["pinned_version"])
@@ -2690,10 +2693,7 @@ def pytest_sessionfinish(session, exitstatus):
         pyright_container = self._uv_container(
             source,
             python_version,
-            system_packages=("libatomic1",),
-        ).with_mounted_cache(
-            "/root/.cache/pyright-python",
-            dag.cache_volume("engineering-ci-pyright-node"),
+            system_packages=_PYRIGHT_SYSTEM_PACKAGES,
         )
         observed = {}
         for tool, pinned in static.SCANNER_VERSIONS.items():
@@ -2703,7 +2703,9 @@ def pytest_sessionfinish(session, exitstatus):
                 expect=dagger.ReturnType.ANY,
             )
             text = (await result.stdout()) + (await result.stderr())
-            if not re.search(rf"(?<![\d.]){re.escape(pinned)}(?![\d.])", text):
+            if await result.exit_code() != 0 or not re.search(
+                rf"(?<![\d.]){re.escape(pinned)}(?![\d.])", text
+            ):
                 raise RuntimeError(
                     f"{tool} did not report the pinned version {pinned}: {text[:300]}"
                 )

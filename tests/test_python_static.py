@@ -96,14 +96,10 @@ class PinnedVersionsTests(unittest.TestCase):
         for tool, version in static.SCANNER_VERSIONS.items():
             with self.subTest(tool=tool):
                 self.assertRegex(version, r"^\d+\.\d+(\.\d+)?$")
-                expected = ["uvx", "--from", f"{tool}=={version}", tool]
-                if tool == "pyright":
-                    expected[2:3] = [
-                        f"pyright[nodejs]=={version}",
-                        "--with",
-                        f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}",
-                    ]
-                self.assertEqual(static.runner_prefix(tool, version), expected)
+                self.assertEqual(
+                    static.runner_prefix(tool, version),
+                    ["uvx", "--from", f"{tool}=={version}", tool],
+                )
 
     def test_runner_cannot_drift_from_the_pinned_version(self):
         with self.assertRaises(ValueError):
@@ -761,7 +757,7 @@ class StdoutJsonChannelTests(unittest.TestCase):
                     )
                 self.assertEqual(
                     mock_uv.call_args.kwargs.get("system_packages"),
-                    ("libatomic1",),
+                    ("nodejs",),
                 )
                 self.assertEqual(rep_pyright["outcome"], "findings")
                 self.assertTrue(rep_pyright["native_json_available"])
@@ -771,7 +767,6 @@ class StdoutJsonChannelTests(unittest.TestCase):
                 self.assertEqual(rep_pyright["findings"][0]["rule"], "reportReturnType")
                 self.assertEqual(len(calls), 1)
                 self.assertIn("--outputjson", calls[0])
-                self.assertIn(f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}", calls[0])
 
                 # Pylint stdout JSON:
                 calls.clear()
@@ -931,13 +926,10 @@ class SourceBoundaryTests(unittest.TestCase):
         )
         for weaver_method in ("weaver_registry", "weaver_live", "weaver_terminal"):
             self.assertIn("WEAVER_DEFAULT_EXCLUDES", methods[weaver_method])
-        # P2-01: system_packages installs libatomic1 inside _uv_container before mounting source
+        # The scanner and native version fixture prepare the same Node runtime.
         self.assertIn("system_packages", methods["_uv_container"])
-        self.assertIn("libatomic1", methods["_run_static"])
-        self.assertIn("libatomic1", methods["_static_fixture_versions"])
-        self.assertIn(
-            "engineering-ci-pyright-node", methods["_static_fixture_versions"]
-        )
+        self.assertIn("_PYRIGHT_SYSTEM_PACKAGES", methods["_run_static"])
+        self.assertIn("_PYRIGHT_SYSTEM_PACKAGES", methods["_static_fixture_versions"])
         uv_src = methods["_uv_container"]
         self.assertLess(uv_src.index("system_packages"), uv_src.index('"/workspace"'))
 
