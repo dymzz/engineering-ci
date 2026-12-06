@@ -583,6 +583,8 @@ def _verify_files(worktree, records, object_format):
     enforce_exec_mode = _enforce_posix_exec_mode()
     seen = set()
     for member in parse_tree_members(records):
+        if os.name == "nt" and "\\" in member.path:
+            raise GitSourceError("checkout_member_unmaterializable_on_platform")
         relative = Path(member.path)
         path = worktree / relative
         if (
@@ -913,7 +915,7 @@ def whitespace_settings(root, paths, *, tree=None, env=None):
     )
     if not info:
         raise GitSourceError("whitespace_config_unreadable")
-    paths = sorted({str(path).replace("\\", "/") for path in paths if path})
+    paths = sorted({str(path) for path in paths if path})
     triples = []
     if paths:
         attr_source = [f"--attr-source={tree}"] if tree is not None else []
@@ -948,7 +950,7 @@ def whitespace_settings(root, paths, *, tree=None, env=None):
 
 
 def whitespace_comparison_ref(checkout, env, *, base, target, paths):
-    paths = sorted({path.replace("\\", "/") for path in paths})
+    paths = sorted({str(path) for path in paths})
     return {
         "kind": "git_whitespace_comparison",
         "base_tree": base,

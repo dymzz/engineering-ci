@@ -8,7 +8,7 @@ and `data` dependency edges enforced consistently before affected consumers run.
 from __future__ import annotations
 
 import re
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from . import check_contract, source_inventory
 
@@ -84,7 +84,7 @@ def _validate_expected(expected, git, plan, *, root=None, materialized_sources=N
     if expected.get("kind") != "engineering-ci-expected-checks":
         raise PlanError("expected_checks_invalid")
     schema_version = expected.get("schema_version")
-    if schema_version not in {1, 2}:
+    if type(schema_version) is not int or schema_version not in {1, 2}:
         raise PlanError("expected_checks_schema_unsupported")
     if expected.get("status") not in {"complete", "partial", "unknown"}:
         raise PlanError("expected_status_invalid")
@@ -341,11 +341,7 @@ def _validate_consumer_fields(value, chosen, git):
     if "deleted_paths" in git:
         deleted = git["deleted_paths"]
         if not _string_list(deleted) or any(
-            "\\" in path
-            or "\0" in path
-            or PureWindowsPath(path).drive
-            or any(part in {"", ".", ".."} for part in path.split("/"))
-            for path in deleted
+            not source_inventory.is_valid_logical_member_path(path) for path in deleted
         ):
             raise PlanError("git_deleted_paths_invalid")
     content = git.get("content_binding")

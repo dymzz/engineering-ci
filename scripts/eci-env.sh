@@ -162,6 +162,17 @@ _eci_source_policy() {
   "$ECI_PYTHON" -I -S -X utf8 "$(_eci_source_helper)" "$@" </dev/null
 }
 
+_eci_tool_env_helper() {
+  _eci_entry_dir=${SCRIPT_DIR:-$ECI_WORKTREE_ROOT/scripts}
+  _eci_helper_path="$_eci_entry_dir/../src/engineering_ci/tool_environment.py"
+  if [ -f "$_eci_entry_dir/eci-tool-env.py" ]; then
+    if [ ! -f "$_eci_helper_path" ] || ! _eci_is_declared_checkout "$_eci_entry_dir/.."; then
+      _eci_helper_path="$_eci_entry_dir/eci-tool-env.py"
+    fi
+  fi
+  _eci_native_path "$_eci_helper_path"
+}
+
 _eci_check_source_contract() {
   _eci_roles=$(_eci_source_policy identity \
     "$(_eci_native_path "$ECI_WORKTREE_ROOT")" "$(_eci_native_path "$ECI_PROJECT_ROOT")") || return 1
@@ -455,38 +466,8 @@ eci_entry_bin_dir() {
 }
 
 _eci_lock_version() {
-  "$ECI_PYTHON" -I -S -c '
-import re
-import sys
-import tomllib
-
-
-def norm(value: str) -> str:
-    return re.sub(r"[-_.]+", "-", value).casefold()
-
-
-try:
-    with open(sys.argv[1], "rb") as lock:
-        packages = tomllib.load(lock).get("package")
-except (FileNotFoundError, tomllib.TOMLDecodeError):
-    raise SystemExit(1)
-
-if not isinstance(packages, list):
-    raise SystemExit(1)
-target = norm(sys.argv[2])
-versions = {
-    package["version"]
-    for package in packages
-    if isinstance(package, dict)
-    and isinstance(package.get("name"), str)
-    and norm(package["name"]) == target
-    and isinstance(package.get("version"), str)
-    and package["version"]
-}
-if len(versions) != 1:
-    raise SystemExit(1)
-print(versions.pop())
-' "$(_eci_native_path "$1")" "$2" </dev/null
+  "$ECI_PYTHON" -I -S -X utf8 "$(_eci_tool_env_helper)" lock-version \
+    "$(_eci_native_path "$1")" "$2" </dev/null 2>/dev/null
 }
 
 _eci_find_env_tool() {
@@ -503,47 +484,14 @@ _eci_find_env_tool() {
 _eci_require_metadata_distribution() {
   _eci_dist_name=$1
   _eci_lock_name=$2
-  _eci_dist_result=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
-import importlib.metadata as metadata
-import pathlib
-import re
-import sys
-
-
-def norm(value: str) -> str:
-    return re.sub(r"[-_.]+", "-", value).casefold()
-
-
-target = norm(sys.argv[1])
-distribution = next(
-    (
-        item
-        for item in metadata.distributions()
-        if norm(item.metadata.get("Name") or item.name or "") == target
-    ),
-    None,
-)
-if distribution is None:
-    print(f"ERROR No package metadata was found for {sys.argv[1]}")
-    raise SystemExit(2)
-root = pathlib.Path(sys.argv[2]).resolve()
-location = distribution.locate_file("").resolve()
-if not (location == root or location.is_relative_to(root)):
-    print(f"ERROR {sys.argv[1]} is installed outside {root}: {location}")
-    raise SystemExit(3)
-print(distribution.version)
-' "$_eci_dist_name" "$(_eci_native_path "$ECI_ENV_DIR")" </dev/null 2>&1) || {
-    _eci_error "$_eci_dist_name is not installed from $ECI_ENV_DIR: $_eci_dist_result"
+  _eci_expected_version=$(PYTHONPATH='' "$ECI_PYTHON" -P -X utf8 "$(_eci_tool_env_helper)" \
+    require-distribution \
+    "$(_eci_native_path "$ECI_PROJECT_ROOT")" \
+    "$(_eci_native_path "$ECI_ENV_DIR")" \
+    "$_eci_dist_name" "$_eci_lock_name" </dev/null 2>&1) || {
+    _eci_error "$_eci_expected_version"
     return 1
   }
-  if ! _eci_expected_version=$(_eci_lock_version "$ECI_PROJECT_ROOT/uv.lock" "$_eci_lock_name") || [ -z "$_eci_expected_version" ]; then
-    _eci_error "cannot read the locked $_eci_lock_name version from $ECI_PROJECT_ROOT/uv.lock"
-    return 1
-  fi
-  if [ "$_eci_dist_result" != "$_eci_expected_version" ]; then
-    _eci_error "$_eci_dist_name distribution version mismatch: environment has $_eci_dist_result, uv.lock requires $_eci_expected_version"
-    return 1
-  fi
   return 0
 }
 
@@ -552,22 +500,19 @@ _eci_require_distribution_tool() {
   _eci_lock_name=$2
   _eci_bin_name=$3
   _eci_version_cmd=$4
-  _eci_bin=$(eci_entry_bin_dir)
-  if ! _eci_tool=$(_eci_find_env_tool "$_eci_bin_name"); then
-    _eci_error "$_eci_bin_name is not available in $_eci_bin; the selected environment is not ready"
-    return 1
-  fi
-  _eci_require_metadata_distribution "$_eci_dist_name" "$_eci_lock_name" || return 1
-  _eci_version_output=$(PYTHONPATH='' "$_eci_tool" "$_eci_version_cmd" </dev/null 2>&1) || {
-    _eci_error "$_eci_bin_name version check failed for $_eci_tool"
+  _eci_tool=$(PYTHONPATH='' "$ECI_PYTHON" -P -X utf8 "$(_eci_tool_env_helper)" \
+    require-tool \
+    "$(_eci_native_path "$ECI_PROJECT_ROOT")" \
+    "$(_eci_native_path "$ECI_ENV_DIR")" \
+    "$_eci_dist_name" "$_eci_lock_name" "$_eci_bin_name" "$_eci_version_cmd" </dev/null 2>&1) || {
+    _eci_error "$_eci_tool"
     return 1
   }
-  _eci_actual_version=$(printf '%s\n' "$_eci_version_output" | tr -d '\r' | awk 'NF { value=$NF } END { print value }')
-  if [ "$_eci_actual_version" != "$_eci_expected_version" ]; then
-    _eci_error "$_eci_bin_name version mismatch: $_eci_tool reports $_eci_actual_version, uv.lock requires $_eci_expected_version"
-    return 1
+  if _eci_is_windows; then
+    ECI_TOOL_BIN=$(_eci_unix_path "$_eci_tool")
+  else
+    ECI_TOOL_BIN=$_eci_tool
   fi
-  ECI_TOOL_BIN=$_eci_tool
   return 0
 }
 
@@ -597,37 +542,18 @@ _eci_validate_interpreter() {
     _eci_maintenance_hint
     return 1
   fi
-  _eci_prefix_check=$(PYTHONPATH='' "$ECI_PYTHON" -P -c '
-import pathlib
-import sys
-
-actual = pathlib.Path(sys.prefix).resolve()
-expected = pathlib.Path(sys.argv[1]).resolve()
-if actual != expected:
-    print(f"selected interpreter uses sys.prefix {sys.prefix} ({actual}), not {sys.argv[1]} ({expected})")
-    raise SystemExit(2)
-' "$(_eci_native_path "$ECI_ENV_DIR")" </dev/null 2>&1) || {
-    if [ -n "$_eci_prefix_check" ]; then
-      _eci_error "$_eci_prefix_check"
+  _eci_interp_check=$(PYTHONPATH='' "$ECI_PYTHON" -P -X utf8 "$(_eci_tool_env_helper)" \
+    validate-interpreter \
+    "$(_eci_native_path "$ECI_PROJECT_ROOT")" \
+    "$(_eci_native_path "$ECI_ENV_DIR")" </dev/null 2>&1) || {
+    if [ -n "$_eci_interp_check" ]; then
+      _eci_error "$_eci_interp_check"
     else
       _eci_error "cannot start the selected interpreter: $ECI_PYTHON"
     fi
     _eci_maintenance_hint
     return 1
   }
-
-  _eci_expected_python=""
-  if [ -f "$ECI_PROJECT_ROOT/.python-version" ]; then
-    _eci_expected_python=$(head -n 1 "$ECI_PROJECT_ROOT/.python-version" | tr -d '\r' | awk -F. '/^[0-9]+\.[0-9]+/ { print $1"."$2 }')
-  fi
-  if [ -n "$_eci_expected_python" ]; then
-    _eci_actual_python=$(PYTHONPATH='' "$ECI_PYTHON" -P -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
-    if [ "$_eci_actual_python" != "$_eci_expected_python" ]; then
-      _eci_error "interpreter version mismatch: environment has $_eci_actual_python, project requires $_eci_expected_python"
-      _eci_maintenance_hint
-      return 1
-    fi
-  fi
 
   return 0
 }

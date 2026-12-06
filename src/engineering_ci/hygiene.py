@@ -547,10 +547,10 @@ def check_applicability(changes, config, *, root=None, full=False, code_prefixes
             }
             for name in names
         }
-    paths = sorted({path.replace("\\", "/") for path in changes.paths})
+    paths = sorted({str(path) for path in changes.paths})
     generated_paths = sorted(
         {
-            path.replace("\\", "/")
+            str(path)
             for path in getattr(changes, "generated_paths", ())
             if isinstance(path, str) and path.strip()
         }
@@ -1153,10 +1153,10 @@ def _tach_external(root, runner, config, applicable):
 def run(changes, config, *, root, runner=_run, full=False, code_prefixes=None):
     """Run the configured checks once and return native evidence."""
     root = Path(root)
-    paths = [path.replace("\\", "/") for path in changes.paths]
+    paths = [str(path) for path in changes.paths]
     generated = sorted(
         {
-            path.replace("\\", "/")
+            str(path)
             for path in getattr(changes, "generated_paths", ())
             if isinstance(path, str) and path.strip()
         }

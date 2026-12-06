@@ -648,3 +648,81 @@ def test_pytest_tool_standalone_module_has_zero_package_import_at_launch():
         check=False,
     )
     assert probe.returncode == 0, probe.stderr
+
+
+def test_f03_standalone_tool_environment_cli_matches_python_verdicts(tmp_path: Path):
+    """F03: scripts/eci-env.sh delegates directly to standalone tool_environment.py."""
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "engineering_ci"
+        / "tool_environment.py"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".python-version").write_text(
+        f"{sys.version_info[0]}.{sys.version_info[1]}\n", encoding="utf-8"
+    )
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "PyTest_Cov"\nversion = "7.0.0"\n',
+        encoding="utf-8",
+    )
+    clean_env = {**os.environ, "PYTHONPATH": ""}
+
+    lock_probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-X",
+            "utf8",
+            str(script),
+            "lock-version",
+            str(repo / "uv.lock"),
+            "pytest-cov",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lock_probe.returncode == 0, lock_probe.stderr
+    assert lock_probe.stdout.strip() == "7.0.0"
+
+    interp_ok = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            "-X",
+            "utf8",
+            str(script),
+            "validate-interpreter",
+            str(repo),
+            sys.prefix,
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert interp_ok.returncode == 0, interp_ok.stderr
+
+    (repo / ".python-version").write_text("3.9\n", encoding="utf-8")
+    interp_mismatch = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            "-X",
+            "utf8",
+            str(script),
+            "validate-interpreter",
+            str(repo),
+            sys.prefix,
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert interp_mismatch.returncode == 1
+    assert "interpreter version mismatch" in interp_mismatch.stderr

@@ -325,16 +325,9 @@ def _verify_execution_binding(plan, root, *, execution_context="host"):
 
 
 def _verify_protected_source_content(root, git):
-    """Check declared Source content identity and require v2 proof on protected paths."""
-    try:
-        observed_digest = selection.directory_content_id_for(root, git)
-    except (OSError, ValueError):
-        return False, "source_tree_mismatch"
-    if observed_digest != git.get("source_tree_id"):
-        return False, "source_tree_mismatch"
-    if not selection.protected_source_content_matches(root, git):
-        return False, "source_tree_v1_proof_insufficient"
-    return True, None
+    """Check declared Source content identity once and require v2 proof on protected paths."""
+    ok, reason, _, _ = selection.verify_protected_source_content(root, git)
+    return ok, reason
 
 
 def _verify_git_execution_binding(plan, root, *, execution_context="host"):
@@ -1329,7 +1322,9 @@ def _workflow_source_authorizer(plan, verify):
     return authorize
 
 
-def _workflow_tree_materialization(git, root, tree, check_name, authority):
+def _workflow_tree_materialization(
+    git, root, tree, check_name, authority, *, source_verified=False
+):
     content_id = git.get("source_tree_id")
     if (
         authority is not None
@@ -1340,7 +1335,7 @@ def _workflow_tree_materialization(git, root, tree, check_name, authority):
             check_name,
             {"tree": tree, "source_tree_id": content_id},
         )
-        and selection.protected_source_content_matches(root, git)
+        and (source_verified or selection.protected_source_content_matches(root, git))
     ):
         return content_id
     return None
@@ -3573,14 +3568,8 @@ def _inventory_for_snapshot(plan, root, execution_context):
     source_tree_id = git.get("source_tree_id")
     if not _is_hex64(source_tree_id):
         return None
-    try:
-        version = source_inventory.content_version(git)
-        inventory = source_inventory.observe_members(root, legacy=version == 1)
-        if source_inventory.content_id(inventory, version=version) == source_tree_id:
-            return inventory
-    except OSError:
-        pass
-    return None
+    ok, _, _, inventory = selection.verify_protected_source_content(root, git)
+    return inventory if ok else None
 
 
 def _relative_view_entries(root):
@@ -3692,7 +3681,12 @@ def _prepare_source_snapshots(
                 if git_root is None:
                     snapshots["workflow_materializations"] = {
                         name: _workflow_tree_materialization(
-                            git, base_path, tree, name, workflow_authority
+                            git,
+                            base_path,
+                            tree,
+                            name,
+                            workflow_authority,
+                            source_verified=True,
                         )
                         for name in sorted(workflow_checks)
                     }
@@ -3794,8 +3788,9 @@ def _verified_check_source_ref(
             or config_input.get("policy_scope") == "event_external"
             or (name == "zizmor" and not workflow_config.get("zizmor_offline", True))
             or item.get("target_source_problem")
-            or selection.directory_content_id_for(base_path, plan["git"])
-            != workflow_tree
+            or not selection.protected_source_content_matches(
+                base_path, {**plan["git"], "source_tree_id": workflow_tree}
+            )
         ):
             return None
     elif (
@@ -3870,8 +3865,7 @@ def _verified_check_source_ref(
         elif (
             execution_context == "dagger_export"
             and git.get("source_tree_id")
-            and selection.directory_content_id_for(base_path, git)
-            != git["source_tree_id"]
+            and not selection.protected_source_content_matches(base_path, git)
         ):
             return None
         after = selection.worktree_content_binding(base_path, files, require_files=True)
@@ -4014,7 +4008,7 @@ def _closed_tree_check(
         or root != base_path
         or git.get("snapshot") not in {"index", "commit", "push", "pr_merge"}
         or not git.get("source_tree_id")
-        or selection.directory_content_id_for(root, git) != git["source_tree_id"]
+        or not selection.protected_source_content_matches(root, git)
     ):
         return False
     if name == "forwarding":
@@ -4080,24 +4074,24 @@ def _verified_deleted_scope(
         return ()
     git = plan.get("git") or {}
     declared_deleted = {
-        source_inventory.member_path(path)
+        str(path)
         for path in (git.get("deleted_paths") or ())
         if isinstance(path, str) and path
     }
     snapshot = str(git.get("snapshot") or "worktree")
     exp_scope = {
-        source_inventory.member_path(path)
+        str(path)
         for path in (expected_source.get("verified_input_scope") or ())
         if isinstance(path, str) and path
     }
     res_scope = {
-        source_inventory.member_path(path)
+        str(path)
         for path in (resolved_source.get("verified_input_scope") or ())
         if isinstance(path, str) and path
     }
     root_path = Path(root)
     overlays = {
-        str(path).replace("\\", "/")
+        str(path)
         for path in (verified_overlay_paths or ())
         if isinstance(path, str) and path
     }
@@ -4107,10 +4101,7 @@ def _verified_deleted_scope(
         candidates = sorted((exp_scope & declared_deleted) - res_scope)
         if not candidates:
             return ()
-        tree_files = {
-            source_inventory.member_path(path)
-            for path in (snapshots.get("files") or ())
-        }
+        tree_files = {str(path) for path in (snapshots.get("files") or ())}
         return tuple(
             path
             for path in candidates
@@ -4122,7 +4113,7 @@ def _verified_deleted_scope(
     content_binding = git.get("content_binding") or {}
     binding_paths = content_binding.get("paths")
     unverified_binding = {
-        source_inventory.member_path(path)
+        str(path)
         for path in (content_binding.get("unverified_paths") or ())
         if isinstance(path, str) and path
     }
@@ -4146,19 +4137,17 @@ def _verified_deleted_scope(
 
 def _overlay_intersects_subset(overlay_paths, subset_paths):
     """Return subset paths covered by verified producer overlay targets."""
-    overlays = {
-        str(path).replace("\\", "/").rstrip("/") for path in (overlay_paths or ())
-    }
+    overlays = {str(path).rstrip("/") for path in (overlay_paths or ())}
     hits = []
     for raw in subset_paths or ():
-        path = source_inventory.member_path(raw).rstrip("/")
+        path = str(raw).rstrip("/")
         if any(
             path == overlay
             or path.startswith(overlay + "/")
             or overlay.startswith(path + "/")
             for overlay in overlays
         ):
-            hits.append(source_inventory.member_path(raw))
+            hits.append(str(raw))
     return tuple(sorted(hits))
 
 
@@ -6448,7 +6437,9 @@ def test_source_reference(plan, *, kind, content_id, binding):
     return source
 
 
-def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
+def _observe_test_source(
+    plan, base, checkout, *, kind, generated_inputs=(), git_root=None
+):
     """Retain the pre-execution Source for the invocation that consumes it."""
     materialized = kind.startswith("materialized_git_tree")
     expected = plan["git"].get("source_tree_id")
@@ -6473,8 +6464,24 @@ def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
             reason = "unverified_consumer_view"
             return {**proof, "source_equivalence_status": reason, "refusal": reason}
         proof["source_equivalence_status"] = "verified_consumer_view"
+    if expected is not None:
+        base_ok, base_reason, base_id, _ = selection.verify_protected_source_content(
+            base, plan["git"], git_root=git_root
+        )
+        if base_id is None and base_reason == "source_tree_mismatch":
+            try:
+                base_id = selection.directory_content_id_for(base, plan["git"])
+            except OSError as error:
+                proof["source_metadata_error"] = str(error)
+                return proof
+    else:
+        base_ok, base_reason = True, None
+        try:
+            base_id = selection.directory_content_id_for(base, plan["git"])
+        except OSError as error:
+            proof["source_metadata_error"] = str(error)
+            return proof
     try:
-        base_id = selection.directory_content_id_for(base, plan["git"])
         view_id = (
             selection.directory_content_id_for(checkout, plan["git"])
             if base != checkout
@@ -6483,14 +6490,16 @@ def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
     except OSError as error:
         proof["source_metadata_error"] = str(error)
         return proof
-    if kind == "worktree" and base_id != expected:
+    if kind == "worktree" and not base_ok:
+        if base_reason == "source_tree_v1_proof_insufficient":
+            proof["source_equivalence_reason"] = base_reason
         return proof
     proof.update(
         base_content_id=base_id,
         consumed_content_id=view_id,
     )
-    if materialized and expected not in (None, base_id):
-        reason = "source_tree_mismatch"
+    if materialized and expected is not None and not base_ok:
+        reason = base_reason or "source_tree_mismatch"
         return {**proof, "source_equivalence_status": reason, "refusal": reason}
     if base == checkout:
         proof["source_equivalence_status"] = (
@@ -6949,7 +6958,10 @@ def _execute_with_dependencies(
                     full_suite=bool(chosen.get("full_tests")),
                     source_checkout=root.resolve(),
                     observe_source=functools.partial(
-                        _observe_test_source, plan, generated_inputs=generated_refs
+                        _observe_test_source,
+                        plan,
+                        generated_inputs=generated_refs,
+                        git_root=root.resolve(),
                     ),
                     generated_inputs=generated_refs,
                     **test_options,
@@ -7530,7 +7542,9 @@ def execute(
             junit_path=junit_path,
             full_suite=bool(chosen.get("full_tests")),
             source_checkout=root.resolve(),
-            observe_source=functools.partial(_observe_test_source, plan),
+            observe_source=functools.partial(
+                _observe_test_source, plan, git_root=root.resolve()
+            ),
         )
     else:
         report["tests"] = {"status": "not_executed", "exit_code": 3}

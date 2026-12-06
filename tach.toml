@@ -172,7 +172,7 @@ depends_on = ["engineering_ci.tool_environment"]
 
 [[modules]]
 path = "engineering_ci.reconciliation"
-depends_on = ["engineering_ci.expected_checks", "engineering_ci.terminal_expected", "engineering_ci.check_contract", "engineering_ci.identity.wire"]
+depends_on = ["engineering_ci.expected_checks", "engineering_ci.terminal_expected", "engineering_ci.check_contract", "engineering_ci.identity.wire", "engineering_ci.source_inventory"]
 
 [[modules]]
 path = "engineering_ci.release"

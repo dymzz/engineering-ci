@@ -4700,10 +4700,11 @@ def test_weaver_result_preserves_native_exit_and_report_when_metadata_fails(
 
 
 def test_sc02_dagger_execute_plan_refuses_unproven_legacy_v1_and_accepts_v2(
-    modules, tmp_path
+    modules, tmp_path, monkeypatch
 ):
     """SC-02/03/04: Dagger git-free execute_plan refuses legacy v1 declarations without Tree v2 proof."""
     from engineering_ci import selection as real_selection
+    from engineering_ci import source_inventory
 
     _, collector = modules
     dir_a = tmp_path / "dir_a"
@@ -4717,6 +4718,22 @@ def test_sc02_dagger_execute_plan_refuses_unproven_legacy_v1_and_accepts_v2(
     v1_digest = real_selection.directory_content_id(dir_a, version=1)
     assert v1_digest == real_selection.directory_content_id(dir_b, version=1)
     v2_digest = real_selection.directory_content_id(dir_a, version=2)
+
+    observe_calls = []
+    real_observe = source_inventory.observe_members
+
+    def counting_observe(*args, **kwargs):
+        observe_calls.append(args[0])
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(source_inventory, "observe_members", counting_observe)
+    monkeypatch.setattr(
+        real_selection,
+        "directory_content_id_for",
+        lambda *_a, **_kw: pytest.fail(
+            "execute_plan must not perform a duplicate pre-execution directory_content_id_for walk"
+        ),
+    )
 
     tree_hex = "a" * 40
     for label, files, git_block, expected_ok, expected_reason, expected_state in (
@@ -4790,6 +4807,7 @@ def test_sc02_dagger_execute_plan_refuses_unproven_legacy_v1_and_accepts_v2(
             async def exit_code(self):
                 return 0
 
+        observe_calls.clear()
         saved = asyncio.run(
             collector.execute(
                 _PassNative(),
@@ -4800,6 +4818,8 @@ def test_sc02_dagger_execute_plan_refuses_unproven_legacy_v1_and_accepts_v2(
             )
         )
         report = json.loads(asyncio.run(saved.report()))
+        # Pre-execution proof observes once; only accepted test runs add test_source_members.
+        assert len(observe_calls) == (2 if expected_ok else 1), (label, observe_calls)
         if expected_ok:
             assert report["tree_verified"] is True, (label, report)
             assert report["source_tree_verified"] == expected_state, (label, report)

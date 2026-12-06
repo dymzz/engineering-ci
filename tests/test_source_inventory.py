@@ -204,3 +204,157 @@ def test_sc02_protected_source_v1_requires_native_git_tree_v2_proof(tmp_path):
     assert execution._verify_git_execution_binding(
         {"git": current_v2}, dir_b, execution_context="host"
     ) == (False, "source_tree_mismatch", tree_a)
+
+
+def test_f01_single_read_protected_source_and_no_odb_inventory_refuses_v1(
+    tmp_path, monkeypatch
+):
+    """F01 + F04: Protected Source checks read once on v2 and reject unproven legacy v1 in no-ODB inventory."""
+    import hashlib
+    import json
+
+    from engineering_ci import execution
+
+    mat_dir = tmp_path / "mat"
+    mat_dir.mkdir()
+    (mat_dir / "a.txt").write_bytes(b"hello\n")
+
+    v1_digest = selection.directory_content_id(mat_dir, version=1)
+    v2_digest = selection.directory_content_id(mat_dir, version=2)
+    git_v1 = {
+        "snapshot": "commit",
+        "execution_tree": "1" * 40,
+        "source_tree_id": v1_digest,
+        "source_tree_id_version": 1,
+    }
+    git_v2 = {
+        "snapshot": "commit",
+        "execution_tree": "1" * 40,
+        "source_tree_id": v2_digest,
+        "source_tree_id_version": 2,
+    }
+
+    calls = []
+    real_observe = source_inventory.observe_members
+
+    def counting_observe(*args, **kwargs):
+        calls.append(args[0])
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(source_inventory, "observe_members", counting_observe)
+
+    assert execution._verify_protected_source_content(mat_dir, git_v2) == (True, None)
+    assert len(calls) == 1
+
+    calls.clear()
+    assert (
+        execution._inventory_for_snapshot({"git": git_v1}, mat_dir, "dagger_export")
+        is None
+    )
+    assert len(calls) == 1
+
+    calls.clear()
+    inv_v2 = execution._inventory_for_snapshot(
+        {"git": git_v2}, mat_dir, "dagger_export"
+    )
+    assert inv_v2 is not None and inv_v2.status == "complete"
+    assert len(calls) == 1
+
+    # F04: Shared canonical path-map digest helper matches canonical JSON SHA-256.
+    sample = {"b": "2", "a": "1"}
+    expected_sha = hashlib.sha256(
+        json.dumps(sample, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert source_inventory.canonical_path_map_digest(sample) == expected_sha
+
+
+def test_f02_logical_backslash_paths_stay_distinct_across_changeset_reconciliation_and_admission(
+    tmp_path,
+):
+    """F02: POSIX literal backslash path `a\\b` is never silently rewritten into `a/b`."""
+    import os
+    import subprocess
+
+    from engineering_ci import admission, reconciliation
+
+    cs = selection.ref_changeset(
+        tmp_path,
+        {
+            "remote_ref": "refs/heads/main",
+            "before": "1" * 40,
+            "after": "2" * 40,
+            "tree": "3" * 40,
+            "paths": ["a\\b", "a/b"],
+            "deleted_paths": ["a\\b"],
+        },
+    )
+    assert cs.paths == ("a\\b", "a/b")
+    assert cs.deleted_paths == ("a\\b",)
+
+    assert reconciliation._verified_deleted_paths(
+        ["a\\b", "a/b"], "resolution_deleted_scope_invalid"
+    ) == ["a\\b", "a/b"]
+
+    # Admission keeps disjoint logical scopes `a\b` vs `a/b` distinct (no false overlap conflict).
+    base_src = {
+        "snapshot": "commit",
+        "declared_target_tree": "3" * 40,
+        "head_commit": "2" * 40,
+        "index_tree": None,
+        "binding_status": "content_digest",
+        "scope_kind": "check_input_closure",
+    }
+    prereq_raw = {
+        "check": {"check_id": "eci/a", "definition_version": 1, "rule_ref": "r1"},
+        "source_ref": {
+            **base_src,
+            "verified_input_scope": ["a\\b"],
+            "content_digest": "a" * 64,
+        },
+    }
+    dep_disjoint = {
+        "check": {"check_id": "eci/b", "definition_version": 1, "rule_ref": "r2"},
+        "source_ref": {
+            **base_src,
+            "verified_input_scope": ["a/b"],
+            "content_digest": "b" * 64,
+        },
+    }
+    dep_same = {
+        "check": {"check_id": "eci/b", "definition_version": 1, "rule_ref": "r2"},
+        "source_ref": {
+            **base_src,
+            "verified_input_scope": ["a\\b"],
+            "content_digest": "b" * 64,
+        },
+    }
+    assert admission._prerequisite_source_mismatch(prereq_raw, dep_disjoint) is False
+    assert admission._prerequisite_source_mismatch(prereq_raw, dep_same) is True
+
+    if os.name != "nt":
+        repo = tmp_path / "posix_backslash_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True
+        )
+        (repo / "a").mkdir()
+        (repo / "a" / "b").write_bytes(b"nested\n")
+        (repo / "a\\b").write_bytes(b"literal-backslash\n")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "--quiet", "-m", "both"], cwd=repo, check=True)
+        base = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ).strip()
+        (repo / "a\\b").unlink()
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "commit", "--quiet", "-m", "delete literal"], cwd=repo, check=True
+        )
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ).strip()
+        observed = selection.changeset(repo, base=base, head=head, mode="commit")
+        assert observed.deleted_paths == ("a\\b",)
+        assert (repo / "a" / "b").is_file()

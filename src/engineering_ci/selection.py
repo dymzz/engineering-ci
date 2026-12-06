@@ -1066,25 +1066,31 @@ def directory_content_id_for(root, declaration):
     )
 
 
-def protected_source_content_matches(root, declaration, *, git_root=None):
-    """Require current v2 framing or independent native Tree v2 proof for a legacy v1 declaration."""
+def verify_protected_source_content(root, declaration, *, git_root=None):
+    """Observe Source once and verify declared digest plus v2 protected proof.
+
+    Returns ``(ok, reason, observed_digest, inventory)`` so callers reuse the
+    same observation for digest reporting, failure classification, and member
+    inventory projection without re-walking or re-reading the Source.
+    """
     if not isinstance(declaration, dict):
-        return False
+        return False, "source_tree_mismatch", None, None
     try:
         version = source_inventory.content_version(declaration)
     except ValueError:
-        return False
+        return False, "source_tree_mismatch", None, None
     declared = declaration.get("source_tree_id")
     if not isinstance(declared, str) or not declared:
-        return False
+        return False, "source_tree_mismatch", None, None
     try:
         observed = source_inventory.observe_members(root, legacy=version == 1)
-        if source_inventory.content_id(observed, version=version) != declared:
-            return False
+        observed_digest = source_inventory.content_id(observed, version=version)
     except (OSError, ValueError):
-        return False
+        return False, "source_tree_mismatch", None, None
+    if observed_digest != declared:
+        return False, "source_tree_mismatch", observed_digest, observed
     if version == source_inventory.MEMBER_CONTENT_VERSION:
-        return True
+        return True, None, observed_digest, observed
     tree = (
         declaration.get("execution_tree")
         or declaration.get("tree")
@@ -1093,19 +1099,27 @@ def protected_source_content_matches(root, declaration, *, git_root=None):
         or declaration.get("merge_tree")
     )
     if not tree:
-        return False
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
     expected_v2 = tree_content_id(
         git_root or root, tree, version=source_inventory.MEMBER_CONTENT_VERSION
     )
     if not expected_v2:
-        return False
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
     try:
         actual_v2 = source_inventory.content_id(
             observed, version=source_inventory.MEMBER_CONTENT_VERSION
         )
     except (OSError, ValueError):
-        return False
-    return expected_v2 == actual_v2
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    if expected_v2 != actual_v2:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    return True, None, observed_digest, observed
+
+
+def protected_source_content_matches(root, declaration, *, git_root=None):
+    """Require current v2 framing or independent native Tree v2 proof for a legacy v1 declaration."""
+    ok, _, _, _ = verify_protected_source_content(root, declaration, git_root=git_root)
+    return ok
 
 
 ZERO_OID = "0" * 40
@@ -1316,7 +1330,7 @@ def ref_changeset(root, ref):
         tree=None if is_delete else ref.get("tree"),
         paths=()
         if not isinstance(raw_paths, (list, tuple))
-        else tuple(str(p).replace("\\", "/") for p in raw_paths),
+        else tuple(str(p) for p in raw_paths),
         worktree_dirty=False,
         complete=True if is_delete else ref_complete,
         error=ref.get("error")
@@ -1324,7 +1338,7 @@ def ref_changeset(root, ref):
         snapshot="push",
         deleted_paths=()
         if not isinstance(raw_deleted, (list, tuple))
-        else tuple(str(p).replace("\\", "/") for p in raw_deleted),
+        else tuple(str(p) for p in raw_deleted),
         deleted_paths_resolved="deleted_paths" in ref,
         ref_action=ref_action,
         object_type=ref.get("object_type"),
@@ -3057,22 +3071,49 @@ def _ref_config_binding(
         rel = location.stored_path
         if observed.status == "observed":
             repo_policies.append(rel)
-            policies[rel] = {
+            raw_bytes = observed.require_bytes()
+            shown = git_source._run(root, "show", f"{tree}:{rel}")
+            target_tree_sha256 = (
+                hashlib.sha256(shown.stdout).hexdigest()
+                if shown.returncode == 0
+                else None
+            )
+            try:
+                local_text = (
+                    raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                )
+                normalized_text_sha256 = hashlib.sha256(
+                    local_text.encode("utf-8")
+                ).hexdigest()
+            except UnicodeError:
+                local_text = None
+                normalized_text_sha256 = None
+            target_text = None
+            if shown.returncode == 0:
+                try:
+                    target_text = (
+                        shown.stdout.decode("utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                except UnicodeError:
+                    target_text = None
+            policy_record = {
                 "slot": label,
                 "scope": "repo_target_tree",
                 "sha256": observed.sha256,
             }
-            shown = _git(root, "show", f"{tree}:{rel}")
-            try:
-                local_text = (
-                    observed.require_bytes()
-                    .decode("utf-8")
-                    .replace("\r\n", "\n")
-                    .replace("\r", "\n")
-                )
-            except UnicodeError:
-                local_text = None
-            if shown.returncode != 0 or shown.stdout != local_text:
+            if target_tree_sha256 is not None:
+                policy_record["target_tree_sha256"] = target_tree_sha256
+            if normalized_text_sha256 is not None:
+                policy_record["normalized_text_sha256"] = normalized_text_sha256
+            policies[rel] = policy_record
+            if (
+                shown.returncode != 0
+                or local_text is None
+                or target_text is None
+                or target_text != local_text
+            ):
                 mismatched.append(rel)
         else:
             shown = _git(root, "show", f"{tree}:{rel}")
@@ -3432,15 +3473,35 @@ def verify_materialized_source_snapshot(
                 continue
             pol_file = mat_path / rel_key
             expected_sha = pol_info.get("sha256")
-            if not expected_sha:
+            expected_target_sha = pol_info.get("target_tree_sha256")
+            expected_norm_text_sha = pol_info.get("normalized_text_sha256")
+            if not expected_sha and not expected_target_sha:
                 raise SelectionError("expected_per_ref_source_unverifiable")
             observed = observe_bytes(pol_file, ReadContract(max_bytes=MAX_CONFIG_BYTES))
             if observed.status != "observed" or observed.raw is None:
                 raise SelectionError("expected_per_ref_source_unverifiable")
-            raw_matches = observed.sha256 == expected_sha
-            if not raw_matches:
-                # Legal checkout EOL normalization (CRLF/CR -> LF) matches the
-                # text proposition recorded by _ref_config_binding against Git ODB.
+            if expected_target_sha is not None:
+                # Separate raw Git ODB target-tree identity from legal UTF-8 LF
+                # text equivalence so CRLF checkout -> raw LF materialization
+                # and LF checkout -> CRLF checkout verify symmetrically.
+                if observed.sha256 != expected_target_sha:
+                    if not expected_norm_text_sha:
+                        raise SelectionError("expected_per_ref_source_unverifiable")
+                    try:
+                        lf_text = (
+                            observed.raw.decode("utf-8")
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")
+                        )
+                    except UnicodeError as error:
+                        raise SelectionError(
+                            "expected_per_ref_source_unverifiable"
+                        ) from error
+                    lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
+                    if lf_sha != expected_norm_text_sha:
+                        raise SelectionError("expected_per_ref_source_unverifiable")
+            elif observed.sha256 != expected_sha:
+                # Legacy per-ref snapshot without separated target/text digests.
                 try:
                     lf_text = (
                         observed.raw.decode("utf-8")

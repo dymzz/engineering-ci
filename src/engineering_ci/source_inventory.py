@@ -6,7 +6,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import git_source
 from ._paths import MemberObservation, SourcePathError, observe_member
@@ -25,6 +25,15 @@ def content_version(declaration):
 def member_path(path):
     text = str(path)
     return text.replace("\\", "/") if os.name == "nt" else text
+
+
+def is_valid_logical_member_path(path):
+    """Return whether ``path`` is a valid relative Git/POSIX logical member path."""
+    if not isinstance(path, str) or not path:
+        return False
+    if "\0" in path or PureWindowsPath(path).drive:
+        return False
+    return not any(part in {"", ".", ".."} for part in path.split("/"))
 
 
 def _path_key(path):
@@ -323,10 +332,14 @@ def git_content_id(root, tree):
     )
 
 
-def _path_digest(payload):
+def canonical_path_map_digest(payload):
+    """Canonical SHA-256 digest of a path-map JSON payload."""
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+_path_digest = canonical_path_map_digest
 
 
 def content_binding(inventory, *, require_files=False):

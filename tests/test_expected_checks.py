@@ -2645,3 +2645,117 @@ def test_phase_profile_projects_check_and_non_check_obligations(repo):
         with pytest.raises(plan_contract.PlanError) as raised:
             plan_contract.validate(tampered)
         assert raised.value.code == "effective_profile_phase_untrusted"
+
+
+def test_f05_per_ref_crlf_checkout_replays_against_raw_lf_odb_materialization(
+    repo, tmp_path
+):
+    """F05: CRLF working tree -> LF ODB target-tree materialization verifies symmetrically."""
+    import hashlib
+
+    path, base = repo
+    profile = _sample_effective_profile(
+        context="push",
+        action="update",
+        target="refs/heads/crlf-ref",
+        targets=["refs/heads/crlf-ref"],
+        declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
+    )
+    cfg = _attach_effective_profile_policy(path, profile)
+    # Normalize committed ci-selection.toml to LF in Git ODB, then check out with CRLF locally.
+    sel_file = path / "ci-selection.toml"
+    lf_bytes = sel_file.read_bytes().replace(b"\r\n", b"\n")
+    sel_file.write_bytes(lf_bytes)
+    run(path, "config", "core.autocrlf", "false")
+    run(path, "add", "ci-selection.toml")
+    run(path, "commit", "-q", "-m", "commit lf policy")
+    base = run(path, "rev-parse", "HEAD").strip()
+
+    (path / "docs/crlf.md").write_text("# crlf test\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "target ref")
+    head = run(path, "rev-parse", "HEAD").strip()
+    target_tree = run(path, "rev-parse", f"{head}^{{tree}}").strip()
+
+    # Re-checkout working tree with CRLF bytes while ODB keeps LF bytes.
+    crlf_bytes = lf_bytes.replace(b"\n", b"\r\n")
+    sel_file.write_bytes(crlf_bytes)
+    assert sel_file.read_bytes() == crlf_bytes
+    assert (
+        hashlib.sha256(crlf_bytes).hexdigest() != hashlib.sha256(lf_bytes).hexdigest()
+    )
+
+    multi = selection.changeset_multi(
+        path, [("refs/heads/crlf-ref", head, "refs/heads/crlf-ref", base)]
+    )
+    sel = selection.select(multi, cfg, root=path)
+    p = selection.plan(
+        sel,
+        config=cfg,
+        config_path=sel_file,
+        root=path,
+        effective_profile=profile,
+    )
+    pol_rec = p["selection"]["per_ref"][0]["config_source_binding"]["policies"][
+        "ci-selection.toml"
+    ]
+    assert pol_rec["sha256"] == hashlib.sha256(crlf_bytes).hexdigest()
+    assert pol_rec["target_tree_sha256"] == hashlib.sha256(lf_bytes).hexdigest()
+    assert pol_rec["normalized_text_sha256"] == hashlib.sha256(lf_bytes).hexdigest()
+
+    # Export raw LF ODB tree into a git-free directory (core.autocrlf=false)
+    # and verify via the non-ODB materialized replay path (root=mat_dir has no .git).
+    mat_dir = tmp_path / "raw_lf_mat"
+    _export_tree(path, target_tree, mat_dir, tmp_path)
+    assert (mat_dir / "ci-selection.toml").read_bytes() == lf_bytes
+
+    handoff = expected_checks.verify_per_ref_source_handoff(
+        p, root=mat_dir, materialized_sources={"refs/heads/crlf-ref": mat_dir}
+    )
+    assert handoff["status"] == "verified"
+    assert handoff["origin"] == "materialized_source_tree"
+    assert (
+        plan_contract.validate(
+            p, root=mat_dir, materialized_sources={"refs/heads/crlf-ref": mat_dir}
+        )
+        is p
+    )
+
+    # Tampering materialized policy content still fails closed.
+    (mat_dir / "ci-selection.toml").write_bytes(lf_bytes + b"\n# tampered\n")
+    with pytest.raises(plan_contract.PlanError) as raised:
+        plan_contract.validate(
+            p, root=mat_dir, materialized_sources={"refs/heads/crlf-ref": mat_dir}
+        )
+    assert raised.value.code == "expected_per_ref_source_unverifiable"
+
+
+@pytest.mark.parametrize("bad_version", [True, False, 1.0, 2.0])
+def test_f06_nested_expected_schema_version_rejects_bool_and_float(repo, bad_version):
+    """F06: Nested Expected schema_version rejects bool/float strictly via wire.parse_version."""
+    path, base = repo
+    cfg = selection.load_config(path / "ci-selection.toml")
+    cs = selection.changeset(path, base=base, mode="worktree")
+    sel = selection.select(cs, cfg, root=path)
+    p = selection.plan(
+        sel, config=cfg, config_path=path / "ci-selection.toml", root=path
+    )
+
+    tampered = json.loads(json.dumps(p))
+    tampered["expected_checks"]["schema_version"] = bad_version
+    with pytest.raises(plan_contract.PlanError) as raised_plan:
+        plan_contract.validate(tampered)
+    assert raised_plan.value.code == "expected_checks_schema_unsupported"
+
+    with pytest.raises(expected_checks.ExpectedError) as raised_exp:
+        expected_checks.validate_projection(
+            tampered["expected_checks"],
+            tampered["git"],
+            tampered["check_scope"],
+            plan=tampered,
+        )
+    assert raised_exp.value.code == "expected_checks_schema_unsupported"
+
+    with pytest.raises(expected_checks.ExpectedError) as raised_set:
+        expected_checks.set_identity([], schema_version=bad_version)
+    assert raised_set.value.code == "expected_checks_schema_unsupported"

@@ -175,9 +175,20 @@ def entry_identity(entry):
     return _digest(payload)
 
 
+def _parse_expected_version(value):
+    try:
+        version = wire.parse_version(value, "schema")
+    except wire.WireError:
+        raise ExpectedError("expected_checks_schema_unsupported") from None
+    if version not in EXPECTED_VERSIONS:
+        raise ExpectedError("expected_checks_schema_unsupported")
+    return version
+
+
 def set_identity(checks, non_check_obligations=(), *, schema_version=EXPECTED_VERSION):
+    version = _parse_expected_version(schema_version)
     non_check = list(non_check_obligations or ())
-    if schema_version == EXPECTED_VERSION and not non_check:
+    if version == EXPECTED_VERSION and not non_check:
         return _digest(checks)
     return _digest({"checks": checks, "non_check_obligations": non_check})
 
@@ -2012,6 +2023,7 @@ def authenticate_phase_projection(
     if (
         not isinstance(projection, dict)
         or projection.get("kind") != EXPECTED_KIND
+        or type(projection.get("schema_version")) is not int
         or projection.get("schema_version") != EXPECTED_V2
         or projection.get("projection_source") != "effective_profile"
     ):
@@ -2694,7 +2706,9 @@ def _validate_per_ref(
         return
     if not isinstance(per_ref, list) or len(per_ref) != len(refs):
         raise ExpectedError("expected_per_ref_mismatch")
-    schema_version = expected.get("schema_version", EXPECTED_VERSION)
+    schema_version = _parse_expected_version(
+        expected.get("schema_version", EXPECTED_VERSION)
+    )
     profile = (
         expected.get("effective_profile") if schema_version == EXPECTED_V2 else None
     )
@@ -3098,9 +3112,9 @@ def validate_projection(
         raise ExpectedError("expected_checks_invalid")
     if isinstance(plan, dict):
         _selection_for_validation(plan, root=root)
-    schema_version = expected.get("schema_version", EXPECTED_VERSION)
-    if schema_version not in EXPECTED_VERSIONS:
-        raise ExpectedError("expected_checks_schema_unsupported")
+    schema_version = _parse_expected_version(
+        expected.get("schema_version", EXPECTED_VERSION)
+    )
     projection_source = expected.get("projection_source")
     if projection_source not in PROJECTION_SOURCES:
         raise ExpectedError("expected_projection_source_unsupported")

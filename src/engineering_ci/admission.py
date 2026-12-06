@@ -626,8 +626,8 @@ def _normalize_sha256_hex(value):
 def _normalize_rel_path(value):
     if not isinstance(value, str) or not value.strip():
         return None
-    norm = value.replace("\\", "/").strip("/")
-    if not norm or any(part in {".", "..", ""} for part in norm.split("/")):
+    norm = value.strip("/")
+    if not source_inventory.is_valid_logical_member_path(norm):
         return None
     return norm
 
@@ -909,14 +909,9 @@ def _prerequisite_source_mismatch(
         return True
 
     prereq_scope = sorted(
-        {
-            str(p).replace("\\", "/")
-            for p in (prereq_src.get("verified_input_scope") or ())
-        }
+        {str(p) for p in (prereq_src.get("verified_input_scope") or ())}
     )
-    dep_scope = sorted(
-        {str(p).replace("\\", "/") for p in (dep_src.get("verified_input_scope") or ())}
-    )
+    dep_scope = sorted({str(p) for p in (dep_src.get("verified_input_scope") or ())})
     overlap = sorted(set(prereq_scope) & set(dep_scope))
     overlaid_overlap = [
         p
@@ -949,11 +944,7 @@ def _prerequisite_source_mismatch(
                 )
                 for item in dep_scope
             }
-            expected_digest = hashlib.sha256(
-                json.dumps(entries, sort_keys=True, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-            ).hexdigest()
+            expected_digest = source_inventory.canonical_path_map_digest(entries)
             if expected_digest != _normalize_sha256_hex(dep_src.get("content_digest")):
                 return True
         else:

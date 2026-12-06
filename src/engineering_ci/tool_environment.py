@@ -21,7 +21,10 @@ from importlib import metadata
 from pathlib import Path
 from types import MappingProxyType
 
-from . import git_source
+if __package__:
+    from . import git_source
+else:
+    git_source = None  # type: ignore[assignment]
 
 ECI_BOUND_ENV_MARKERS: tuple[str, ...] = (
     "ECI_BOUND_PYTHON",
@@ -233,18 +236,59 @@ def _normalize_distribution_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).casefold()
 
 
+def locked_package_version(
+    lock_path: Path | str,
+    package_name: str,
+    *,
+    display_name: str | None = None,
+) -> str:
+    """Read one exact PEP 503-normalized package version from ``uv.lock``."""
+    path = Path(lock_path)
+    label = display_name or package_name
+    try:
+        with path.open("rb") as lock:
+            packages = tomllib.load(lock).get("package")
+    except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
+        raise ToolEnvironmentError(
+            f"cannot read the {label} pin from {path}",
+            code="tool_pin_unreadable",
+        ) from exc
+    if not isinstance(packages, list):
+        raise ToolEnvironmentError(
+            f"cannot read the {label} pin from {path}",
+            code="tool_pin_unreadable",
+        )
+    target_lock_name = _normalize_distribution_name(package_name)
+    versions = {
+        package["version"]
+        for package in packages
+        if isinstance(package, dict)
+        and isinstance(package.get("name"), str)
+        and _normalize_distribution_name(package["name"]) == target_lock_name
+        and isinstance(package.get("version"), str)
+        and package["version"]
+    }
+    if len(versions) != 1:
+        raise ToolEnvironmentError(
+            f"cannot identify a single locked {label} version in {path}",
+            code="tool_pin_ambiguous",
+        )
+    return versions.pop()
+
+
 def required_tool_version(
     project_root: Path | str,
     distribution_name: str,
     *,
     lock_name: str | None = None,
     display_name: str | None = None,
+    prefer_pyproject: bool = True,
 ) -> tuple[str, str]:
     """Read a single exact locked version pin from ``pyproject.toml`` or ``uv.lock``."""
     root = Path(project_root)
     label = display_name or distribution_name
     pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
+    if prefer_pyproject and pyproject.is_file():
         with pyproject.open("rb") as manifest:
             dev = tomllib.load(manifest).get("dependency-groups", {}).get("dev", [])
         target_dist_name = _normalize_distribution_name(distribution_name)
@@ -259,31 +303,85 @@ def required_tool_version(
         if len(pins) == 1:
             return pins.pop(), "pyproject.toml"
 
-    lock_path = root / "uv.lock"
-    try:
-        with lock_path.open("rb") as lock:
-            packages = tomllib.load(lock).get("package", [])
-    except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
+    version = locked_package_version(
+        root / "uv.lock",
+        lock_name or distribution_name,
+        display_name=label,
+    )
+    return version, "uv.lock"
+
+
+def validate_interpreter(
+    project_root: Path | str,
+    env_dir: Path | str,
+    *,
+    prefix: str | os.PathLike[str] | None = None,
+    version_info: tuple[int, int] | None = None,
+) -> str | None:
+    """Verify interpreter ``sys.prefix`` containment and ``.python-version`` pin."""
+    raw_prefix = sys.prefix if prefix is None else os.fspath(prefix)
+    actual_prefix = Path(raw_prefix).resolve()
+    expected_prefix = Path(env_dir).resolve()
+    if actual_prefix != expected_prefix:
         raise ToolEnvironmentError(
-            f"cannot read the {label} pin from {lock_path}",
-            code="tool_pin_unreadable",
-        ) from exc
-    target_lock_name = _normalize_distribution_name(lock_name or distribution_name)
-    versions = {
-        package["version"]
-        for package in packages
-        if isinstance(package, dict)
-        and isinstance(package.get("name"), str)
-        and _normalize_distribution_name(package["name"]) == target_lock_name
-        and isinstance(package.get("version"), str)
-        and package["version"]
-    }
-    if len(versions) != 1:
-        raise ToolEnvironmentError(
-            f"cannot identify a single locked {label} version in {lock_path}",
-            code="tool_pin_ambiguous",
+            f"selected interpreter uses sys.prefix {raw_prefix} ({actual_prefix}), not {env_dir} ({expected_prefix})",
+            code="interpreter_prefix_mismatch",
         )
-    return versions.pop(), "uv.lock"
+    python_version_pin = _read_python_version_file(Path(project_root).resolve())
+    expected_major_minor = _python_version_major_minor(python_version_pin)
+    if expected_major_minor is not None:
+        ver = sys.version_info[:2] if version_info is None else version_info
+        actual_major_minor = f"{ver[0]}.{ver[1]}"
+        if actual_major_minor != expected_major_minor:
+            raise ToolEnvironmentError(
+                f"interpreter version mismatch: environment has {actual_major_minor}, project requires {expected_major_minor}",
+                code="python_version_mismatch",
+            )
+    return python_version_pin
+
+
+def require_installed_distribution(
+    project_root: Path | str,
+    env_dir: Path | str,
+    distribution_name: str,
+    *,
+    lock_name: str | None = None,
+    display_name: str | None = None,
+    prefer_pyproject: bool = True,
+    distributions_lookup: Callable[..., object] = metadata.distributions,
+    sysconfig_get_path: Callable[..., str] = sysconfig.get_path,
+) -> tuple[str, str]:
+    """Verify one locked distribution exists inside ``env_dir`` at its exact pin."""
+    env_root = Path(env_dir).resolve()
+    label = display_name or distribution_name
+    sites = _site_packages_for_prefix(env_root, sysconfig_get_path=sysconfig_get_path)
+    expected, pin_file = required_tool_version(
+        project_root,
+        distribution_name,
+        lock_name=lock_name,
+        display_name=label,
+        prefer_pyproject=prefer_pyproject,
+    )
+    dist = next(iter(distributions_lookup(name=distribution_name, path=sites)), None)
+    if dist is None:
+        raise ToolEnvironmentError(
+            f"{label} distribution: {pin_file} requires {expected}, found missing in {env_root}",
+            code="tool_distribution_mismatch",
+        )
+    locate = getattr(dist, "locate_file", None)
+    if callable(locate):
+        location = Path(locate("")).resolve()
+        if not (location == env_root or location.is_relative_to(env_root)):
+            raise ToolEnvironmentError(
+                f"{label} is installed outside {env_root}: {location}",
+                code="tool_distribution_outside_env",
+            )
+    if dist.version != expected:
+        raise ToolEnvironmentError(
+            f"{label} distribution: {pin_file} requires {expected}, found {dist.version} in {env_root}",
+            code="tool_distribution_mismatch",
+        )
+    return expected, pin_file
 
 
 def resolve_tool_binary(
@@ -541,6 +639,31 @@ def bind_environment(
     )
 
 
+def _run_tool_version_probe(
+    executable: str,
+    version_args: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    check_output: Callable[..., bytes] = subprocess.check_output,
+) -> bytes:
+    try:
+        return check_output(
+            (executable, *version_args),
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 193:
+            sh_bin = shutil.which("sh", path=env.get("PATH"))
+            if sh_bin:
+                return check_output(
+                    (sh_bin, executable, *version_args),
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                )
+        raise
+
+
 def require_ready_tool(
     bound_env: BoundEnvironment,
     tool_name: str,
@@ -551,6 +674,7 @@ def require_ready_tool(
     version_args: Sequence[str] = ("version",),
     require_companion_bins: Sequence[str] = (),
     allow_external: bool = False,
+    prefer_pyproject: bool = True,
     bound_tool_env: str | None = None,
     environ: Mapping[str, str] | None = None,
     verify_uv_sync: bool = False,
@@ -583,22 +707,16 @@ def require_ready_tool(
         )
     )
 
-    sites = _site_packages_for_prefix(
-        bound_env.environment_root, sysconfig_get_path=sysconfig_get_path
-    )
-    expected, pin_file = required_tool_version(
+    expected, pin_file = require_installed_distribution(
         bound_env.project_root,
+        bound_env.environment_root,
         dist_name,
         lock_name=lock_name,
         display_name=label,
+        prefer_pyproject=prefer_pyproject,
+        distributions_lookup=distributions_lookup,
+        sysconfig_get_path=sysconfig_get_path,
     )
-    dist = next(iter(distributions_lookup(name=dist_name, path=sites)), None)
-    if dist is None or dist.version != expected:
-        installed = dist.version if dist else "missing"
-        raise ToolEnvironmentError(
-            f"{label} distribution: {pin_file} requires {expected}, found {installed} in {bound_env.environment_root}",
-            code="tool_distribution_mismatch",
-        )
 
     companions: list[tuple[str, str]] = []
     for companion in require_companion_bins:
@@ -646,10 +764,11 @@ def require_ready_tool(
             ) from exc
         uv_checked = True
 
-    raw_version = check_output(
-        (executable, *version_args),
-        stdin=subprocess.DEVNULL,
+    raw_version = _run_tool_version_probe(
+        executable,
+        version_args,
         env=clean_env,
+        check_output=check_output,
     )
     actual = _extract_version_token(raw_version)
     if actual != expected:
@@ -909,3 +1028,77 @@ def diagnose_dns_preflight(
             )
         )
     return tuple(results)
+
+
+def _tool_env_entry(arguments: Sequence[str]) -> int:
+    """Standalone CLI entry shared by ``scripts/eci-env.sh`` without duplicating verdicts."""
+    if not arguments:
+        print("missing tool_environment operation", file=sys.stderr)
+        return 2
+    operation, *args = arguments
+    try:
+        if operation == "lock-version":
+            lock_path, package_name = args
+            print(locked_package_version(lock_path, package_name))
+            return 0
+        if operation == "validate-interpreter":
+            project_root, env_dir = args
+            validate_interpreter(project_root, env_dir)
+            return 0
+        if operation == "require-distribution":
+            project_root, env_dir, dist_name, lock_name = args
+            expected, _ = require_installed_distribution(
+                project_root,
+                env_dir,
+                dist_name,
+                lock_name=lock_name,
+                prefer_pyproject=False,
+            )
+            print(expected)
+            return 0
+        if operation == "require-tool":
+            project_root, env_dir, dist_name, lock_name, bin_name, *version_args = args
+            resolved_root = Path(project_root).resolve()
+            resolved_env = Path(env_dir).resolve()
+            executable = resolve_tool_binary(
+                bin_name,
+                python_executable=sys.executable,
+                allow_external=False,
+            )
+            expected, pin_file = require_installed_distribution(
+                resolved_root,
+                resolved_env,
+                dist_name,
+                lock_name=lock_name,
+                display_name=dist_name,
+                prefer_pyproject=False,
+            )
+            clean_env = project_invocation_env(os.environ, mode="clean_tool").to_dict()
+            raw_version = _run_tool_version_probe(
+                executable,
+                tuple(version_args) or ("version",),
+                env=clean_env,
+            )
+            actual = _extract_version_token(raw_version)
+            if actual != expected:
+                raise ToolEnvironmentError(
+                    f"{bin_name} version mismatch: {executable} reports {actual}, {pin_file} requires {expected}",
+                    code="tool_executable_version_mismatch",
+                )
+            print(executable)
+            return 0
+    except (
+        FileNotFoundError,
+        ToolEnvironmentError,
+        subprocess.CalledProcessError,
+        OSError,
+        ValueError,
+    ) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"unsupported tool_environment operation: {operation}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_tool_env_entry(sys.argv[1:]))

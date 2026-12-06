@@ -27,9 +27,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from pathlib import PureWindowsPath
 
-from . import check_contract, expected_checks, terminal_expected
+from . import check_contract, expected_checks, source_inventory, terminal_expected
 from .identity import wire
 
 RECONCILIATION_KIND = "engineering-ci-expected-result-reconciliation"
@@ -124,16 +123,10 @@ def _optional_text(value, code):
 
 def _verified_deleted_paths(value, code):
     if not isinstance(value, (list, tuple)) or any(
-        not isinstance(path, str)
-        or not path
-        or "\\" in path
-        or "\0" in path
-        or PureWindowsPath(path).drive
-        or any(part in {"", ".", ".."} for part in path.split("/"))
-        for path in value
+        not source_inventory.is_valid_logical_member_path(path) for path in value
     ):
         raise ReconciliationError(code)
-    normalized = [str(path).replace("\\", "/") for path in value]
+    normalized = list(value)
     if len(set(normalized)) != len(normalized):
         raise ReconciliationError(code)
     return normalized

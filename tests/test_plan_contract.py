@@ -263,7 +263,8 @@ def malformed_consumer_cases():
         ["src/./x.py"],
         ["src//x.py"],
         ["src/../x.py"],
-        ["src\\x.py"],
+        ["C:\\x.py"],
+        ["\\\\server\\share\\x.py"],
         ["C:/x.py"],
         ["src/x.py\0"],
     ],
@@ -273,6 +274,13 @@ def test_plan_rejects_malformed_deleted_paths(deleted_paths):
     value["git"]["deleted_paths"] = deleted_paths
     with pytest.raises(execution.ExecutionError, match="git_deleted_paths_invalid"):
         execution.validate_plan(value)
+
+
+def test_plan_preserves_posix_literal_backslash_deleted_paths():
+    value = policy_plan()
+    value["git"]["deleted_paths"] = ["a\\b", "dir/a\\b"]
+    validated = execution.validate_plan(value)
+    assert validated["git"]["deleted_paths"] == ["a\\b", "dir/a\\b"]
 
 
 @pytest.mark.parametrize("change,reason", invalid_cases() + malformed_consumer_cases())
