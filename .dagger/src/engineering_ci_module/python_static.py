@@ -534,6 +534,8 @@ def _classify_pyright(exit_code, findings, native, limitations) -> tuple[str, st
             return "failure", "pyright_report_unavailable"
         if native["summary"]["filesAnalyzed"] == 0:
             return "not_executed", "no_applicable_source"
+        if limitations:
+            return "failure", "pyright_analysis_incomplete"
         return "clean", "no_type_errors"
     if exit_code == 1:
         if (
@@ -602,6 +604,14 @@ def static_report(
     )
     if native_note:
         limitations.append(native_note)
+    if tool == "pyright":
+        # The native enumerator can skip a missing configured path and return 0.
+        for line in stderr.splitlines():
+            if line.startswith('File or directory "') and line.endswith(
+                '" does not exist.'
+            ):
+                limitations.append(line)
+                break
     outcome, reason = CLASSIFIERS[tool](exit_code, findings, native, limitations)
     truncated = len(structured_raw.encode("utf-8")) > MAX_NATIVE_BYTES
     return {

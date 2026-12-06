@@ -95,15 +95,16 @@ A non-zero status is a finding only where the tool's own semantics say so.
 All four tools were executed against their pinned versions and every code below
 was observed directly rather than taken from documentation. Each table also
 fails closed, so a code path that did not behave as documented becomes a
-`failure` and never a pass. `fixture_static_analysis` re-asserts the same
-outcomes and integers in CI.
+`failure` and never a pass. `fixture_static_analysis` covers the original
+scanner cases. The repository review archive covers the Pyright completeness cases.
 
 | Tool | Exit | Meaning | `outcome` |
 | --- | --- | --- | --- |
 | vulture | `0` | no dead code | `clean` |
 | vulture | `3` | dead code reported | `findings` |
 | vulture | `1` | unparsable file or missing path | `failure` |
-| pyright | `0` with valid structured JSON report | no diagnostics | `clean` |
+| pyright | `0` with a valid report, analyzed files, and complete observed inputs | no type errors or scope-limiting diagnostics | `clean` |
+| pyright | `0` with analyzed files and an unresolved import or missing configured path | partial analysis, with the native cause retained | `failure` |
 | pyright | `0` with `filesAnalyzed: 0` | nothing applicable was analysed | `not_executed` |
 | pyright | `0` or `1` without a valid structured JSON report (missing/invalid `summary`, `generalDiagnostics`, or consistent error counts) | structured output unavailable | `failure` |
 | pyright | `1` with valid structured JSON report and diagnostics | type errors reported | `findings` |
@@ -159,9 +160,16 @@ its normal output.
 
 `use_project_environment` points Pyright's import resolution at the environment
 this check already synced, while the Pyright installation stays isolated.
-Imports that cannot be resolved are kept as `reportMissingImports` diagnostics
-and additionally summarised in `limitations`. Type results are incomplete in
-that case, so the run is not presented as a clean one.
+Missing imports, module source, and type stubs are retained as native diagnostics
+and summarised in `limitations`. Pyright may emit these diagnostics as warnings
+with exit `0`. When it also analyzes files, the adapter reports
+`pyright_analysis_incomplete` and the repository Check fails. Ordinary warnings
+remain diagnostics and preserve a clean outcome when the scope is complete.
+
+Pyright can report a missing explicit include on stderr and still analyze the
+remaining configured files with exit `0`. The adapter reads that native diagnostic
+before stream truncation and reports the incomplete analysis using the same
+outcome. The configured roots come from Pyright's project file.
 
 Pyright reads the consumer's own configuration by default. Passing `config`
 selects an explicit `--project` file; passing `target_python_version` sets the

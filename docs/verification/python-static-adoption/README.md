@@ -2,6 +2,27 @@
 
 本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
 
+## 复审 6212039344
+
+本轮以 `6c563d3` 的 [#192 回执](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6212039344) 为基线。通过标准 Python 入口复用已准备的环境，锁定 Ruff 为 `0.16.10`。原始命令、报告、严格 Check 退出、输入文件、受检差分和 SHA256SUMS 已按同次执行保留。[复审原件](review-6212039344.zip)
+
+| 场景 | 固定 Pyright `1.1.414` 的实际观察 | 修订前后 `dagger check` 退出 |
+| --- | --- | --- |
+| F04 只有缺失模块源码的 warning | 原生退出 `0`，分析 2 文件，`reportMissingModuleSource`，0 错误 | `0` → `1` |
+| F05 移动 `native_producer.py`，保留旧 `include` | 原生退出 `0`，分析 1 文件，stderr 指出缺失的原路径 | `0` → `1` |
+| 更新 `include` 并在新文件保留普通 warning | 原生退出 `0`，分析 2 文件，`reportUnusedImport` 指向 `native_producer_contract.py` | 修订后 `0` |
+
+适配器将已有导入限制和原生枚举器的缺路径诊断用于报告分类。前两种情况得到 `failure / pyright_analysis_incomplete`，保持 Pyright 原生退出 `0`，由 Check 阻断。迁移后的普通 warning 保持可见，Check 通过。配置和受检输入仍由原生 Pyright 解释。正常检出的仓库 Check、47 个定向 pytest 节点和锁定 Ruff 均通过。
+
+显式 Directory 的 `python-pyright` 返回原生 JSON 报告。`dagger api call pyright-contracts` 交付 Check 对象，其外层退出 `0`，轨迹显示 Check 裁决。表中门禁退出取自 `dagger check --engineering-ci --check=pyright-contracts` 在已信任检出上的可恢复输入对照。独立 `--workspace` 探针因模块信任前置中止，该原件用于解释尝试范围。
+
+### 非阻断事项的交接
+
+- F01 的现行准备使用 `pyright[nodejs]==1.1.414` 和 `nodejs-wheel==24.19.0`，正式扫描与版本夹具使用同一入口。资产身份与供应链复核依据原任务继续登记。[#51](https://github.com/dymzz/engineering-ci/issues/51) · [#53](https://github.com/dymzz/engineering-ci/issues/53)
+- F02 的现行 Check 从实际项目 Source 同步解析环境。已有报告用时和 Check 用时的工作负载各有记录。等价环境复用和可比成本由缓存、Dagger 与采用成本任务承接。[#54](https://github.com/dymzz/engineering-ci/issues/54) · [#86](https://github.com/dymzz/engineering-ci/issues/86) · [#162 D](https://github.com/dymzz/engineering-ci/issues/162)
+- F03 的现行消费入口是本仓原生 Dagger Check。Hook、Verify、CI 和受控 Plan 的适用阶段由后续消费者接线验收。[#178 C4](https://github.com/dymzz/engineering-ci/issues/178) · [#52](https://github.com/dymzz/engineering-ci/issues/52) · [#66](https://github.com/dymzz/engineering-ci/issues/66)
+- F06 的当前类型范围覆盖两个配置入口。`execution`、`expected_checks`、`admission` 和 Dagger 结果的数据流覆盖随实际公共合同迁移核对。[#183](https://github.com/dymzz/engineering-ci/issues/183) · [#184](https://github.com/dymzz/engineering-ci/issues/184) · [#185](https://github.com/dymzz/engineering-ci/issues/185)
+
 ## Pyright 公共合同
 
 | 验收项 | 实际观察 |

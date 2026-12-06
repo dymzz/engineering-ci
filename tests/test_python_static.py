@@ -254,9 +254,9 @@ class VultureSemanticsTests(unittest.TestCase):
 
 
 class PyrightSemanticsTests(unittest.TestCase):
-    def report(self, exit_code, native=""):
+    def report(self, exit_code, native="", *, stderr=""):
         return static.static_report(
-            static.pyright_policy("."), exit_code, native_raw=native
+            static.pyright_policy("."), exit_code, stderr=stderr, native_raw=native
         )
 
     def test_one_is_type_errors_and_zero_is_clean(self):
@@ -283,6 +283,33 @@ class PyrightSemanticsTests(unittest.TestCase):
         self.assertTrue(
             any("did not resolve" in item for item in report["limitations"])
         )
+
+    def test_only_import_warnings_make_type_analysis_incomplete(self):
+        for rule, outcome in (
+            ("reportMissingModuleSource", "failure"),
+            ("reportUnusedImport", "clean"),
+        ):
+            with self.subTest(rule=rule):
+                payload = json.loads(pyright_payload(rule=rule))
+                payload["generalDiagnostics"][0]["severity"] = "warning"
+                payload["summary"].update(errorCount=0, warningCount=1)
+                report = self.report(0, json.dumps(payload))
+                self.assertEqual(report["exit_code"], 0)
+                self.assertEqual(report["outcome"], outcome)
+                self.assertEqual(report["findings"][0]["rule"], rule)
+                if outcome == "failure":
+                    self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+
+    def test_missing_configured_source_makes_partial_analysis_incomplete(self):
+        missing = 'File or directory "/workspace/src/contract.py" does not exist.'
+        stderr = f"{missing}\n"
+        report = self.report(0, pyright_payload(errors=0), stderr=stderr)
+        self.assertEqual(report["native_json"]["summary"]["filesAnalyzed"], 1)
+        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+        self.assertEqual(report["limitations"], [missing])
+        self.assertEqual(report["stderr"], stderr)
 
     def test_native_diagnostics_and_version_are_preserved(self):
         report = self.report(1, pyright_payload())
