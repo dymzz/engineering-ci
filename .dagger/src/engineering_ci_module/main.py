@@ -77,7 +77,7 @@ class _MatrixExecution:
 # Where _uv_container leaves the consumer's own locked environment. Pyright
 # reads it for import resolution while its own packages stay isolated.
 _PROJECT_ENVIRONMENT = "/workspace/.venv/bin/python"
-_PYRIGHT_SYSTEM_PACKAGES = ("nodejs",)
+_PYRIGHT_SYSTEM_PACKAGES = ("libatomic1",)
 _DEPTRY_JSON = "/tmp/engineering-ci-deptry.json"
 # Filter historical VCS/venv/cache noise before CLI upload on single-view
 # execution entrypoints; workflow cross-check scanners, Weaver, and Plan keep
@@ -1106,8 +1106,6 @@ class EngineeringCi:
             python_version,
             git_token=git_token,
             dependency_packages=dependency_packages,
-            # The base is Debian trixie. Pyright can use its installed Node
-            # directly, so scanner startup does not download a second runtime.
             system_packages=_PYRIGHT_SYSTEM_PACKAGES if tool == "pyright" else (),
         )
         result = container.with_exec(

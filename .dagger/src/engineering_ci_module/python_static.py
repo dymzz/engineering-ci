@@ -40,6 +40,7 @@ SCANNER_VERSIONS = {
     "deptry": "0.25.1",
     "pylint": "4.1.3",
 }
+PYRIGHT_NODE_VERSION = "24.19.0"
 
 STDOUT_JSON_TOOLS = frozenset({"pyright", "pylint"})
 
@@ -218,6 +219,15 @@ def runner_prefix(tool: str, pinned_version: str) -> list[str]:
     name, version = _tool(tool)
     if pinned_version != version:
         raise ValueError(f"{name} is pinned to {version}")
+    if name == "pyright":
+        return [
+            "uvx",
+            "--from",
+            f"pyright[nodejs]=={version}",
+            "--with",
+            f"nodejs-wheel=={PYRIGHT_NODE_VERSION}",
+            name,
+        ]
     return ["uvx", "--from", f"{name}=={version}", name]
 
 

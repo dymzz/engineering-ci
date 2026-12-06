@@ -96,10 +96,14 @@ class PinnedVersionsTests(unittest.TestCase):
         for tool, version in static.SCANNER_VERSIONS.items():
             with self.subTest(tool=tool):
                 self.assertRegex(version, r"^\d+\.\d+(\.\d+)?$")
-                self.assertEqual(
-                    static.runner_prefix(tool, version),
-                    ["uvx", "--from", f"{tool}=={version}", tool],
-                )
+                expected = ["uvx", "--from", f"{tool}=={version}", tool]
+                if tool == "pyright":
+                    expected[2:3] = [
+                        f"pyright[nodejs]=={version}",
+                        "--with",
+                        f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}",
+                    ]
+                self.assertEqual(static.runner_prefix(tool, version), expected)
 
     def test_runner_cannot_drift_from_the_pinned_version(self):
         with self.assertRaises(ValueError):
@@ -757,7 +761,7 @@ class StdoutJsonChannelTests(unittest.TestCase):
                     )
                 self.assertEqual(
                     mock_uv.call_args.kwargs.get("system_packages"),
-                    ("nodejs",),
+                    ("libatomic1",),
                 )
                 self.assertEqual(rep_pyright["outcome"], "findings")
                 self.assertTrue(rep_pyright["native_json_available"])
@@ -767,6 +771,7 @@ class StdoutJsonChannelTests(unittest.TestCase):
                 self.assertEqual(rep_pyright["findings"][0]["rule"], "reportReturnType")
                 self.assertEqual(len(calls), 1)
                 self.assertIn("--outputjson", calls[0])
+                self.assertIn(f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}", calls[0])
 
                 # Pylint stdout JSON:
                 calls.clear()
