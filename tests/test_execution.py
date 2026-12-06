@@ -5923,6 +5923,7 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
                 "tree": tree_oid,
                 "execution_tree": tree_oid,
                 "source_tree_id": source_tree_id,
+                "source_tree_id_version": 2,
                 "changed_paths": list(changed),
                 "deleted_paths": list(deleted),
             },
@@ -5956,7 +5957,7 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
     (mat_dir / "src" / "keep.py").write_text("KEEP = 1\n", encoding="utf-8")
     make_directory_link(mat_dir / "dirlink", mat_dir / "src")
 
-    cid = selection.directory_content_id(mat_dir)
+    cid = selection.directory_content_id(mat_dir, version=2)
     changed_paths = ["dirlink", "src/keep.py", "src/gone.py"]
     forged_plan = _whitespace_plan(
         mat_dir / "ci-hygiene.toml",
@@ -6062,8 +6063,8 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
     shutil.copytree(
         sym_repo, sym_export, symlinks=True, ignore=shutil.ignore_patterns(".git")
     )
-    sym_cid = selection.directory_content_id(sym_export)
-    assert sym_cid == selection.tree_content_id(sym_repo, head_tree)
+    sym_cid = selection.directory_content_id(sym_export, version=2)
+    assert sym_cid == selection.tree_content_id(sym_repo, head_tree, version=2)
 
     sym_plan = _whitespace_plan(
         sym_export / "ci-hygiene.toml",
