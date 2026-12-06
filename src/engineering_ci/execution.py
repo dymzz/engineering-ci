@@ -3475,16 +3475,31 @@ def _closure_paths_for_check(
         item=item,
     ):
         return None
+    declared_deleted = {
+        p
+        for p in ((plan.get("git") or {}).get("deleted_paths") or ())
+        if isinstance(p, str) and p
+    }
     paths: set[str] = set()
     for p in (plan.get("git") or {}).get("changed_paths") or ():
-        if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(source_inventory.member_path(p))
+        if (
+            isinstance(p, str)
+            and p
+            and not (os.name == "nt" and "\\" in p and p in declared_deleted)
+            and source_file_present(resolved_root, p)
+        ):
+            paths.add(p)
     for p in (item or {}).get("inputs") or ():
-        if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(source_inventory.member_path(p))
+        if (
+            isinstance(p, str)
+            and p
+            and not (os.name == "nt" and "\\" in p and p in declared_deleted)
+            and source_file_present(resolved_root, p)
+        ):
+            paths.add(p)
     for p in artifact_paths or ():
         if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(p.replace("\\", "/"))
+            paths.add(p)
 
     def add_rel_file(candidate):
         if candidate is None:
@@ -3508,8 +3523,8 @@ def _closure_paths_for_check(
         elif name == "docs":
             inv = (item or {}).get("inventory") or {}
             for p in inv.get("files") or ():
-                if isinstance(p, str) and (resolved_root / p).is_file():
-                    paths.add(p.replace("\\", "/"))
+                if isinstance(p, str) and source_file_present(resolved_root, p):
+                    paths.add(p)
             suffixes = (
                 tuple(s.lower() for s in loaded_hyg.docs.suffixes)
                 if loaded_hyg is not None

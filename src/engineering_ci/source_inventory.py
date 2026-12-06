@@ -6,7 +6,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass, replace
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePath, PureWindowsPath
 
 from . import git_source
 from ._paths import MemberObservation, SourcePathError, observe_member
@@ -23,8 +23,10 @@ def content_version(declaration):
 
 
 def member_path(path):
-    text = str(path)
-    return text.replace("\\", "/") if os.name == "nt" else text
+    """Convert a host ``PurePath`` to a POSIX string; preserve logical ``str`` paths verbatim."""
+    if isinstance(path, PurePath):
+        return path.as_posix()
+    return str(path)
 
 
 def is_valid_logical_member_path(path):
@@ -183,6 +185,18 @@ def observe_members(
     members = []
     legacy_hash = hashlib.sha256() if legacy else None
     for path in sorted(requested):
+        if not is_valid_logical_member_path(path):
+            members.append(MemberObservation(path, "invalid", reason="invalid_path"))
+            issues.append((path, "invalid_path"))
+            continue
+        if os.name == "nt" and "\\" in path:
+            members.append(
+                MemberObservation(
+                    path, "unmaterialized", reason="git_path_not_representable"
+                )
+            )
+            issues.append((path, "git_path_not_representable"))
+            continue
         key = _path_key(path)
         if key in seen:
             first = seen[key]
@@ -410,31 +424,31 @@ def project_member_binding(binding, subset_paths, *, proved_deleted=()):
         not isinstance(links, dict) or not all(isinstance(path, str) for path in links)
     ):
         return None
-    mapped = {member_path(path): sha for path, sha in paths.items()}
-    requested = {member_path(path) for path in subset_paths}
-    if (
-        not requested
-        or len(mapped) != len(paths)
-        or _has_path_collisions(mapped)
-        or _has_path_collisions(requested)
-    ):
+    requested = set()
+    for raw in subset_paths:
+        if not isinstance(raw, (str, PurePath)):
+            return None
+        path = member_path(raw)
+        if not is_valid_logical_member_path(path):
+            return None
+        requested.add(path)
+    if not requested:
         return None
-    deleted = {member_path(path) for path in proved_deleted}
-    unverified = {member_path(path) for path in declined or ()}
-    unverified.update(member_path(path) for path in links or {})
+    deleted = set()
+    for raw in proved_deleted:
+        if not isinstance(raw, (str, PurePath)):
+            return None
+        path = member_path(raw)
+        if not is_valid_logical_member_path(path):
+            return None
+        deleted.add(path)
+    unverified = set(declined or ())
+    unverified.update(links or ())
     entries = {}
     for path in sorted(requested):
-        candidate = Path(path)
-        if (
-            candidate.anchor
-            or path != candidate.as_posix()
-            or not candidate.parts
-            or ".." in candidate.parts
-        ):
-            return None
         if path in unverified:
             return None
-        stored = mapped.get(path)
+        stored = paths.get(path)
         if (sha := _normalized_digest(stored)) is not None:
             entries[path] = sha
         elif stored is None and path in deleted:

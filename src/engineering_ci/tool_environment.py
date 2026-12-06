@@ -311,6 +311,20 @@ def required_tool_version(
     return version, "uv.lock"
 
 
+def _check_python_minor_version(
+    actual_major_minor: str | None, expected_major_minor: str | None
+) -> None:
+    if (
+        expected_major_minor is not None
+        and actual_major_minor is not None
+        and actual_major_minor != expected_major_minor
+    ):
+        raise ToolEnvironmentError(
+            f"interpreter version mismatch: environment has {actual_major_minor}, project requires {expected_major_minor}",
+            code="python_version_mismatch",
+        )
+
+
 def validate_interpreter(
     project_root: Path | str,
     env_dir: Path | str,
@@ -331,12 +345,7 @@ def validate_interpreter(
     expected_major_minor = _python_version_major_minor(python_version_pin)
     if expected_major_minor is not None:
         ver = sys.version_info[:2] if version_info is None else version_info
-        actual_major_minor = f"{ver[0]}.{ver[1]}"
-        if actual_major_minor != expected_major_minor:
-            raise ToolEnvironmentError(
-                f"interpreter version mismatch: environment has {actual_major_minor}, project requires {expected_major_minor}",
-                code="python_version_mismatch",
-            )
+        _check_python_minor_version(f"{ver[0]}.{ver[1]}", expected_major_minor)
     return python_version_pin
 
 
@@ -564,14 +573,7 @@ def bind_environment(
                 if isinstance(raw_py_ver, bytes)
                 else str(raw_py_ver)
             )
-        if (
-            actual_major_minor is not None
-            and actual_major_minor != expected_major_minor
-        ):
-            raise ToolEnvironmentError(
-                f"interpreter version mismatch: environment has {actual_major_minor}, project requires {expected_major_minor}",
-                code="python_version_mismatch",
-            )
+        _check_python_minor_version(actual_major_minor, expected_major_minor)
 
     composition_verified = False
     if verify_source_composition:
@@ -662,6 +664,41 @@ def _run_tool_version_probe(
                     env=env,
                 )
         raise
+
+
+def _verify_tool_executable_version(
+    executable: str,
+    expected: str,
+    *,
+    version_args: Sequence[str],
+    env: Mapping[str, str],
+    label: str,
+    pin_file: str,
+    check_output: Callable[..., bytes] = subprocess.check_output,
+    message_template: str = (
+        "{label} executable: {pin_file} requires {expected}, "
+        "{executable} reports {actual}"
+    ),
+) -> str:
+    raw_version = _run_tool_version_probe(
+        executable,
+        version_args,
+        env=env,
+        check_output=check_output,
+    )
+    actual = _extract_version_token(raw_version)
+    if actual != expected:
+        raise ToolEnvironmentError(
+            message_template.format(
+                label=label,
+                pin_file=pin_file,
+                expected=expected,
+                executable=executable,
+                actual=actual,
+            ),
+            code="tool_executable_version_mismatch",
+        )
+    return actual
 
 
 def require_ready_tool(
@@ -764,18 +801,15 @@ def require_ready_tool(
             ) from exc
         uv_checked = True
 
-    raw_version = _run_tool_version_probe(
+    actual = _verify_tool_executable_version(
         executable,
-        version_args,
+        expected,
+        version_args=version_args,
         env=clean_env,
+        label=label,
+        pin_file=pin_file,
         check_output=check_output,
     )
-    actual = _extract_version_token(raw_version)
-    if actual != expected:
-        raise ToolEnvironmentError(
-            f"{label} executable: {pin_file} requires {expected}, {executable} reports {actual}",
-            code="tool_executable_version_mismatch",
-        )
 
     return ReadyTool(
         tool_name=tool_name,
@@ -1074,17 +1108,18 @@ def _tool_env_entry(arguments: Sequence[str]) -> int:
                 prefer_pyproject=False,
             )
             clean_env = project_invocation_env(os.environ, mode="clean_tool").to_dict()
-            raw_version = _run_tool_version_probe(
+            _verify_tool_executable_version(
                 executable,
-                tuple(version_args) or ("version",),
+                expected,
+                version_args=tuple(version_args) or ("version",),
                 env=clean_env,
+                label=bin_name,
+                pin_file=pin_file,
+                message_template=(
+                    "{label} version mismatch: {executable} reports {actual}, "
+                    "{pin_file} requires {expected}"
+                ),
             )
-            actual = _extract_version_token(raw_version)
-            if actual != expected:
-                raise ToolEnvironmentError(
-                    f"{bin_name} version mismatch: {executable} reports {actual}, {pin_file} requires {expected}",
-                    code="tool_executable_version_mismatch",
-                )
             print(executable)
             return 0
     except (

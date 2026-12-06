@@ -358,3 +358,206 @@ def test_f02_logical_backslash_paths_stay_distinct_across_changeset_reconciliati
         observed = selection.changeset(repo, base=base, head=head, mode="commit")
         assert observed.deleted_paths == ("a\\b",)
         assert (repo / "a" / "b").is_file()
+
+
+def test_f02_r1_logical_member_identity_across_projection_classification_and_selection(
+    tmp_path,
+):
+    """F02-R1: Logical Git identity is preserved across projection, _module_for, and workflow classification."""
+    from pathlib import Path
+
+    from engineering_ci import (
+        admission,
+        execution,
+        workflow_analysis,
+    )
+
+    sha_slash = "1" * 64
+    sha_backslash = "2" * 64
+
+    # 1. Single-member Windows subset projection cannot substitute `a/b` digest for `a\b`.
+    slash_only_binding = {
+        "algorithm": "sha256-paths",
+        "digest": source_inventory.canonical_path_map_digest({"a/b": sha_slash}),
+        "paths": {"a/b": sha_slash},
+    }
+    assert source_inventory.project_member_binding(slash_only_binding, ["a\\b"]) is None
+    assert execution._subset_digest_from_binding(slash_only_binding, ["a\\b"]) is None
+
+    # Legitimate host PurePath locator still projects `a/b`.
+    host_proj = source_inventory.project_member_binding(
+        slash_only_binding, [Path("a") / "b"]
+    )
+    assert host_proj is not None and host_proj["paths"] == {"a/b": sha_slash}
+
+    # Admission refuses `verified_input_scope=["a\b"]` backed only by `{"a/b": sha_slash}`.
+    forged_result = {
+        "source_ref": {
+            "verified_input_scope": ["a\\b"],
+            "content_digest": slash_only_binding["digest"],
+        },
+        "evidence": {"source_content_binding": slash_only_binding},
+    }
+    assert admission._verified_path_digests(forged_result) == ("invalid", None)
+
+    # Distinct logical members `a/b` and `a\b` project independently even on Windows.
+    both_binding = {
+        "algorithm": "sha256-paths",
+        "digest": source_inventory.canonical_path_map_digest(
+            {"a/b": sha_slash, "a\\b": sha_backslash}
+        ),
+        "paths": {"a/b": sha_slash, "a\\b": sha_backslash},
+    }
+    bs_proj = source_inventory.project_member_binding(both_binding, ["a\\b"])
+    assert bs_proj is not None and bs_proj["paths"] == {"a\\b": sha_backslash}
+    both_proj = source_inventory.project_member_binding(both_binding, ["a\\b", "a/b"])
+    assert both_proj is not None and both_proj["paths"] == {
+        "a/b": sha_slash,
+        "a\\b": sha_backslash,
+    }
+
+    # Proved deletion of baseline `a\b` while `a/b` survives keeps both identities distinct.
+    del_proj = source_inventory.project_member_binding(
+        slash_only_binding, ["a\\b", "a/b"], proved_deleted=("a\\b",)
+    )
+    assert del_proj is not None and del_proj["paths"] == {
+        "a/b": sha_slash,
+        "a\\b": None,
+    }
+
+    # On Windows, observing literal `a\b` against a tree containing `a/b` fails closed.
+    if os.name == "nt":
+        (tmp_path / "a").mkdir()
+        (tmp_path / "a" / "b").write_bytes(b"nested\n")
+        obs = source_inventory.observe_members(tmp_path, ["a\\b"])
+        assert obs.status == "partial"
+        assert obs.members[0].path == "a\\b"
+        assert obs.members[0].status == "unmaterialized"
+        assert obs.members[0].reason == "git_path_not_representable"
+
+    # 2. _module_for and selection.select() do not rewrite literal backslashes into modules.
+    modules = ("engineering_ci", "engineering_ci.selection")
+    assert (
+        selection._module_for("src/engineering_ci\\selection.py", modules, "src")
+        is None
+    )
+    assert (
+        selection._module_for("src/engineering_ci/sub\\mod.py", modules, "src") is None
+    )
+    assert (
+        selection._module_for("src/engineering_ci/selection.py", modules, "src")
+        == "engineering_ci.selection"
+    )
+    assert (
+        selection._module_for("src/engineering_ci/selection.py", modules, "src\\")
+        == "engineering_ci.selection"
+    )
+
+    repo = tmp_path / "sel_repo"
+    repo.mkdir()
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_selection.py").write_text(
+        "def test_ok(): pass\n", encoding="utf-8"
+    )
+    (repo / "tach.toml").write_text(
+        '[[modules]]\npath = "engineering_ci.selection"\ndepends_on = []\n',
+        encoding="utf-8",
+    )
+    (repo / "ci-selection.toml").write_text(
+        "schema_version = 1\n"
+        'tach = "tach.toml"\n'
+        'tests_dir = "tests"\n'
+        'src_root = "src"\n'
+        'framework = "pytest"\n'
+        'checks = ["actionlint", "shellcheck", "zizmor"]\n'
+        "[module_tests]\n"
+        '"engineering_ci.selection" = ["tests/test_selection.py"]\n'
+        "[check_scope]\n"
+        'workflow_prefixes = [".github/workflows/"]\n'
+        'shell_prefixes = ["scripts/"]\n',
+        encoding="utf-8",
+    )
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    cs_mod = selection.ChangeSet(
+        root=repo,
+        base_ref="base",
+        head_ref="head",
+        base_commit="1" * 40,
+        head_commit="2" * 40,
+        tree="3" * 40,
+        paths=("src/engineering_ci\\selection.py",),
+        worktree_dirty=False,
+        complete=True,
+        snapshot="commit",
+        deleted_paths=(),
+        deleted_paths_resolved=True,
+    )
+    sel_mod = selection.select(cs_mod, cfg, root=repo)
+    assert sel_mod.escalated is True
+    assert "src/engineering_ci\\selection.py" in sel_mod.escalation_reason
+
+    # Deleted baseline `a\b` retains its exact literal identity in selection.
+    cs_del = selection.ChangeSet(
+        root=repo,
+        base_ref="base",
+        head_ref="head",
+        base_commit="1" * 40,
+        head_commit="2" * 40,
+        tree="3" * 40,
+        paths=("a\\b",),
+        worktree_dirty=False,
+        complete=True,
+        snapshot="commit",
+        deleted_paths=("a\\b",),
+        deleted_paths_resolved=True,
+    )
+    sel_del = selection.select(cs_del, cfg, root=repo)
+    assert sel_del.escalated is True
+    assert "a\\b" in sel_del.escalation_reason
+    assert "a/b" not in sel_del.escalation_reason
+
+    # 3. Workflow/shell classifiers & workflow_script_check_scopes preserve logical paths.
+    assert workflow_analysis.is_workflow_file(".github/workflows\\ci.yml") is False
+    assert workflow_analysis.is_workflow_file(".github/workflows/ci.yml") is True
+    assert (
+        workflow_analysis.is_workflow_file(
+            ".github/workflows/ci.yml", (".github\\workflows\\",)
+        )
+        is True
+    )
+    assert workflow_analysis.is_workflow_config(".github\\actionlint.yaml") is False
+    assert workflow_analysis.is_workflow_config(".github/actionlint.yaml") is True
+    assert workflow_analysis.is_zizmor_config(".github\\zizmor.yml") is False
+    assert workflow_analysis.is_shellcheck_config("cfg\\sc.rc", "cfg/sc.rc") is False
+    assert workflow_analysis.is_shellcheck_config("cfg/sc.rc", "cfg\\sc.rc") is True
+    assert (
+        workflow_analysis.is_shell_file("scripts\\eci-env.sh", ("scripts/",)) is False
+    )
+    assert workflow_analysis.is_shell_file("scripts/eci-env.sh", ("scripts/",)) is True
+
+    cs_wf = selection.ChangeSet(
+        root=repo,
+        base_ref="base",
+        head_ref="head",
+        base_commit="1" * 40,
+        head_commit="2" * 40,
+        tree="3" * 40,
+        paths=(
+            ".github/workflows\\ci.yml",
+            "scripts\\eci-env.sh",
+            ".github\\actionlint.yaml",
+            ".github\\zizmor.yml",
+        ),
+        worktree_dirty=False,
+        complete=True,
+        snapshot="commit",
+        deleted_paths=(),
+        deleted_paths_resolved=True,
+    )
+    wf_scopes = {
+        row["name"]: row
+        for row in selection.workflow_script_check_scopes(cs_wf, cfg, repo)
+    }
+    assert wf_scopes["actionlint"]["status"] == "not_applicable"
+    assert wf_scopes["shellcheck"]["status"] == "not_applicable"
+    assert wf_scopes["zizmor"]["status"] == "not_applicable"

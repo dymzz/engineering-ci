@@ -1803,13 +1803,12 @@ def _tree_test_modules(root, tree, tests_dir_rel, source_lookup):
         return None
     modules = []
     for item in ls.stdout.split("\0"):
-        norm = _normalized(item).strip("/")
-        if not norm.endswith(".py"):
+        if not item or not item.endswith(".py"):
             continue
-        p = Path(norm)
+        p = PurePosixPath(item)
         if not p.name.startswith("test_"):
             continue
-        if not p.is_relative_to(Path(rel_dir)):
+        if not p.is_relative_to(PurePosixPath(rel_dir)):
             continue
         modules.append(_discovered_test_target(p, source_lookup))
     return tuple(sorted(modules))
@@ -1922,11 +1921,12 @@ def _reverse_closure(changed, reverse):
 
 
 def _module_for(path, modules, src_root):
-    prefix = src_root.rstrip("/") + "/"
-    normalized = _normalized(path)
-    if not normalized.startswith(prefix):
+    prefix = _normalized(src_root).rstrip("/") + "/"
+    if not path.startswith(prefix):
         return None
-    candidate = normalized[len(prefix) :]
+    candidate = path[len(prefix) :]
+    if "\\" in candidate:
+        return None
     candidate = candidate.removesuffix(".py").replace("/", ".")
     matched = None
     for module in modules:
@@ -2225,7 +2225,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Git input could not be resolved: {changes.error}",
             root=root,
         )
-    paths = [source_inventory.member_path(path) for path in changes.paths]
+    paths = list(changes.paths)
     if not paths:
         return Selection(
             changeset=changes,
@@ -2261,10 +2261,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Tach input unavailable: {error.code}",
             root=root,
         )
-    deleted_set = {
-        source_inventory.member_path(item)
-        for item in getattr(changes, "deleted_paths", ())
-    }
+    deleted_set = set(getattr(changes, "deleted_paths", ()))
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
 
@@ -2296,7 +2293,11 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     _git(root, "cat-file", "-e", f"{exec_tree}:{path}").returncode != 0
                 )
             else:
-                is_deleted_test = not (root / path).is_file()
+                is_deleted_test = (
+                    True
+                    if os.name == "nt" and "\\" in path
+                    else not (root / path).is_file()
+                )
             if is_deleted_test:
                 return _escalated(
                     changes,
@@ -2305,7 +2306,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     f"Test file deleted or renamed: {path}",
                     root=root,
                 )
-            test_path = Path(path)
+            test_path = PurePosixPath(path)
             target = _discovered_test_target(test_path, source_lookup)
             selected.add(target)
             reasons.setdefault(target, []).append(
@@ -2494,7 +2495,7 @@ def source_check_applicability(
             "inputs": [],
             "reason": "git input is incomplete; full applicability unknown",
         }
-    paths = [source_inventory.member_path(path) for path in changes.paths]
+    paths = list(changes.paths)
     source_prefixes = list(config.check_scope.source_prefixes)
     exact_source_files = {"ci-sources.toml"}
     if sources_config is not None:
@@ -2555,7 +2556,7 @@ def _non_test_check_scopes(
         code_prefixes=config.check_scope.code_prefixes,
     )
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [source_inventory.member_path(path) for path in changes.paths]
+    paths = list(changes.paths)
     scopes = [hygiene_scopes[name] for name in hygiene.effective_checks(hygiene_config)]
     scopes.append(
         source_check_applicability(
@@ -2723,7 +2724,7 @@ def workflow_script_check_scopes(
     """Per-check applicability for actionlint, shellcheck, workflow_shellcheck and zizmor."""
     scopes = []
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [source_inventory.member_path(path) for path in changes.paths]
+    paths = list(changes.paths)
     wf_prefixes = config.check_scope.workflow_prefixes
     sh_prefixes = config.check_scope.shell_prefixes
     wf_cfg = config.workflow_checks
@@ -3956,9 +3957,7 @@ def plan(
             )
         except ValueError:
             prof_rel = None
-        if prof_rel is not None and prof_rel in {
-            source_inventory.member_path(p) for p in selection.changeset.paths
-        }:
+        if prof_rel is not None and prof_rel in set(selection.changeset.paths):
             profile_changed = True
     scope = _check_scope(
         selection,

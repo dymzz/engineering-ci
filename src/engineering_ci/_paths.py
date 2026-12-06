@@ -22,6 +22,8 @@ class SourcePathError(OSError):
 
 
 def _inspect_source_path(root, relative):
+    if isinstance(relative, str) and os.name == "nt" and "\\" in relative:
+        raise SourcePathError("invalid_path", Path(relative))
     path = Path(relative)
     if path.anchor or not path.parts or ".." in path.parts:
         raise SourcePathError("invalid_path", path)

@@ -112,15 +112,24 @@ def target_kind(scan_path: str) -> str:
     return "unsupported"
 
 
-def _norm_rel_path(path: str) -> str:
+def _norm_config_rel_path(path: str) -> str:
     norm = path.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
 
 
+def _logical_rel_path(path: str) -> str | None:
+    if not isinstance(path, str):
+        return None
+    norm = path
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm if source_inventory.is_valid_logical_member_path(norm) else None
+
+
 def _matches_prefix(path: str, prefix: str) -> bool:
-    norm = _norm_rel_path(prefix)
+    norm = _norm_config_rel_path(prefix)
     if norm.endswith("/"):
         return path.startswith(norm)
     return path == norm or path.startswith(norm + "/")
@@ -130,22 +139,26 @@ def is_workflow_file(
     path: str,
     workflow_prefixes: tuple[str, ...] = (".github/workflows/",),
 ) -> bool:
-    norm = _norm_rel_path(path)
-    if not norm.lower().endswith(WORKFLOW_SUFFIXES):
+    norm = _logical_rel_path(path)
+    if norm is None or not norm.lower().endswith(WORKFLOW_SUFFIXES):
         return False
     return any(_matches_prefix(norm, prefix) for prefix in workflow_prefixes)
 
 
 def is_workflow_config(path: str, configured: str | None = None) -> bool:
-    norm = _norm_rel_path(path)
-    if configured and norm == _norm_rel_path(configured):
+    norm = _logical_rel_path(path)
+    if norm is None:
+        return False
+    if configured and norm == _norm_config_rel_path(configured):
         return True
     return norm in WORKFLOW_CONFIG_FILES
 
 
 def is_zizmor_config(path: str, configured: str | None = None) -> bool:
-    norm = _norm_rel_path(path)
-    if configured and norm == _norm_rel_path(configured):
+    norm = _logical_rel_path(path)
+    if norm is None:
+        return False
+    if configured and norm == _norm_config_rel_path(configured):
         return True
     return norm in ZIZMOR_CONFIG_FILES
 
@@ -153,15 +166,16 @@ def is_zizmor_config(path: str, configured: str | None = None) -> bool:
 def is_shellcheck_config(path: str, configured: str | None = None) -> bool:
     if not configured:
         return False
-    return _norm_rel_path(path) == _norm_rel_path(configured)
+    norm = _logical_rel_path(path)
+    return norm is not None and norm == _norm_config_rel_path(configured)
 
 
 def is_shell_file(
     path: str,
     shell_prefixes: tuple[str, ...] = (),
 ) -> bool:
-    norm = _norm_rel_path(path)
-    if not norm.lower().endswith(SHELL_SUFFIXES):
+    norm = _logical_rel_path(path)
+    if norm is None or not norm.lower().endswith(SHELL_SUFFIXES):
         return False
     if not shell_prefixes:
         return True
@@ -205,13 +219,17 @@ def _skip_target_part(part):
     return name in _SKIP_DISCOVERY_PARTS or name.startswith(_TARGET_STAGING_PREFIX)
 
 
-def _target_path(path: str) -> str:
-    path = source_inventory.member_path(_relative_path("workflow target", path))
-    relative = PurePosixPath(path).as_posix()
+def _target_path(path: str, *, allow_host_separators: bool = False) -> str:
+    raw = _relative_path("workflow target", path)
+    if allow_host_separators and os.name == "nt":
+        raw = raw.replace("\\", "/")
+    elif os.name == "nt" and "\\" in raw:
+        raise ValueError("workflow target path unmaterializable on platform")
+    relative = PurePosixPath(raw).as_posix()
     if (
         relative.startswith("-")
-        or ":" in path
-        or any(_skip_target_part(part) for part in PurePosixPath(path).parts)
+        or ":" in raw
+        or any(_skip_target_part(part) for part in PurePosixPath(raw).parts)
     ):
         raise ValueError("invalid workflow target path")
     return relative
@@ -290,7 +308,7 @@ def _discover_targets(root, prefixes, matches, *, problems, admitted_external_ta
 
     for prefix in prefixes or (".",):
         try:
-            relative = _target_path(prefix)
+            relative = _target_path(prefix, allow_host_separators=True)
         except ValueError:
             if problems is not None:
                 problems[prefix] = "workflow_target_path_invalid"
@@ -356,7 +374,7 @@ def repository_scan_targets(root, policy):
     suffixes = SHELL_SUFFIXES if policy["tool"] == "shellcheck" else WORKFLOW_SUFFIXES
     for path in policy["scan_paths"]:
         try:
-            logical = _target_path(path)
+            logical = _target_path(path, allow_host_separators=True)
             target = (root / logical).resolve(strict=True)
         except FileNotFoundError:
             problems[path] = "workflow_target_missing"
