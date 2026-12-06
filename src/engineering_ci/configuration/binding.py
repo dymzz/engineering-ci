@@ -39,18 +39,20 @@ class DeclaredConfig:
             value.get("effective_check_config_ref"),
         )
 
-    def matches_model(self, identity):
-        claims = {
-            key: expected
-            for key, expected in (
-                ("policy_scope", self.policy_scope),
-                ("schema_version", self.schema_version),
-                ("normalized", self.normalized),
-                ("effective_config_ref", self.effective_config_ref),
-                ("effective_check_config_ref", self.effective_check_config_ref),
+    def matches_model(self, identity, *, include_scope: bool = True):
+        fields = [
+            ("schema_version", self.schema_version),
+            ("normalized", self.normalized),
+            ("effective_config_ref", self.effective_config_ref),
+        ]
+        if include_scope:
+            fields.extend(
+                (
+                    ("policy_scope", self.policy_scope),
+                    ("effective_check_config_ref", self.effective_check_config_ref),
+                )
             )
-            if expected is not None
-        }
+        claims = {key: expected for key, expected in fields if expected is not None}
         observed = {key: identity.get(key) for key in claims}
         try:
             return json.dumps(claims, sort_keys=True, allow_nan=False) == json.dumps(

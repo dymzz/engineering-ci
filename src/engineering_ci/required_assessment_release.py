@@ -21,10 +21,10 @@ import copy
 import hashlib
 import json
 import re
-from datetime import datetime
 
 from . import required_assessment
 from .github_cli import ApiError
+from .identity import time as identity_time
 from .providers.github import attempts as github_attempts
 from .release import manifest as release_manifest
 from .release import publishing as release_publishing
@@ -88,14 +88,9 @@ def _positive_int(value, code):
 def _datetime(value, code):
     text = _text(value, code)
     try:
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        parsed = datetime.fromisoformat(text)
-    except ValueError as error:
+        return identity_time.parse_instant(text).utc
+    except (TypeError, ValueError) as error:
         raise RequiredAssessmentReleaseError(code) from error
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise RequiredAssessmentReleaseError(code)
-    return parsed
 
 
 def _optional_datetime(value, code):

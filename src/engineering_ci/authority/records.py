@@ -716,6 +716,7 @@ def validate_authority_decision(
         TypeError,
         ValueError,
     ),
+    passthrough_errors: tuple[type[BaseException], ...] = (),
 ) -> AuthorityDecision:
     """Invoke ``authority`` on an isolated copy and verify bound subject fields."""
     if authority is None:
@@ -728,6 +729,8 @@ def validate_authority_decision(
         raise AuthorityError(invalid_authority_code)
     try:
         raw = authority(_snapshot_context_value(request.context_snapshot))
+    except passthrough_errors:
+        raise
     except catch_exceptions:
         return AuthorityDecision(
             status="error",

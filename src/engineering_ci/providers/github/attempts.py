@@ -102,6 +102,7 @@ def paginate_provider_list(
     per_page: int = DEFAULT_JOBS_PAGE_SIZE,
     max_pages: int = 100,
     track_total_count: bool = False,
+    verify_total_count_if_present: bool = False,
     strict_limit: bool = True,
     invalid_payload_code: str = "provider_payload_invalid",
     total_count_invalid_code: str = "provider_total_count_invalid",
@@ -135,7 +136,10 @@ def paginate_provider_list(
             batch = payload.get(items_key)
             if not isinstance(batch, list):
                 raise AttemptProviderError(invalid_payload_code)
-            if track_total_count:
+            has_total = "total_count" in payload
+            if track_total_count or (
+                verify_total_count_if_present and (has_total or total_count is not None)
+            ):
                 page_total = payload.get("total_count")
                 if type(page_total) is not int or page_total < 0:
                     raise AttemptProviderError(total_count_invalid_code)
@@ -161,7 +165,10 @@ def paginate_provider_list(
         raw_pages.append(payload)
         items.extend(batch)
 
-        if track_total_count and total_count is not None:
+        checking_total = (
+            track_total_count or verify_total_count_if_present
+        ) and total_count is not None
+        if checking_total:
             if len(items) >= total_count:
                 complete = True
                 break
@@ -171,7 +178,7 @@ def paginate_provider_list(
             complete = True
             break
 
-    if track_total_count and total_count is not None:
+    if (track_total_count or verify_total_count_if_present) and total_count is not None:
         if len(items) != total_count:
             raise AttemptProviderError(incomplete_code)
         complete = True
@@ -190,12 +197,16 @@ def paginate_provider_list(
 
 @dataclass(frozen=True, slots=True)
 class AttemptMembership:
-    """Validated Run/Attempt identity facts."""
+    """Validated Run/Attempt identity facts, separating endpoint attribution from raw payload fields."""
 
     run_id: int | str
     run_attempt: int
     repository: str | None = None
     head_sha: str | None = None
+    payload_run_id: int | str | None = None
+    payload_run_attempt: int | None = None
+    payload_repository: str | None = None
+    payload_head_sha: str | None = None
 
 
 def validate_attempt_membership(
@@ -242,10 +253,12 @@ def validate_attempt_membership(
             raise AttemptProviderError("run_repository_mismatch")
 
     raw_run_id = payload.get(run_id_field)
+    payload_run_id: int | str | None = None
     if allow_opaque_run_id:
         if not isinstance(raw_run_id, str) or not raw_run_id.strip():
             raise AttemptProviderError("run_id_invalid")
         observed_run: int | str = raw_run_id
+        payload_run_id = raw_run_id
     else:
         if raw_run_id is None:
             if expected_run is None:
@@ -255,6 +268,7 @@ def validate_attempt_membership(
             observed_run = _strict_positive_int(
                 raw_run_id, "run_id_invalid", allow_string=allow_string_ids
             )
+            payload_run_id = observed_run
     if expected_run is not None and observed_run != expected_run:
         raise AttemptProviderError("run_id_mismatch")
 
@@ -281,6 +295,10 @@ def validate_attempt_membership(
         run_attempt=observed_attempt,
         repository=observed_repo or repository,
         head_sha=observed_head,
+        payload_run_id=payload_run_id,
+        payload_run_attempt=observed_attempt,
+        payload_repository=observed_repo,
+        payload_head_sha=observed_head,
     )
 
 
@@ -408,6 +426,7 @@ def fetch_attempt_jobs(
     validate_statuses: bool = True,
     require_run_fields: bool = False,
     require_job_ids: bool = False,
+    allow_string_ids: bool = True,
 ) -> AttemptJobsSnapshot:
     """Fetch an Attempt's paginated Job list and separate completeness from membership."""
     paginated = paginate_provider_list(
@@ -417,6 +436,7 @@ def fetch_attempt_jobs(
         per_page=per_page,
         max_pages=max_pages,
         track_total_count=require_total_count,
+        verify_total_count_if_present=not require_total_count,
         strict_limit=True,
         invalid_payload_code="jobs_payload_invalid",
         total_count_invalid_code="jobs_total_count_invalid",
@@ -443,6 +463,7 @@ def fetch_attempt_jobs(
                 head_sha=head_sha,
                 require_run_fields=require_run_fields,
                 require_job_id=require_job_ids,
+                allow_string_ids=allow_string_ids,
             )
             job_id_key = membership.job_id
         else:

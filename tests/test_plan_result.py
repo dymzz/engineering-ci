@@ -2875,7 +2875,7 @@ def test_dagger_index_separates_identity_only_from_source_bound_host_checks(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
 
-    verified_source_tree_id = real_selection.directory_content_id(src)
+    verified_source_tree_id = real_selection.directory_content_id(src, version=2)
     tree_hex = "a" * 40
     base_plan = _v2_dagger_plan(
         edges=[],
@@ -2957,6 +2957,7 @@ def test_dagger_index_separates_identity_only_from_source_bound_host_checks(
 
         verified = json.loads(json.dumps(variant))
         verified["git"]["source_tree_id"] = verified_source_tree_id
+        verified["git"]["source_tree_id_version"] = 2
         native_ok = SimpleNative()
         saved_ok = asyncio.run(
             collector.execute(
@@ -3293,7 +3294,8 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
         "execution_tree": tree_hex,
         "index_tree": tree_hex,
         "changed_paths": [".env.test", "config/test.local.toml", ".docker/deploy.sh"],
-        "source_tree_id": real_selection.directory_content_id(src),
+        "source_tree_id": real_selection.directory_content_id(src, version=2),
+        "source_tree_id_version": 2,
     }
 
     def run_case(
@@ -3346,8 +3348,9 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
             for rel in [path.relative_to(bind_src).as_posix()]
         }
         plan_case = json.loads(json.dumps(plan))
+        plan_case["git"]["source_tree_id_version"] = 2
         plan_case["git"]["source_tree_id"] = real_selection.directory_content_id(
-            bind_src
+            bind_src, version=2
         )
         saved = asyncio.run(
             collector.execute(
@@ -3500,7 +3503,10 @@ def test_pre_execution_closure_proof_preserves_verified_and_downgrades_deviation
 
     # Known missing bound input refuses BEFORE running unittest (no synthetic exit=1).
     fix_plan = json.loads(json.dumps(plan))
-    fix_plan["git"]["source_tree_id"] = real_selection.directory_content_id(fix_src)
+    fix_plan["git"]["source_tree_id_version"] = 2
+    fix_plan["git"]["source_tree_id"] = real_selection.directory_content_id(
+        fix_src, version=2
+    )
     miss_native = DirectRefusalNative()
     miss_payload, miss_files = asyncio.run(
         collector._tests(
@@ -3799,7 +3805,8 @@ def test_v2_data_overlay_on_verified_git_tree_refreshes_consumed_digest_and_veri
         "execution_tree": tree_hex,
         "index_tree": tree_hex,
         "changed_paths": [".ruff_cache/base.txt"],
-        "source_tree_id": real_selection.directory_content_id(base_src),
+        "source_tree_id": real_selection.directory_content_id(base_src, version=2),
+        "source_tree_id_version": 2,
     }
 
     ws_root = tmp_path / "verified_overlay_ws"
@@ -4001,7 +4008,8 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
         "execution_tree": "c" * 40,
         "index_tree": "c" * 40,
         "changed_paths": ["README.md"],
-        "source_tree_id": real_selection.directory_content_id(src),
+        "source_tree_id": real_selection.directory_content_id(src, version=2),
+        "source_tree_id_version": 2,
     }
 
     real_which = shutil.which
@@ -4424,7 +4432,8 @@ def test_pre_execution_metadata_failure_preserves_source_execution_while_mount_f
         "execution_tree": tree_hex,
         "index_tree": tree_hex,
         "changed_paths": [".env.test", ".ruff_cache/fixture.txt"],
-        "source_tree_id": real_selection.directory_content_id(src),
+        "source_tree_id": real_selection.directory_content_id(src, version=2),
+        "source_tree_id_version": 2,
     }
 
     class FailingDigestDir(MemoryDirectory):
@@ -4687,4 +4696,327 @@ def test_weaver_result_preserves_native_exit_and_report_when_metadata_fails(
     assert (
         opt_check["metadata_errors"]["input_source_directory"]["status"]
         == "unavailable"
+    )
+
+
+def test_sc02_dagger_execute_plan_refuses_unproven_legacy_v1_and_accepts_v2(
+    modules, tmp_path
+):
+    """SC-02/03/04: Dagger git-free execute_plan refuses legacy v1 declarations without Tree v2 proof."""
+    from engineering_ci import selection as real_selection
+
+    _, collector = modules
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "a").write_bytes(b"first\0b\0second")
+    (dir_b / "a").write_bytes(b"first")
+    (dir_b / "b").write_bytes(b"second")
+
+    v1_digest = real_selection.directory_content_id(dir_a, version=1)
+    assert v1_digest == real_selection.directory_content_id(dir_b, version=1)
+    v2_digest = real_selection.directory_content_id(dir_a, version=2)
+
+    tree_hex = "a" * 40
+    for label, files, git_block, expected_ok, expected_reason, expected_state in (
+        (
+            "legacy_v1_same_bytes_no_odb",
+            {"a": b"first\0b\0second"},
+            {
+                "snapshot": "commit",
+                "execution_tree": tree_hex,
+                "source_tree_id": v1_digest,
+            },
+            False,
+            "source_tree_v1_proof_insufficient",
+            "unverified",
+        ),
+        (
+            "legacy_v1_collision_dir_b",
+            {"a": b"first", "b": b"second"},
+            {
+                "snapshot": "commit",
+                "execution_tree": tree_hex,
+                "source_tree_id": v1_digest,
+            },
+            False,
+            "source_tree_v1_proof_insufficient",
+            "unverified",
+        ),
+        (
+            "current_v2_collision_dir_b",
+            {"a": b"first", "b": b"second"},
+            {
+                "snapshot": "commit",
+                "execution_tree": tree_hex,
+                "source_tree_id": v2_digest,
+                "source_tree_id_version": 2,
+            },
+            False,
+            "source_tree_mismatch",
+            "failed",
+        ),
+        (
+            "current_v2_genuine_dir_a",
+            {"a": b"first\0b\0second"},
+            {
+                "snapshot": "commit",
+                "execution_tree": tree_hex,
+                "source_tree_id": v2_digest,
+                "source_tree_id_version": 2,
+            },
+            True,
+            None,
+            "verified",
+        ),
+    ):
+        plan = _v2_dagger_plan(
+            edges=[],
+            prerequisites=[],
+            actions={},
+            tests=("tests.controlled",),
+            checks=(),
+        )
+        plan["git"] = {
+            "base_ref": "HEAD",
+            "head_ref": "HEAD",
+            "base_commit": "1" * 40,
+            "head_commit": "1" * 40,
+            **git_block,
+        }
+
+        class _PassNative(NativeDouble):
+            async def exit_code(self):
+                return 0
+
+        saved = asyncio.run(
+            collector.execute(
+                _PassNative(),
+                MemoryFile(json.dumps(plan)),
+                MemoryDirectory(files),
+                "3.14",
+                "ci-weaver.toml",
+            )
+        )
+        report = json.loads(asyncio.run(saved.report()))
+        if expected_ok:
+            assert report["tree_verified"] is True, (label, report)
+            assert report["source_tree_verified"] == expected_state, (label, report)
+            assert report["exit_code"] == 0, (label, report)
+        else:
+            assert report["tree_verified"] is False, (label, report)
+            assert report["source_tree_verified"] == expected_state, (label, report)
+            assert report["status"] == "not_executed", (label, report)
+            assert report["reason"] == expected_reason, (label, report)
+            assert report["exit_code"] == 4, (label, report)
+
+
+def test_s82_dagger_repository_scan_executes_real_package_closure_filtered_and_unfiltered(
+    tmp_path, monkeypatch
+):
+    """S82: Dagger _run_repository_script delivers full package closure without relative-import failure."""
+    import importlib.util
+    import os
+    import subprocess
+    import types
+
+    from engineering_ci import workflow_analysis
+
+    class _FakeReturnType:
+        ANY = "ANY"
+
+    class FakeDagDir(MemoryDirectory):
+        def with_directory(self, prefix, directory, *, exclude=()):
+            filtered = _filter_source_with_patterns(directory, exclude)
+            merged = super().with_directory(prefix, filtered)
+            return FakeDagDir(merged.files, dirs=merged.dirs)
+
+    fake_dagger = types.ModuleType("dagger")
+    fake_dagger.Directory = object
+    fake_dagger.File = object
+    fake_dagger.Container = object
+    fake_dagger.Secret = object
+    fake_dagger.ReturnType = _FakeReturnType
+    fake_dagger.dag = types.SimpleNamespace(directory=lambda: FakeDagDir())
+    fake_dagger.object_type = lambda cls: cls
+    fake_dagger.field = lambda *a, **kw: None
+    fake_dagger.function = lambda fn=None, **kw: (
+        fn if fn is not None else (lambda inner: inner)
+    )
+    fake_dagger.check = lambda fn=None, **kw: (
+        fn if fn is not None else (lambda inner: inner)
+    )
+    fake_dagger.DefaultPath = lambda *a, **kw: object()
+    fake_dagger.Ignore = lambda *a, **kw: object()
+    fake_dagger.Doc = lambda *a, **kw: object()
+    monkeypatch.setitem(sys.modules, "dagger", fake_dagger)
+
+    pkg_dir = (
+        Path(__file__).resolve().parents[1]
+        / ".dagger"
+        / "src"
+        / "engineering_ci_module"
+    )
+    pkg_mod = types.ModuleType("engineering_ci_module")
+    pkg_mod.__path__ = [str(pkg_dir)]
+    monkeypatch.setitem(sys.modules, "engineering_ci_module", pkg_mod)
+
+    spec = importlib.util.spec_from_file_location(
+        "engineering_ci_module.main", pkg_dir / "main.py"
+    )
+    main_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, main_mod)
+    spec.loader.exec_module(main_mod)
+
+    engine = main_mod.EngineeringCi()
+    executed_scans = []
+    stage_counter = [0]
+
+    class SubprocessScanContainer:
+        def __init__(self, source_dir, *, files=None, stdout_text="[]", code=0):
+            self.source_dir = source_dir
+            self.files = dict(files or {})
+            self.stdout_text = stdout_text
+            self.code = code
+
+        def with_new_file(self, path, contents):
+            return SubprocessScanContainer(
+                self.source_dir,
+                files={**self.files, path: contents},
+                stdout_text=self.stdout_text,
+                code=self.code,
+            )
+
+        def with_exec(self, command, **kwargs):
+            if (
+                len(command) >= 4
+                and command[0] == "python"
+                and command[1] == "-c"
+                and "repository_scan_targets" in command[2]
+            ):
+                run_idx = stage_counter[0]
+                stage_counter[0] += 1
+                stage = tmp_path / f"s82_stage_{run_idx}"
+                pkg_root = stage / "eci_scan_pkg"
+                ws_root = stage / "workspace"
+                pkg_root.mkdir(parents=True)
+                ws_root.mkdir(parents=True)
+                for dest, content in self.files.items():
+                    assert dest.startswith("/tmp/eci_scan_pkg/"), dest
+                    rel = dest.removeprefix("/tmp/eci_scan_pkg/")
+                    target = pkg_root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8", newline="\n")
+                _write_memdir(self.source_dir, ws_root)
+                # Execute the EXACT emitted script with empty PYTHONPATH to prove
+                # zero reliance on ambient host package imports.
+                adapted_script = (
+                    command[2]
+                    .replace("'/tmp/eci_scan_pkg'", repr(str(pkg_root)))
+                    .replace("'/workspace'", repr(str(ws_root)))
+                )
+                env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+                env["PYTHONPATH"] = ""
+                proc = subprocess.run(
+                    [sys.executable, "-c", adapted_script, command[3]],
+                    cwd=stage,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                assert proc.returncode == 0, proc.stderr
+                executed_scans.append(
+                    (sorted(self.files), sorted(self.source_dir.files))
+                )
+                return SubprocessScanContainer(
+                    self.source_dir,
+                    files=self.files,
+                    stdout_text=proc.stdout,
+                    code=0,
+                )
+            tool_out = (
+                "[]"
+                if "actionlint" in " ".join(command) or "zizmor" in " ".join(command)
+                else '{"comments": []}'
+            )
+            return SubprocessScanContainer(
+                self.source_dir,
+                files=self.files,
+                stdout_text=tool_out,
+                code=0,
+            )
+
+        async def stdout(self):
+            return self.stdout_text
+
+        async def stderr(self):
+            return ""
+
+        async def exit_code(self):
+            return self.code
+
+    monkeypatch.setattr(
+        engine,
+        "_uv_tool_container",
+        lambda source, _bound_source=None: SubprocessScanContainer(
+            _bound_source if _bound_source is not None else source
+        ),
+    )
+
+    # 1. Filtered + unfiltered cross-check (contains excluded .ruff_cache/hidden.sh so raw_container also scans)
+    mixed_source = MemoryDirectory(
+        {
+            ".github/workflows/ci.yml": b"name: ci\non: [push]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            "scripts/check.sh": b"#!/bin/sh\necho ok\n",
+            ".ruff_cache/hidden.sh": b"#!/bin/sh\necho noise\n",
+        }
+    )
+    for runner, policy in (
+        (
+            engine._run_actionlint,
+            workflow_analysis.actionlint_policy(
+                None, "", shellcheck=False, json_format=True
+            ),
+        ),
+        (
+            engine._run_shellcheck,
+            workflow_analysis.shellcheck_policy(None, "warning", "", ""),
+        ),
+        (
+            engine._run_zizmor,
+            workflow_analysis.zizmor_policy(None, "", "", True),
+        ),
+    ):
+        executed_scans.clear()
+        report = asyncio.run(runner(mixed_source, policy))
+        assert report["outcome"] in {"clean", "findings"}, (policy["tool"], report)
+        assert executed_scans, policy["tool"]
+        for attached_files, _ in executed_scans:
+            assert "/tmp/eci_scan_pkg/engineering_ci/__init__.py" in attached_files
+            assert (
+                "/tmp/eci_scan_pkg/engineering_ci/workflow_analysis.py"
+                in attached_files
+            )
+            assert (
+                "/tmp/eci_scan_pkg/engineering_ci/source_inventory.py" in attached_files
+            )
+            assert "/tmp/eci_scan_pkg/engineering_ci/_io.py" in attached_files
+            assert "/tmp/eci_scan_pkg/engineering_ci/_paths.py" in attached_files
+            assert "/tmp/eci_scan_pkg/engineering_ci/git_source.py" in attached_files
+
+    # 2. Explicitly trigger unfiltered cross-check branch (scan_paths=["."] exposes excluded .ruff_cache/hidden.sh)
+    executed_scans.clear()
+    explicit_refusal = asyncio.run(
+        engine._run_shellcheck(
+            mixed_source,
+            workflow_analysis.shellcheck_policy(["."], "warning", "", ""),
+        )
+    )
+    assert len(executed_scans) == 2, explicit_refusal
+    assert explicit_refusal["outcome"] == "not_executed", explicit_refusal
+    assert explicit_refusal["reason"] == "source_filter_excluded_scan_targets", (
+        explicit_refusal
     )

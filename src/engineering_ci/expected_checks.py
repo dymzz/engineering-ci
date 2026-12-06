@@ -2209,6 +2209,7 @@ def derive_expected_checks(
                         if isinstance(sources_identity, dict)
                         else None
                     ),
+                    content_version=source_inventory.MEMBER_CONTENT_VERSION,
                 )
             )
     per_ref = _derive_per_ref_projections(

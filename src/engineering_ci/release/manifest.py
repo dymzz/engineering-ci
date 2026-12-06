@@ -95,20 +95,34 @@ def artifact_ids(needs):
 
 
 def workflow_jobs(api, run_id, attempt, head):
-    jobs = pages(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
     try:
-        for job in jobs:
-            github_attempts.validate_job_membership(
-                job,
-                run_id=run_id,
-                run_attempt=attempt,
-                head_sha=head,
-                require_run_fields=True,
-                allow_string_ids=False,
-            )
+        snapshot = github_attempts.fetch_attempt_jobs(
+            api,
+            f"actions/runs/{run_id}/attempts/{attempt}/jobs",
+            run_id=run_id,
+            run_attempt=attempt,
+            head_sha=head,
+            per_page=100,
+            max_pages=20,
+            require_total_count=False,
+            validate_statuses=False,
+            require_run_fields=True,
+            require_job_ids=False,
+            allow_string_ids=False,
+        )
     except github_attempts.AttemptProviderError as error:
+        if error.code == "jobs_pagination_limit_exceeded":
+            raise ValueError("GitHub metadata pagination exceeds limit") from error
+        if error.code in {
+            "jobs_total_count_invalid",
+            "jobs_snapshot_inconsistent",
+            "jobs_page_incomplete",
+        }:
+            raise ValueError(
+                f"GitHub metadata pagination invalid: {error.code}"
+            ) from error
         raise ValueError("Job does not match Run, attempt and commit") from error
-    return jobs
+    return list(snapshot.jobs)
 
 
 def artifact_upload_id(api, name, head, run_id, attempt, *, jobs=None):

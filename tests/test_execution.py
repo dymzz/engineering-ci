@@ -1914,7 +1914,10 @@ def test_dagger_index_binding_requires_matching_export(tmp_path):
         )
 
     assert binding() == (False, "dagger_export_index_source_unverified", tree)
-    git["source_tree_id"] = selection.directory_content_id(tmp_path)
+    git["source_tree_id"] = selection.directory_content_id(tmp_path, version=1)
+    assert binding() == (False, "source_tree_v1_proof_insufficient", tree)
+    git["source_tree_id_version"] = 2
+    git["source_tree_id"] = selection.directory_content_id(tmp_path, version=2)
     assert binding() == (True, None, tree)
     source.write_bytes(b"working copy project\n")
     assert binding() == (False, "source_tree_mismatch", tree)

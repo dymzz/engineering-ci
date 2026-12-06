@@ -456,8 +456,14 @@ eci_entry_bin_dir() {
 
 _eci_lock_version() {
   "$ECI_PYTHON" -I -S -c '
+import re
 import sys
 import tomllib
+
+
+def norm(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).casefold()
+
 
 try:
     with open(sys.argv[1], "rb") as lock:
@@ -467,12 +473,15 @@ except (FileNotFoundError, tomllib.TOMLDecodeError):
 
 if not isinstance(packages, list):
     raise SystemExit(1)
+target = norm(sys.argv[2])
 versions = {
     package["version"]
     for package in packages
     if isinstance(package, dict)
-    and package.get("name") == sys.argv[2]
+    and isinstance(package.get("name"), str)
+    and norm(package["name"]) == target
     and isinstance(package.get("version"), str)
+    and package["version"]
 }
 if len(versions) != 1:
     raise SystemExit(1)

@@ -877,32 +877,40 @@ class EngineeringCi:
         consumed_digest = await bound.digest()
         container_source_filtered = consumed_digest != input_digest
         container = self._uv_tool_container(source, _bound_source=bound)
-        scan_source = Path(workflow_analysis.__file__).read_text(encoding="utf-8")
+        scan_files = {
+            "/tmp/eci_scan_pkg/engineering_ci/__init__.py": "",
+            **{
+                f"/tmp/eci_scan_pkg/{rel_path}": file_path.read_text(encoding="utf-8")
+                for rel_path, file_path in workflow_analysis.repository_scan_package_sources().items()
+            },
+        }
         scan_command = [
             "python",
             "-c",
             (
-                "import json, sys; sys.path.insert(0, '/tmp'); "
-                "from eci_scan_source import repository_scan_targets; "
+                "import json, sys; "
+                "sys.path = ['/tmp/eci_scan_pkg'] + [p for p in sys.path if p not in ('', '/workspace')]; "
+                "from engineering_ci.workflow_analysis import repository_scan_targets; "
                 "print(json.dumps(repository_scan_targets('/workspace', json.loads(sys.argv[1]))))"
             ),
             json.dumps(policy),
         ]
+
+        def _attach_scan_package(target_container):
+            attached = target_container
+            for dest, content in scan_files.items():
+                attached = attached.with_new_file(dest, content)
+            return attached
+
         # Inspect the exact filtered mount in the same immutable container
         # snapshot used by the native tool.
-        inspected = container.with_new_file(
-            "/tmp/eci_scan_source.py",
-            scan_source,
-        ).with_exec(scan_command)
+        inspected = _attach_scan_package(container).with_exec(scan_command)
         observed = json.loads(await inspected.stdout())
         if container_source_filtered and await self._needs_unfiltered_scan_cross_check(
             source, bound, policy
         ):
             raw_container = self._uv_tool_container(source, _bound_source=source)
-            raw_inspected = raw_container.with_new_file(
-                "/tmp/eci_scan_source.py",
-                scan_source,
-            ).with_exec(scan_command)
+            raw_inspected = _attach_scan_package(raw_container).with_exec(scan_command)
             raw_observed = json.loads(await raw_inspected.stdout())
             filter_refusal = workflow_analysis.repository_scan_filter_refusal(
                 policy, observed, raw_observed

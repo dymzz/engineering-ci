@@ -39,11 +39,11 @@ import copy
 import hashlib
 import json
 import re
-from datetime import datetime
 
 from . import admission as evidence_admission
 from . import expected_checks, reconciliation
 from .authority import records as authority_records
+from .identity import time as identity_time
 from .identity import wire
 
 UNIVERSE_KIND = "engineering-ci-required-obligations"
@@ -190,14 +190,10 @@ def _optional_evidence_ref(value, code, *, allow_prefix=False):
 def _datetime(value, code):
     if not isinstance(value, str) or not value or len(value) > 64:
         raise RequiredAssessmentError(code)
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
+        return identity_time.parse_instant(value).utc
+    except (TypeError, ValueError):
         raise RequiredAssessmentError(code) from None
-    if parsed.tzinfo is None:
-        raise RequiredAssessmentError(code)
-    return parsed
 
 
 def _optional_datetime(value, code):

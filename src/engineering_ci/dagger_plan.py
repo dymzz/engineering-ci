@@ -53,9 +53,8 @@ def required(plan, *, python_project):
 
 def execute(plan, *, source, checkout, destination, module_ref, run_ref, attempt_ref):
     source_tree_id = plan["git"].get("source_tree_id")
-    if (
-        not source_tree_id
-        or selection.directory_content_id_for(source, plan["git"]) != source_tree_id
+    if not source_tree_id or not selection.protected_source_content_matches(
+        source, plan["git"], git_root=checkout
     ):
         raise hooks.HookEventError("hook_dagger_source_unverified")
     executable = shutil.which("dagger")

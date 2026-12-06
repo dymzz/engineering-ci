@@ -116,17 +116,26 @@ class DnsPreflightResult:
     error: str | None = None
 
 
-@dataclass(frozen=True)
-class PythonRuntimeTrack:
-    """Dual-track governance report comparing live runtime against target track."""
+def _python_version_major_minor(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    first_line = raw.splitlines()[0].strip()
+    match = re.match(r"^(\d+\.\d+)", first_line)
+    return match.group(1) if match else None
 
-    live_python: str
-    python_version_pin: str | None
-    root_requires_python: str | None
-    dagger_requires_python: str | None
-    target_version: str
-    migration_status: str
-    blockers: tuple[str, ...] = ()
+
+def _extract_version_token(raw_output: bytes | str) -> str:
+    text = (
+        raw_output.decode("utf-8", errors="replace")
+        if isinstance(raw_output, bytes)
+        else str(raw_output)
+    )
+    last_token = ""
+    for line in text.splitlines():
+        tokens = line.split()
+        if tokens:
+            last_token = tokens[-1]
+    return last_token
 
 
 def launcher_identity(path: str | os.PathLike[str]) -> tuple[Path, str]:
@@ -238,14 +247,14 @@ def required_tool_version(
     if pyproject.is_file():
         with pyproject.open("rb") as manifest:
             dev = tomllib.load(manifest).get("dependency-groups", {}).get("dev", [])
-        pattern = re.compile(
-            rf"{re.escape(distribution_name)}\s*==\s*([\w.+!-]+)", re.IGNORECASE
-        )
+        target_dist_name = _normalize_distribution_name(distribution_name)
+        pattern = re.compile(r"^([A-Za-z0-9._-]+)\s*==\s*([\w.+!-]+)$")
         pins = {
-            match[1]
+            match[2]
             for requirement in dev
             if isinstance(requirement, str)
             and (match := pattern.fullmatch(requirement.strip()))
+            and _normalize_distribution_name(match[1]) == target_dist_name
         }
         if len(pins) == 1:
             return pins.pop(), "pyproject.toml"
@@ -372,6 +381,8 @@ def bind_environment(
     environ: Mapping[str, str] | None = None,
     require_venv: bool = False,
     check_uv_env_agreement: bool = True,
+    check_python_version: bool | None = None,
+    python_version_info: tuple[int, int] | None = None,
     verify_source_composition: bool = False,
     expected_module_file: Path | str | None = None,
     expected_module_relpath: str | None = None,
@@ -417,6 +428,51 @@ def bind_environment(
             raise ToolEnvironmentError(
                 f"UV_PROJECT_ENVIRONMENT={selected_uv_env} disagrees with sys.prefix={env_root}",
                 code="uv_env_mismatch",
+            )
+
+    py_identity = launcher_identity(py_exe)
+    python_version_pin = _read_python_version_file(resolved_root)
+    expected_major_minor = _python_version_major_minor(python_version_pin)
+    should_check_version = (
+        require_venv if check_python_version is None else check_python_version
+    )
+    if should_check_version and expected_major_minor is not None:
+        actual_major_minor: str | None = None
+        if python_version_info is not None:
+            actual_major_minor = f"{python_version_info[0]}.{python_version_info[1]}"
+        elif py_identity == launcher_identity(sys.executable):
+            actual_major_minor = f"{sys.version_info[0]}.{sys.version_info[1]}"
+        elif check_python_version is True:
+            clean_env = project_invocation_env(env, mode="clean_tool").to_dict()
+            try:
+                raw_py_ver = check_output(
+                    (
+                        py_exe,
+                        "-P",
+                        "-c",
+                        "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')",
+                    ),
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT,
+                    env=clean_env,
+                )
+            except subprocess.CalledProcessError as exc:
+                raise ToolEnvironmentError(
+                    f"cannot determine Python version for {py_exe}",
+                    code="python_version_unreadable",
+                ) from exc
+            actual_major_minor = _python_version_major_minor(
+                raw_py_ver.decode("utf-8", errors="replace")
+                if isinstance(raw_py_ver, bytes)
+                else str(raw_py_ver)
+            )
+        if (
+            actual_major_minor is not None
+            and actual_major_minor != expected_major_minor
+        ):
+            raise ToolEnvironmentError(
+                f"interpreter version mismatch: environment has {actual_major_minor}, project requires {expected_major_minor}",
+                code="python_version_mismatch",
             )
 
     composition_verified = False
@@ -471,10 +527,10 @@ def bind_environment(
         environment_root=env_root,
         bin_dir=bin_dir,
         python_executable=py_exe,
-        launcher_identity=launcher_identity(py_exe),
+        launcher_identity=py_identity,
         lock_path=lock_file if lock_file.is_file() else None,
         pyproject_path=pyproject if pyproject.is_file() else None,
-        python_version_file=_read_python_version_file(resolved_root),
+        python_version_file=python_version_pin,
         requires_python=_read_requires_python(pyproject),
         dagger_requires_python=_read_requires_python(dagger_pyproject),
         is_venv=is_venv,
@@ -595,11 +651,7 @@ def require_ready_tool(
         stdin=subprocess.DEVNULL,
         env=clean_env,
     )
-    actual = (
-        raw_version.decode("utf-8").strip()
-        if isinstance(raw_version, bytes)
-        else str(raw_version).strip()
-    )
+    actual = _extract_version_token(raw_version)
     if actual != expected:
         raise ToolEnvironmentError(
             f"{label} executable: {pin_file} requires {expected}, {executable} reports {actual}",
@@ -857,95 +909,3 @@ def diagnose_dns_preflight(
             )
         )
     return tuple(results)
-
-
-def _version_tuple(raw: str) -> tuple[int, ...]:
-    parts = [int(item) for item in re.findall(r"\d+", raw)[:3]]
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts)
-
-
-def _requires_python_excludes(specifier: str | None, target_version: str) -> bool:
-    if not specifier:
-        return True
-    target = _version_tuple(target_version)
-    clauses = [clause.strip() for clause in specifier.split(",") if clause.strip()]
-    if not clauses:
-        return True
-    for clause in clauses:
-        match = re.fullmatch(
-            r"(>=|<=|==|!=|>|<)\s*(\d+(?:\.\d+){0,2})(?:\.\*)?", clause
-        )
-        if not match:
-            continue
-        op, raw_ver = match.groups()
-        bound = _version_tuple(raw_ver)
-        if op == ">=" and not (target >= bound):
-            return True
-        if op == ">" and not (target > bound):
-            return True
-        if op == "<=" and not (target <= bound):
-            return True
-        if op == "<" and not (target < bound):
-            return True
-        if (
-            op == "=="
-            and target[: len(raw_ver.split("."))] != bound[: len(raw_ver.split("."))]
-        ):
-            return True
-        if (
-            op == "!="
-            and target[: len(raw_ver.split("."))] == bound[: len(raw_ver.split("."))]
-        ):
-            return True
-    return False
-
-
-def python_runtime_track(
-    project_root: Path | str,
-    *,
-    target_version: str = "3.13.5",
-    live_version: str | None = None,
-) -> PythonRuntimeTrack:
-    """Report current runtime vs target Python track without mutating project metadata.
-
-    Per v1.1.1 X28 / X51, current ECI remains on ``>=3.14``; moving to ``3.13.5``
-    is a separate full migration obligation across ``.python-version``, root and
-    ``.dagger`` ``pyproject.toml`` / ``uv.lock``, and CI/release matrices.
-    """
-    root = Path(project_root).resolve()
-    live = live_version or ".".join(str(part) for part in sys.version_info[:3])
-    pin = _read_python_version_file(root)
-    root_req = _read_requires_python(root / "pyproject.toml")
-    dagger_req = _read_requires_python(root / ".dagger" / "pyproject.toml")
-    target_minor = ".".join(target_version.split(".")[:2])
-
-    blockers: list[str] = []
-    if pin is None or pin not in (target_version, target_minor):
-        blockers.append(
-            f".python-version declares {pin!r} rather than target {target_version!r}"
-        )
-    if _requires_python_excludes(root_req, target_version):
-        blockers.append(
-            f"pyproject.toml requires-python={root_req!r} excludes {target_version!r}"
-        )
-    if dagger_req is not None and _requires_python_excludes(dagger_req, target_version):
-        blockers.append(
-            f".dagger/pyproject.toml requires-python={dagger_req!r} excludes {target_version!r}"
-        )
-    if not live.startswith(target_minor + ".") and live != target_version:
-        blockers.append(
-            f"live interpreter is {live!r} rather than target {target_version!r}"
-        )
-
-    status = "unclosed_separate_obligation" if blockers else "aligned"
-    return PythonRuntimeTrack(
-        live_python=live,
-        python_version_pin=pin,
-        root_requires_python=root_req,
-        dagger_requires_python=dagger_req,
-        target_version=target_version,
-        migration_status=status,
-        blockers=tuple(blockers),
-    )

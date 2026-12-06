@@ -26,7 +26,6 @@ import json
 import os
 import re
 from copy import deepcopy
-from datetime import UTC, datetime
 
 from . import required_assessment_check as rac
 from .authority import records as authority_records
@@ -96,19 +95,6 @@ def _positive_int(value, code):
             return int(value)
         raise RequiredAssessmentPublishError(code)
     return value
-
-
-def _parse_iso8601(value, code):
-    if value is None:
-        return None
-    text = _text(value, code)
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as error:
-        raise RequiredAssessmentPublishError(code) from error
-    if parsed.tzinfo is None:
-        raise RequiredAssessmentPublishError(code)
-    return parsed.astimezone(UTC)
 
 
 def parse_workflow_ref(workflow_ref, code="actions_workflow_ref_invalid"):
@@ -203,18 +189,20 @@ def _verify_approval_authority(approval_authority, context):
     request = authority_records.bind_authority_request(
         "publisher_approval_authority", context=context
     )
-    try:
-        accepted = verifier(
-            authority_records._snapshot_context_value(request.context_snapshot)
-        )
-    except RequiredAssessmentPublishError:
-        raise
-    except Exception as error:
+    decision = authority_records.validate_authority_decision(
+        verifier,
+        request,
+        allow_bool=True,
+        invalid_authority_code="approval_authority_invalid",
+        rejected_reason="approval_authority_rejected",
+        error_reason="approval_authority_verifier_error",
+        catch_exceptions=(Exception,),
+        passthrough_errors=(RequiredAssessmentPublishError,),
+    )
+    if decision.status != "accepted":
         raise RequiredAssessmentPublishError(
-            "approval_authority_verifier_error"
-        ) from error
-    if accepted is not True:
-        raise RequiredAssessmentPublishError("approval_authority_rejected")
+            decision.reason or "approval_authority_rejected"
+        )
 
 
 def normalize_publisher_approval(value, *, now=None):

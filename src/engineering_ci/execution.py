@@ -324,6 +324,19 @@ def _verify_execution_binding(plan, root, *, execution_context="host"):
     return True, None, expected_tree
 
 
+def _verify_protected_source_content(root, git):
+    """Check declared Source content identity and require v2 proof on protected paths."""
+    try:
+        observed_digest = selection.directory_content_id_for(root, git)
+    except (OSError, ValueError):
+        return False, "source_tree_mismatch"
+    if observed_digest != git.get("source_tree_id"):
+        return False, "source_tree_mismatch"
+    if not selection.protected_source_content_matches(root, git):
+        return False, "source_tree_v1_proof_insufficient"
+    return True, None
+
+
 def _verify_git_execution_binding(plan, root, *, execution_context="host"):
     git = plan["git"]
     expected_tree = git.get("execution_tree")
@@ -344,8 +357,9 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
             source_tree_id = git.get("source_tree_id")
             if not execution_tree or not index_tree or not source_tree_id:
                 return False, "dagger_export_index_source_unverified", execution_tree
-            if selection.directory_content_id_for(root, git) != source_tree_id:
-                return False, "source_tree_mismatch", execution_tree
+            verified, reason = _verify_protected_source_content(root, git)
+            if not verified:
+                return False, reason, execution_tree
             # This proves only the exported bytes. Git-dependent checks still
             # need the actual comparison baseline and object database.
             return True, None, execution_tree
@@ -399,8 +413,9 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
         if not has_git_root:
             source_tree_id = git.get("source_tree_id")
             if source_tree_id:
-                if selection.directory_content_id_for(root, git) != source_tree_id:
-                    return False, "source_tree_mismatch", expected_tree
+                verified, reason = _verify_protected_source_content(root, git)
+                if not verified:
+                    return False, reason, expected_tree
                 return True, None, expected_tree
             in_parent_repo = False
             if execution_context != "dagger_export":
@@ -1325,7 +1340,7 @@ def _workflow_tree_materialization(git, root, tree, check_name, authority):
             check_name,
             {"tree": tree, "source_tree_id": content_id},
         )
-        and selection.directory_content_id_for(root, git) == content_id
+        and selection.protected_source_content_matches(root, git)
     ):
         return content_id
     return None
@@ -3688,18 +3703,17 @@ def _prepare_source_snapshots(
                     content_id = selection.tree_content_id(
                         base_path, tree, version=version
                     )
-                    if (
-                        content_id
-                        and selection.directory_content_id_for(base_path, git)
-                        == content_id
+                    if content_id and selection.protected_source_content_matches(
+                        base_path,
+                        {
+                            **git,
+                            "execution_tree": tree,
+                            "source_tree_id": content_id,
+                        },
                     ):
                         snapshots["workflow_tree_content_id"] = content_id
             return snapshots
-        return (
-            {"kind": "unproven", "reason": native.reason}
-            if native is not None
-            else {"kind": "unproven"}
-        )
+        return {"kind": "unproven"}
     per_check = {}
     for item in selected or ():
         name = item.get("name")

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -571,10 +572,15 @@ def registered_worktree(checkout, candidate):
         return False
 
 
+def _enforce_posix_exec_mode() -> bool:
+    return os.name != "nt"
+
+
 def _verify_files(worktree, records, object_format):
     # Source preflight also loads this file before binding the package.
     from engineering_ci._paths import observe_member
 
+    enforce_exec_mode = _enforce_posix_exec_mode()
     seen = set()
     for member in parse_tree_members(records):
         relative = Path(member.path)
@@ -600,6 +606,15 @@ def _verify_files(worktree, records, object_format):
         if (observed.kind == "link") != (
             member.mode == "120000"
         ) or observed.kind == "junction":
+            raise GitSourceError("checkout_member_mode_mismatch")
+        if (
+            enforce_exec_mode
+            and member.mode in {"100644", "100755"}
+            and (
+                observed.mode is None
+                or bool(observed.mode & stat.S_IXUSR) != (member.mode == "100755")
+            )
+        ):
             raise GitSourceError("checkout_member_mode_mismatch")
         header = f"blob {len(content)}\0".encode("ascii")
         digest = hashlib.new(object_format, header, usedforsecurity=False)

@@ -162,3 +162,40 @@ def test_gitlink_requires_an_independently_materialized_source(tmp_path):
     tree = git(tmp_path, "write-tree").strip().decode()
 
     assert selection.tree_content_id(tmp_path, tree, version=2) is None
+
+
+def test_sc09_verify_files_enforces_regular_blob_executable_mode_on_posix(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    from engineering_ci import _paths
+
+    git(tmp_path, "init", "--quiet")
+    script = tmp_path / "run.sh"
+    payload = b"#!/bin/sh\necho ok\n"
+    script.write_bytes(payload)
+    oid = git(tmp_path, "hash-object", "-w", "--stdin", data=payload).strip().decode()
+    git(tmp_path, "update-index", "--add", "--cacheinfo", f"100755,{oid},run.sh")
+    tree = git(tmp_path, "write-tree").strip().decode()
+    records = git(tmp_path, "ls-tree", "-r", "-z", tree)
+
+    real_observe = _paths.observe_member
+    monkeypatch.setattr(git_source, "_enforce_posix_exec_mode", lambda: True)
+
+    monkeypatch.setattr(
+        _paths,
+        "observe_member",
+        lambda root, rel, **kw: replace(real_observe(root, rel, **kw), mode=0o100644),
+    )
+    with pytest.raises(
+        git_source.GitSourceError, match="checkout_member_mode_mismatch"
+    ):
+        git_source._verify_files(tmp_path.resolve(), records, "sha1")
+
+    monkeypatch.setattr(
+        _paths,
+        "observe_member",
+        lambda root, rel, **kw: replace(real_observe(root, rel, **kw), mode=0o100755),
+    )
+    git_source._verify_files(tmp_path.resolve(), records, "sha1")

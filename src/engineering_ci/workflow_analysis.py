@@ -22,6 +22,19 @@ from . import source_inventory
 from ._io import ReadContract, observe_bytes
 from ._paths import observe_member
 
+
+def repository_scan_package_sources() -> dict[str, Path]:
+    """Return the minimal engineering_ci package closure for container source scanning."""
+    pkg_dir = Path(__file__).resolve().parent
+    return {
+        "engineering_ci/_io.py": pkg_dir / "_io.py",
+        "engineering_ci/_paths.py": pkg_dir / "_paths.py",
+        "engineering_ci/git_source.py": pkg_dir / "git_source.py",
+        "engineering_ci/source_inventory.py": pkg_dir / "source_inventory.py",
+        "engineering_ci/workflow_analysis.py": pkg_dir / "workflow_analysis.py",
+    }
+
+
 # Single authority for pinned workflow/shell/security tool versions.
 ACTIONLINT_WRAPPER = "1.7.12.25"
 ACTIONLINT_VERSION = "1.7.12"

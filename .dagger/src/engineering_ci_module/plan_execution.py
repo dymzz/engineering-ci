@@ -1953,12 +1953,32 @@ async def execute(
             exported_directory = await native_results.directory_reference(source)
         except Exception as error:  # noqa: BLE001 - retain exported run when optional directory identity fails
             exported_directory = {"status": "unavailable", "reason": str(error)}
-        exported_content_id = selection.directory_content_id_for(directory, git)
+        try:
+            exported_content_id = selection.directory_content_id_for(directory, git)
+        except (OSError, ValueError):
+            exported_content_id = None
         if source_tree_id and execution_tree:
             source_digest = exported_content_id
-            tree_verified = source_digest == source_tree_id
-            source_tree_state = "verified" if tree_verified else "failed"
+            raw_digest_matches = (
+                source_digest is not None and source_digest == source_tree_id
+            )
+            tree_verified = (
+                raw_digest_matches
+                and selection.protected_source_content_matches(directory, git)
+            )
+            source_tree_state = (
+                "verified"
+                if tree_verified
+                else "unverified"
+                if raw_digest_matches
+                else "failed"
+            )
             if not tree_verified:
+                failure_reason = (
+                    "source_tree_v1_proof_insufficient"
+                    if raw_digest_matches
+                    else "source_tree_mismatch"
+                )
                 return make_result(
                     {
                         "kind": execution.REPORT_KIND,
@@ -1966,7 +1986,7 @@ async def execute(
                         "plan_declaration_consistent": declaration_consistent,
                         "source_binding_verified": "unknown",
                         "status": "not_executed",
-                        "reason": "source_tree_mismatch",
+                        "reason": failure_reason,
                         "exit_code": 4,
                         "tree_verified": False,
                         "source_tree_verified": source_tree_state,

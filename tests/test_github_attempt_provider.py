@@ -214,3 +214,20 @@ def test_x26_historical_attempt_validation_reads_fixed_attempt_without_latest_re
         allow_historical_attempt=True,
     )
     assert validated["workflow"]["run_attempt"] == 1
+
+
+def test_attempt_membership_separates_endpoint_attribution_from_payload_fields():
+    minimal_payload = {"run_attempt": 3, "head_sha": HEAD}
+    membership = github_attempts.validate_attempt_membership(
+        minimal_payload,
+        run_id=77,
+        run_attempt=3,
+        repository="owner/repo",
+        head_sha=HEAD,
+    )
+    assert membership.run_id == 77
+    assert membership.repository == "owner/repo"
+    assert membership.payload_run_id is None
+    assert membership.payload_repository is None
+    assert membership.payload_run_attempt == 3
+    assert membership.payload_head_sha == HEAD

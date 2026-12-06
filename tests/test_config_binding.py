@@ -184,3 +184,31 @@ def test_effective_profile_identity_reads_once_and_rejects_duplicate_keys(
         expected_checks.ExpectedError, match="effective_profile_invalid"
     ):
         expected_checks.load_effective_profile(nan_path)
+
+
+def test_selection_verify_config_identity_reuses_declared_config_predicate(tmp_path):
+    path = tmp_path / "ci-selection.toml"
+    path.write_text(
+        'schema_version = 1\n[check_scope]\ncode_prefixes = ["src/"]\n',
+        encoding="utf-8",
+    )
+    identity = selection.bind_config(path, root=tmp_path).identity
+    verified = selection.verify_config_identity_matches_file(
+        identity, root=tmp_path, require_file=True
+    )
+    assert verified.check_scope.code_prefixes == ("src/",)
+
+    drifted_scope = {**identity, "policy_scope": "different_scope"}
+    with pytest.raises(selection.SelectionError, match="config_identity_file_mismatch"):
+        selection.verify_config_identity_matches_file(
+            drifted_scope, root=tmp_path, require_file=True
+        )
+
+    bool_schema = {
+        **identity,
+        "normalized": {**identity["normalized"], "schema_version": True},
+    }
+    with pytest.raises(selection.SelectionError):
+        selection.verify_config_identity_matches_file(
+            bool_schema, root=tmp_path, require_file=True
+        )

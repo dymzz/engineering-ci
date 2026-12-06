@@ -95,3 +95,112 @@ def test_source_members_preserve_posix_backslashes(tmp_path):
     projection = source_inventory.project_member_binding(binding, ["a\\b", "a/b"])
 
     assert projection["paths"]["a\\b"] != projection["paths"]["a/b"]
+
+
+def test_sc02_protected_source_v1_requires_native_git_tree_v2_proof(tmp_path):
+    """SC-02/03/04: Ambiguous NUL-framed v1 cannot emit strong proof without native Tree v2."""
+    import subprocess
+
+    from engineering_ci import dagger_plan, execution, hooks
+
+    repo_a = tmp_path / "repo_a"
+    repo_a.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_a, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "eci@example.invalid"], cwd=repo_a, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "ECI Test"], cwd=repo_a, check=True)
+    (repo_a / "a").write_bytes(b"first\0b\0second")
+    subprocess.run(["git", "add", "a"], cwd=repo_a, check=True)
+    subprocess.run(["git", "commit", "-qm", "tree a"], cwd=repo_a, check=True)
+    tree_a = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=repo_a, text=True
+    ).strip()
+
+    dir_a = tmp_path / "export_a"
+    dir_a.mkdir()
+    (dir_a / "a").write_bytes(b"first\0b\0second")
+
+    dir_b = tmp_path / "export_b"
+    dir_b.mkdir()
+    (dir_b / "a").write_bytes(b"first")
+    (dir_b / "b").write_bytes(b"second")
+
+    v1_digest = selection.directory_content_id(dir_a, version=1)
+    assert v1_digest == selection.directory_content_id(dir_b, version=1)
+    v2_digest_a = selection.directory_content_id(dir_a, version=2)
+    assert v2_digest_a != selection.directory_content_id(dir_b, version=2)
+
+    legacy_v1 = {
+        "snapshot": "commit",
+        "execution_tree": tree_a,
+        "tree": tree_a,
+        "source_tree_id": v1_digest,
+    }
+    current_v2 = {
+        **legacy_v1,
+        "source_tree_id": v2_digest_a,
+        "source_tree_id_version": 2,
+    }
+
+    # 1. Legacy v1 without ODB is refused even on genuine dir_a, and refused on colliding dir_b.
+    assert selection.protected_source_content_matches(dir_a, legacy_v1) is False
+    assert selection.protected_source_content_matches(dir_b, legacy_v1) is False
+    assert execution._verify_git_execution_binding(
+        {"git": legacy_v1}, dir_a, execution_context="host"
+    ) == (False, "source_tree_v1_proof_insufficient", tree_a)
+    assert execution._verify_git_execution_binding(
+        {"git": legacy_v1}, dir_b, execution_context="host"
+    ) == (False, "source_tree_v1_proof_insufficient", tree_a)
+
+    # 2. Legacy v1 WITH real Git ODB accepts genuine dir_a (v2 matches native Tree) and refuses colliding dir_b!
+    assert (
+        selection.protected_source_content_matches(dir_a, legacy_v1, git_root=repo_a)
+        is True
+    )
+    assert (
+        selection.protected_source_content_matches(dir_b, legacy_v1, git_root=repo_a)
+        is False
+    )
+
+    # 3. Workflow tree materialization refuses legacy v1 without ODB even if authority callback approves.
+    assert (
+        execution._workflow_tree_materialization(
+            legacy_v1, dir_b, tree_a, "shellcheck", lambda *_: True
+        )
+        is None
+    )
+    assert (
+        execution._workflow_tree_materialization(
+            current_v2, dir_a, tree_a, "shellcheck", lambda *_: True
+        )
+        == v2_digest_a
+    )
+    assert (
+        execution._workflow_tree_materialization(
+            current_v2, dir_b, tree_a, "shellcheck", lambda *_: True
+        )
+        is None
+    )
+
+    # 4. Hook dagger_plan.execute refuses colliding dir_b against repo_a under legacy v1!
+    with pytest.raises(hooks.HookEventError, match="hook_dagger_source_unverified"):
+        dagger_plan.execute(
+            {"git": legacy_v1},
+            source=dir_b,
+            checkout=repo_a,
+            destination=tmp_path / "out",
+            module_ref=".",
+            run_ref="run-1",
+            attempt_ref="1",
+        )
+
+    # 5. Current v2 succeeds on genuine git-free dir_a and refuses colliding dir_b.
+    assert selection.protected_source_content_matches(dir_a, current_v2) is True
+    assert selection.protected_source_content_matches(dir_b, current_v2) is False
+    assert execution._verify_git_execution_binding(
+        {"git": current_v2}, dir_a, execution_context="host"
+    ) == (True, None, tree_a)
+    assert execution._verify_git_execution_binding(
+        {"git": current_v2}, dir_b, execution_context="host"
+    ) == (False, "source_tree_mismatch", tree_a)

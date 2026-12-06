@@ -376,34 +376,91 @@ class TestProjectInvocationEnv:
             tool_environment.project_invocation_env({}, mode="consumer_isolation")
 
 
-class TestRuntimeTrackAndDnsPreflight:
-    def test_python_runtime_track_reports_3135_unclosed_without_mutating_repo(self):
-        repo_root = Path(__file__).resolve().parents[1]
-        before_pv = (repo_root / ".python-version").read_bytes()
-        before_pp = (repo_root / "pyproject.toml").read_bytes()
-
-        track = tool_environment.python_runtime_track(
-            repo_root, target_version="3.13.5", live_version="3.14.3"
-        )
-        assert track.python_version_pin == "3.14"
-        assert track.root_requires_python == ">=3.14"
-        assert track.dagger_requires_python == ">=3.14"
-        assert track.migration_status == "unclosed_separate_obligation"
-        assert len(track.blockers) == 4
-        assert (repo_root / ".python-version").read_bytes() == before_pv
-        assert (repo_root / "pyproject.toml").read_bytes() == before_pp
-
-    def test_python_runtime_track_aligned_when_all_metadata_match(self, tmp_path: Path):
-        (tmp_path / ".python-version").write_text("3.13.5\n", encoding="utf-8")
-        (tmp_path / "pyproject.toml").write_text(
-            '[project]\nname = "demo"\nrequires-python = ">=3.13.5,<3.14"\n',
+class TestPythonVersionAlignmentAndDnsPreflight:
+    def test_bind_environment_checks_python_version_pin_alignment(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / ".python-version").write_text("3.14\n", encoding="utf-8")
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "engineering-ci"\nrequires-python = ">=3.14"\n',
             encoding="utf-8",
         )
-        track = tool_environment.python_runtime_track(
-            tmp_path, target_version="3.13.5", live_version="3.13.5"
+        venv_root, py_exe = _make_fake_venv(tmp_path / "env")
+
+        bound = tool_environment.bind_environment(
+            project_root=repo,
+            python_executable=py_exe,
+            prefix=venv_root,
+            environ={"UV_PROJECT_ENVIRONMENT": str(venv_root)},
+            require_venv=True,
+            python_version_info=(3, 14),
         )
-        assert track.migration_status == "aligned"
-        assert track.blockers == ()
+        assert bound.python_version_file == "3.14"
+
+        with pytest.raises(
+            tool_environment.ToolEnvironmentError,
+            match="interpreter version mismatch: environment has 3.13, project requires 3.14",
+        ) as exc_info:
+            tool_environment.bind_environment(
+                project_root=repo,
+                python_executable=py_exe,
+                prefix=venv_root,
+                environ={"UV_PROJECT_ENVIRONMENT": str(venv_root)},
+                require_venv=True,
+                python_version_info=(3, 13),
+            )
+        assert exc_info.value.code == "python_version_mismatch"
+
+        with pytest.raises(
+            tool_environment.ToolEnvironmentError,
+            match="interpreter version mismatch: environment has 3.12, project requires 3.14",
+        ):
+            tool_environment.bind_environment(
+                project_root=repo,
+                python_executable=py_exe,
+                prefix=venv_root,
+                environ={"UV_PROJECT_ENVIRONMENT": str(venv_root)},
+                require_venv=True,
+                check_python_version=True,
+                check_output=lambda *_, **__: b"3.12\n",
+            )
+
+    def test_require_ready_tool_extracts_last_version_token_and_normalizes_pep503(
+        self, tmp_path: Path
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "engineering-ci"\n'
+            '[dependency-groups]\ndev = ["Ruff==0.16.10"]\n',
+            encoding="utf-8",
+        )
+        (repo / "uv.lock").write_text(
+            '[[package]]\nname = "PyTest_Cov"\nversion = "7.0.0"\n',
+            encoding="utf-8",
+        )
+        assert tool_environment.required_tool_version(repo, "pytest-cov") == (
+            "7.0.0",
+            "uv.lock",
+        )
+        venv_root, py_exe = _make_fake_venv(tmp_path / "env", tool_name="ruff")
+        bound = tool_environment.bind_environment(
+            project_root=repo,
+            python_executable=py_exe,
+            prefix=venv_root,
+            environ={"UV_PROJECT_ENVIRONMENT": str(venv_root)},
+            require_venv=True,
+        )
+        ready = tool_environment.require_ready_tool(
+            bound,
+            "ruff",
+            version_args=("--version",),
+            check_output=lambda *_, **__: b"ruff 0.16.10\r\n",
+            distributions_lookup=lambda **_: [SimpleNamespace(version="0.16.10")],
+        )
+        assert ready.expected_version == "0.16.10"
+        assert ready.actual_version == "0.16.10"
+        assert ready.pin_source == "pyproject.toml"
 
     def test_dns_preflight_separates_scopes_and_records_errors(self):
         def fake_resolver(host, port, type=0):

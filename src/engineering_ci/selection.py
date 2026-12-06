@@ -819,9 +819,9 @@ def verify_config_identity_matches_file(identity, *, root=None, require_file=Fal
                 raise SelectionError("config_identity_file_outside_root")
             return config
     bound = bind_config(candidate, root=root)
-    if (
-        bound.identity["sha256"] != identity.get("sha256")
-        or bound.identity["normalized"] != identity["normalized"]
+    declared = binding.DeclaredConfig.from_input(identity)
+    if bound.identity["sha256"] != declared.sha256 or not declared.matches_model(
+        bound.identity, include_scope=require_file
     ):
         raise SelectionError("config_identity_file_mismatch")
     return config
@@ -1066,29 +1066,46 @@ def directory_content_id_for(root, declaration):
     )
 
 
-def protected_source_content_matches(root, declaration):
-    """Require current framing or independent native Tree bytes for a legacy identity."""
-    version = source_inventory.content_version(declaration)
-    observed = source_inventory.observe_members(root, legacy=version == 1)
-    if source_inventory.content_id(observed, version=version) != declaration.get(
-        "source_tree_id"
-    ):
+def protected_source_content_matches(root, declaration, *, git_root=None):
+    """Require current v2 framing or independent native Tree v2 proof for a legacy v1 declaration."""
+    if not isinstance(declaration, dict):
+        return False
+    try:
+        version = source_inventory.content_version(declaration)
+    except ValueError:
+        return False
+    declared = declaration.get("source_tree_id")
+    if not isinstance(declared, str) or not declared:
+        return False
+    try:
+        observed = source_inventory.observe_members(root, legacy=version == 1)
+        if source_inventory.content_id(observed, version=version) != declared:
+            return False
+    except (OSError, ValueError):
         return False
     if version == source_inventory.MEMBER_CONTENT_VERSION:
         return True
     tree = (
         declaration.get("execution_tree")
         or declaration.get("tree")
+        or declaration.get("target_tree")
         or declaration.get("index_tree")
         or declaration.get("merge_tree")
     )
-    return bool(tree) and tree_content_id(
-        root, tree, version=source_inventory.MEMBER_CONTENT_VERSION
-    ) == (
-        source_inventory.content_id(
+    if not tree:
+        return False
+    expected_v2 = tree_content_id(
+        git_root or root, tree, version=source_inventory.MEMBER_CONTENT_VERSION
+    )
+    if not expected_v2:
+        return False
+    try:
+        actual_v2 = source_inventory.content_id(
             observed, version=source_inventory.MEMBER_CONTENT_VERSION
         )
-    )
+    except (OSError, ValueError):
+        return False
+    return expected_v2 == actual_v2
 
 
 ZERO_OID = "0" * 40
@@ -3403,11 +3420,7 @@ def verify_materialized_source_snapshot(
     mat_path = Path(materialized_root)
     if not mat_path.is_dir():
         raise SelectionError("expected_per_ref_source_unverifiable")
-    try:
-        matches = directory_content_id_for(mat_path, snap) == snap.get("source_tree_id")
-    except OSError as error:
-        raise SelectionError("expected_per_ref_source_unverifiable") from error
-    if not matches:
+    if not protected_source_content_matches(mat_path, snap):
         raise SelectionError("expected_per_ref_source_unverifiable")
     config_binding = sel_entry.get("config_source_binding") or {}
     if config_binding.get("status") == "verified":
@@ -3419,13 +3432,28 @@ def verify_materialized_source_snapshot(
                 continue
             pol_file = mat_path / rel_key
             expected_sha = pol_info.get("sha256")
-            if not pol_file.is_file() or not expected_sha:
+            if not expected_sha:
                 raise SelectionError("expected_per_ref_source_unverifiable")
-            lf_sha = hashlib.sha256(
-                pol_file.read_text(encoding="utf-8").encode("utf-8")
-            ).hexdigest()
-            if _digest(pol_file) != expected_sha and lf_sha != expected_sha:
+            observed = observe_bytes(pol_file, ReadContract(max_bytes=MAX_CONFIG_BYTES))
+            if observed.status != "observed" or observed.raw is None:
                 raise SelectionError("expected_per_ref_source_unverifiable")
+            raw_matches = observed.sha256 == expected_sha
+            if not raw_matches:
+                # Legal checkout EOL normalization (CRLF/CR -> LF) matches the
+                # text proposition recorded by _ref_config_binding against Git ODB.
+                try:
+                    lf_text = (
+                        observed.raw.decode("utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                except UnicodeError as error:
+                    raise SelectionError(
+                        "expected_per_ref_source_unverifiable"
+                    ) from error
+                lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
+                if lf_sha != expected_sha:
+                    raise SelectionError("expected_per_ref_source_unverifiable")
     mat_tach = mat_path / sel_cfg.tach
     tg = None
     if mat_tach.is_file():
