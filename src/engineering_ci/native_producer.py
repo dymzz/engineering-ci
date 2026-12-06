@@ -73,7 +73,9 @@ def retain_test_implementation(item, before, after):
     return None
 
 
-def source_reference(plan=None, *, actual="dagger_directory"):
+def source_reference(
+    plan=None, *, actual: str = "dagger_directory"
+) -> check_contract.SourceRef:
     """Retain target identity, without claiming #66 input-closure proof."""
     git = (plan or {}).get("git") or {}
     return check_contract.source_ref(
@@ -85,7 +87,7 @@ def source_reference(plan=None, *, actual="dagger_directory"):
     )
 
 
-def _attach(item, definition, results, impl):
+def _attach(item, definition: check_contract.CheckDefinition, results, impl):
     unobserved = not results and item.get("status") == "unknown"
     item.update(
         check_id=definition.check_id,
@@ -123,7 +125,7 @@ def test_check(
     framework,
     targets,
     observation,
-    source,
+    source: check_contract.SourceRef,
     context,
     impl,
     origin="dagger",
@@ -134,6 +136,8 @@ def test_check(
 ):
     """Describe the one framework invocation which already produced item."""
     definition = check_contract.definition_for(framework)
+    if definition is None:
+        raise check_contract.CheckContractError("result_check_unknown")
     if generated_inputs:
         item["generated_input_refs"] = list(generated_inputs)
     if plan_authorized is not None:
@@ -208,6 +212,8 @@ def weaver_check(
     if generated_inputs:
         item["generated_input_refs"] = list(generated_inputs)
     definition = check_contract.definition_for(raw["name"])
+    if definition is None:
+        raise check_contract.CheckContractError("result_check_unknown")
     inputs = raw.get("inputs") or {}
     rule = None
     if inputs.get("config_sha256"):

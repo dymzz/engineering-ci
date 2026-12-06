@@ -40,6 +40,7 @@ SCANNER_VERSIONS = {
     "deptry": "0.25.1",
     "pylint": "4.1.3",
 }
+PYRIGHT_NODE_VERSION = "24.19.0"
 
 STDOUT_JSON_TOOLS = frozenset({"pyright", "pylint"})
 
@@ -159,7 +160,7 @@ def pyright_policy(
             raise ValueError("python_path must be an absolute container path")
     return _policy(
         "pyright",
-        scan_path=_relative_path("scan_path", scan_path),
+        scan_path=_relative_path("scan_path", scan_path) if scan_path != "" else "",
         config=_relative_path("config", config) if config else "",
         level=level,
         python_path=python_path,
@@ -218,6 +219,15 @@ def runner_prefix(tool: str, pinned_version: str) -> list[str]:
     name, version = _tool(tool)
     if pinned_version != version:
         raise ValueError(f"{name} is pinned to {version}")
+    if name == "pyright":
+        return [
+            "uvx",
+            "--from",
+            f"pyright[nodejs]=={version}",
+            "--with",
+            f"nodejs-wheel=={PYRIGHT_NODE_VERSION}",
+            name,
+        ]
     return ["uvx", "--from", f"{name}=={version}", name]
 
 
@@ -242,7 +252,10 @@ def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
         args += ["--pythonpath", policy["python_path"]]
     if policy["python_version"]:
         args += ["--pythonversion", policy["python_version"]]
-    return args + [policy["scan_path"]]
+    # A positional path (even ".") overrides Pyright's configured include roots.
+    if policy["scan_path"]:
+        args.append(policy["scan_path"])
+    return args
 
 
 def deptry_arguments(policy: dict, native_output: str = "") -> list[str]:

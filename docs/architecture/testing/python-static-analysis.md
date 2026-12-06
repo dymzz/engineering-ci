@@ -4,9 +4,8 @@ Vulture, Pyright, deptry and Pylint are available as independent Dagger
 functions. Every scanner runs from its own pinned environment and keeps the
 consumer's project unchanged.
 
-This issue delivers the tool capability and its targeted verification only.
-Selection inputs, Report/Enforce gating and Artifact delivery in the reusable
-Workflow belong to the integration issue and are not implemented here.
+The public scanner functions retain their original reports. Engineering CI
+uses those reports for its own scoped type check and test duplication audit.
 
 ## Functions and defaults
 
@@ -52,10 +51,42 @@ dagger api call python-pylint --python-version=3.14 --scan-paths=tests
 
 The root Ruff gate also consumes the locked high-signal pytest rules from
 `pyproject.toml`, including duplicate parameters and ineffective fixture marks.
-`uv sync --locked` still prepares the consumer environment for import
-resolution, and the shared uv cache keeps both steps off the network on later
-runs. Pyright additionally caches its Node runtime, which its published
-distribution downloads on first use.
+`uv sync --locked` prepares the project interpreter for import resolution.
+Pyright uses its upstream `nodejs` extra and a pinned `nodejs-wheel` in the
+isolated scanner environment. The scanner and its version fixture share that
+preparation, and the uv cache retains the downloaded runtime and scanner packages.
+
+<a name="engineering-ci-project-adoption"></a>
+
+## Engineering CI project adoption
+
+Run the repository type check when the public Source, Expected, or Native
+Result contract changes, or when the scanner, environment, or project
+configuration changes.
+
+```sh
+dagger check --engineering-ci --check=pyright-contracts
+dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
+```
+
+Root `pyproject.toml` specifies Python 3.14, Pyright's standard rules and the two
+entry files `src/engineering_ci/check_contract.py` and
+`src/engineering_ci/native_producer.py`. They cover the validated `SourceRef`
+shared by Expected and Native Results and the producer's use of the public
+constructors for Git identity and native exit data. Pyright resolves imports
+through `/workspace/.venv/bin/python`, prepared from the current project's
+`uv.lock`. The repository Check requires `clean` from the existing report.
+The empty `scan_path` leaves the configured roots in effect. An explicit
+positional path, including `.`, selects an alternate native scan scope.
+
+For cross-file test structure review, run one R0801 scan over `tests` with the
+existing `python-pylint` command. Findings guide fixture and helper review.
+Read the participating files and ranges in each native message because R0801
+groups multiple files in one record. The report preserves its native exit and
+the audit remains advisory.
+
+The fixed candidate, positive and negative cases, and raw reports are available
+in the [project adoption evidence](../../verification/python-static-adoption/README.md).
 
 ## Native exit-code semantics
 

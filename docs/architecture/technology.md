@@ -30,9 +30,9 @@ relationships only. Maintenance rules: [documentation conventions](../convention
 | Lefthook | adopted | development, local Git hooks | [tools](integrations/tools.md#lefthook) |
 | Tach | adopted | explicit root import-graph validation and Selection input | [project adoption](selection.md#engineering-ci-project-adoption) |
 | Vulture | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
-| Pyright | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
+| Pyright | adopted | native repository Check for Source and Native Result types | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | deptry | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
-| Pylint | adopted | opt-in R0801 duplicate-code function | [static analysis](testing/python-static-analysis.md) |
+| Pylint | adopted | advisory R0801 audit across repository tests | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | Git CLI | adopted | development, CI, release | [tools](integrations/tools.md#git-cli) |
 | GitHub CLI (gh) | adopted | download, release, API | [tools](integrations/tools.md#github-cli-gh) |
 | OSV-Scanner | adopted | dependency security gate | [tools](integrations/tools.md#osv-scanner) |

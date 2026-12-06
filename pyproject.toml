@@ -45,6 +45,14 @@ addopts = ["--durations=10", "--durations-min=0.05"]
 [project.scripts]
 engineering-ci = "engineering_ci:main"
 
+[tool.pyright]
+include = [
+    "src/engineering_ci/check_contract.py",
+    "src/engineering_ci/native_producer.py",
+]
+pythonVersion = "3.14"
+typeCheckingMode = "standard"
+
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
