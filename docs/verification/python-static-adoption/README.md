@@ -1,0 +1,34 @@
+# Pyright 与 Pylint 接入验收
+
+本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
+
+## Pyright 公共合同
+
+| 验收项 | 实际观察 |
+| --- | --- |
+| 项目环境和范围 | Pyright `1.1.414`，目标 Python `3.14`，容器使用由项目锁准备的 `/workspace/.venv/bin/python`。`pyproject.toml` 选择 `check_contract.py` 和 `native_producer.py` 两个入口 |
+| 正常输入 | 容器原生报告分析两个文件，0 条错误。仓库 `pyright-contracts` Check 退出 0 |
+| 实际错误输入 | 在共享结果生产者的 `source_ref()` 和 `native_result()` 调用处临时分别传入错误的 Tree 类型和原生退出类型。Windows Pyright 和容器 Check 均拒绝，保留两条 `reportArgumentType`。改动随原件提供，运行后恢复了候选源码 |
+| 扫描根 | 原生对照中项目配置只选择 `selected.py`，退出 0。追加 `.` 后 Pyright 也检查范围外的文件并退出 1。仓库 Check 使用配置范围，显式扫描路径仍由公共函数传给原生工具 |
+
+基线两个生产模块实测有 7 条诊断。本轮修正了引用字段的类型推断、Expected 使用 Source 校验结果，以及结果生产者对缺失 Check 定义的处理。`SourceRef` 类型来自已有校验边界。Python 运行时继续验证 wire 输入和跨字段语义。
+
+最初的容器调用在 `nodeenv` 准备阶段失败，Check 保留非零退出。有时限的准备试验分别在 wheel 下载和 Debian 包安装阶段超时。最终通过现有 uv 工具环境采用上游 `nodejs` extra 和 `nodejs-wheel==24.19.0`，正式扫描和版本夹具共享同一准备。完成下载并返回原生报告的调用耗时 410.7 秒，其中 Pyright 分析用时 1.065 秒。两项计时的范围各见原件。[上游 Pyright Python 安装说明](https://pypi.org/project/pyright/1.1.414/)
+
+## Pylint 测试重复候选
+
+既有 `python-pylint` 对整个 `tests` 目录运行。候选的 130 个原生条目均为 R0801，Pylint 退出 8。公共报告入口成功返回，简表显示 100 项，`native_json` 保留全部 130 项。原始消息中的参与范围是交叉定位依据，聚合条目上的 `path` 有时落在 fixture 模块。
+
+| 原生消息中的参与位置 | 抽查裁决 |
+| --- | --- |
+| `test_github_receiver:[1134:1155]`、`test_issue52_githubreceiver_e2e:[1156:1177]` | 是相同的 Live Collector 工具和镜像就绪探测，可共享准备辅助代码。两个测试仍承担各自的运行观察 |
+| `test_admission:[83:106]`、`test_historical_reuse:[83:106]` | Expected 构造辅助代码有共享候选。两组测试各自覆盖证据接纳和历史复用 |
+| `test_issue52_githubreceiver_e2e:[148:162]`、`test_terminal_expected:[922:936]` | 相似区块是终端阶段配置。前者给端到端用例构造真实 Git Expected，后者验证本地 Plan 的终端义务，保留独有断言 |
+
+## 交接
+
+- Windows 标准 Python CLI 的 104 项定向回归通过。Ruff 检查和格式通过，代码提交的 Lefthook Index 对账为 `matched`。现有原生 `fixture-static-analysis` 通过，包含扫描器版本和显式目标兼容性。
+- Dagger 原生 Check 清单列出 `pyright-contracts`。Windows 上 Dagger CLI `v1.0.0-beta.16` 对 linked worktree 打印了 `worktreeconfig` 读取警告，实际 Check 和报告通过目录输入执行。原件保存了警告及实际退出。
+- 本轮按受影响合同使用 Dagger 类型 Check，按测试结构审阅使用 Pylint 报告。Hook 和 GitHub Actions 的调度沿用现有配置。更广的公共合同覆盖、阶段适用性和语义重复裁决由原任务继续维护。
+
+[项目运行入口](../../architecture/testing/python-static-analysis.md#engineering-ci-project-adoption)。

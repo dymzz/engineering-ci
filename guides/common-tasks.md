@@ -10,6 +10,7 @@
 先按实际变更、受影响工程性质及验收要求确定验证义务，再选择 [AGENTS.md 的标准工程命令](../AGENTS.md#3-engineering-commands)。详细入口按目的区分：
 
 - 单项 Dagger Check：见[本地检查](../docs/architecture/local-checks.md)；定向 pytest 见[本仓 pytest 调用报告](#本仓-pytest-调用报告)。
+- 公共合同类型和全 `tests` 重复候选使用[本仓静态检查入口](../docs/architecture/testing/python-static-analysis.md#engineering-ci-project-adoption)。
 - 综合验证：见[显式本地综合验证](#显式本地综合验证)；Index / Ref 检查见 [Lefthook](#lefthook-本地入口)。
 - 远端候选检查：按实际候选与要求查询现有 GitHub Actions；发布验证及证据接纳见[发布准备](../docs/delivery/release-readiness.md)及既有证据合同。
 
