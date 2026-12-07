@@ -4,9 +4,8 @@ Vulture, Pyright, deptry and Pylint are available as independent Dagger
 functions. Every scanner runs from its own pinned environment and keeps the
 consumer's project unchanged.
 
-This issue delivers the tool capability and its targeted verification only.
-Selection inputs, Report/Enforce gating and Artifact delivery in the reusable
-Workflow belong to the integration issue and are not implemented here.
+The public scanner functions retain their original reports. Engineering CI
+uses those reports for its own scoped type check and test duplication audit.
 
 ## Functions and defaults
 
@@ -52,10 +51,51 @@ dagger api call python-pylint --python-version=3.14 --scan-paths=tests
 
 The root Ruff gate also consumes the locked high-signal pytest rules from
 `pyproject.toml`, including duplicate parameters and ineffective fixture marks.
-`uv sync --locked` still prepares the consumer environment for import
-resolution, and the shared uv cache keeps both steps off the network on later
-runs. Pyright additionally caches its Node runtime, which its published
-distribution downloads on first use.
+`uv sync --locked` prepares the project interpreter for import resolution.
+Pyright uses its upstream `nodejs` extra and a pinned `nodejs-wheel` in the
+isolated scanner environment. The scanner and its version fixture share that
+preparation, and the uv cache retains the downloaded runtime and scanner packages.
+
+<a name="engineering-ci-project-adoption"></a>
+
+## Engineering CI project adoption
+
+Lefthook Verify runs the repository type check. The `python-ci` job runs it
+for applicable repository Source changes and full verification. Use the
+single Check and report commands for review of the public Source, Expected,
+Native Result and configuration boundaries.
+
+```sh
+dagger check --engineering-ci --check=pyright-contracts
+dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
+```
+
+Root `pyproject.toml` specifies Python 3.14 and Pyright's standard rules for these
+files under `src/engineering_ci/`:
+
+- `check_contract.py` and `native_producer.py` cover the validated `SourceRef`
+  shared by Expected and Native Results and the producer's use of the public
+  constructors for Git identity and native exit data.
+- `identity/wire.py`, the generated `identity/wire_types/` package,
+  `configuration/binding.py` and `configuration/wire.py` cover Schema validation
+  and typed configuration binding and restoration.
+- `hygiene.py`, `sources.py` and `selection.py` check the paths that consume
+  those types when loading TOML or restoring declared configuration.
+
+Pyright resolves imports
+through `/workspace/.venv/bin/python`, prepared from the current project's
+`uv.lock`. The repository Check requires `clean` from the existing report.
+The empty `scan_path` leaves the configured roots in effect. An explicit
+positional path, including `.`, selects an alternate native scan scope.
+
+For cross-file test structure review, run one R0801 scan over `tests` with the
+existing `python-pylint` command. Findings guide fixture and helper review.
+Read the participating files and ranges in each native message because R0801
+groups multiple files in one record. The report preserves its native exit and
+the audit remains advisory.
+
+The fixed candidate, positive and negative cases, and raw reports are available
+in the [project adoption evidence](../../verification/python-static-adoption/README.md).
 
 ## Native exit-code semantics
 
@@ -64,17 +104,18 @@ A non-zero status is a finding only where the tool's own semantics say so.
 All four tools were executed against their pinned versions and every code below
 was observed directly rather than taken from documentation. Each table also
 fails closed, so a code path that did not behave as documented becomes a
-`failure` and never a pass. `fixture_static_analysis` re-asserts the same
-outcomes and integers in CI.
+`failure` and never a pass. `fixture_static_analysis` covers the original
+scanner cases. The repository review archive covers the Pyright completeness cases.
 
 | Tool | Exit | Meaning | `outcome` |
 | --- | --- | --- | --- |
 | vulture | `0` | no dead code | `clean` |
 | vulture | `3` | dead code reported | `findings` |
 | vulture | `1` | unparsable file or missing path | `failure` |
-| pyright | `0` with valid structured JSON report | no diagnostics | `clean` |
+| pyright | `0` with a valid report, analyzed files, and complete observed inputs | no type errors or scope-limiting diagnostics | `clean` |
+| pyright | `0` with analyzed files and an unresolved import or an ignored/missing configuration member reported on stderr | partial analysis, with the native cause retained | `failure` |
 | pyright | `0` with `filesAnalyzed: 0` | nothing applicable was analysed | `not_executed` |
-| pyright | `0` or `1` without a valid structured JSON report (missing/invalid `summary`, `generalDiagnostics`, or consistent error counts) | structured output unavailable | `failure` |
+| pyright | `0` or `1` without a valid structured JSON report (missing/invalid `summary`, `generalDiagnostics`, or consistent error, warning and information counts) | structured output unavailable | `failure` |
 | pyright | `1` with valid structured JSON report and diagnostics | type errors reported | `findings` |
 | pyright | `2` | fatal error | `failure` |
 | pyright | `3` | configuration could not be parsed | `failure` |
@@ -97,6 +138,14 @@ Three consequences are load-bearing:
 - Pylint reports a duplicate group as exactly one R0801 message naming both
   members inside its text, not one finding per file. Counting findings
   understates the scope; read the message for the participating files.
+- Under `--disable=all --enable=duplicate-code`, pinned Pylint 4.1.3 still
+  reports `E0001` for an unparsable target (exit `2|8`, with the R0801 for the
+  parsable files kept) and `F0001` for a missing path (exit `1`), so neither can
+  pass as a complete scan. Nested non-package and dash-named directories are
+  analysed. A directory with no Python file exits `0` with `[]`, and a
+  `# pylint: skip-file` file is skipped by Pylint's own semantics. The JSON
+  format carries no analysed-file count, so the adapter cannot tell an empty
+  scope from a clean one.
 - Pyright's default exclude contains `**/.*`, so a scope under a dot-directory
   is analysed as zero files and exits `0`. That is reported as `not_executed`,
   not `clean`.
@@ -124,13 +173,41 @@ scan is never repeated to produce a report. Streams are bounded to the last
 `observed_version` is filled only where the tool reports its own version inside
 its normal output.
 
+`findings` keeps at most 100 entries and `findings_summary` shows at most 10.
+For Pyright the entries are ordered by severity (error, warning, information,
+stable within one severity) before either cut, so a decisive error is never the
+entry dropped. `finding_count` counts every finding; `omitted_findings` counts
+what the report dropped, and the summary reports the number it did not show.
+
+For Pyright, `level="error"` and `level="warning"` bound the severity of the
+reported `findings`. Their counts describe that filtered list. The adapter
+collects the full native diagnostics once and uses them for `outcome` and
+`limitations`. The unfiltered native JSON and streams remain available within
+the usual retention bounds. The pinned CLI continues to validate `information`
+and returns its native usage error for that value.
+
 ## Unresolved dependencies are a stated limit
 
 `use_project_environment` points Pyright's import resolution at the environment
 this check already synced, while the Pyright installation stays isolated.
-Imports that cannot be resolved are kept as `reportMissingImports` diagnostics
-and additionally summarised in `limitations`. Type results are incomplete in
-that case, so the run is not presented as a clean one.
+Missing imports, module source, and type stubs are retained as native diagnostics
+and summarised in `limitations`. Pyright may emit these diagnostics as warnings
+with exit `0`. When it also analyzes files, the adapter reports
+`pyright_analysis_incomplete` and the repository Check fails. Ordinary warnings
+remain diagnostics and preserve a clean outcome when the scope is complete.
+
+Pyright can report a configuration member it cannot honour on stderr and still
+analyze the rest with exit `0`. Observed with the pinned 1.1.414 CLI: a missing
+explicit include, an absolute path in `include`, `exclude` or `strict`, a
+non-string `include` entry, a non-array `include`, an unrecognized setting, an
+invalid rule value and an unsupported `pythonVersion`. An ignored `include`
+member can leave a file with a real type error unanalyzed while the report stays
+`errorCount: 0`. The adapter keeps each such loader line (shape-matched, never by
+re-parsing the configuration) before stream truncation, up to
+`MAX_CONFIG_LIMITATIONS`, and reports the incomplete analysis using the same
+outcome. With type errors present the lines stay in `limitations` next to the
+`findings`. uv's own download and progress lines do not match. The configured
+roots come from Pyright's project file.
 
 Pyright reads the consumer's own configuration by default. Passing `config`
 selects an explicit `--project` file; passing `target_python_version` sets the

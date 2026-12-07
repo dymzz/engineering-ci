@@ -131,6 +131,8 @@ verify:
       run: dagger check --engineering-ci --check=lint
     - name: format
       run: dagger check --engineering-ci --check=format-check
+    - name: pyright-contracts
+      run: dagger check --engineering-ci --check=pyright-contracts
     - name: metadata
       run: sh scripts/verify-metadata.sh
     - name: core-tests

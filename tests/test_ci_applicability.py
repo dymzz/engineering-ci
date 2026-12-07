@@ -86,7 +86,8 @@ def _check(report, name):
 
 def _only(*names):
     result = dict.fromkeys(
-        ["lint", "format-check", "tests", "version", "lock"], "not_applicable"
+        ["lint", "format-check", "pyright-contracts", "tests", "version", "lock"],
+        "not_applicable",
     )
     for name in names:
         result[name] = "applicable"
@@ -113,11 +114,11 @@ def test_source_excluded_documentation_skips_every_check(tmp_path, relative, tex
     assert report["increment"]["status"] == "unavailable"
 
 
-def test_contract_schema_under_docs_keeps_the_pytest_check(tmp_path):
+def test_contract_schema_under_docs_keeps_repository_source_checks(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "docs/architecture/release/manifest.schema.json", "{}\n")
     report = _report(root)
-    assert _statuses(report) == _only("tests")
+    assert _statuses(report) == _only("pyright-contracts", "tests")
     assert _check(report, "tests")["reason"] == "repository_source_inputs"
 
 
@@ -126,7 +127,7 @@ def test_root_markdown_is_formatted_but_not_linted(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "README.md", "# readme\n")
     report = _report(root)
-    assert _statuses(report) == _only("format-check", "tests")
+    assert _statuses(report) == _only("format-check", "pyright-contracts", "tests")
     assert _check(report, "lint")["reason"] == "no_check_inputs"
 
 
@@ -136,7 +137,9 @@ def test_notebook_and_nested_ruff_config_are_lint_and_format_inputs(tmp_path):
     _commit(root, "src/ruff.toml", "line-length = 100\n")
     _commit(root, "src/pyproject.toml", "[tool.ruff]\nline-length = 100\n")
     report = _report(root, base="HEAD~3")
-    assert _statuses(report) == _only("lint", "format-check", "tests", "lock")
+    assert _statuses(report) == _only(
+        "lint", "format-check", "pyright-contracts", "tests", "lock"
+    )
     assert _check(report, "lock")["reason"] == "check_inputs_changed"
 
 
@@ -144,28 +147,46 @@ def test_nested_gitignore_is_a_ruff_discovery_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "src/.gitignore", "generated.py\n")
     report = _report(root)
-    assert _statuses(report) == _only("lint", "format-check", "tests")
+    assert _statuses(report) == _only(
+        "lint", "format-check", "pyright-contracts", "tests"
+    )
 
 
-def test_python_change_runs_ruff_and_tests_only(tmp_path):
+@pytest.mark.parametrize(
+    "path",
+    ["src/engineering_ci/check_contract.py", "src/engineering_ci/native_producer.py"],
+)
+def test_python_contract_change_runs_the_repository_source_checks(tmp_path, path):
     root = _repo(tmp_path / "repo")
-    _commit(root, "src/engineering_ci/hook_checks.py", "VALUE = 1\n")
+    _commit(root, path, "VALUE = 1\n")
     report = _report(root)
-    assert _statuses(report) == _only("lint", "format-check", "tests")
+    assert _statuses(report) == _only(
+        "lint", "format-check", "pyright-contracts", "tests"
+    )
+    assert _check(report, "pyright-contracts")["reason"] == "repository_source_inputs"
+    assert {
+        "job": "python-ci",
+        "checks": ["pyright-contracts"],
+        "planned": True,
+    } in report["layer_3_planned_scope"]["invocations"]
 
 
 def test_version_check_implementation_is_a_version_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "src/engineering_ci/release/version.py", "VALUE = 1\n")
     report = _report(root)
-    assert _statuses(report) == _only("lint", "format-check", "tests", "version")
+    assert _statuses(report) == _only(
+        "lint", "format-check", "pyright-contracts", "tests", "version"
+    )
 
 
 def test_workspace_member_pyproject_is_a_lock_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "tests/fixtures/python-app/pyproject.toml", "[project]\n")
     report = _report(root)
-    assert _statuses(report) == _only("lint", "format-check", "tests", "lock")
+    assert _statuses(report) == _only(
+        "lint", "format-check", "pyright-contracts", "tests", "lock"
+    )
 
 
 @pytest.mark.parametrize(
@@ -215,7 +236,9 @@ def test_mixed_change_takes_the_union_of_applicable_checks(tmp_path):
     _commit(root, "src/engineering_ci/hygiene.py", "VALUE = 1\n")
     _commit(root, "docs/architecture/release/manifest.schema.json", "{}\n")
     report = _report(root, base="HEAD~3")
-    assert _statuses(report) == _only("lint", "format-check", "tests")
+    assert _statuses(report) == _only(
+        "lint", "format-check", "pyright-contracts", "tests"
+    )
 
 
 def test_incomplete_change_set_escalates_and_never_skips(tmp_path):
@@ -308,6 +331,7 @@ def test_git_path_identity_is_preserved(tmp_path):
     by_name = {check["name"]: check for check in checks}
     # A literal backslash on POSIX is part of the filename, not a separator.
     assert by_name["tests"]["status"] == "applicable"
+    assert by_name["pyright-contracts"]["status"] == "applicable"
     assert by_name["lint"]["status"] == "not_applicable"
     assert by_name["format-check"]["status"] == "not_applicable"
 
@@ -331,12 +355,14 @@ def test_directory_prefix_does_not_match_a_sibling_name(tmp_path):
     assert status == "applicable"
     assert {check["name"] for check in checks if check["status"] == "applicable"} == {
         "format-check",
+        "pyright-contracts",
         "tests",
     }
 
 
 def test_ci_checks_match_native_definitions_and_workflow_jobs():
     workflow = WORKFLOW.read_text(encoding="utf-8")
+    applicability = _job_block(workflow, "change-applicability")
     check_names = {
         node.name
         for container in ast.parse(DAGGER_MAIN.read_text(encoding="utf-8")).body
@@ -353,6 +379,10 @@ def test_ci_checks_match_native_definitions_and_workflow_jobs():
     for check in ci_check_inputs.CI_CHECKS:
         assert check.dagger_check.replace("-", "_") in check_names, check.name
         assert f"  {check.job}:" in workflow, check.job
+        assert (
+            f"      {check.github_output}: ${{{{ steps.decide.outputs.{check.github_output} }}}}"
+            in applicability
+        )
         assert f"needs.change-applicability.outputs.{check.github_output}" in workflow
 
 
@@ -456,7 +486,7 @@ def test_native_workflow_guard_and_classifier_outputs_are_independent(
     }
     outputs = {**classifier_outputs, **guard_outputs}
     for job, number_of_gates in (
-        ("python-ci", 4),
+        ("python-ci", 5),
         ("sync-tool-tests", 3),
         ("version-metadata", 3),
     ):
@@ -524,39 +554,46 @@ def test_job_fallback_truth_table():
         )
 
 
-def test_step_fallback_truth_table():
+@pytest.mark.parametrize(
+    ("check", "output_name"),
+    [("lint", "lint"), ("pyright-contracts", "pyright_contracts")],
+)
+def test_step_fallback_truth_table(check, output_name):
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    lint_conditions = [
-        condition
-        for condition in _step_conditions(_job_block(workflow, "python-ci"))
-        if "outputs.lint" in condition and "outputs.format_check" not in condition
-    ]
-    # checkout, tool installation and the lint step share one fail-closed form.
-    assert lint_conditions
-    assert len(set(lint_conditions)) == 1
-    lint = lint_conditions[0]
+    block = _job_block(workflow, "python-ci")
+    match = re.search(
+        r"^        if: \$\{\{ (.+) \}\}\n"
+        rf"        run: dagger check --engineering-ci --check={re.escape(check)}$",
+        block,
+        re.MULTILINE,
+    )
+    assert match is not None
+    checkout, install = _step_conditions(block)[:2]
+    other_outputs = dict.fromkeys(
+        ("lint", "format_check", "pyright_contracts"), "false"
+    )
+    del other_outputs[output_name]
     scenarios = (
-        # decision failed / skipped or outputs missing: run every native check
-        (False, True, False, {}, True),
+        (False, True, False, {output_name: "false"}, True),
         (False, True, True, {}, True),
-        (False, True, True, {"lint": "true"}, True),
-        # explicit false only, and only when this job's setup succeeded
-        (False, True, True, {"lint": "false"}, False),
-        (False, False, True, {"lint": "true"}, False),
-        # cancellation always prevents the step
-        (True, True, True, {"lint": "true"}, False),
+        (False, True, True, {output_name: "true"}, True),
+        (False, True, True, {output_name: "false"}, False),
+        (False, True, True, {"force_full": "true", output_name: "false"}, True),
+        (False, False, True, {output_name: "true"}, False),
+        (True, True, True, {output_name: "true"}, False),
     )
     for cancelled, setup_ok, decision_ok, outputs, expected in scenarios:
-        assert (
-            _evaluate_condition(
-                lint,
-                cancelled=cancelled,
-                setup_ok=setup_ok,
-                decision_ok=decision_ok,
-                outputs={"force_full": "false", **outputs},
-            )
-            is expected
-        ), (cancelled, setup_ok, decision_ok, outputs)
+        for condition in (checkout, install, match.group(1)):
+            assert (
+                _evaluate_condition(
+                    condition,
+                    cancelled=cancelled,
+                    setup_ok=setup_ok,
+                    decision_ok=decision_ok,
+                    outputs={"force_full": "false", **other_outputs, **outputs},
+                )
+                is expected
+            ), (check, condition, cancelled, setup_ok, decision_ok, outputs)
 
 
 def test_version_metadata_runs_when_either_check_is_applicable():
@@ -635,7 +672,12 @@ def test_reusable_call_requires_explicit_full_intent():
     assert "COVERAGE_INPUT: ${{ inputs.coverage }}" in workflow
     assert "--config" not in workflow
     release = RELEASE.read_text(encoding="utf-8")
-    assert "full_verification: true" in release
+    core_tests = _job_block(release, "core-tests")
+    assert "uses: ./.github/workflows/ci.yml" in core_tests
+    assert "full_verification: true" in core_tests
+    assert "needs: [candidate, core-tests, complete-ci, evidence]" in _job_block(
+        release, "verified"
+    )
 
 
 def _dagger_source_excludes():
@@ -740,7 +782,14 @@ def test_cli_writes_planned_scope_report_and_outputs(tmp_path, capsys):
     assert "layer_3_planned_scope" in report
     assert json.loads(output.read_text(encoding="utf-8")) == report
     lines = github_output.read_text(encoding="utf-8").splitlines()
-    for name in ("lint", "format_check", "tests", "version", "lock"):
+    for name in (
+        "lint",
+        "format_check",
+        "pyright_contracts",
+        "tests",
+        "version",
+        "lock",
+    ):
         assert f"{name}=false" in lines
     assert "candidate_status=not_applicable" in lines
     assert "applicability=recorded" in lines

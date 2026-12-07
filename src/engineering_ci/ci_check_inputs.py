@@ -1,4 +1,4 @@
-"""Authoritative input contract for this repository's five native CI checks.
+"""Authoritative input contract for this repository's native CI checks.
 
 The Dagger module builds its container source excludes from this module and
 ``engineering_ci.ci_applicability`` decides which check a candidate change set
@@ -195,6 +195,12 @@ CI_CHECKS = (
         # Ruff 0.16.10 formats Markdown code blocks but does not lint them.
         suffixes=(".py", ".pyi", ".ipynb", ".md"),
         names=("pyproject.toml", "ruff.toml", ".ruff.toml", ".gitignore"),
+    ),
+    CheckInputs(
+        name="pyright-contracts",
+        job="python-ci",
+        dagger_check="pyright-contracts",
+        source_scope=True,
     ),
     CheckInputs(
         name="tests",

@@ -10,6 +10,7 @@
 先按实际变更、受影响工程性质及验收要求确定验证义务，再选择 [AGENTS.md 的标准工程命令](../AGENTS.md#3-engineering-commands)。详细入口按目的区分：
 
 - 单项 Dagger Check：见[本地检查](../docs/architecture/local-checks.md)；定向 pytest 见[本仓 pytest 调用报告](#本仓-pytest-调用报告)。
+- 公共合同类型和全 `tests` 重复候选使用[本仓静态检查入口](../docs/architecture/testing/python-static-analysis.md#engineering-ci-project-adoption)。
 - 综合验证：见[显式本地综合验证](#显式本地综合验证)；Index / Ref 检查见 [Lefthook](#lefthook-本地入口)。
 - 远端候选检查：按实际候选与要求查询现有 GitHub Actions；发布验证及证据接纳见[发布准备](../docs/delivery/release-readiness.md)及既有证据合同。
 
@@ -340,7 +341,12 @@ python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
-format、version/lock、核心测试四组。前三组运行原生 Dagger Check。核心测试组调用
+format、Pyright 合同、version/lock 和核心测试。Pyright Job 直接执行本仓
+`pyright-contracts` Check，Job 的原生退出和 Dagger 输出保存在同一次 Verify 的 Lefthook 原始流中：
+失败时 Dagger 失败轨迹包含同次 `uvx` Pyright 的原生 JSON 及 Check 摘要；成功时只有通过摘要，
+不含完整 Pyright JSON，也没有 `child_references`。完整报告来自独立的 `python-pyright` 调用，其
+Source 使用 `tooling.SOURCE_NOISE`，与仓库 Check 的 `repository.SOURCE_EXCLUDES` 不同，不能当作同次执行的证据。
+核心测试组调用
 `repository-test-artifacts` 导出同一次 pytest 的原始退出、JSON、可用的 JUnit 与摘要，
 随后运行导出产物的原生 `ci.py gate`。裸 Lefthook 调用仍使用 `tests` Check。
 本次 Invocation 目录保存 `lefthook.stdout`、`lefthook.stderr` 和 `verify-timing.json`。

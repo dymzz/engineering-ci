@@ -346,6 +346,23 @@ def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys
     assert "no 'verify' hook" in capsys.readouterr().err
 
 
+def test_repository_verify_declares_the_pyright_check(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    shutil.copyfile(root / "lefthook.yml", tmp_path / "lefthook.yml")
+    config = json.loads(
+        subprocess.check_output(
+            [verify._lefthook_binary(), "dump", "--format", "json"], cwd=tmp_path
+        )
+    )
+    (job,) = [
+        entry
+        for entry in config["verify"]["jobs"]
+        if entry["name"] == "pyright-contracts"
+    ]
+    assert job["run"] == "dagger check --engineering-ci --check=pyright-contracts"
+
+
 @pytest.mark.parametrize("job_exit", [0, 2])
 def test_verify_runs_real_lefthook_in_isolated_repo(tmp_path, monkeypatch, job_exit):
     repo = tmp_path / "repo"

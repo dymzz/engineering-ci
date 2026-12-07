@@ -9,12 +9,13 @@ dagger check -l --format cli
 dagger check
 dagger check --engineering-ci --check=lint
 dagger check --engineering-ci --check=format-check
+dagger check --engineering-ci --check=pyright-contracts
 dagger check --engineering-ci --check=tests
 dagger check --engineering-ci --check=version --check=lock
 ```
 
-默认五项检查针对根仓实际源码：Ruff Lint、Ruff Format、核心 pytest、第一方版本一致性（含模块共享依赖）、
-两份 uv.lock 完整性。单项筛选使用 Dagger 原生选择器，不存在宿主 `checks` 命令、
+默认检查针对根仓实际源码，覆盖 Ruff Lint、Ruff Format、公共合同类型、核心 pytest、
+第一方版本一致性（含模块共享依赖）和两份 uv.lock 完整性。单项筛选使用 Dagger 原生选择器，不存在宿主 `checks` 命令、
 Profile 注册表、`--reuse` 或历史 passed JSON 准入。
 
 ## 定义与输入
@@ -54,7 +55,8 @@ Coverage 是显式开关，根仓没有额外增加覆盖率阈值。
 [Python 静态分析](testing/python-static-analysis.md)。
 公共消费者继续调用既有 `python-*` Functions，见[公共接口](../delivery/public-components.md)。
 
-PR CI 的四个现有 Job 调用以上原生定义，并按 [CI 检查适用性](ci-applicability.md)
+PR CI 的四个现有 Job 调用各自已接入的原生检查，并按 [CI 检查适用性](ci-applicability.md)
 从实际累积变更集决定是否执行对应 Check；不适用时只记录 `not_applicable`，不伪造原生
 结果。YAML 管远端依赖与权限，Python 不再镜像整份 Workflow。
-依赖安全扫描、Python Matrix 和四个静态分析检查仍由正式发布的显式策略调用，未在默认检查中暗中增加。
+依赖安全扫描、Python Matrix 和公共静态分析函数由相应策略显式调用。本仓
+`pyright-contracts` 的扫描范围和测试重复代码审阅入口见[项目采用](testing/python-static-analysis.md#engineering-ci-project-adoption)。
