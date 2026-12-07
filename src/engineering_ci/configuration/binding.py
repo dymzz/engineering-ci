@@ -1,16 +1,18 @@
 """Bind one configuration model and its identity to the same file observation."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from os import stat_result
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from .._io import ByteObservation, ReadContract, observe_bytes
 from .._paths import stat_source_file
 
 Model = TypeVar("Model")
+NormalizedT = TypeVar("NormalizedT", bound=Mapping[str, Any])
+IdentityT = TypeVar("IdentityT", bound=Mapping[str, Any])
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,19 +97,19 @@ class ConfigLocation:
 
 
 @dataclass(frozen=True, slots=True)
-class ConfigCodec(Generic[Model]):
+class ConfigCodec(Generic[Model, NormalizedT, IdentityT]):
     parse: Callable[[bytes], Model]
-    normalize: Callable[[Model], dict]
-    identify: Callable[[ConfigLocation, Model, dict, str], dict]
+    normalize: Callable[[Model], NormalizedT]
+    identify: Callable[[ConfigLocation, Model, NormalizedT, str], IdentityT]
     error: type[ValueError]
     max_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
-class BoundConfig(Generic[Model]):
+class BoundConfig(Generic[Model, IdentityT]):
     location: ConfigLocation
     model: Model
-    identity: dict
+    identity: IdentityT
     observation: ByteObservation
 
     def is_current(self) -> bool:
@@ -139,10 +141,10 @@ def _require_observation(observed, error_type):
 
 def bind_config(
     location: ConfigLocation,
-    codec: ConfigCodec[Model],
+    codec: ConfigCodec[Model, NormalizedT, IdentityT],
     *,
     expected: Model | None = None,
-) -> BoundConfig[Model]:
+) -> BoundConfig[Model, IdentityT]:
     """Bind an already selected locator to its parsed model and identity."""
     observed = _require_observation(
         observe_bytes(

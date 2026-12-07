@@ -1,63 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:engineering-ci:schema:declared_config.sources:v1",
-  "title": "Engineering CI Declared Sources Config Wire v1",
+  "$id": "eci-schema:///declared_config.sources.v1.schema.json",
+  "title": "DeclaredSourcesConfigWire",
   "allOf": [
     {
-      "$ref": "urn:engineering-ci:schema:common:v1#/$defs/declared_config_base"
+      "$ref": "common.v1.schema.json#/$defs/declared_config_base"
     }
   ],
   "properties": {
     "normalized": {
-      "type": "object",
-      "required": ["schema_version", "manifest", "acquired_roots"],
-      "additionalProperties": false,
-      "properties": {
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        },
-        "manifest": {
-          "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-        },
-        "entries_key": {
-          "type": "string"
-        },
-        "path_field": {
-          "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-        },
-        "sha256_field": {
-          "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-        },
-        "size_field": {
-          "type": "string"
-        },
-        "acquired_roots": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-          }
-        },
-        "exempt_paths": {
-          "$ref": "urn:engineering-ci:schema:common:v1#/$defs/string_array"
-        },
-        "environment_prefixes": {
-          "$ref": "urn:engineering-ci:schema:common:v1#/$defs/string_array"
-        },
-        "require_text_unset": {
-          "type": "boolean"
-        },
-        "require_acquired_roots": {
-          "type": "boolean"
-        },
-        "environment_requires_no_digest": {
-          "type": "boolean"
-        },
-        "require_under_acquired_roots": {
-          "type": "boolean"
-        }
-      }
+      "$ref": "config.sources.v1.schema.json"
     }
   },
   "unevaluatedProperties": false

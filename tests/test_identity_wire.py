@@ -170,73 +170,163 @@ def test_r4_versioned_schema_registry_reuses_compiled_validators_and_local_refs(
     assert v1_a is v1_b
     assert (
         reg.schema_id("declared_config.hygiene", 1)
-        == "urn:engineering-ci:schema:declared_config.hygiene:v1"
+        == "eci-schema:///declared_config.hygiene.v1.schema.json"
     )
 
     custom = wire.SchemaRegistry(
         resources_by_uri={
-            "urn:test:common:v1": {
+            "eci-schema:///common.v1.schema.json": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": "urn:test:common:v1",
+                "$id": "eci-schema:///common.v1.schema.json",
                 "$defs": {
                     "token": {"type": "string", "minLength": 1},
                 },
-            }
+            },
+            # Separate root schema resource with its own $schema/$id to verify
+            # consistent Draft 2020-12 integer and strict schema_version handling across $ref boundaries.
+            "eci-schema:///child.v1.schema.json": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "eci-schema:///child.v1.schema.json",
+                "type": "object",
+                "required": ["schema_version", "count"],
+                "additionalProperties": False,
+                "properties": {
+                    "schema_version": {"type": "integer", "const": 1},
+                    "count": {"type": "integer", "minimum": 0},
+                },
+            },
         },
         schemas={
             ("demo", 1): {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": "urn:test:demo:v1",
+                "$id": "eci-schema:///demo.v1.schema.json",
                 "type": "object",
                 "required": ["kind", "schema_version", "value"],
                 "additionalProperties": False,
+                "$defs": {
+                    "local_nested": {
+                        "type": "object",
+                        "required": ["schema_version", "count"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "schema_version": {"type": "integer", "const": 1},
+                            "count": {"type": "integer", "minimum": 0},
+                        },
+                    }
+                },
                 "properties": {
                     "kind": {"const": "demo"},
                     "schema_version": {"type": "integer", "const": 1},
-                    "value": {"$ref": "urn:test:common:v1#/$defs/token"},
+                    "value": {"$ref": "common.v1.schema.json#/$defs/token"},
                     "count": {"type": "integer", "minimum": 0},
+                    "local_nested": {"$ref": "#/$defs/local_nested"},
+                    "cross_root": {"$ref": "child.v1.schema.json"},
                 },
             },
             ("demo", 2): {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": "urn:test:demo:v2",
+                "$id": "eci-schema:///demo.v2.schema.json",
                 "type": "object",
                 "required": ["kind", "schema_version", "value", "v2_flag"],
                 "additionalProperties": False,
                 "properties": {
                     "kind": {"const": "demo"},
                     "schema_version": {"type": "integer", "const": 2},
-                    "value": {"$ref": "urn:test:common:v1#/$defs/token"},
+                    "value": {"$ref": "common.v1.schema.json#/$defs/token"},
                     "v2_flag": {"type": "boolean"},
                 },
             },
         },
     )
 
-    raw_v1 = b'{"kind":"demo","schema_version":1,"value":"ok","count":3}'
+    raw_v1 = (
+        b'{"kind":"demo","schema_version":1,"value":"ok","count":3,'
+        b'"local_nested":{"schema_version":1,"count":2},'
+        b'"cross_root":{"schema_version":1,"count":4}}'
+    )
     dec_v1 = wire.decode_document(
         raw_v1, "demo", 1, max_bytes=len(raw_v1), registry=custom
     )
     assert dec_v1.raw_sha256 == hashlib.sha256(raw_v1).hexdigest()
-    assert dec_v1.schema_id == "urn:test:demo:v1"
+    assert dec_v1.schema_id == "eci-schema:///demo.v1.schema.json"
     assert dec_v1.schema_version == 1
 
     raw_v2 = b'{"kind":"demo","schema_version":2,"value":"ok","v2_flag":true}'
     dec_v2 = wire.decode_document(
         raw_v2, "demo", max_bytes=len(raw_v2), registry=custom
     )
-    assert dec_v2.schema_id == "urn:test:demo:v2"
+    assert dec_v2.schema_id == "eci-schema:///demo.v2.schema.json"
     assert dec_v2.schema_version == 2
 
-    # Strict Python int check rejects float (1.0) and bool (True) even inside JSON Schema integer fields.
-    for bad_int in (
-        b'{"kind":"demo","schema_version":1,"value":"ok","count":1.0}',
-        b'{"kind":"demo","schema_version":1,"value":"ok","count":true}',
+    # Standard Draft 2020-12 integer behaves consistently across inline, #/$defs, and cross-root $ref:
+    # 1.0 (integral JSON number) passes standard JSON Schema integer, while bool / 1.5 / string fail.
+    for integral_float in (
+        {"kind": "demo", "schema_version": 1, "value": "ok", "count": 1.0},
+        {
+            "kind": "demo",
+            "schema_version": 1,
+            "value": "ok",
+            "local_nested": {"schema_version": 1, "count": 1.0},
+        },
+        {
+            "kind": "demo",
+            "schema_version": 1,
+            "value": "ok",
+            "cross_root": {"schema_version": 1, "count": 1.0},
+        },
+    ):
+        assert (
+            wire.validate_document(
+                integral_float, "demo", 1, registry=custom
+            ).schema_version
+            == 1
+        )
+
+    for bad_int_doc in (
+        {"kind": "demo", "schema_version": 1, "value": "ok", "count": True},
+        {"kind": "demo", "schema_version": 1, "value": "ok", "count": 1.5},
+        {
+            "kind": "demo",
+            "schema_version": 1,
+            "value": "ok",
+            "local_nested": {"schema_version": 1, "count": True},
+        },
+        {
+            "kind": "demo",
+            "schema_version": 1,
+            "value": "ok",
+            "cross_root": {"schema_version": 1, "count": True},
+        },
+        {
+            "kind": "demo",
+            "schema_version": 1,
+            "value": "ok",
+            "cross_root": {"schema_version": 1, "count": 1.5},
+        },
     ):
         with pytest.raises(wire.WireError, match="document_shape_invalid"):
-            wire.decode_document(
-                bad_int, "demo", 1, max_bytes=len(bad_int), registry=custom
-            )
+            wire.validate_document(bad_int_doc, "demo", 1, registry=custom)
+
+    # Strict schema_version enforcement rejects 1.0, 1.1, bool, string, and 0 identically
+    # across top-level, local #/$defs, AND cross-root $ref resources.
+    for bad_ver in (1.0, 1.1, True, False, "1", 0):
+        for doc in (
+            {"kind": "demo", "schema_version": bad_ver, "value": "ok"},
+            {
+                "kind": "demo",
+                "schema_version": 1,
+                "value": "ok",
+                "local_nested": {"schema_version": bad_ver, "count": 1},
+            },
+            {
+                "kind": "demo",
+                "schema_version": 1,
+                "value": "ok",
+                "cross_root": {"schema_version": bad_ver, "count": 1},
+            },
+        ):
+            with pytest.raises(wire.WireError, match="wire_version_invalid"):
+                wire.validate_document(doc, "demo", 1, registry=custom)
 
     # Distinct unknown kind / unsupported version / invalid shape error codes.
     with pytest.raises(wire.WireError, match="document_kind_unknown"):
@@ -271,17 +361,20 @@ def test_r4_versioned_schema_registry_reuses_compiled_validators_and_local_refs(
         "http://127.0.0.1/schema.json",
         "file:///etc/passwd",
         "../common.v1.schema.json",
+        "sub/child.v1.schema.json",
+        "/abs.v1.schema.json",
+        "unregistered.v1.schema.json",
         "urn:test:unregistered:v1#/$defs/missing",
     ],
 )
 def test_r4_external_or_unregistered_schema_refs_are_refused(bad_ref):
-    """R4: Controlled local URN registry never resolves external, relative, or unregistered $ref."""
+    """R4: Controlled local schema registry never resolves external, path-traversal, or unregistered $ref."""
     with pytest.raises(wire.WireError, match="document_schema_ref_disallowed"):
         wire.SchemaRegistry(
             schemas={
                 ("blocked", 1): {
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "$id": "urn:test:blocked:v1",
+                    "$id": "eci-schema:///blocked.v1.schema.json",
                     "$ref": bad_ref,
                 }
             }

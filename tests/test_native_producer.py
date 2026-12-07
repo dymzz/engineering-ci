@@ -449,10 +449,32 @@ def test_r2_weaver_check_uses_tool_assets_separates_executable_digest_and_valida
         adapt(bad_rt_raw)
     assert exc_info.value.code == "runtime_access_tool_id_mismatch"
 
-    # Implementation fingerprint covers tool_assets.py on the Weaver producer path.
+    # R2-R2: tool_assets.py is scoped to the Dagger Weaver implementation fingerprint,
+    # not forced into unrelated Host pytest/unittest producer digests.
     adapter_file = tmp_path / "adapter.py"
     adapter_file.write_text("x = 1\n", encoding="utf-8")
-    _, hashes = native_producer.implementation(
+    _, base_hashes = native_producer.implementation(
         "eci/test-r2", {"adapter.py": adapter_file}
     )
-    assert "engineering_ci/tool_assets.py" in hashes
+    assert "engineering_ci/tool_assets.py" not in base_hashes
+
+    import importlib.util
+    from pathlib import Path
+
+    native_results_path = (
+        Path(__file__).resolve().parents[1]
+        / ".dagger"
+        / "src"
+        / "engineering_ci_module"
+        / "native_results.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_eci_test_native_results", native_results_path
+    )
+    assert spec is not None and spec.loader is not None
+    native_results = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native_results)
+    _, weaver_hashes = native_results.implementation("weaver")
+    _, pytest_hashes = native_results.implementation("pytest")
+    assert "engineering_ci/tool_assets.py" in weaver_hashes
+    assert "engineering_ci/tool_assets.py" not in pytest_hashes

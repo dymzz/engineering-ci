@@ -217,30 +217,105 @@ def test_selection_verify_config_identity_reuses_declared_config_predicate(tmp_p
 def test_r4_declared_config_wire_uses_versioned_schemas_and_single_field_authority(
     tmp_path,
 ):
-    """R4: IP04 config restoration consumes versioned Draft 2020-12 schemas from bytes and dicts."""
+    """R4: IP04 TOML loading and wire restoration share single Draft 2020-12 schemas and generated TypedDicts."""
     import hashlib
     import json
 
     from engineering_ci.identity import wire as identity_wire
+    from engineering_ci.identity.wire_types import (
+        config_hygiene_v1_schema as hygiene_types,
+    )
+    from engineering_ci.identity.wire_types import (
+        config_selection_v1_schema as selection_types,
+    )
+    from engineering_ci.identity.wire_types import (
+        config_sources_v1_schema as sources_types,
+    )
+    from engineering_ci.identity.wire_types import (
+        declared_config_hygiene_v1_schema as declared_hygiene_types,
+    )
+    from engineering_ci.identity.wire_types import (
+        declared_config_selection_v1_schema as declared_selection_types,
+    )
+    from engineering_ci.identity.wire_types import (
+        declared_config_sources_v1_schema as declared_sources_types,
+    )
 
-    # 1. Single structural field authority: domain key sets come directly from the versioned schemas.
+    # 1. Single structural field authority: domain key sets AND generated TypedDicts match schemas.
+    assert config_wire.declared_config_fields("config.hygiene", 1) == hygiene._TOP_KEYS
     assert (
         config_wire.declared_config_fields("declared_config.hygiene", 1)
         == hygiene._TOP_KEYS
     )
+    assert config_wire.declared_config_fields("config.sources", 1) == sources._KEYS
     assert (
         config_wire.declared_config_fields("declared_config.sources", 1)
         == sources._KEYS
+    )
+    assert (
+        config_wire.declared_config_fields("config.selection", 1)
+        == selection._CONFIG_KEYS
     )
     assert (
         config_wire.declared_config_fields("declared_config.selection", 1)
         == selection._CONFIG_KEYS
     )
 
+    hyg_schema = identity_wire.bundled_schema_document("config.hygiene", 1)
+    src_schema = identity_wire.bundled_schema_document("config.sources", 1)
+    sel_schema = identity_wire.bundled_schema_document("config.selection", 1)
+    assert set(hygiene_types.HygieneConfigWire.__annotations__) == set(
+        hyg_schema["properties"]
+    )
+    for sub_name, td in (
+        ("docs", hygiene_types.Docs),
+        ("lychee", hygiene_types.Lychee),
+        ("forwarding", hygiene_types.Forwarding),
+        ("vulture", hygiene_types.Vulture),
+        ("tach", hygiene_types.Tach),
+    ):
+        assert set(td.__annotations__) == set(
+            hyg_schema["properties"][sub_name]["properties"]
+        )
+    assert set(sources_types.SourcesConfigWire.__annotations__) == set(
+        src_schema["properties"]
+    )
+    assert set(selection_types.SelectionConfigWire.__annotations__) == set(
+        sel_schema["properties"]
+    )
+    for sub_name, td in (
+        ("check_scope", selection_types.CheckScope),
+        ("workflow_checks", selection_types.WorkflowChecks),
+        ("commit", selection_types.Commit),
+        ("push", selection_types.Push),
+    ):
+        assert set(td.__annotations__) == set(
+            sel_schema["properties"][sub_name]["properties"]
+        )
+    base_declared_props = set(
+        identity_wire.default_schema_registry()._ref_registry.contents(
+            "eci-schema:///common.v1.schema.json"
+        )["$defs"]["declared_config_base"]["properties"]
+    )
+    for kind, td in (
+        ("declared_config.hygiene", declared_hygiene_types.DeclaredHygieneConfigWire),
+        ("declared_config.sources", declared_sources_types.DeclaredSourcesConfigWire),
+        (
+            "declared_config.selection",
+            declared_selection_types.DeclaredSelectionConfigWire,
+        ),
+    ):
+        schema_doc = identity_wire.bundled_schema_document(kind, 1)
+        assert set(td.__annotations__) == base_declared_props | set(
+            schema_doc["properties"]
+        )
+
     # 2. Raw wire bytes decode through BASE.wire:decode_document and retain raw_sha256 + schema_id.
     hyg_path = tmp_path / "ci-hygiene.toml"
     hyg_path.write_text(
-        'schema_version = 1\nchecks = ["whitespace"]\n', encoding="utf-8"
+        'schema_version = 1\nchecks = ["whitespace", "vulture"]\n'
+        "[vulture]\nmin_confidence = 80\nadvisory_exit_codes = [3]\n",
+        encoding="utf-8",
     )
     hyg_bound = hygiene.bind_config(hyg_path, root=tmp_path)
     hyg_bytes = json.dumps(hyg_bound.identity, sort_keys=True).encode("utf-8")
@@ -258,57 +333,147 @@ def test_r4_declared_config_wire_uses_versioned_schemas_and_single_field_authori
     assert restored_record.raw_sha256 == hashlib.sha256(hyg_bytes).hexdigest()
     assert (
         restored_record.schema_id
-        == "urn:engineering-ci:schema:declared_config.hygiene:v1"
+        == "eci-schema:///declared_config.hygiene.v1.schema.json"
     )
     assert restored_record.model == hyg_bound.model
     assert hygiene.config_from_identity(hyg_bytes) == hyg_bound.model
 
-    # 3. Sources & Selection declared configs restore from both bytes and dict.
+    # 3. Sources & Selection declared configs roundtrip through TOML, dict wire, and raw bytes.
     src_path = tmp_path / "sources.toml"
     src_path.write_text(
-        'schema_version = 1\nmanifest = "data.json"\nacquired_roots = ["data/"]\n',
+        'schema_version = 1\nmanifest = "data.json"\nacquired_roots = ["data/"]\n'
+        'exempt_paths = ["data/README.md"]\nrequire_text_unset = false\n',
         encoding="utf-8",
     )
     src_bound = sources.bind_config(src_path, root=tmp_path)
     src_bytes = json.dumps(src_bound.identity, sort_keys=True).encode("utf-8")
+    assert sources.config_from_identity(src_bound.identity) == src_bound.model
     assert sources.config_from_identity(src_bytes) == src_bound.model
 
     sel_path = tmp_path / "ci-selection.toml"
     sel_path.write_text(
-        'schema_version = 1\n[check_scope]\ncode_prefixes = ["src/"]\n',
+        'schema_version = 1\nframework = "pytest"\n'
+        '[check_scope]\ncode_prefixes = ["src/"]\n'
+        '[workflow_checks]\nzizmor_persona = "pedantic"\nzizmor_offline = false\n'
+        "[commit]\nselect_tests = false\n"
+        '[push]\nnew_ref_baseline = "origin/main"\nselect_tests = false\n'
+        '[prerequisite_actions.build]\ntype = "command"\nargv = ["python", "build.py"]\n',
         encoding="utf-8",
     )
     sel_bound = selection.bind_config(sel_path, root=tmp_path)
     sel_bytes = json.dumps(sel_bound.identity, sort_keys=True).encode("utf-8")
+    assert selection.config_from_identity(sel_bound.identity) == sel_bound.model
     assert selection.config_from_identity(sel_bytes) == sel_bound.model
 
-    # 4. Historical golden selection identity omitting optional checks/weaver_prefixes/commit restores cleanly.
-    legacy_norm = {
+    # 4. Selection wire identity omitting optional checks/weaver_prefixes/commit restores defaults cleanly.
+    minimal_norm = {
+        "schema_version": 1,
         "tach": "tach.toml",
         "tests_dir": "tests",
         "src_root": "src",
         "framework": "pytest",
         "check_scope": {"code_prefixes": ["src/"]},
     }
-    legacy_sha = "a" * 64
-    legacy_identity = {
+    minimal_sha = "a" * 64
+    minimal_identity = {
         "path": "ci-selection.toml",
-        "sha256": legacy_sha,
+        "sha256": minimal_sha,
         "schema_version": 1,
         "policy_scope": "repo_target_tree",
-        "normalized": legacy_norm,
+        "normalized": minimal_norm,
         "effective_config_ref": {
             "name": "engineering-ci.selection",
             "version": "1",
-            "sha256": f"sha256:{selection._config_ref_digest(legacy_sha, legacy_norm)}",
+            "sha256": f"sha256:{selection._config_ref_digest(minimal_sha, minimal_norm)}",
         },
     }
-    legacy_cfg = selection.config_from_identity(legacy_identity)
-    assert legacy_cfg.checks == ()
-    assert legacy_cfg.check_scope.weaver_prefixes == ()
-    assert legacy_cfg.commit.select_tests is True
+    minimal_cfg = selection.config_from_identity(minimal_identity)
+    assert minimal_cfg.checks == ()
+    assert minimal_cfg.check_scope.weaver_prefixes == ()
+    assert minimal_cfg.commit.select_tests is True
 
-    # 5. Schema rejects unknown envelope fields, unknown normalized fields, and float/bool versions.
+    # 5. Invalid nested structures & strict domain integers are rejected identically on TOML AND wire paths.
+    bad_hyg_toml = tmp_path / "bad-hygiene.toml"
+    for toml_text, expected_code in (
+        ('schema_version = 1\nchecks = ["bogus"]\n', "checks_invalid"),
+        ('schema_version = 1\n[docs]\nsuffixes = ["md"]\n', "docs_invalid"),
+        ("schema_version = 1\n[vulture]\nunknown_key = 1\n", "vulture_invalid"),
+        ("schema_version = 1\n[vulture]\nmin_confidence = 101\n", "vulture_invalid"),
+        ("schema_version = 1\n[vulture]\nmin_confidence = 60.0\n", "vulture_invalid"),
+        (
+            "schema_version = 1\n[vulture]\nadvisory_exit_codes = [3.0]\n",
+            "vulture_invalid",
+        ),
+        (
+            "schema_version = 1\n[vulture]\nadvisory_exit_codes = [true]\n",
+            "vulture_invalid",
+        ),
+    ):
+        bad_hyg_toml.write_text(toml_text, encoding="utf-8")
+        with pytest.raises(hygiene.HygieneError, match=expected_code):
+            hygiene.bind_config(bad_hyg_toml, root=tmp_path)
+
+    # Wire path also enforces strict int on domain integer fields (rejects float 60.0) and schema rules.
+    float_vulture_norm = {
+        **hyg_bound.identity["normalized"],
+        "vulture": {
+            **hyg_bound.identity["normalized"]["vulture"],
+            "min_confidence": 60.0,
+        },
+    }
+    with pytest.raises(hygiene.HygieneError, match="vulture_invalid"):
+        config_wire.restore_declared_config(
+            {**hyg_bound.identity, "normalized": float_vulture_norm},
+            verify_ref=lambda _i, _n: None,
+            build_model=hygiene._config_from_values,
+            error_type=hygiene.HygieneError,
+            document_kind="declared_config.hygiene",
+            schema_version=1,
+        )
+
+    bad_src_toml = tmp_path / "bad-sources.toml"
+    for toml_text, expected_code in (
+        (
+            'schema_version = 1\nmanifest = "data.json"\nacquired_roots = []\n',
+            "acquired_roots_invalid",
+        ),
+        (
+            (
+                'schema_version = 1\nmanifest = "data.json"\nacquired_roots = ["d/"]\n'
+                'require_text_unset = "yes"\n'
+            ),
+            "boolean_invalid",
+        ),
+        (
+            (
+                'schema_version = 1\nmanifest = "data.json"\nacquired_roots = ["d/"]\n'
+                "unexpected = 1\n"
+            ),
+            "config_invalid",
+        ),
+    ):
+        bad_src_toml.write_text(toml_text, encoding="utf-8")
+        with pytest.raises(sources.SourcesError, match=expected_code):
+            sources.bind_config(bad_src_toml, root=tmp_path)
+
+    bad_sel_toml = tmp_path / "bad-selection.toml"
+    for toml_text, expected_code in (
+        ('schema_version = 1\nframework = "nose"\n', "framework_unsupported"),
+        ("schema_version = 1\n[check_scope]\nbogus = []\n", "check_scope_invalid"),
+        (
+            'schema_version = 1\n[workflow_checks]\nzizmor_persona = "unknown"\n',
+            "workflow_checks_invalid",
+        ),
+        (
+            'schema_version = 1\n[[non_code_rules]]\nprefix = "a/"\nexact = "a/b"\ntests = ["t"]\n',
+            "non_code_rules_invalid",
+        ),
+    ):
+        bad_sel_toml.write_text(toml_text, encoding="utf-8")
+        with pytest.raises(selection.SelectionError, match=expected_code):
+            selection.bind_config(bad_sel_toml, root=tmp_path)
+
+    # 6. Schema rejects unknown envelope fields, unknown normalized fields, and float/bool versions.
     with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
         hygiene.config_from_identity({**hyg_bound.identity, "unexpected_envelope": 1})
 

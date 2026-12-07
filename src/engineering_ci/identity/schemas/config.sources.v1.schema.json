@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "eci-schema:///config.sources.v1.schema.json",
+  "title": "SourcesConfigWire",
+  "type": "object",
+  "required": ["schema_version", "manifest", "acquired_roots"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "manifest": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "entries_key": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_optional_text"
+    },
+    "path_field": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "sha256_field": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "size_field": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_optional_text"
+    },
+    "acquired_roots": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 512,
+      "items": {
+        "$ref": "common.v1.schema.json#/$defs/bounded_text"
+      }
+    },
+    "exempt_paths": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "$ref": "common.v1.schema.json#/$defs/bounded_text"
+      }
+    },
+    "environment_prefixes": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "$ref": "common.v1.schema.json#/$defs/bounded_text"
+      }
+    },
+    "require_text_unset": {
+      "type": "boolean"
+    },
+    "require_acquired_roots": {
+      "type": "boolean"
+    },
+    "environment_requires_no_digest": {
+      "type": "boolean"
+    },
+    "require_under_acquired_roots": {
+      "type": "boolean"
+    }
+  }
+}

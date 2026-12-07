@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:engineering-ci:schema:declared_config:v1",
-  "title": "Engineering CI Declared Config Wire Envelope v1",
-  "$ref": "urn:engineering-ci:schema:common:v1#/$defs/declared_config_base",
+  "$id": "eci-schema:///declared_config.v1.schema.json",
+  "title": "DeclaredConfigWire",
+  "$ref": "common.v1.schema.json#/$defs/declared_config_base",
   "unevaluatedProperties": false
 }

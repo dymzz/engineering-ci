@@ -642,18 +642,91 @@ def test_r1_same_tree_observation_converges_selection_and_per_ref_snapshot_and_f
 
     monkeypatch.setattr(git_source, "observe_git_members", counting_observe)
 
-    # 1. selection.select(..., full=True) observes the immutable tree ONCE and keeps exact dotted/path labels.
+    # 1. Single-tree select -> plan observes the immutable tree ONCE across BOTH select and plan
+    # (including pytest target discovery and git.source_tree_id).
     full_sel = selection.select(cs, cfg, root=repo, full=True)
-    assert observed_calls == [(head_tree, True)]
     assert full_sel.tests == (
         "tests.test_pkg",
         "tests/sub.v1/test_dotted.py",
         "tests/test_clash.py",
     )
     assert "tests.test_live_only" not in full_sel.tests
+    built_plan = selection.plan(
+        full_sel,
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+    )
+    assert observed_calls == [(head_tree, True)]
+    expected_head_id = selection.tree_content_id(repo, head_tree, version=2)
+    assert built_plan["git"]["source_tree_id"] == expected_head_id
 
-    # 2. per_ref_selections_and_scopes observes the immutable ref tree ONCE across Selection + snapshot + git_content_id.
+    # 2. Multi-ref select -> plan shares one GitMembers observation per distinct tree across
+    # selection, per_ref_selections_and_scopes, and _ref_source_snapshot.
+    (repo / "src" / "pkg" / "mod.py").write_text("VALUE = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/pkg/mod.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "alt"], cwd=repo, check=True)
+    alt_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    alt_tree = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True
+    ).strip()
+    assert alt_tree != head_tree
+
     observed_calls.clear()
+    multi_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/main", head_commit, "refs/heads/main", base_commit),
+            ("refs/heads/release", head_commit, "refs/heads/release", base_commit),
+            ("refs/heads/alt", alt_commit, "refs/heads/alt", base_commit),
+        ],
+    )
+    multi_sel = selection.select(multi_cs, cfg, root=repo, full=True)
+    multi_plan = selection.plan(
+        multi_sel,
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+    )
+    assert observed_calls == [(head_tree, True), (alt_tree, True)]
+    per_ref_entries = multi_plan["selection"]["per_ref"]
+    assert len(per_ref_entries) == 3
+    snap = per_ref_entries[0]["source_snapshot_ref"]
+    assert snap["source_origin"] == "git_target_tree"
+    assert snap["tests_modules"] == list(full_sel.tests)
+    assert per_ref_entries[0]["tests"] == list(full_sel.tests)
+    assert snap["source_tree_id"] == expected_head_id
+    assert (
+        per_ref_entries[1]["source_snapshot_ref"]["source_tree_id"] == expected_head_id
+    )
+    assert per_ref_entries[2]["source_snapshot_ref"]["source_tree_id"] == (
+        selection.tree_content_id(repo, alt_tree, version=2)
+    )
+
+    # 2b. verify_per_ref_source_snapshot enforces strict wire version (rejects bool/float 1.0).
+    plan_ref0 = multi_plan["git"]["references"][0]
+    assert (
+        selection.verify_per_ref_source_snapshot(
+            per_ref_entries[0], plan_ref=plan_ref0, inputs=multi_plan["inputs"]
+        )
+        is None
+    )
+    for bad_version in (True, 1.0, "1", 2):
+        tampered_snap = {**snap, "schema_version": bad_version}
+        tampered_snap["snapshot_digest"] = (
+            f"sha256:{selection._json_sha256({k: v for k, v in tampered_snap.items() if k != 'snapshot_digest'})}"
+        )
+        with pytest.raises(
+            selection.SelectionError, match="expected_per_ref_source_unverifiable"
+        ):
+            selection.verify_per_ref_source_snapshot(
+                {**per_ref_entries[0], "source_snapshot_ref": tampered_snap},
+                plan_ref=plan_ref0,
+                inputs=multi_plan["inputs"],
+            )
+
     ref_record = {
         "source_ref": "refs/heads/main",
         "remote_ref": "refs/heads/main",
@@ -666,23 +739,6 @@ def test_r1_same_tree_observation_converges_selection_and_per_ref_snapshot_and_f
         "deleted_paths": [],
         "complete": True,
     }
-    entries, _ = selection.per_ref_selections_and_scopes(
-        [ref_record],
-        cfg,
-        repo,
-        full=True,
-        content_version=2,
-    )
-    assert observed_calls == [(head_tree, True)]
-    assert len(entries) == 1
-    entry = entries[0]
-    snap = entry["source_snapshot_ref"]
-    assert snap["source_origin"] == "git_target_tree"
-    assert snap["tests_modules"] == list(full_sel.tests)
-    assert entry["tests"] == list(full_sel.tests)
-    assert snap["source_tree_id"] == selection.tree_content_id(
-        repo, head_tree, version=2
-    )
 
     # 3. Failed/partial tree observation fails closed and NEVER falls back to live worktree discovery.
     for failure_status, reason in (

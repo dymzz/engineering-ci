@@ -19,6 +19,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final, Literal, cast
 
 from . import check_contract, git_source
 from ._paths import (
@@ -31,19 +32,35 @@ from ._paths import (
 from .configuration import binding
 from .configuration import wire as config_wire
 from .identity.digest import DigestDomain, canonical_digest
+from .identity.wire_types.config_hygiene_v1_schema import (
+    Docs,
+    Forwarding,
+    HygieneCheck,
+    HygieneConfigWire,
+    Lychee,
+    Tach,
+    Vulture,
+)
+from .identity.wire_types.declared_config_hygiene_v1_schema import (
+    DeclaredHygieneConfigWire,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION: Final = 1
 REPORT_KIND = "engineering-ci-hygiene-report"
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_OUTPUT = 8000
-_DEFAULT_CHECKS = ("whitespace", "forwarding", "docs", "vulture", "tach")
-SUPPORTED_CHECKS = (*_DEFAULT_CHECKS, "tach_external")
+_DEFAULT_CHECKS: tuple[HygieneCheck, ...] = (
+    "whitespace",
+    "forwarding",
+    "docs",
+    "vulture",
+    "tach",
+)
+SUPPORTED_CHECKS: tuple[HygieneCheck, ...] = (*_DEFAULT_CHECKS, "tach_external")
 _DEPENDENCY_FILES = frozenset(
     {"uv.lock", "poetry.lock", "pdm.lock", "requirements.txt"}
 )
-_TOP_KEYS = config_wire.declared_config_fields(
-    "declared_config.hygiene", SCHEMA_VERSION
-)
+_TOP_KEYS = config_wire.declared_config_fields("config.hygiene", SCHEMA_VERSION)
 
 
 class HygieneError(ValueError):
@@ -88,8 +105,8 @@ class TachConfig:
 
 @dataclass(frozen=True)
 class Config:
-    schema_version: int
-    checks: tuple[str, ...]
+    schema_version: Literal[1]
+    checks: tuple[HygieneCheck, ...]
     docs: DocsConfig
     lychee: LycheeConfig
     forwarding: ForwardingConfig
@@ -97,117 +114,98 @@ class Config:
     tach: TachConfig
 
 
-def _text(value, name):
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > 512
-        or any(character in value for character in "\0\r\n")
-    ):
-        raise HygieneError(f"{name}_invalid")
-    return value
+def _hygiene_error_for_path(path: tuple[str | int, ...]) -> str:
+    section = path[0]
+    if section == "checks":
+        return "checks_invalid"
+    if section == "docs":
+        return "docs_invalid"
+    if section == "lychee":
+        if len(path) > 1 and path[1] == "executable":
+            return "lychee_executable_invalid"
+        if len(path) > 1 and path[1] == "arguments":
+            return "lychee_arguments_invalid"
+        return "lychee_invalid"
+    if section == "forwarding":
+        if len(path) > 1 and path[1] == "source_prefix":
+            return "source_prefix_invalid"
+        return "forwarding_invalid"
+    if section == "vulture":
+        return "vulture_invalid"
+    if section == "tach":
+        return "tach_invalid"
+    return "config_invalid"
 
 
-def _texts(value, name):
-    if not isinstance(value, list) or len(value) > 256:
-        raise HygieneError(f"{name}_invalid")
-    return tuple(_text(item, name) for item in value)
-
-
-def _table(value, name, keys):
-    if not isinstance(value, dict) or set(value) - set(keys):
-        raise HygieneError(f"{name}_invalid")
-    return value
-
-
-def load_config(path):
+def load_config(path) -> Config:
     return _parse_config_bytes(
         binding.read_config_bytes(path, limit=MAX_CONFIG_BYTES, error_type=HygieneError)
     )
 
 
-def _parse_config_bytes(raw):
+def _parse_config_bytes(raw: bytes) -> Config:
     try:
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise HygieneError("config_invalid") from None
-    return _config_from_values(value)
+    validated = config_wire.validate_config_values(
+        value,
+        document_kind="config.hygiene",
+        schema_version=SCHEMA_VERSION,
+        error_type=HygieneError,
+        error_for_path=_hygiene_error_for_path,
+    )
+    return _config_from_values(cast(HygieneConfigWire, validated))
 
 
-def _config_from_values(value):
-    if not isinstance(value, dict) or set(value) - _TOP_KEYS:
-        raise HygieneError("config_invalid")
-    version = value.get("schema_version")
-    if type(version) is not int or version != SCHEMA_VERSION:
-        raise HygieneError("config_schema_unsupported")
-    tach = _table(value.get("tach", {}), "tach", ("executable", "path", "external"))
-    if type(tach.get("external", False)) is not bool:
-        raise HygieneError("tach_invalid")
+def _config_from_values(value: HygieneConfigWire) -> Config:
+    tach: Tach = value.get("tach", {})
     external_enabled = tach.get("external", False)
     if "checks" in value:
-        checks = _texts(value["checks"], "checks")
+        checks: tuple[HygieneCheck, ...] = tuple(value["checks"])
     elif external_enabled:
         checks = (*_DEFAULT_CHECKS, "tach_external")
     else:
         checks = _DEFAULT_CHECKS
-    if (
-        not checks
-        or set(checks) - set(SUPPORTED_CHECKS)
-        or len(set(checks)) != len(checks)
-    ):
-        raise HygieneError("checks_invalid")
-    docs = _table(value.get("docs", {}), "docs", ("suffixes", "excluded_prefixes"))
-    suffixes = tuple(
-        value for value in _texts(docs.get("suffixes", [".md", ".html"]), "suffixes")
+    docs: Docs = value.get("docs", {})
+    lychee: Lychee = value.get("lychee", {})
+    forwarding: Forwarding = value.get("forwarding", {})
+    vulture: Vulture = value.get("vulture", {})
+    confidence = config_wire.require_strict_int(
+        vulture.get("min_confidence", 60),
+        error_type=HygieneError,
+        code="vulture_invalid",
     )
-    if any(not suffix.startswith(".") for suffix in suffixes):
-        raise HygieneError("docs_invalid")
-    lychee = _table(value.get("lychee", {}), "lychee", ("executable", "arguments"))
-    forwarding = _table(value.get("forwarding", {}), "forwarding", ("source_prefix",))
-    vulture = _table(
-        value.get("vulture", {}),
-        "vulture",
-        ("executable", "paths", "min_confidence", "advisory_exit_codes"),
+    advisory = frozenset(
+        config_wire.require_strict_int(
+            code, error_type=HygieneError, code="vulture_invalid"
+        )
+        for code in vulture.get("advisory_exit_codes", [3])
     )
-    confidence = vulture.get("min_confidence", 60)
-    if type(confidence) is not int or not 0 <= confidence <= 100:
-        raise HygieneError("vulture_invalid")
-    advisory = vulture.get("advisory_exit_codes", [3])
-    if not isinstance(advisory, list) or any(
-        type(code) is not int or not 0 <= code <= 255 for code in advisory
-    ):
-        raise HygieneError("vulture_invalid")
     return Config(
         schema_version=SCHEMA_VERSION,
         checks=checks,
         docs=DocsConfig(
-            suffixes=suffixes,
-            excluded_prefixes=_texts(
-                docs.get("excluded_prefixes", []), "excluded_prefixes"
-            ),
+            suffixes=tuple(docs.get("suffixes", [".md", ".html"])),
+            excluded_prefixes=tuple(docs.get("excluded_prefixes", [])),
         ),
         lychee=LycheeConfig(
-            executable=_text(lychee.get("executable", "lychee"), "lychee_executable"),
-            arguments=_texts(lychee.get("arguments", []), "lychee_arguments"),
+            executable=lychee.get("executable", "lychee"),
+            arguments=tuple(lychee.get("arguments", [])),
         ),
         forwarding=ForwardingConfig(
-            source_prefix=_text(
-                forwarding.get("source_prefix", "src/"), "source_prefix"
-            ).rstrip("/")
-            + "/"
+            source_prefix=forwarding.get("source_prefix", "src/").rstrip("/") + "/"
         ),
         vulture=VultureConfig(
-            executable=_text(
-                vulture.get("executable", "vulture"), "vulture_executable"
-            ),
-            paths=_texts(vulture.get("paths", ["src"]), "vulture_paths"),
+            executable=vulture.get("executable", "vulture"),
+            paths=tuple(vulture.get("paths", ["src"])),
             min_confidence=confidence,
-            advisory_exit_codes=frozenset(advisory),
+            advisory_exit_codes=advisory,
         ),
         tach=TachConfig(
-            executable=_text(tach.get("executable", "tach"), "tach_executable"),
-            path=_text(tach.get("path", "tach.toml"), "tach_path"),
-            external=tach.get("external", False),
+            executable=tach.get("executable", "tach"),
+            path=tach.get("path", "tach.toml"),
+            external=external_enabled,
         ),
     )
 
@@ -385,14 +383,14 @@ def _changed_documents(changed, config):
     }
 
 
-def effective_checks(config):
+def effective_checks(config: Config) -> tuple[HygieneCheck, ...]:
     """Return configured checks, preserving explicit external enablement once."""
     if config.tach.external and "tach_external" not in config.checks:
         return (*config.checks, "tach_external")
     return tuple(config.checks)
 
 
-def _normalize_config(loaded):
+def _normalize_config(loaded: Config) -> HygieneConfigWire:
     return {
         "schema_version": loaded.schema_version,
         "checks": list(effective_checks(loaded)),
@@ -419,7 +417,12 @@ def _normalize_config(loaded):
     }
 
 
-def _identify_config(location, loaded, normalized, raw_sha):
+def _identify_config(
+    location: binding.ConfigLocation,
+    loaded: Config,
+    normalized: HygieneConfigWire,
+    raw_sha: str,
+) -> DeclaredHygieneConfigWire:
     digest = canonical_digest(normalized, DigestDomain.HYGIENE_CONFIG, 1).sha256
     return {
         "path": location.stored_path,

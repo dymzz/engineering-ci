@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:engineering-ci:schema:common:v1",
-  "title": "Engineering CI Common Wire Definitions v1",
+  "$id": "eci-schema:///common.v1.schema.json",
+  "title": "CommonWireDefsV1",
   "$defs": {
     "sha256_hex": {
       "type": "string",
@@ -19,6 +19,23 @@
       "type": "string",
       "minLength": 1
     },
+    "bounded_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^\\u0000\\r\\n]+$"
+    },
+    "bounded_optional_text": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^[^\\u0000\\r\\n]*$"
+    },
+    "dot_suffix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^\\.[^\\u0000\\r\\n]*$"
+    },
     "positive_int": {
       "type": "integer",
       "minimum": 1
@@ -29,10 +46,19 @@
         "type": "string"
       }
     },
-    "non_empty_string_array": {
+    "bounded_text_array": {
       "type": "array",
+      "maxItems": 256,
       "items": {
-        "$ref": "#/$defs/non_empty_string"
+        "$ref": "#/$defs/bounded_text"
+      }
+    },
+    "unique_bounded_text_array": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/bounded_text"
       }
     },
     "config_ref": {
@@ -58,6 +84,9 @@
         },
         "path": {
           "type": ["string", "null"]
+        },
+        "baseline_required": {
+          "type": "boolean"
         }
       }
     },

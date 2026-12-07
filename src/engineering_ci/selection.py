@@ -19,6 +19,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path, PurePosixPath
+from typing import Final, Literal, cast, get_args
 from uuid import uuid4
 
 from engineering_ci import (
@@ -41,20 +42,38 @@ from engineering_ci.authority import records as authority_records
 from engineering_ci.configuration import binding
 from engineering_ci.configuration import wire as config_wire
 from engineering_ci.git_source import eci_source_contract
+from engineering_ci.identity import wire as identity_wire
 from engineering_ci.identity.digest import DigestDomain, canonical_digest
+from engineering_ci.identity.wire_types.common_v1_schema import ConfigRef
+from engineering_ci.identity.wire_types.config_selection_v1_schema import (
+    CheckScope,
+    Commit,
+    ConsumerRef,
+    DependencyEdge,
+    EffectiveProfilePolicy,
+    Framework,
+    OutputRef,
+    PrerequisiteAction,
+    ProducerRef,
+    Push,
+    SelectionConfigWire,
+    WorkflowChecks,
+    ZizmorPersona,
+)
+from engineering_ci.identity.wire_types.declared_config_selection_v1_schema import (
+    DeclaredSelectionConfigWire,
+)
 from engineering_ci.pytest_tool import run_pytest
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION: Final = 1
 PLAN_KIND = "engineering-ci-selection-plan"
 POST_COMPLETION_PHASE = "post_completion"
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_TEXT = 512
 
-_FRAMEWORKS = {"unittest", "pytest"}
-_CONFIG_KEYS = config_wire.declared_config_fields(
-    "declared_config.selection", SCHEMA_VERSION
-)
+_FRAMEWORKS = frozenset(get_args(Framework))
+_CONFIG_KEYS = config_wire.declared_config_fields("config.selection", SCHEMA_VERSION)
 
 
 class SelectionError(ValueError):
@@ -88,7 +107,7 @@ class WorkflowChecksConfig:
     actionlint_config: str = ""
     shellcheck_config: str = ""
     zizmor_config: str = ""
-    zizmor_persona: str = ""
+    zizmor_persona: ZizmorPersona = ""
     zizmor_offline: bool = True
     shellcheck_inline: bool = True
 
@@ -110,11 +129,11 @@ class PushPolicyConfig:
 
 @dataclass(frozen=True)
 class Config:
-    schema_version: int
+    schema_version: Literal[1]
     tach: str
     tests_dir: str
     src_root: str
-    framework: str
+    framework: Framework
     escalation_files: frozenset[str]
     escalation_prefixes: tuple[str, ...]
     ignored_files: frozenset[str]
@@ -123,14 +142,16 @@ class Config:
     module_tests: dict[str, tuple[str, ...]]
     non_code_rules: tuple[NonCodeRule, ...]
     prerequisites: dict[str, tuple[str, ...]]
-    prerequisite_actions: dict[str, dict]
+    prerequisite_actions: dict[str, PrerequisiteAction]
     strict_modules: bool
     coverage_required: bool
     check_scope: CheckScopeConfig
-    dependency_edges: tuple[dict, ...] = ()
+    dependency_edges: tuple[DependencyEdge, ...] = ()
     commit: CommitPolicyConfig = field(default_factory=CommitPolicyConfig)
     push: PushPolicyConfig = field(default_factory=PushPolicyConfig)
-    effective_profile_policy: dict | list[dict] | None = None
+    effective_profile_policy: (
+        EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None
+    ) = None
     workflow_checks: WorkflowChecksConfig = field(default_factory=WorkflowChecksConfig)
 
 
@@ -187,6 +208,9 @@ class Selection:
     full_tests: bool = False
     per_ref: tuple[dict, ...] = ()
     base_prerequisites: frozenset[str] | None = None
+    tree_observations: tuple[git_source.GitMembers, ...] = field(
+        default=(), repr=False, compare=False
+    )
 
 
 def _text(value, name):
@@ -200,59 +224,52 @@ def _text(value, name):
     return value
 
 
-def _string_list(value, name):
-    if not isinstance(value, list) or len(value) > 256:
-        raise SelectionError(f"{name}_invalid")
-    result = [_text(item, name) for item in value]
-    if len(set(result)) != len(result):
-        raise SelectionError(f"{name}_invalid")
-    return tuple(result)
-
-
-def _parse_dependency_edges(raw_edges):
-    if not isinstance(raw_edges, list) or len(raw_edges) > 256:
-        raise SelectionError("dependency_edges_invalid")
-    allowed_keys = {
-        "producer_ref",
-        "consumer_ref",
-        "dependency_kind",
-        "requires_pass",
-        "output_ref",
+def _selection_error_for_path(path: tuple[str | int, ...]) -> str:
+    section = path[0]
+    mapped = {
+        "framework": "framework_unsupported",
+        "commit": "commit_policy_invalid",
+        "push": "push_policy_invalid",
+        "effective_profile": "effective_profile_policy_invalid",
+        "check_scope": "check_scope_invalid",
+        "workflow_checks": "workflow_checks_invalid",
+        "non_code_rules": "non_code_rules_invalid",
+        "prerequisites": "prerequisites_invalid",
+        "prerequisite_actions": "prerequisite_actions_invalid",
+        "dependency_edges": "dependency_edges_invalid",
+        "module_tests": "module_tests_invalid",
     }
-    parsed = []
+    if isinstance(section, str):
+        if section in mapped:
+            return mapped[section]
+        if section in _CONFIG_KEYS:
+            return f"{section}_invalid"
+    return "config_invalid"
+
+
+def _parse_dependency_edges(
+    raw_edges: list[DependencyEdge],
+) -> tuple[DependencyEdge, ...]:
+    parsed: list[DependencyEdge] = []
     pre_pairs = []
     for edge in raw_edges:
-        if not isinstance(edge, dict) or set(edge) - allowed_keys:
-            raise SelectionError("dependency_edges_invalid")
-        kind = edge.get("dependency_kind")
-        if kind not in {"pre_execution_pass", "data"}:
-            raise SelectionError("dependency_edges_invalid")
-        producer = edge.get("producer_ref")
-        if (
-            not isinstance(producer, dict)
-            or set(producer) != {"kind", "name"}
-            or producer.get("kind") not in {"prerequisite_action", "check"}
-        ):
-            raise SelectionError("dependency_edges_invalid")
+        kind = edge["dependency_kind"]
+        producer = edge["producer_ref"]
         p_kind = producer["kind"]
-        p_name = _text(producer["name"], "dependency_producer")
+        p_name = producer["name"]
         if kind == "data" and p_kind != "prerequisite_action":
             raise SelectionError("dependency_edges_invalid")
-        consumer = edge.get("consumer_ref")
-        if not isinstance(consumer, dict):
-            raise SelectionError("dependency_edges_invalid")
-        c_kind = consumer.get("kind")
-        if c_kind == "tests" and set(consumer) == {"kind"}:
-            normalized_consumer = {"kind": "tests"}
-        elif c_kind == "check" and set(consumer) == {"kind", "name"}:
-            normalized_consumer = {
-                "kind": "check",
-                "name": _text(consumer["name"], "dependency_consumer"),
-            }
-        elif kind == "data" and consumer == {
-            "kind": "execution_report",
-            "name": "artifacts",
-        }:
+        consumer = edge["consumer_ref"]
+        c_kind = consumer["kind"]
+        if c_kind == "tests" and "name" not in consumer:
+            normalized_consumer: ConsumerRef = {"kind": "tests"}
+        elif c_kind == "check" and "name" in consumer:
+            normalized_consumer = {"kind": "check", "name": consumer["name"]}
+        elif (
+            kind == "data"
+            and c_kind == "execution_report"
+            and consumer.get("name") == "artifacts"
+        ):
             normalized_consumer = {
                 "kind": "execution_report",
                 "name": "artifacts",
@@ -263,12 +280,12 @@ def _parse_dependency_edges(raw_edges):
             requires_pass = edge.get("requires_pass", True)
             if requires_pass is not True or edge.get("output_ref") is not None:
                 raise SelectionError("dependency_edges_invalid")
-            normalized_output = None
+            normalized_output: OutputRef | None = None
         else:
             requires_pass = edge.get("requires_pass", True)
-            if type(requires_pass) is not bool:
-                raise SelectionError("dependency_edges_invalid")
             output_ref = edge.get("output_ref")
+            if output_ref is None:
+                raise SelectionError("dependency_edges_invalid")
             try:
                 plan_contract._validate_output_ref(output_ref)
             except plan_contract.PlanError:
@@ -277,9 +294,10 @@ def _parse_dependency_edges(raw_edges):
                 "kind": output_ref["kind"],
                 "path": output_ref["path"],
             }
-            if output_ref.get("sha256") is not None:
-                normalized_output["sha256"] = output_ref["sha256"]
-        normalized_producer = {"kind": p_kind, "name": p_name}
+            sha256 = output_ref.get("sha256")
+            if sha256 is not None:
+                normalized_output["sha256"] = sha256
+        normalized_producer: ProducerRef = {"kind": p_kind, "name": p_name}
         parsed.append(
             {
                 "producer_ref": normalized_producer,
@@ -302,7 +320,7 @@ def _parse_dependency_edges(raw_edges):
     return tuple(parsed)
 
 
-def _parse_config_bytes(raw):
+def _parse_config_bytes(raw: bytes) -> Config:
     """Parse and validate raw TOML bytes for one consumer selection config."""
     if len(raw) > MAX_CONFIG_BYTES:
         raise SelectionError("config_too_large")
@@ -310,204 +328,100 @@ def _parse_config_bytes(raw):
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SelectionError("config_invalid") from None
-    return _config_from_values(value)
+    validated = config_wire.validate_config_values(
+        value,
+        document_kind="config.selection",
+        schema_version=SCHEMA_VERSION,
+        error_type=SelectionError,
+        error_for_path=_selection_error_for_path,
+    )
+    return _config_from_values(cast(SelectionConfigWire, validated))
 
 
-def _optional_text(value, name):
-    return "" if value == "" else _text(value, name)
-
-
-def _config_from_values(value):
-    unknown = set(value) - _CONFIG_KEYS
-    if unknown:
-        raise SelectionError("config_invalid")
-    version = value.get("schema_version")
-    if type(version) is not int or version != SCHEMA_VERSION:
-        raise SelectionError("config_schema_unsupported")
-    tach = _text(value.get("tach", "tach.toml"), "tach")
-    tests_dir = _text(value.get("tests_dir", "tests"), "tests_dir")
-    src_root = _text(value.get("src_root", "src"), "src_root")
-    framework = value.get("framework", "unittest")
-    if not isinstance(framework, str) or framework not in _FRAMEWORKS:
-        raise SelectionError("framework_unsupported")
-    module_tests = value.get("module_tests", {})
-    if not isinstance(module_tests, dict):
-        raise SelectionError("module_tests_invalid")
+def _config_from_values(value: SelectionConfigWire) -> Config:
+    tach = value.get("tach", "tach.toml")
+    tests_dir = value.get("tests_dir", "tests")
+    src_root = value.get("src_root", "src")
+    framework: Framework = value.get("framework", "unittest")
     module_tests = {
-        _text(module, "module"): _string_list(tests, "module_tests")
-        for module, tests in module_tests.items()
+        module: tuple(tests) for module, tests in value.get("module_tests", {}).items()
     }
-    rules = value.get("non_code_rules", [])
-    if not isinstance(rules, list):
-        raise SelectionError("non_code_rules_invalid")
-    parsed_rules = []
-    for rule in rules:
-        if not isinstance(rule, dict) or set(rule) - {
-            "prefix",
-            "exact",
-            "tests",
-            "reason",
-        }:
-            raise SelectionError("non_code_rules_invalid")
+    parsed_rules: list[NonCodeRule] = []
+    for rule in value.get("non_code_rules", []):
         prefix, exact = rule.get("prefix"), rule.get("exact")
         if (prefix is None) == (exact is None):
             raise SelectionError("non_code_rules_invalid")
         parsed_rules.append(
             NonCodeRule(
-                prefix=_text(prefix, "prefix") if prefix is not None else None,
-                exact=_text(exact, "exact") if exact is not None else None,
-                tests=_string_list(rule.get("tests"), "non_code_tests"),
-                reason=_text(rule.get("reason", "non-code input"), "reason"),
+                prefix=prefix,
+                exact=exact,
+                tests=tuple(rule["tests"]),
+                reason=rule.get("reason", "non-code input"),
             )
         )
-    prerequisites = value.get("prerequisites", {})
-    if not isinstance(prerequisites, dict):
-        raise SelectionError("prerequisites_invalid")
     prerequisites = {
-        _text(name, "prerequisite"): _string_list(tests, "prerequisite_tests")
-        for name, tests in prerequisites.items()
+        name: tuple(tests) for name, tests in value.get("prerequisites", {}).items()
     }
-    actions = value.get("prerequisite_actions", {})
-    if not isinstance(actions, dict):
-        raise SelectionError("prerequisite_actions_invalid")
-    prerequisite_actions = {}
-    for name, spec in actions.items():
-        key = _text(name, "prerequisite_action")
-        if not isinstance(spec, dict):
-            raise SelectionError("prerequisite_actions_invalid")
-        kind = _text(spec.get("type", ""), "prerequisite_type")
-        if kind == "git_commit_present":
-            prerequisite_actions[key] = {
-                "type": kind,
-                "commit": _text(spec.get("commit", ""), "prerequisite_commit"),
+    prerequisite_actions: dict[str, PrerequisiteAction] = {}
+    for name, spec in value.get("prerequisite_actions", {}).items():
+        if spec["type"] == "git_commit_present":
+            prerequisite_actions[name] = {
+                "type": "git_commit_present",
+                "commit": spec["commit"],
             }
-        elif kind in {"command", "dagger_command"}:
-            argv = _string_list(spec.get("argv", []), "prerequisite_argv")
-            if not argv:
-                raise SelectionError("prerequisite_actions_invalid")
-            prerequisite_actions[key] = {"type": kind, "argv": list(argv)}
-            if kind == "dagger_command":
-                try:
-                    plan_contract.validate_dagger_command(spec)
-                except plan_contract.PlanError as error:
-                    raise SelectionError(error.code) from error
-                prerequisite_actions[key] = dict(spec)
+        elif spec["type"] == "command":
+            prerequisite_actions[name] = {
+                "type": "command",
+                "argv": list(spec["argv"]),
+            }
         else:
-            raise SelectionError("prerequisite_type_invalid")
+            try:
+                plan_contract.validate_dagger_command(spec)
+            except plan_contract.PlanError as error:
+                raise SelectionError(error.code) from error
+            prerequisite_actions[name] = {
+                "type": "dagger_command",
+                "argv": list(spec["argv"]),
+                "image": spec["image"],
+                "platform": spec["platform"],
+                "cache": spec["cache"],
+            }
     dependency_edges = _parse_dependency_edges(value.get("dependency_edges", []))
-    checks = _string_list(value.get("checks", ["hygiene", "tach", "vulture"]), "checks")
+    checks = tuple(value.get("checks", ["hygiene", "tach", "vulture"]))
     strict_modules = value.get("strict_modules", True)
-    if type(strict_modules) is not bool:
-        raise SelectionError("strict_modules_invalid")
     coverage_required = value.get("coverage_required", False)
-    if type(coverage_required) is not bool:
-        raise SelectionError("coverage_required_invalid")
-    scope = value.get("check_scope", {})
-    if not isinstance(scope, dict) or set(scope) - {
-        "docs_suffixes",
-        "code_prefixes",
-        "source_prefixes",
-        "weaver_prefixes",
-        "workflow_prefixes",
-        "shell_prefixes",
-    }:
-        raise SelectionError("check_scope_invalid")
-    docs_suffixes = _string_list(
-        scope.get("docs_suffixes", [".md", ".html"]), "docs_suffixes"
-    )
-    if any(not suffix.startswith(".") for suffix in docs_suffixes):
-        raise SelectionError("check_scope_invalid")
+    scope: CheckScope = value.get("check_scope", {})
     check_scope = CheckScopeConfig(
-        docs_suffixes=docs_suffixes,
-        code_prefixes=_string_list(
-            scope.get("code_prefixes", ["src/", "scripts/", "tests/"]),
-            "code_prefixes",
-        ),
-        source_prefixes=_string_list(
-            scope.get("source_prefixes", ["data/", "sources/"]),
-            "source_prefixes",
-        ),
-        weaver_prefixes=_string_list(
+        docs_suffixes=tuple(scope.get("docs_suffixes", [".md", ".html"])),
+        code_prefixes=tuple(scope.get("code_prefixes", ["src/", "scripts/", "tests/"])),
+        source_prefixes=tuple(scope.get("source_prefixes", ["data/", "sources/"])),
+        weaver_prefixes=tuple(
             scope.get(
                 "weaver_prefixes", ["telemetry/", "ci-weaver.toml", ".weaver.toml"]
-            ),
-            "weaver_prefixes",
+            )
         ),
-        workflow_prefixes=_string_list(
-            scope.get("workflow_prefixes", [".github/workflows/"]),
-            "workflow_prefixes",
-        ),
-        shell_prefixes=_string_list(
-            scope.get("shell_prefixes", []),
-            "shell_prefixes",
-        ),
+        workflow_prefixes=tuple(scope.get("workflow_prefixes", [".github/workflows/"])),
+        shell_prefixes=tuple(scope.get("shell_prefixes", [])),
     )
-    wf_raw = value.get("workflow_checks", {})
-    if not isinstance(wf_raw, dict) or set(wf_raw) - {
-        "actionlint_config",
-        "shellcheck_config",
-        "zizmor_config",
-        "zizmor_persona",
-        "zizmor_offline",
-        "shellcheck_inline",
-    }:
-        raise SelectionError("workflow_checks_invalid")
-    z_offline = wf_raw.get("zizmor_offline", True)
-    sc_inline = wf_raw.get("shellcheck_inline", True)
-    if type(z_offline) is not bool or type(sc_inline) is not bool:
-        raise SelectionError("workflow_checks_invalid")
-    z_persona = _optional_text(wf_raw.get("zizmor_persona", ""), "zizmor_persona")
-    if z_persona not in {"", "regular", "pedantic", "auditor"}:
-        raise SelectionError("workflow_checks_invalid")
+    wf_raw: WorkflowChecks = value.get("workflow_checks", {})
     workflow_checks = WorkflowChecksConfig(
-        actionlint_config=_optional_text(
-            wf_raw.get("actionlint_config", ""), "actionlint_config"
-        ),
-        shellcheck_config=_optional_text(
-            wf_raw.get("shellcheck_config", ""), "shellcheck_config"
-        ),
-        zizmor_config=_optional_text(wf_raw.get("zizmor_config", ""), "zizmor_config"),
-        zizmor_persona=z_persona,
-        zizmor_offline=z_offline,
-        shellcheck_inline=sc_inline,
+        actionlint_config=wf_raw.get("actionlint_config", ""),
+        shellcheck_config=wf_raw.get("shellcheck_config", ""),
+        zizmor_config=wf_raw.get("zizmor_config", ""),
+        zizmor_persona=wf_raw.get("zizmor_persona", ""),
+        zizmor_offline=wf_raw.get("zizmor_offline", True),
+        shellcheck_inline=wf_raw.get("shellcheck_inline", True),
     )
-    commit_raw = value.get("commit", {})
-    if not isinstance(commit_raw, dict) or set(commit_raw) - {"select_tests"}:
-        raise SelectionError("commit_policy_invalid")
-    select_commit_tests = commit_raw.get("select_tests", True)
-    if type(select_commit_tests) is not bool:
-        raise SelectionError("commit_policy_invalid")
-    commit_policy = CommitPolicyConfig(select_tests=select_commit_tests)
-    push_raw = value.get("push", {})
-    if not isinstance(push_raw, dict) or set(push_raw) - {
-        "new_ref_baseline",
-        "target_baselines",
-        "effective_profiles",
-        "select_tests",
-    }:
-        raise SelectionError("push_policy_invalid")
-    select_push_tests = push_raw.get("select_tests", True)
-    if type(select_push_tests) is not bool:
-        raise SelectionError("push_policy_invalid")
-    new_ref_base = (
-        _text(push_raw["new_ref_baseline"], "new_ref_baseline")
-        if push_raw.get("new_ref_baseline") is not None
-        else None
+    commit_raw: Commit = value.get("commit", {})
+    commit_policy = CommitPolicyConfig(
+        select_tests=commit_raw.get("select_tests", True)
     )
-    target_bases_raw = push_raw.get("target_baselines", {})
-    if not isinstance(target_bases_raw, dict):
-        raise SelectionError("push_policy_invalid")
-    target_bases = {
-        _text(k, "push_target_ref"): _text(v, "new_ref_baseline")
-        for k, v in target_bases_raw.items()
-    }
+    push_raw: Push = value.get("push", {})
     push_policy = PushPolicyConfig(
-        new_ref_baseline=new_ref_base,
-        target_baselines=target_bases,
-        effective_profiles=_string_list(
-            push_raw.get("effective_profiles", []), "push_effective_profiles"
-        ),
-        select_tests=select_push_tests,
+        new_ref_baseline=push_raw.get("new_ref_baseline"),
+        target_baselines=dict(push_raw.get("target_baselines", {})),
+        effective_profiles=tuple(push_raw.get("effective_profiles", [])),
+        select_tests=push_raw.get("select_tests", True),
     )
     effective_profile_policy = _parse_effective_profile_approvals(
         value.get("effective_profile")
@@ -518,18 +432,10 @@ def _config_from_values(value):
         tests_dir=tests_dir,
         src_root=src_root,
         framework=framework,
-        escalation_files=frozenset(
-            _string_list(value.get("escalation_files", []), "escalation_files")
-        ),
-        escalation_prefixes=_string_list(
-            value.get("escalation_prefixes", []), "escalation_prefixes"
-        ),
-        ignored_files=frozenset(
-            _string_list(value.get("ignored_files", []), "ignored_files")
-        ),
-        ignored_prefixes=_string_list(
-            value.get("ignored_prefixes", []), "ignored_prefixes"
-        ),
+        escalation_files=frozenset(value.get("escalation_files", [])),
+        escalation_prefixes=tuple(value.get("escalation_prefixes", [])),
+        ignored_files=frozenset(value.get("ignored_files", [])),
+        ignored_prefixes=tuple(value.get("ignored_prefixes", [])),
         checks=checks,
         module_tests=module_tests,
         non_code_rules=tuple(parsed_rules),
@@ -546,7 +452,7 @@ def _config_from_values(value):
     )
 
 
-def load_config(path):
+def load_config(path) -> Config:
     """Load one consumer selection config; unknown keys are refused."""
     return _parse_config_bytes(
         binding.read_config_bytes(
@@ -555,11 +461,13 @@ def load_config(path):
     )
 
 
-def _parse_effective_profile_approvals(raw):
+def _parse_effective_profile_approvals(
+    raw: EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None,
+) -> EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None:
+    if raw is None:
+        return None
     if not isinstance(raw, list):
         return _parse_effective_profile_policy(raw)
-    if not raw or any(not isinstance(item, dict) for item in raw):
-        raise SelectionError("effective_profile_policy_invalid")
     approvals = [_parse_effective_profile_policy(item) for item in raw]
     try:
         authority_records.index_effective_profile_approvals(
@@ -570,75 +478,31 @@ def _parse_effective_profile_approvals(raw):
     return approvals
 
 
-def _parse_effective_profile_policy(raw):
-    if raw is None:
-        return None
-    if not isinstance(raw, dict) or set(raw) - {
-        "profile_ref",
-        "profile_revision",
-        "approval_source",
-        "approval_digest",
-        "effective_at",
-        "valid_from",
-        "valid_until",
-        "domain_complete",
-        "declared_checks",
-        "governed_rules",
-        "phase",
-    }:
+def _parse_effective_profile_policy(
+    raw: EffectiveProfilePolicy,
+) -> EffectiveProfilePolicy:
+    prof_ref = raw["profile_ref"]
+    name = prof_ref["name"].strip()
+    version = prof_ref["version"].strip()
+    if not name or not version:
         raise SelectionError("effective_profile_policy_invalid")
-    prof_ref = raw.get("profile_ref")
-    if (
-        not isinstance(prof_ref, dict)
-        or not isinstance(prof_ref.get("name"), str)
-        or not prof_ref["name"].strip()
-        or not isinstance(prof_ref.get("version"), str)
-        or not prof_ref["version"].strip()
-    ):
-        raise SelectionError("effective_profile_policy_invalid")
-    rev = _text(raw.get("profile_revision", ""), "profile_revision")
-    source = _text(raw.get("approval_source", ""), "approval_source")
-    digest = _text(raw.get("approval_digest", ""), "approval_digest")
-    domain_complete = raw.get("domain_complete", True)
-    if type(domain_complete) is not bool:
-        raise SelectionError("effective_profile_policy_invalid")
-    declared = (
-        list(_string_list(raw["declared_checks"], "declared_checks"))
-        if "declared_checks" in raw and raw["declared_checks"] is not None
-        else None
-    )
+    declared = raw.get("declared_checks")
     gov = raw.get("governed_rules")
-    if gov is not None and not isinstance(gov, dict):
-        raise SelectionError("effective_profile_policy_invalid")
     return {
         "profile_ref": {
-            "name": prof_ref["name"].strip(),
-            "version": prof_ref["version"].strip(),
+            "name": name,
+            "version": version,
         },
-        "profile_revision": rev,
-        "approval_source": source,
-        "approval_digest": digest,
-        "effective_at": (
-            _text(raw["effective_at"], "effective_at")
-            if raw.get("effective_at") is not None
-            else None
-        ),
-        "valid_from": (
-            _text(raw["valid_from"], "valid_from")
-            if raw.get("valid_from") is not None
-            else None
-        ),
-        "valid_until": (
-            _text(raw["valid_until"], "valid_until")
-            if raw.get("valid_until") is not None
-            else None
-        ),
-        "domain_complete": domain_complete,
-        "declared_checks": declared,
-        "governed_rules": dict(gov) if isinstance(gov, dict) else None,
-        "phase": (
-            _text(raw["phase"], "phase") if raw.get("phase") is not None else None
-        ),
+        "profile_revision": raw["profile_revision"],
+        "approval_source": raw["approval_source"],
+        "approval_digest": raw["approval_digest"],
+        "effective_at": raw.get("effective_at"),
+        "valid_from": raw.get("valid_from"),
+        "valid_until": raw.get("valid_until"),
+        "domain_complete": raw.get("domain_complete", True),
+        "declared_checks": list(declared) if declared is not None else None,
+        "governed_rules": dict(gov) if gov is not None else None,
+        "phase": raw.get("phase"),
     }
 
 
@@ -648,8 +512,16 @@ def _json_sha256(value):
     ).hexdigest()
 
 
-def _normalize_config(config):
-    return {
+def _normalize_config(config: Config) -> SelectionConfigWire:
+    push: Push = {
+        "new_ref_baseline": config.push.new_ref_baseline,
+        "target_baselines": dict(sorted(config.push.target_baselines.items())),
+    }
+    if config.push.effective_profiles:
+        push["effective_profiles"] = list(config.push.effective_profiles)
+    if not config.push.select_tests:
+        push["select_tests"] = False
+    normalized: SelectionConfigWire = {
         "schema_version": config.schema_version,
         "tach": config.tach,
         "tests_dir": config.tests_dir,
@@ -672,7 +544,8 @@ def _normalize_config(config):
         ],
         "prerequisites": {k: list(v) for k, v in sorted(config.prerequisites.items())},
         "prerequisite_actions": {
-            k: dict(v) for k, v in sorted(config.prerequisite_actions.items())
+            k: cast(PrerequisiteAction, dict(v))
+            for k, v in sorted(config.prerequisite_actions.items())
         },
         "strict_modules": config.strict_modules,
         "coverage_required": config.coverage_required,
@@ -692,28 +565,18 @@ def _normalize_config(config):
             "zizmor_offline": config.workflow_checks.zizmor_offline,
             "shellcheck_inline": config.workflow_checks.shellcheck_inline,
         },
-        # Omit commit when select_tests stays at the default True so undeclared
-        # consumers keep the same effective_config_ref digest under schema 1.
-        **(
-            {"commit": {"select_tests": False}}
-            if not config.commit.select_tests
-            else {}
-        ),
-        "push": {
-            "new_ref_baseline": config.push.new_ref_baseline,
-            "target_baselines": dict(sorted(config.push.target_baselines.items())),
-            **(
-                {"effective_profiles": list(config.push.effective_profiles)}
-                if config.push.effective_profiles
-                else {}
-            ),
-            **({"select_tests": False} if not config.push.select_tests else {}),
-        },
+        "push": push,
         "effective_profile": config.effective_profile_policy,
-        "dependency_edges": json.loads(
-            json.dumps(list(config.dependency_edges), sort_keys=True)
+        "dependency_edges": cast(
+            list[DependencyEdge],
+            json.loads(json.dumps(list(config.dependency_edges), sort_keys=True)),
         ),
     }
+    # Omit commit when select_tests stays at the default True so undeclared
+    # consumers keep the same effective_config_ref digest under schema 1.
+    if not config.commit.select_tests:
+        normalized["commit"] = {"select_tests": False}
+    return normalized
 
 
 def _config_ref_digest(raw_sha, normalized):
@@ -722,7 +585,12 @@ def _config_ref_digest(raw_sha, normalized):
     ).sha256
 
 
-def _identify_config(location, config, normalized, sha):
+def _identify_config(
+    location: binding.ConfigLocation,
+    config: Config,
+    normalized: SelectionConfigWire,
+    sha: str,
+) -> DeclaredSelectionConfigWire:
     return {
         "path": str(location.declared),
         "sha256": sha,
@@ -734,15 +602,18 @@ def _identify_config(location, config, normalized, sha):
             "version": str(config.schema_version),
             "sha256": f"sha256:{_config_ref_digest(sha, normalized)}",
         },
-        "effective_check_config_ref": check_contract.rule_ref(
-            "engineering-ci.selection",
-            config.schema_version,
-            path=(
-                location.stored_path
-                if location.root is not None
-                else str(location.declared)
+        "effective_check_config_ref": cast(
+            ConfigRef,
+            check_contract.rule_ref(
+                "engineering-ci.selection",
+                config.schema_version,
+                path=(
+                    location.stored_path
+                    if location.root is not None
+                    else str(location.declared)
+                ),
+                digest=sha,
             ),
-            digest=sha,
         ),
     }
 
@@ -818,13 +689,14 @@ def config_from_identity(identity):
         if not isinstance(eff_ref, dict) or eff_ref.get("sha256") != f"sha256:{digest}":
             raise SelectionError("config_identity_mismatch")
 
-    def _build(norm):
-        values = {"schema_version": SCHEMA_VERSION, **norm}
+    def _build(norm: SelectionConfigWire) -> Config:
+        values = cast(SelectionConfigWire, {**norm})
         if "checks" not in norm:
             values["checks"] = []
-        scope = norm.get("check_scope", {})
-        if isinstance(scope, dict) and "weaver_prefixes" not in scope:
-            values["check_scope"] = {**scope, "weaver_prefixes": []}
+        scope: CheckScope = {**norm.get("check_scope", {})}
+        if "weaver_prefixes" not in scope:
+            scope["weaver_prefixes"] = []
+            values["check_scope"] = scope
         return _config_from_values(values)
 
     return config_wire.restore_declared_config(
@@ -1719,6 +1591,25 @@ def _pytest_source_path(path):
     return value.as_posix()
 
 
+def _matching_tree_observation(observations, root, tree):
+    """Return one complete GitMembers observation matching ``(root, tree)``."""
+    if not tree or not observations:
+        return None
+    try:
+        resolved_root = Path(root).resolve()
+    except OSError:
+        return None
+    for obs in observations:
+        if (
+            obs is not None
+            and obs.status == "complete"
+            and obs.locator.tree == tree
+            and obs.locator.logical_root == resolved_root
+        ):
+            return obs
+    return None
+
+
 def _observe_tree_members(root, tree):
     """Observe one immutable Git tree once via native git_source.observe_git_members."""
     if not tree:
@@ -2042,7 +1933,15 @@ def _selected_dependency_edges(tests, active_checks, base_prerequisites, config)
 
 
 def _escalated(
-    changeset, config, tests, reason, reasons=None, *, full_tests=False, root=None
+    changeset,
+    config,
+    tests,
+    reason,
+    reasons=None,
+    *,
+    full_tests=False,
+    root=None,
+    tree_observations=(),
 ):
     base_prereqs = frozenset(config.prerequisites)
     activated = set(base_prereqs)
@@ -2062,6 +1961,7 @@ def _escalated(
         prerequisites=frozenset(activated),
         full_tests=full_tests,
         base_prerequisites=base_prereqs,
+        tree_observations=tuple(tree_observations),
     )
 
 
@@ -2084,10 +1984,12 @@ def select(
     ):
         ref_sels = []
         per_ref_entries = []
+        seen_obs = {}
         for index, ref in enumerate(changes.references):
             if not isinstance(ref, dict):
                 continue
             ref_cs = ref_changeset(root, ref)
+            ref_tree = ref.get("tree")
             ref_sel = select(
                 ref_cs,
                 config,
@@ -2095,7 +1997,11 @@ def select(
                 full=full,
                 tach_graph=tach_graph,
                 all_tests=all_tests,
+                tree_observation=seen_obs.get(ref_tree) if ref_tree else None,
             )
+            for obs in ref_sel.tree_observations:
+                if obs.status == "complete" and obs.locator.tree:
+                    seen_obs.setdefault(obs.locator.tree, obs)
             ref_sels.append(ref_sel)
             source_label = (
                 ref.get("source_ref")
@@ -2170,6 +2076,7 @@ def select(
             full_tests=any_full,
             per_ref=tuple(per_ref_entries),
             base_prerequisites=merged_base_prereqs,
+            tree_observations=tuple(seen_obs.values()),
         )
     if getattr(changes, "ref_action", None) == "delete":
         return Selection(
@@ -2219,6 +2126,9 @@ def select(
         else:
             tree_obs = _observe_tree_members(root, exec_tree)
     tree_in_odb = tree_obs is not None and tree_obs.status == "complete"
+    obs_bundle: tuple[git_source.GitMembers, ...] = (
+        (tree_obs,) if tree_obs is not None and tree_obs.status == "complete" else ()
+    )
     if (
         exec_tree
         and not tree_in_odb
@@ -2244,7 +2154,7 @@ def select(
         else None
     )
     tree_member_paths = None
-    if tree_in_odb:
+    if tree_in_odb and tree_obs is not None:
         tree_tests = _tree_test_modules_from_members(
             tree_obs, config.tests_dir, source_lookup
         )
@@ -2271,6 +2181,7 @@ def select(
             "Explicitly requested full suite",
             full_tests=True,
             root=root,
+            tree_observations=obs_bundle,
         )
     if not changes.complete:
         return _escalated(
@@ -2279,6 +2190,7 @@ def select(
             resolved_all_tests,
             f"Git input could not be resolved: {changes.error}",
             root=root,
+            tree_observations=obs_bundle,
         )
     paths = list(changes.paths)
     if not paths:
@@ -2289,6 +2201,7 @@ def select(
             status="no_changes",
             escalated=False,
             reasons={"skipped": ["No changed files detected"]},
+            tree_observations=obs_bundle,
         )
     for path in paths:
         if path in config.escalation_files or any(
@@ -2300,9 +2213,10 @@ def select(
                 resolved_all_tests,
                 f"Global configuration modified: {path}",
                 root=root,
+                tree_observations=obs_bundle,
             )
     try:
-        if tree_in_odb:
+        if tree_in_odb and tree_obs is not None:
             modules, reverse = _tree_tach_graph(root, exec_tree, config.tach)
         elif tach_graph is not None:
             modules, reverse = tach_graph
@@ -2315,6 +2229,7 @@ def select(
             resolved_all_tests,
             f"Tach input unavailable: {error.code}",
             root=root,
+            tree_observations=obs_bundle,
         )
     deleted_set = set(getattr(changes, "deleted_paths", ()))
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
@@ -2358,6 +2273,7 @@ def select(
                     resolved_all_tests,
                     f"Test file deleted or renamed: {path}",
                     root=root,
+                    tree_observations=obs_bundle,
                 )
             test_path = PurePosixPath(path)
             target = _discovered_test_target(test_path, source_lookup)
@@ -2381,6 +2297,7 @@ def select(
             f"Unknown or unmapped path changed: {', '.join(unmapped)}",
             {"all": [f"Unmapped: {path}" for path in unmapped]},
             root=root,
+            tree_observations=obs_bundle,
         )
     if changed_modules:
         impacted = _reverse_closure(changed_modules, reverse)
@@ -2395,6 +2312,7 @@ def select(
                     resolved_all_tests,
                     f"Python module(s) lack registered test mappings: {', '.join(missing)}",
                     root=root,
+                    tree_observations=obs_bundle,
                 )
         for module in sorted(impacted):
             for test in config.module_tests.get(module, ()):
@@ -2435,6 +2353,7 @@ def select(
         reasons=reasons,
         prerequisites=frozenset(prerequisites),
         base_prerequisites=base_prereqs,
+        tree_observations=obs_bundle,
     )
 
 
@@ -3378,8 +3297,13 @@ def verify_per_ref_source_snapshot(
     snap = sel_entry.get("source_snapshot_ref")
     if not isinstance(snap, dict):
         raise SelectionError("expected_per_ref_source_unverifiable")
-    if snap.get("kind") != "engineering-ci-per-ref-source-snapshot" or (
-        snap.get("schema_version") != 1
+    try:
+        snap_version = identity_wire.parse_version(snap.get("schema_version"), "schema")
+    except identity_wire.WireError:
+        raise SelectionError("expected_per_ref_source_unverifiable") from None
+    if (
+        snap.get("kind") != "engineering-ci-per-ref-source-snapshot"
+        or snap_version != 1
     ):
         raise SelectionError("expected_per_ref_source_unverifiable")
     origin = snap.get("source_origin")
@@ -3692,6 +3616,7 @@ def per_ref_selections_and_scopes(
     sources_config_path=None,
     bound_configs=None,
     content_version=1,
+    tree_observations=(),
 ):
     """Run independent per-ref Selection and CheckScope for each ref in a multi-ref push."""
     root = Path(root) if root is not None else Path(".")
@@ -3702,16 +3627,22 @@ def per_ref_selections_and_scopes(
         sources_identity = bound_sources.identity if bound_sources is not None else None
     per_ref_entries = []
     per_ref_scopes = []
+    observed_trees = {}
     for index, ref in enumerate(references):
         if not isinstance(ref, dict):
             continue
         ref_cs = ref_changeset(root, ref)
         tree = ref.get("tree")
-        ref_tree_obs = (
-            _observe_tree_members(root, tree)
-            if ref.get("ref_action") != "delete" and tree
-            else None
-        )
+        if ref.get("ref_action") != "delete" and tree:
+            ref_tree_obs = observed_trees.get(tree)
+            if ref_tree_obs is None:
+                ref_tree_obs = _matching_tree_observation(tree_observations, root, tree)
+            if ref_tree_obs is None:
+                ref_tree_obs = _observe_tree_members(root, tree)
+            if ref_tree_obs is not None:
+                observed_trees[tree] = ref_tree_obs
+        else:
+            ref_tree_obs = None
         tree_ok = ref_tree_obs is not None and ref_tree_obs.status == "complete"
         if ref.get("ref_action") != "delete" and not tree_ok:
             ref_sel = Selection(
@@ -4113,6 +4044,7 @@ def plan(
                 "ci-sources.toml": bound_sources,
             },
             content_version=source_inventory.MEMBER_CONTENT_VERSION,
+            tree_observations=selection.tree_observations,
         )
     content_binding = (
         worktree_content_binding(root, selection.changeset.paths)
@@ -4235,6 +4167,11 @@ def plan(
                     root,
                     selection.changeset.execution_tree,
                     version=source_inventory.MEMBER_CONTENT_VERSION,
+                    observation=_matching_tree_observation(
+                        selection.tree_observations,
+                        root,
+                        selection.changeset.execution_tree,
+                    ),
                 )
                 if selection.changeset.execution_tree
                 else None

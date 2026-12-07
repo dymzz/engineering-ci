@@ -1,99 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:engineering-ci:schema:declared_config.hygiene:v1",
-  "title": "Engineering CI Declared Hygiene Config Wire v1",
+  "$id": "eci-schema:///declared_config.hygiene.v1.schema.json",
+  "title": "DeclaredHygieneConfigWire",
   "allOf": [
     {
-      "$ref": "urn:engineering-ci:schema:common:v1#/$defs/declared_config_base"
+      "$ref": "common.v1.schema.json#/$defs/declared_config_base"
     }
   ],
   "properties": {
     "normalized": {
-      "type": "object",
-      "required": ["schema_version"],
-      "additionalProperties": false,
-      "properties": {
-        "schema_version": {
-          "type": "integer",
-          "const": 1
-        },
-        "checks": {
-          "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string_array"
-        },
-        "docs": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "suffixes": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string_array"
-            },
-            "excluded_prefixes": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/string_array"
-            }
-          }
-        },
-        "lychee": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "executable": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-            },
-            "arguments": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/string_array"
-            }
-          }
-        },
-        "forwarding": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "source_prefix": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-            }
-          }
-        },
-        "vulture": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "executable": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-            },
-            "paths": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string_array"
-            },
-            "min_confidence": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 100
-            },
-            "advisory_exit_codes": {
-              "type": "array",
-              "items": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 255
-              }
-            }
-          }
-        },
-        "tach": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "executable": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-            },
-            "path": {
-              "$ref": "urn:engineering-ci:schema:common:v1#/$defs/non_empty_string"
-            },
-            "external": {
-              "type": "boolean"
-            }
-          }
-        }
-      }
+      "$ref": "config.hygiene.v1.schema.json"
     }
   },
   "unevaluatedProperties": false

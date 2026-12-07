@@ -1,15 +1,16 @@
-"""Restore declared configuration wire records without claiming live disk binding."""
+"""Validate config wire structures and restore declared configs without disk binding."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 from ..identity import wire as identity_wire
 from .binding import DeclaredConfig
 
 Model = TypeVar("Model")
+WireT = TypeVar("WireT", bound=Mapping[str, Any])
 
 DEFAULT_MAX_DECLARED_CONFIG_BYTES = 2 * 1024 * 1024
 
@@ -25,13 +26,22 @@ class RestoredConfig(Generic[Model]):
     schema_id: str | None = None
 
 
+def require_strict_int(
+    value: object, *, error_type: type[ValueError], code: str
+) -> int:
+    """Enforce Python ``int`` (rejecting ``bool`` and ``float``) on domain integer fields."""
+    if type(value) is not int:
+        raise error_type(code)
+    return value
+
+
 def declared_config_fields(
     document_kind: str,
     schema_version: int = 1,
     *,
     registry: identity_wire.SchemaRegistry | None = None,
 ) -> frozenset[str]:
-    """Return authoritative ``normalized`` field keys from the versioned JSON Schema."""
+    """Return authoritative field keys from one versioned config or declared-config schema."""
     schema = (
         identity_wire.bundled_schema_document(document_kind, schema_version)
         if registry is None
@@ -40,23 +50,64 @@ def declared_config_fields(
     props = schema.get("properties")
     if not isinstance(props, dict):
         raise identity_wire.WireError("document_schema_invalid")
+    if document_kind.startswith("config."):
+        return frozenset(props)
     normalized = props.get("normalized")
     if not isinstance(normalized, dict):
         raise identity_wire.WireError("document_schema_invalid")
+    if isinstance(normalized.get("$ref"), str) and document_kind.startswith(
+        "declared_config."
+    ):
+        domain = document_kind.removeprefix("declared_config.")
+        return declared_config_fields(
+            f"config.{domain}", schema_version, registry=registry
+        )
     fields = normalized.get("properties")
     if not isinstance(fields, dict):
         raise identity_wire.WireError("document_schema_invalid")
     return frozenset(fields)
 
 
+def validate_config_values(
+    raw: object,
+    *,
+    document_kind: str,
+    schema_version: int = 1,
+    error_type: type[ValueError],
+    error_for_path: Callable[[tuple[str | int, ...]], str] | None = None,
+    invalid_code: str = "config_invalid",
+    unsupported_version_code: str = "config_schema_unsupported",
+    registry: identity_wire.SchemaRegistry | None = None,
+) -> dict[str, Any]:
+    """Validate raw config values (e.g. decoded TOML) against one versioned JSON Schema."""
+    if not isinstance(raw, dict):
+        raise error_type(invalid_code)
+    try:
+        validated = identity_wire.validate_document(
+            raw,
+            document_kind,
+            schema_version,
+            registry=registry,
+            require_envelope_kind=False,
+            require_envelope_version=True,
+        )
+    except identity_wire.WireError as error:
+        if error.code in {"wire_version_invalid", "document_version_unsupported"}:
+            raise error_type(unsupported_version_code) from error
+        if error_for_path is not None and error.path:
+            raise error_type(error_for_path(error.path)) from error
+        raise error_type(invalid_code) from error
+    return validated.payload
+
+
 def restore_declared_config_record(
     identity: object,
     *,
-    verify_ref: Callable[[dict, dict], None],
-    build_model: Callable[[dict], Model],
+    verify_ref: Callable[[dict[str, Any], dict[str, Any]], None],
+    build_model: Callable[[WireT], Model],
     error_type: type[ValueError],
     invalid_code: str = "config_identity_invalid",
-    verify_roundtrip: Callable[[Model, dict], bool] | None = None,
+    verify_roundtrip: Callable[[Model, dict[str, Any]], bool] | None = None,
     document_kind: str = "declared_config",
     schema_version: int = 1,
     max_bytes: int = DEFAULT_MAX_DECLARED_CONFIG_BYTES,
@@ -106,7 +157,7 @@ def restore_declared_config_record(
         raise error_type(invalid_code)
     verify_ref(payload, normalized)
     try:
-        model = build_model(normalized)
+        model = build_model(cast(WireT, normalized))
     except error_type:
         raise
     except (TypeError, ValueError) as error:
@@ -125,11 +176,11 @@ def restore_declared_config_record(
 def restore_declared_config(
     identity: object,
     *,
-    verify_ref: Callable[[dict, dict], None],
-    build_model: Callable[[dict], Model],
+    verify_ref: Callable[[dict[str, Any], dict[str, Any]], None],
+    build_model: Callable[[WireT], Model],
     error_type: type[ValueError],
     invalid_code: str = "config_identity_invalid",
-    verify_roundtrip: Callable[[Model, dict], bool] | None = None,
+    verify_roundtrip: Callable[[Model, dict[str, Any]], bool] | None = None,
     document_kind: str = "declared_config",
     schema_version: int = 1,
     max_bytes: int = DEFAULT_MAX_DECLARED_CONFIG_BYTES,

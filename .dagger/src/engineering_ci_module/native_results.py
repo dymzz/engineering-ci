@@ -10,6 +10,7 @@ from engineering_ci import (
     native_producer,
     pytest_contracts,
     pytest_tool,
+    tool_assets,
 )
 
 
@@ -33,7 +34,9 @@ def implementation(kind):
         ]
     )
     files = {"dagger/" + name: root / name for name in names}
-    if kind != "weaver":
+    if kind == "weaver":
+        files["engineering_ci/tool_assets.py"] = Path(tool_assets.__file__)
+    else:
         files.update(execution.test_source_implementation_files())
         files["engineering_ci/ci_check_inputs.py"] = Path(ci_check_inputs.__file__)
         files["engineering_ci/pytest_contracts.py"] = Path(pytest_contracts.__file__)

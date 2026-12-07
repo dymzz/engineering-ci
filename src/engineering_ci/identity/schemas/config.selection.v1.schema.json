@@ -1,0 +1,461 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "eci-schema:///config.selection.v1.schema.json",
+  "title": "SelectionConfigWire",
+  "type": "object",
+  "required": ["schema_version"],
+  "additionalProperties": false,
+  "$defs": {
+    "framework": {
+      "enum": ["unittest", "pytest"]
+    },
+    "zizmor_persona": {
+      "enum": ["", "regular", "pedantic", "auditor"]
+    },
+    "non_code_rule": {
+      "type": "object",
+      "required": ["tests"],
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exact": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tests": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        },
+        "reason": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        }
+      }
+    },
+    "prerequisite_action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "commit"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "git_commit_present"
+            },
+            "commit": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "argv"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "command"
+            },
+            "argv": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 256,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "common.v1.schema.json#/$defs/bounded_text"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "argv", "image", "platform", "cache"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "dagger_command"
+            },
+            "argv": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 256,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "common.v1.schema.json#/$defs/bounded_text"
+              }
+            },
+            "image": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            "platform": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            "cache": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            }
+          }
+        }
+      ]
+    },
+    "effective_profile_policy": {
+      "type": "object",
+      "required": [
+        "profile_ref",
+        "profile_revision",
+        "approval_source",
+        "approval_digest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "profile_ref": {
+          "type": "object",
+          "required": ["name", "version"],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            "version": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            }
+          }
+        },
+        "profile_revision": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        "approval_source": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        "approval_digest": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        "effective_at": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_from": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_until": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "domain_complete": {
+          "type": "boolean"
+        },
+        "declared_checks": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "governed_rules": {
+          "type": ["object", "null"]
+        },
+        "phase": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "dependency_edge": {
+      "type": "object",
+      "required": ["producer_ref", "consumer_ref", "dependency_kind"],
+      "additionalProperties": false,
+      "properties": {
+        "producer_ref": {
+          "type": "object",
+          "required": ["kind", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": ["prerequisite_action", "check"]
+            },
+            "name": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            }
+          }
+        },
+        "consumer_ref": {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": ["tests", "check", "execution_report"]
+            },
+            "name": {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            }
+          }
+        },
+        "dependency_kind": {
+          "enum": ["pre_execution_pass", "data"]
+        },
+        "requires_pass": {
+          "type": "boolean"
+        },
+        "output_ref": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": ["kind", "path"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": ["file", "directory"]
+                },
+                "path": {
+                  "$ref": "common.v1.schema.json#/$defs/bounded_text"
+                },
+                "sha256": {
+                  "oneOf": [
+                    {
+                      "$ref": "common.v1.schema.json#/$defs/sha256_hex"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "tach": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "tests_dir": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "src_root": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "framework": {
+      "$ref": "#/$defs/framework"
+    },
+    "escalation_files": {
+      "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+    },
+    "escalation_prefixes": {
+      "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+    },
+    "ignored_files": {
+      "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+    },
+    "ignored_prefixes": {
+      "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+    },
+    "checks": {
+      "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+    },
+    "module_tests": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "common.v1.schema.json#/$defs/bounded_text"
+      },
+      "additionalProperties": {
+        "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+      }
+    },
+    "non_code_rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/non_code_rule"
+      }
+    },
+    "prerequisites": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "common.v1.schema.json#/$defs/bounded_text"
+      },
+      "additionalProperties": {
+        "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+      }
+    },
+    "prerequisite_actions": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "common.v1.schema.json#/$defs/bounded_text"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/prerequisite_action"
+      }
+    },
+    "strict_modules": {
+      "type": "boolean"
+    },
+    "coverage_required": {
+      "type": "boolean"
+    },
+    "check_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "docs_suffixes": {
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "common.v1.schema.json#/$defs/dot_suffix"
+          }
+        },
+        "code_prefixes": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        },
+        "source_prefixes": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        },
+        "weaver_prefixes": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        },
+        "workflow_prefixes": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        },
+        "shell_prefixes": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        }
+      }
+    },
+    "workflow_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "actionlint_config": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_optional_text"
+        },
+        "shellcheck_config": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_optional_text"
+        },
+        "zizmor_config": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_optional_text"
+        },
+        "zizmor_persona": {
+          "$ref": "#/$defs/zizmor_persona"
+        },
+        "zizmor_offline": {
+          "type": "boolean"
+        },
+        "shellcheck_inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "select_tests": {
+          "type": "boolean"
+        }
+      }
+    },
+    "push": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "new_ref_baseline": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/bounded_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_baselines": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "common.v1.schema.json#/$defs/bounded_text"
+          },
+          "additionalProperties": {
+            "$ref": "common.v1.schema.json#/$defs/bounded_text"
+          }
+        },
+        "effective_profiles": {
+          "$ref": "common.v1.schema.json#/$defs/unique_bounded_text_array"
+        },
+        "select_tests": {
+          "type": "boolean"
+        }
+      }
+    },
+    "effective_profile": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/effective_profile_policy"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/effective_profile_policy"
+          }
+        }
+      ]
+    },
+    "dependency_edges": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/dependency_edge"
+      }
+    }
+  }
+}

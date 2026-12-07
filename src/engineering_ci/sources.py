@@ -14,17 +14,30 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final, Literal, cast
 
 from . import source_inventory
 from ._paths import observe_member
 from .configuration import binding
 from .configuration import wire as config_wire
 from .identity.digest import DigestDomain, canonical_digest
+from .identity.wire_types.config_sources_v1_schema import SourcesConfigWire
+from .identity.wire_types.declared_config_sources_v1_schema import (
+    DeclaredSourcesConfigWire,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION: Final = 1
 REPORT_KIND = "engineering-ci-sources-report"
 MAX_CONFIG_BYTES = 1024 * 1024
-_KEYS = config_wire.declared_config_fields("declared_config.sources", SCHEMA_VERSION)
+_KEYS = config_wire.declared_config_fields("config.sources", SCHEMA_VERSION)
+_BOOLEAN_KEYS = frozenset(
+    {
+        "require_text_unset",
+        "require_acquired_roots",
+        "environment_requires_no_digest",
+        "require_under_acquired_roots",
+    }
+)
 
 
 class SourcesError(ValueError):
@@ -37,7 +50,7 @@ class SourcesError(ValueError):
 
 @dataclass(frozen=True)
 class Config:
-    schema_version: int
+    schema_version: Literal[1]
     manifest: str
     entries_key: str
     path_field: str
@@ -70,66 +83,57 @@ def _text(value, name):
     return value
 
 
-def _texts(value, name):
-    if not isinstance(value, list) or len(value) > 512:
-        raise SourcesError(f"{name}_invalid")
-    return tuple(_text(item, name) for item in value)
+def _sources_error_for_path(path: tuple[str | int, ...]) -> str:
+    key = path[0]
+    if key in _BOOLEAN_KEYS:
+        return "boolean_invalid"
+    if isinstance(key, str) and key in _KEYS:
+        return f"{key}_invalid"
+    return "config_invalid"
 
 
-def load_config(path):
+def load_config(path) -> Config:
     return _parse_config_bytes(
         binding.read_config_bytes(path, limit=MAX_CONFIG_BYTES, error_type=SourcesError)
     )
 
 
-def _parse_config_bytes(raw):
+def _parse_config_bytes(raw: bytes) -> Config:
     try:
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SourcesError("config_invalid") from None
-    return _config_from_values(value)
+    validated = config_wire.validate_config_values(
+        value,
+        document_kind="config.sources",
+        schema_version=SCHEMA_VERSION,
+        error_type=SourcesError,
+        error_for_path=_sources_error_for_path,
+    )
+    return _config_from_values(cast(SourcesConfigWire, validated))
 
 
-def _optional_text(value, name):
-    return "" if value == "" else _text(value, name)
-
-
-def _config_from_values(value):
-    if not isinstance(value, dict) or set(value) - _KEYS:
-        raise SourcesError("config_invalid")
-    version = value.get("schema_version")
-    if type(version) is not int or version != SCHEMA_VERSION:
-        raise SourcesError("config_schema_unsupported")
-    roots = _texts(value.get("acquired_roots"), "acquired_roots")
-    if not roots:
-        raise SourcesError("acquired_roots_invalid")
-    require = value.get("require_text_unset", True)
-    require_roots = value.get("require_acquired_roots", True)
-    environment_no_digest = value.get("environment_requires_no_digest", True)
-    under_roots = value.get("require_under_acquired_roots", True)
-    for flag in (require, require_roots, environment_no_digest, under_roots):
-        if type(flag) is not bool:
-            raise SourcesError("boolean_invalid")
+def _config_from_values(value: SourcesConfigWire) -> Config:
     return Config(
         schema_version=SCHEMA_VERSION,
-        manifest=_text(value.get("manifest"), "manifest"),
-        entries_key=_optional_text(value.get("entries_key", ""), "entries_key"),
-        path_field=_text(value.get("path_field", "path"), "path_field"),
-        sha256_field=_text(value.get("sha256_field", "sha256"), "sha256_field"),
-        size_field=_optional_text(value.get("size_field", "size_bytes"), "size_field"),
-        acquired_roots=roots,
-        exempt_paths=_texts(value.get("exempt_paths", []), "exempt_paths"),
-        environment_prefixes=_texts(
-            value.get("environment_prefixes", []), "environment_prefixes"
+        manifest=value["manifest"],
+        entries_key=value.get("entries_key", ""),
+        path_field=value.get("path_field", "path"),
+        sha256_field=value.get("sha256_field", "sha256"),
+        size_field=value.get("size_field", "size_bytes"),
+        acquired_roots=tuple(value["acquired_roots"]),
+        exempt_paths=tuple(value.get("exempt_paths", [])),
+        environment_prefixes=tuple(value.get("environment_prefixes", [])),
+        require_text_unset=value.get("require_text_unset", True),
+        require_acquired_roots=value.get("require_acquired_roots", True),
+        environment_requires_no_digest=value.get(
+            "environment_requires_no_digest", True
         ),
-        require_text_unset=require,
-        require_acquired_roots=require_roots,
-        environment_requires_no_digest=environment_no_digest,
-        require_under_acquired_roots=under_roots,
+        require_under_acquired_roots=value.get("require_under_acquired_roots", True),
     )
 
 
-def _normalize_config(loaded):
+def _normalize_config(loaded: Config) -> SourcesConfigWire:
     return {
         "schema_version": loaded.schema_version,
         "manifest": loaded.manifest,
@@ -147,7 +151,12 @@ def _normalize_config(loaded):
     }
 
 
-def _identify_config(location, loaded, normalized, raw_sha):
+def _identify_config(
+    location: binding.ConfigLocation,
+    loaded: Config,
+    normalized: SourcesConfigWire,
+    raw_sha: str,
+) -> DeclaredSourcesConfigWire:
     canonical = canonical_digest(normalized, DigestDomain.SOURCES_CONFIG, 1).sha256
     return {
         "path": location.stored_path,

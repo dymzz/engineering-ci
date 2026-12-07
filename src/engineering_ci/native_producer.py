@@ -38,7 +38,6 @@ def implementation(identity, files):
     paths = {
         "engineering_ci/native_producer.py": Path(__file__),
         "engineering_ci/check_contract.py": Path(check_contract.__file__),
-        "engineering_ci/tool_assets.py": Path(tool_assets.__file__),
         "engineering_ci/weaver_tool.py": Path(weaver_tool.__file__),
         **files,
     }

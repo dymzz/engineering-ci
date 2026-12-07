@@ -148,7 +148,15 @@ async def _exec_capture(
 class EngineeringCi:
     weaver_source: dagger.Directory | None = dagger.field(default=None)
 
-    def _weaver_prepared_asset(self):
+    def _weaver_asset_requirement(self):
+        """Build the pinned Weaver preparation requirement for the Dagger container.
+
+        This binds the declared pinned release asset and local invocation entry
+        before container download/SHA-256 verification. Live binary observation
+        still happens inside the container (``weaver_runtime.py``), and neither
+        step substitutes for ``#186`` protected admission or a registered
+        Runtime ``#27`` authority.
+        """
         from engineering_ci import tool_assets
 
         return tool_assets.bind_prepared_asset(
@@ -170,17 +178,17 @@ class EngineeringCi:
         )
 
     def _weaver_container(self) -> dagger.Container:
-        prepared = self._weaver_prepared_asset()
+        requirement = self._weaver_asset_requirement()
         # Verify the complete release asset before extracting its one executable.
         install = (
             "import hashlib,io,os,tarfile,urllib.request;"
-            f"data=urllib.request.urlopen({prepared.asset.source!r},timeout=60).read();"
-            f"assert hashlib.sha256(data).hexdigest()=={prepared.asset.artifact_sha256!r},'Weaver checksum mismatch';"
+            f"data=urllib.request.urlopen({requirement.asset.source!r},timeout=60).read();"
+            f"assert hashlib.sha256(data).hexdigest()=={requirement.asset.artifact_sha256!r},'Weaver checksum mismatch';"
             "archive=tarfile.open(fileobj=io.BytesIO(data),mode='r:xz');"
             "members=[m for m in archive.getmembers() if m.isfile() and m.name.split('/')[-1]=='weaver'];"
             "assert len(members)==1,'Weaver executable missing or ambiguous';"
-            f"open({prepared.executable_path!r},'wb').write(archive.extractfile(members[0]).read());"
-            f"os.chmod({prepared.executable_path!r},0o755)"
+            f"open({requirement.executable_path!r},'wb').write(archive.extractfile(members[0]).read());"
+            f"os.chmod({requirement.executable_path!r},0o755)"
         )
         return (
             dag.container(platform=dagger.Platform("linux/amd64"))
@@ -276,14 +284,14 @@ class EngineeringCi:
             if _bound_source is not None
             else self._bound_public_source(source)
         )
-        prepared = self._weaver_prepared_asset()
+        requirement = self._weaver_asset_requirement()
         result = (
             self._weaver_container()
             .with_directory("/workspace", bound)
             .with_env_variable("ECI_SOURCE_DIGEST", await bound.digest())
-            .with_env_variable("ECI_WEAVER_VERSION", prepared.asset.version)
+            .with_env_variable("ECI_WEAVER_VERSION", requirement.asset.version)
             .with_env_variable(
-                "ECI_WEAVER_ASSET_SHA256", prepared.asset.artifact_sha256
+                "ECI_WEAVER_ASSET_SHA256", requirement.asset.artifact_sha256
             )
             .with_env_variable(
                 "ECI_SEMCONV_OFFICIAL_SOURCE",
