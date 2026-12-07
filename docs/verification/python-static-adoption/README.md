@@ -2,6 +2,25 @@
 
 本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
 
+## 复审 6217407940
+
+本轮对应 [#192 复审](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6217407940) 的 F03。被审 Head 为 `7389797`，接线受检提交为 `6c1fb4367947dd9430f11b69ade1e1d49b95851b`。既有 `pyright-contracts` 由 Lefthook Verify 和 `python-ci` 的原生 step 消费。CI 使用共享 `CI_CHECKS` 的仓库 Source 输入、`pyright_contracts` output 与原有失败回退。[F03 原件](review-6217407940.zip)
+
+| 实测输入 | Verify 原生和外层退出 | 从 `ci.yml` 提取的原命令退出 |
+| --- | --- | --- |
+| 正常候选 | `0`、`0`，五组通过 | `0` |
+| 现有生产调用的参数类型错误 | `1`、`1`，Pyright 组失败，其他四组通过 | `1` |
+
+反例在 `native_producer.py` 的 `source_ref` 调用处用 `cast` 注入错误的静态类型。两条入口都留下同次 `reportArgumentType` 诊断。综合 Verify 的两次回执、原始流及核心测试交付引用都已读回核验，核心 pytest 的原生退出均为 `0`。反例结束后检出已恢复。
+
+70 项定向 pytest 及锁定 Ruff 通过。实际候选和 Release 强制全量的 `ci-applicability` 均输出 `pyright_contracts=true`，前者原因为 `toolchain_inputs`，后者为 `explicit_caller_full`。真实 Git 变更及 Workflow 条件测试覆盖相关输入、排除文档、缺失输出、决策失败、取消和本 Job 前置失败。原命令的两次实际调用使用本机的固定 Dagger Engine，属于本地原生执行证据。
+
+Release 的 `core-tests` 通过 `full_verification: true` 使用 `ci.yml`，继承 `python-ci` 的原生 Job 结果。`verified` 把 `core-tests` 纳入原有 Job 验证。Release Manifest v1 的输入仍来自既有 Job 和 Artifact，独立的 Pyright 版本化证明按原任务对账。[Release 合同](../../architecture/ci-applicability.md#workflow-接线) · [#189](https://github.com/dymzz/engineering-ci/issues/189) · [#53](https://github.com/dymzz/engineering-ci/issues/53)
+
+`python-ci` 的预算由 10 分钟调为 15 分钟，覆盖 checkout、固定 CLI、Ruff 和 Pyright。历史 Ruff-only 托管 Job 用时 79 秒，早期完成 Node 准备的 Pyright 报告用时约 411 秒。本次正常和类型错误的完整 Verify 命令分别用时约 374 和 362 秒，Pyright Job 分别用时约 18 和 20 秒。各项均按各自命令和采集范围记录。[历史 Job](https://github.com/dymzz/engineering-ci/actions/runs/47406983038/job/145300221838)
+
+对账范围是 #162 B1 的实际采用及 #178 C4/AC5 的这两条消费入口。受控 Index/Ref 与 Plan、资产身份、缓存优化及更广消费者类型传播由原领域任务承接。F04、F05、F07 和 R0801 原采用证据继续见前序回执。
+
 ## 复审 6216112514
 
 本轮以 `7322ee8` 的 [#192 回执](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6216112514) 为基线，处理 F07。复审已核销 F04 和 F05。本轮原生对照复用上一份原件的 `stub-only` 和 `migrated-warning` 输入，用配置、锁与源码摘要核对实际输入。[F07 原件](review-6216112514.zip)
