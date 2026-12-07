@@ -30,7 +30,7 @@ relationships only. Maintenance rules: [documentation conventions](../convention
 | Lefthook | adopted | development, local Git hooks | [tools](integrations/tools.md#lefthook) |
 | Tach | adopted | explicit root import-graph validation and Selection input | [project adoption](selection.md#engineering-ci-project-adoption) |
 | Vulture | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
-| Pyright | adopted | native repository Check for Source and Native Result types | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
+| Pyright | adopted | native repository contract Check in Verify and applicable `python-ci` | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | deptry | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
 | Pylint | adopted | advisory R0801 audit across repository tests | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | Git CLI | adopted | development, CI, release | [tools](integrations/tools.md#git-cli) |

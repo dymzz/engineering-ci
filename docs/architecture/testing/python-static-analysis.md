@@ -60,9 +60,10 @@ preparation, and the uv cache retains the downloaded runtime and scanner package
 
 ## Engineering CI project adoption
 
-Run the repository type check when the public Source, Expected, or Native
-Result contract changes, or when the scanner, environment, or project
-configuration changes.
+Lefthook Verify runs the repository type check. The `python-ci` job runs it
+for applicable repository Source changes and full verification. Use the
+single Check and report commands for review of the public Source, Expected,
+or Native Result contracts.
 
 ```sh
 dagger check --engineering-ci --check=pyright-contracts

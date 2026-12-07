@@ -341,7 +341,8 @@ python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
-format、version/lock、核心测试四组。前三组运行原生 Dagger Check。核心测试组调用
+format、Pyright 合同、version/lock 和核心测试。Pyright Job 直接执行本仓
+`pyright-contracts` Check，原生诊断和退出随同一次 Verify 保存。核心测试组调用
 `repository-test-artifacts` 导出同一次 pytest 的原始退出、JSON、可用的 JUnit 与摘要，
 随后运行导出产物的原生 `ci.py gate`。裸 Lefthook 调用仍使用 `tests` Check。
 本次 Invocation 目录保存 `lefthook.stdout`、`lefthook.stderr` 和 `verify-timing.json`。

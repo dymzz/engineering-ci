@@ -7,7 +7,7 @@ Tach 图和非代码映射由 [#162 A2](https://github.com/dymzz/engineering-ci/
 
 ## 职责与边界
 
-`engineering_ci.ci_check_inputs` 是本仓五个既有 Dagger Check 的实际输入合同：
+`engineering_ci.ci_check_inputs` 维护本仓 Dagger CI 检查的实际输入合同。
 Dagger 模块从它构造容器 Source 排除集，`engineering_ci.ci_applicability` 从同一
 声明决定候选需要执行哪些 Check。后者只是 CI 适配层（事件、原生 Actions outputs、
 计划报告），不另建路径选择权威。
@@ -24,7 +24,7 @@ Dagger 模块从它构造容器 Source 排除集，`engineering_ci.ci_applicabil
 | 层 | 负责方 | 实际内容 |
 | --- | --- | --- |
 | 1. Workflow 触发 | GitHub Actions | `push` main、`pull_request` main、`workflow_dispatch`、`workflow_call`；不新增触发事件 |
-| 2. 候选范围 | `ci_applicability` | 按**累积**变更集决定 5 个既有 Check 的计划范围与原因 |
+| 2. 候选范围 | `ci_applicability` | 按**累积**变更集决定各原生 Check 的计划范围与原因 |
 | 3. 执行范围 | Workflow Job/step | 独立全量信号、失败回退和适用计划决定调用范围，本 Job 前置步骤成功后调用原生 `dagger check` |
 
 PR 与 push 的累积差分确定候选完整义务；相对既有有效证据的“实际增量”当前**未计算**，
@@ -42,6 +42,7 @@ PR 与 push 的累积差分确定候选完整义务；相对既有有效证据�
 | --- | --- |
 | `lint` | 非 Source 排除路径中的 `.py`/`.pyi`/`.ipynb`；任意层级的 `pyproject.toml`、`ruff.toml`、`.ruff.toml`、`.gitignore` |
 | `format-check` | 同上，另加 `.md`（含 Markdown 代码块；Dagger Source 内的 Markdown 才可被容器读取） |
+| `pyright-contracts` | Dagger Repository Source 内的非排除路径，用于锁定项目的准备及配置范围内的导入解析 |
 | `tests` | Dagger Repository Source 内任一非排除路径（完整 pytest 义务） |
 | `version` | 两个项目的 `pyproject.toml`/`uv.lock`、`src/engineering_ci/release/`、`_paths.py`、包 `__init__.py` |
 | `lock` | 任意 `pyproject.toml`（含 workspace 成员），根与 `.dagger/` 的 `uv.lock`、`uv.toml` |
@@ -52,12 +53,12 @@ Markdown 代码块。故 `format-check` 与 `lint` 的 Markdown 输入不同，�
 
 文档/元数据语义由 `ci_check_inputs` 的 Source 排除子集表达：`guides/`、`design/`、
 `docs/**/*.md`、`AGENTS.md`、`.agent/`、`scripts/*.md` 等。只有全部变更都属于该子集时，
-`tests` 才不适用；`docs/` 下 Schema、脚本等非 Markdown 文件仍触发 pytest。子集与
+`tests` 和 `pyright-contracts` 才不适用。 `docs/` 下 Schema、脚本等非 Markdown 文件仍触发这两项。子集与
 `SOURCE_EXCLUDES` 的一致性由 `tests/test_ci_applicability.py` 校验。
 
 共享执行基础设施（`.dagger/src/engineering_ci_module/`、`.dagger/sdk/`、Dagger/根
 manifests、根与 `.dagger/` 的 `uv.toml`、Workflow、`ci_check_inputs.py`/`ci_applicability.py`）变化时升级为全部 Check；
-无法精确判定的非文档输入至少触发完整 `tests`，不会静默跳过。
+无法精确判定的非文档输入触发完整 `tests` 和 `pyright-contracts`。
 
 ## 决策规则
 
@@ -68,8 +69,8 @@ manifests、根与 `.dagger/` 的 `uv.toml`、Workflow、`ci_check_inputs.py`/`c
 | 空变更集 | 全部 `not_applicable`，原因 `no_changed_paths` |
 | 含 toolchain 输入 | 全部 `applicable`，原因 `toolchain_inputs` |
 | 含自验证输入 | 全部 `applicable`，原因 `self_verification_inputs` |
-| 仅 Source 排除文档 | 全部 `not_applicable`；pytest 原因为 `source_excluded_changes` |
-| Python 变更 | lint/format/tests 适用；version/lock 仅在各自输入变化时适用 |
+| 仅 Source 排除文档 | 全部 `not_applicable`，仓库 Source 检查原因为 `source_excluded_changes` |
+| Python 变更 | lint、format、pyright-contracts、tests 适用。version 和 lock 各按其输入判断 |
 | 混合变更 | 各 Check 义务取并集，不因存在文档变更而缩小 |
 
 Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符，也不做无条件归一化。
@@ -81,7 +82,7 @@ Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符�
 `cli/__init__.py`、适用性测试、`ci.yml` 和 Dagger 模块源码。Workflow 的独立 Git/Bash step
 从实际累积差分识别这些路径，将 `force_full` 作为独立 Job output 交给下游，并给分类器传入
 `--full --full-reason self_verification_inputs`。分类器自身也对这组路径升级。回归测试执行真实守卫，
-再用五项全部为 `false` 的分类器输出核对下游 checkout、安装和 Check 条件。
+再用各项均为 `false` 的分类器输出核对下游 checkout、安装和 Check 条件。
 
 ## Workflow 接线
 
@@ -99,10 +100,17 @@ Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符�
 Dagger Source，不能借 Source 排除减少；其 live/offline 选择仍由既有 telemetry 范围与
 显式 `[reverify-a1]` 决定。
 
-Release 通过 `workflow_call.full_verification: true`（默认 true）显式请求全量；手动
-Dispatch 也保持全量；`coverage: true` 额外强制全量。`core_artifact_id`、`core-*`、Ruff
-工具 Artifact 合同不变。Workflow 级 `paths`/`paths-ignore` 不使用：跳过整个 Workflow 会
-让未来配置的 Required Check 长期 pending。
+`python-ci` 的 checkout、CLI 安装、Ruff 和 Pyright 共用 15 分钟预算。既有一次完成
+Node 准备的 Pyright 报告调用用时约 411 秒，正常 Check 的 20–40 秒按其各自运行范围记录。
+预算为工具准备和同一 Job 的其他步骤预留时间。[原生准备与 Check 原件](../verification/python-static-adoption/README.md)
+
+Release 的 `core-tests` 通过 `workflow_call.full_verification: true` 显式请求全量。
+Pyright step 的非零退出沿 `python-ci` 和复用 Workflow 的 Job 结果进入发布的验证决策。
+手动 Dispatch 保持全量，`coverage: true` 同样强制全量。`core_artifact_id`、`core-*`
+及 Ruff 工具 Artifact 继续供 Release Manifest v1 消费。独立 Pyright 证据按
+[#189](https://github.com/dymzz/engineering-ci/issues/189) 与
+[#53](https://github.com/dymzz/engineering-ci/issues/53) 的发布和资产合同对账。
+Workflow 级 `paths`/`paths-ignore` 不使用：跳过整个 Workflow 会让未来配置的 Required Check 长期 pending。
 
 ## 报告与查询
 
