@@ -5,15 +5,15 @@
   "$defs": {
     "sha256_hex": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "prefixed_sha256": {
       "type": "string",
-      "pattern": "^sha256:[0-9a-f]{64}$"
+      "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
     },
     "sha256_or_prefixed": {
       "type": "string",
-      "pattern": "^(sha256:)?[0-9a-f]{64}$"
+      "pattern": "^(sha256:)?[0-9a-f]{64}(?![\\s\\S])"
     },
     "non_empty_string": {
       "type": "string",
@@ -23,18 +23,18 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "pattern": "^[^\\u0000\\r\\n]+$"
+      "pattern": "^[^\\u0000\\r\\n]+(?![\\s\\S])"
     },
     "bounded_optional_text": {
       "type": "string",
       "maxLength": 512,
-      "pattern": "^[^\\u0000\\r\\n]*$"
+      "pattern": "^[^\\u0000\\r\\n]*(?![\\s\\S])"
     },
     "dot_suffix": {
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "pattern": "^\\.[^\\u0000\\r\\n]*$"
+      "pattern": "^\\.[^\\u0000\\r\\n]*(?![\\s\\S])"
     },
     "positive_int": {
       "type": "integer",

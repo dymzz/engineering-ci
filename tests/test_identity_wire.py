@@ -221,6 +221,13 @@ def test_r4_versioned_schema_registry_reuses_compiled_validators_and_local_refs(
                     "count": {"type": "integer", "minimum": 0},
                     "local_nested": {"$ref": "#/$defs/local_nested"},
                     "cross_root": {"$ref": "child.v1.schema.json"},
+                    "dynamic_map": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
                 },
             },
             ("demo", 2): {
@@ -307,26 +314,81 @@ def test_r4_versioned_schema_registry_reuses_compiled_validators_and_local_refs(
         with pytest.raises(wire.WireError, match="document_shape_invalid"):
             wire.validate_document(bad_int_doc, "demo", 1, registry=custom)
 
-    # Strict schema_version enforcement rejects 1.0, 1.1, bool, string, and 0 identically
-    # across top-level, local #/$defs, AND cross-root $ref resources.
+    # Dynamic map entries named "schema_version" are ordinary map keys, NOT wire version fields.
+    dyn_doc = {
+        "kind": "demo",
+        "schema_version": 1,
+        "value": "ok",
+        "dynamic_map": {"schema_version": ["tests.test_versions"]},
+    }
+    assert (
+        wire.validate_document(dyn_doc, "demo", 1, registry=custom).schema_version == 1
+    )
+
+    # Strict root envelope schema_version parsing rejects 1.0, 1.1, bool, string, and 0.
     for bad_ver in (1.0, 1.1, True, False, "1", 0):
-        for doc in (
-            {"kind": "demo", "schema_version": bad_ver, "value": "ok"},
-            {
-                "kind": "demo",
-                "schema_version": 1,
-                "value": "ok",
-                "local_nested": {"schema_version": bad_ver, "count": 1},
-            },
-            {
-                "kind": "demo",
-                "schema_version": 1,
-                "value": "ok",
-                "cross_root": {"schema_version": bad_ver, "count": 1},
-            },
-        ):
-            with pytest.raises(wire.WireError, match="wire_version_invalid"):
-                wire.validate_document(doc, "demo", 1, registry=custom)
+        with pytest.raises(wire.WireError, match="wire_version_invalid"):
+            wire.validate_document(
+                {"kind": "demo", "schema_version": bad_ver, "value": "ok"},
+                "demo",
+                1,
+                registry=custom,
+            )
+
+    # All six common.v1.schema.json string patterns enforce full-string anchors (rejecting trailing LF/CR/NUL).
+    valid_hex = "a" * 64
+    pattern_cases = (
+        ("sha256_hex", valid_hex),
+        ("prefixed_sha256", f"sha256:{valid_hex}"),
+        ("sha256_or_prefixed", valid_hex),
+        ("sha256_or_prefixed", f"sha256:{valid_hex}"),
+        ("bounded_text", "src/pkg"),
+        ("bounded_optional_text", ""),
+        ("bounded_optional_text", "entries"),
+        ("dot_suffix", ".md"),
+    )
+    pattern_registry = wire.SchemaRegistry(
+        resources_by_uri={
+            "eci-schema:///common.v1.schema.json": wire.default_schema_registry()._ref_registry.contents(
+                "eci-schema:///common.v1.schema.json"
+            )
+        },
+        schemas={
+            (f"pat_{idx}", 1): {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": f"eci-schema:///pat_{idx}.v1.schema.json",
+                "type": "object",
+                "required": ["val"],
+                "properties": {
+                    "val": {"$ref": f"common.v1.schema.json#/$defs/{def_name}"}
+                },
+            }
+            for idx, (def_name, _good) in enumerate(pattern_cases)
+        },
+    )
+    for idx, (_def_name, good) in enumerate(pattern_cases):
+        kind = f"pat_{idx}"
+        assert (
+            wire.validate_document(
+                {"val": good},
+                kind,
+                1,
+                registry=pattern_registry,
+                require_envelope_kind=False,
+                require_envelope_version=False,
+            ).schema_version
+            == 1
+        )
+        for bad_suffix in ("\n", "\r", "\0"):
+            with pytest.raises(wire.WireError, match="document_shape_invalid"):
+                wire.validate_document(
+                    {"val": good + bad_suffix},
+                    kind,
+                    1,
+                    registry=pattern_registry,
+                    require_envelope_kind=False,
+                    require_envelope_version=False,
+                )
 
     # Distinct unknown kind / unsupported version / invalid shape error codes.
     with pytest.raises(wire.WireError, match="document_kind_unknown"):

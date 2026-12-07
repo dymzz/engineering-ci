@@ -19,7 +19,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Any, Final, Literal, cast
 
 from . import check_contract, git_source
 from ._paths import (
@@ -234,7 +234,7 @@ def _run(argv, root, data=None):
             argv, 127, "", f"Command not found: {argv[0]}"
         )
     if member_listing:
-        result.raw_stdout = result.stdout
+        cast(Any, result).raw_stdout = result.stdout
         result.stdout = result.stdout.decode("utf-8", errors="replace")
         result.stderr = result.stderr.decode("utf-8", errors="replace")
     return result
@@ -849,14 +849,14 @@ def _forwarding(candidates, changes, root, runner):
         base_tree, base_failure = _forwarding_base_tree(
             base.strip(), probe, observation
         )
-        if base_failure is not None:
-            return result("failed", base_failure)
+        if base_failure is not None or base_tree is None:
+            return result("failed", base_failure or "forwarding_base_tree_unavailable")
     else:
         base_tree = empty_base
         observation["base_tree"] = base_tree
     entries, tree_failure = _forwarding_tree_entries(base_tree, probe, observation)
-    if tree_failure is not None:
-        return result("failed", tree_failure)
+    if tree_failure is not None or entries is None:
+        return result("failed", tree_failure or "forwarding_base_tree_unavailable")
     current_tree = getattr(changes, "execution_tree", None)
     if current_tree is None and getattr(changes, "snapshot", None) in {
         "commit",
@@ -892,6 +892,7 @@ def _forwarding(candidates, changes, root, runner):
             mode, kind, oid = entry
             compared.update(base_entry=kind, base_mode=mode, base_object_oid=oid)
         current_mode = None
+        current_oid = ""
         if current_entries is not None:
             current_entry = current_entries.get(path)
             if current_entry is None:
@@ -1027,6 +1028,7 @@ def _forwarding(candidates, changes, root, runner):
                 return result("failed", "current_content_unavailable")
         if entry is None:
             continue
+        mode, _, oid = entry
         if mode not in _REGULAR_GIT_MODES:
             return result("failed", "forwarding_base_git_mode_unsupported")
         present = probe("cat-file", "-e", oid)

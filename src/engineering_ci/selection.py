@@ -670,7 +670,7 @@ def verify_config_identity_matches_file(identity, *, root=None, require_file=Fal
             return config
     bound = bind_config(candidate, root=root)
     declared = binding.DeclaredConfig.from_input(identity)
-    if bound.identity["sha256"] != declared.sha256 or not declared.matches_model(
+    if bound.identity.get("sha256") != declared.sha256 or not declared.matches_model(
         bound.identity, include_scope=require_file
     ):
         raise SelectionError("config_identity_file_mismatch")
@@ -2701,15 +2701,15 @@ def workflow_script_check_scopes(
     sh_prefixes = config.check_scope.shell_prefixes
     wf_cfg = config.workflow_checks
     repo_root = Path(root)
-    repo_workflows = None
-    repo_shells = None
-    triggers = None
-    changed_wf = None
-    changed_sh = None
-    al_cfg_changed = None
-    sc_cfg_changed = None
-    zz_cfg_changed = None
-    cfg_problems = None
+    repo_workflows: list[str] | None = None
+    repo_shells: list[str] = []
+    triggers: dict[str, bool] = {}
+    changed_wf: list[str] = []
+    changed_sh: list[str] = []
+    al_cfg_changed = False
+    sc_cfg_changed = False
+    zz_cfg_changed = False
+    cfg_problems: dict[str, str] = {}
     for name in config.checks:
         if name not in _WORKFLOW_SCRIPT_CHECK_NAMES:
             continue
@@ -4005,7 +4005,7 @@ def plan(
     )
     declaration = {
         "path": str(config_path),
-        "sha256": selected_config.identity["sha256"],
+        "sha256": selected_config.identity.get("sha256"),
     }
     selected_by = (
         "full"
@@ -4096,7 +4096,7 @@ def plan(
     generator_payload = {
         "name": "engineering-ci",
         "version": _version(),
-        "config_sha256": selected_config.identity["sha256"],
+        "config_sha256": selected_config.identity.get("sha256"),
         "tach_sha256": _digest(tach_path),
     }
     if loaded_profile is not None:
@@ -4783,6 +4783,9 @@ def run_tests(
         if tree:
             environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
+        native_targets: list[str] = []
+        managed = False
+        origin: Path | None = None
         if framework == "pytest":
             try:
                 if tree and _pytest_source_path(src_root) is None:

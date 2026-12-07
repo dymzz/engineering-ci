@@ -473,7 +473,80 @@ def test_r4_declared_config_wire_uses_versioned_schemas_and_single_field_authori
         with pytest.raises(selection.SelectionError, match=expected_code):
             selection.bind_config(bad_sel_toml, root=tmp_path)
 
-    # 6. Schema rejects unknown envelope fields, unknown normalized fields, and float/bool versions.
+    # 6. Dynamic map keys literally named "schema_version" are valid config names, NOT version fields.
+    dyn_sel_path = tmp_path / "dyn-selection.toml"
+    dyn_sel_path.write_text(
+        "schema_version = 1\n"
+        "[module_tests]\n"
+        'schema_version = ["tests.test_versions"]\n'
+        "[prerequisites]\n"
+        'schema_version = ["tests.test_versions"]\n'
+        "[prerequisite_actions.schema_version]\n"
+        'type = "command"\n'
+        'argv = ["python", "-V"]\n'
+        "[push.target_baselines]\n"
+        'schema_version = "origin/main"\n',
+        encoding="utf-8",
+    )
+    dyn_bound = selection.bind_config(dyn_sel_path, root=tmp_path)
+    assert dyn_bound.model.module_tests == {"schema_version": ("tests.test_versions",)}
+    assert dyn_bound.model.prerequisites == {"schema_version": ("tests.test_versions",)}
+    assert dyn_bound.model.prerequisite_actions["schema_version"]["type"] == "command"
+    assert dyn_bound.model.push.target_baselines == {"schema_version": "origin/main"}
+    dyn_bytes = json.dumps(dyn_bound.identity, sort_keys=True).encode("utf-8")
+    assert selection.config_from_identity(dyn_bound.identity) == dyn_bound.model
+    assert selection.config_from_identity(dyn_bytes) == dyn_bound.model
+
+    bad_dyn_sel = tmp_path / "bad-dyn-selection.toml"
+    bad_dyn_sel.write_text(
+        "schema_version = 1\n[module_tests]\nschema_version = 123\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(selection.SelectionError, match="module_tests_invalid"):
+        selection.bind_config(bad_dyn_sel, root=tmp_path)
+
+    # 7. Trailing LF / CR / NUL are rejected by common.v1.schema.json on real TOML and wire paths.
+    lf_hyg = tmp_path / "lf-hygiene.toml"
+    lf_hyg.write_text(
+        'schema_version = 1\n[docs]\nsuffixes = [".md\\n"]\n', encoding="utf-8"
+    )
+    with pytest.raises(hygiene.HygieneError, match="docs_invalid"):
+        hygiene.bind_config(lf_hyg, root=tmp_path)
+
+    lf_src = tmp_path / "lf-sources.toml"
+    lf_src.write_text(
+        'schema_version = 1\nmanifest = "data.json\\n"\nacquired_roots = ["data/"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(sources.SourcesError, match="manifest_invalid"):
+        sources.bind_config(lf_src, root=tmp_path)
+
+    lf_sel = tmp_path / "lf-selection.toml"
+    lf_sel.write_text(
+        'schema_version = 1\n[workflow_checks]\nactionlint_config = "\\n"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(selection.SelectionError, match="workflow_checks_invalid"):
+        selection.bind_config(lf_sel, root=tmp_path)
+
+    # Trailing LF in persisted wire sha256 and normalized bounded_text is rejected.
+    with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
+        hygiene.config_from_identity(
+            {**hyg_bound.identity, "sha256": f"{hyg_bound.identity['sha256']}\n"}
+        )
+    with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
+        hygiene.config_from_identity(
+            {
+                **hyg_bound.identity,
+                "effective_check_config_ref": {
+                    **hyg_bound.identity["effective_check_config_ref"],
+                    "sha256": f"{hyg_bound.identity['effective_check_config_ref']['sha256']}\n",
+                },
+            }
+        )
+
+    # 8. Schema + shared restoration boundary reject unknown fields, non-int schema_version (top-level & normalized),
+    # and float/bool config_ref.version while preserving real string ("1") and positive int (1) ref versions.
     with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
         hygiene.config_from_identity({**hyg_bound.identity, "unexpected_envelope": 1})
 
@@ -485,25 +558,98 @@ def test_r4_declared_config_wire_uses_versioned_schemas_and_single_field_authori
             }
         )
 
-    for bad_ver in (True, 1.0, 2):
-        with pytest.raises(identity_wire.WireError) as wire_err:
-            identity_wire.validate_document(
+    for bad_ver in (True, False, 1.0, "1", 0, 2):
+        # Top-level declared_config envelope version rejected.
+        with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
+            hygiene.config_from_identity(
+                {**hyg_bound.identity, "schema_version": bad_ver}
+            )
+        # Inner normalized.schema_version rejected across all 3 real consumers.
+        with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
+            hygiene.config_from_identity(
                 {
                     **hyg_bound.identity,
                     "normalized": {
                         **hyg_bound.identity["normalized"],
                         "schema_version": bad_ver,
                     },
-                },
-                "declared_config.hygiene",
-                1,
-                require_envelope_kind=False,
-                require_envelope_version=False,
+                }
             )
-        expected_code = (
-            "document_version_unsupported" if bad_ver == 2 else "wire_version_invalid"
-        )
-        assert wire_err.value.code == expected_code
+        with pytest.raises(sources.SourcesError, match="config_invalid"):
+            sources.config_from_identity(
+                {
+                    **src_bound.identity,
+                    "normalized": {
+                        **src_bound.identity["normalized"],
+                        "schema_version": bad_ver,
+                    },
+                }
+            )
+        with pytest.raises(selection.SelectionError, match="config_identity_invalid"):
+            selection.config_from_identity(
+                {
+                    **sel_bound.identity,
+                    "normalized": {
+                        **sel_bound.identity["normalized"],
+                        "schema_version": bad_ver,
+                    },
+                }
+            )
+
+    # Reference identity domain (config_ref.version): accepts real string "1" and positive int 1,
+    # rejects float 1.0 masquerading as int, bool, 0, and empty string.
+    int_ref_hyg = {
+        **hyg_bound.identity,
+        "effective_check_config_ref": {
+            **hyg_bound.identity["effective_check_config_ref"],
+            "version": 1,
+        },
+    }
+    assert hygiene.config_from_identity(int_ref_hyg) == hyg_bound.model
+    int_ref_sel = {
+        **sel_bound.identity,
+        "effective_config_ref": {
+            **sel_bound.identity["effective_config_ref"],
+            "version": 1,
+        },
+        "effective_check_config_ref": {
+            **sel_bound.identity["effective_check_config_ref"],
+            "version": 1,
+        },
+    }
+    assert selection.config_from_identity(int_ref_sel) == sel_bound.model
+
+    for bad_ref_ver in (1.0, True, False, 0, -1, ""):
+        with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):
+            hygiene.config_from_identity(
+                {
+                    **hyg_bound.identity,
+                    "effective_check_config_ref": {
+                        **hyg_bound.identity["effective_check_config_ref"],
+                        "version": bad_ref_ver,
+                    },
+                }
+            )
+        with pytest.raises(sources.SourcesError, match="config_invalid"):
+            sources.config_from_identity(
+                {
+                    **src_bound.identity,
+                    "effective_check_config_ref": {
+                        **src_bound.identity["effective_check_config_ref"],
+                        "version": bad_ref_ver,
+                    },
+                }
+            )
+        with pytest.raises(selection.SelectionError, match="config_identity_invalid"):
+            selection.config_from_identity(
+                {
+                    **sel_bound.identity,
+                    "effective_config_ref": {
+                        **sel_bound.identity["effective_config_ref"],
+                        "version": bad_ref_ver,
+                    },
+                }
+            )
 
     # Duplicate keys in raw wire bytes are rejected fail-closed before model restoration.
     with pytest.raises(hygiene.HygieneError, match="config_identity_invalid"):

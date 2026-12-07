@@ -155,6 +155,26 @@ def restore_declared_config_record(
     normalized = payload.get("normalized")
     if not isinstance(normalized, dict):
         raise error_type(invalid_code)
+    try:
+        norm_version = identity_wire.parse_version(
+            normalized.get("schema_version"), "schema"
+        )
+    except identity_wire.WireError as error:
+        raise error_type(invalid_code) from error
+    if norm_version != schema_version:
+        raise error_type(invalid_code)
+    for ref_key in ("effective_config_ref", "effective_check_config_ref"):
+        ref = payload.get(ref_key)
+        if ref is None:
+            continue
+        if not isinstance(ref, dict):
+            raise error_type(invalid_code)
+        try:
+            ref_version = identity_wire.parse_version(ref.get("version"), "evidence")
+        except identity_wire.WireError as error:
+            raise error_type(invalid_code) from error
+        if type(ref_version) is int and ref_version < 1:
+            raise error_type(invalid_code)
     verify_ref(payload, normalized)
     try:
         model = build_model(cast(WireT, normalized))

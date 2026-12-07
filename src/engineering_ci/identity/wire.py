@@ -117,30 +117,6 @@ def parse_version(
     raise WireError("wire_version_invalid")
 
 
-def _enforce_strict_schema_versions(
-    node: object, path: tuple[str | int, ...] = ()
-) -> None:
-    """Enforce strict Python ``int`` on every ``schema_version`` wire field.
-
-    Standard JSON Schema Draft 2020-12 treats mathematical integers such as
-    ``1.0`` as ``integer``; strict Python version checking is an explicit wire
-    invariant enforced via :func:`parse_version` independently of ``$ref``
-    resource boundaries.
-    """
-    if isinstance(node, Mapping):
-        if "schema_version" in node and node["schema_version"] is not None:
-            try:
-                parse_version(node["schema_version"], "schema")
-            except WireError as error:
-                raise WireError(error.code, path=(*path, "schema_version")) from error
-        for key, value in node.items():
-            if isinstance(key, str):
-                _enforce_strict_schema_versions(value, (*path, key))
-    elif isinstance(node, list):
-        for index, item in enumerate(node):
-            _enforce_strict_schema_versions(item, (*path, index))
-
-
 def _reference_text(value: object, kind: EvidenceReferenceKind) -> str:
     if not isinstance(value, str) or not value:
         raise WireError("evidence_ref_invalid")
@@ -376,7 +352,6 @@ class SchemaRegistry:
             referencing_exceptions,
             _draft202012,
         ) = _schema_runtime()
-        _enforce_strict_schema_versions(payload)
         validator = self.validator_for(document_kind, version)
         try:
             errors = list(validator.iter_errors(payload))
@@ -389,13 +364,6 @@ class SchemaRegistry:
         ) as error:
             raise WireError("document_schema_ref_disallowed") from error
         if errors:
-            for err in errors:
-                err_path = tuple(err.path)
-                if err_path and err_path[-1] == "schema_version":
-                    if err.validator in {"type", "minimum"}:
-                        raise WireError("wire_version_invalid", path=err_path)
-                    if err.validator == "const":
-                        raise WireError("document_version_unsupported", path=err_path)
             first_path = tuple(errors[0].path)
             if (
                 not first_path
