@@ -10,30 +10,17 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from importlib import resources
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
-
-from jsonschema import Draft202012Validator, validators
-from jsonschema import exceptions as jsonschema_exceptions
-from referencing import Registry, Resource
-from referencing import exceptions as referencing_exceptions
-from referencing.jsonschema import DRAFT202012
 
 from .digest import document_digest
 
+if TYPE_CHECKING:
+    from jsonschema import Draft202012Validator
+    from referencing import Resource
+
 _REFERENCE_FIELDS = frozenset({"name", "version", "path", "sha256"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-
-# JSON Schema Draft 2020-12 treats 1.0 as an integer mathematically; ECI wire
-# contracts enforce strict Python int (rejecting bool and float everywhere).
-_STRICT_TYPE_CHECKER = Draft202012Validator.TYPE_CHECKER.redefine(
-    "integer",
-    lambda _checker, instance: type(instance) is int,
-)
-_StrictDraft202012Validator = validators.extend(
-    Draft202012Validator,
-    type_checker=_STRICT_TYPE_CHECKER,
-)
 
 _BUNDLED_RESOURCES: tuple[str, ...] = ("common.v1.schema.json",)
 _BUNDLED_SCHEMAS: dict[tuple[str, int], str] = {
@@ -42,6 +29,35 @@ _BUNDLED_SCHEMAS: dict[tuple[str, int], str] = {
     ("declared_config.sources", 1): "declared_config.sources.v1.schema.json",
     ("declared_config.selection", 1): "declared_config.selection.v1.schema.json",
 }
+
+
+@functools.lru_cache(maxsize=1)
+def _schema_runtime():
+    """Load jsonschema + referencing lazily so bare-venv CLI startup stays stdlib-only."""
+    from jsonschema import Draft202012Validator, validators
+    from jsonschema import exceptions as jsonschema_exceptions
+    from referencing import Registry
+    from referencing import exceptions as referencing_exceptions
+    from referencing.jsonschema import DRAFT202012
+
+    # JSON Schema Draft 2020-12 treats 1.0 as an integer mathematically; ECI wire
+    # contracts enforce strict Python int (rejecting bool and float everywhere).
+    strict_type_checker = Draft202012Validator.TYPE_CHECKER.redefine(
+        "integer",
+        lambda _checker, instance: type(instance) is int,
+    )
+    strict_validator = validators.extend(
+        Draft202012Validator,
+        type_checker=strict_type_checker,
+    )
+    return (
+        Draft202012Validator,
+        strict_validator,
+        jsonschema_exceptions,
+        Registry,
+        referencing_exceptions,
+        DRAFT202012,
+    )
 
 
 class WireError(ValueError):
@@ -226,6 +242,14 @@ class SchemaRegistry:
         resources_by_uri: Mapping[str, Mapping[str, object]] | None = None,
         schemas: Mapping[tuple[str, int], Mapping[str, object]] | None = None,
     ) -> None:
+        (
+            draft_validator,
+            _strict_validator,
+            jsonschema_exceptions,
+            registry_cls,
+            _referencing_exceptions,
+            draft202012,
+        ) = _schema_runtime()
         raw_resources: dict[str, dict[str, object]] = {}
         for uri, doc in (resources_by_uri or {}).items():
             checked_uri = _require_local_urn(uri)
@@ -234,7 +258,7 @@ class SchemaRegistry:
                 raise WireError("document_schema_ref_disallowed")
             cloned.setdefault("$id", checked_uri)
             try:
-                Draft202012Validator.check_schema(cloned)
+                draft_validator.check_schema(cloned)
             except jsonschema_exceptions.SchemaError as error:
                 raise WireError("document_schema_invalid") from error
             raw_resources[checked_uri] = cloned
@@ -252,7 +276,7 @@ class SchemaRegistry:
             cloned = _clone_schema(doc)
             schema_uri = _require_local_urn(cloned.get("$id"))
             try:
-                Draft202012Validator.check_schema(cloned)
+                draft_validator.check_schema(cloned)
             except jsonschema_exceptions.SchemaError as error:
                 raise WireError("document_schema_invalid") from error
             raw_schemas[(kind, parsed_version)] = cloned
@@ -263,9 +287,9 @@ class SchemaRegistry:
         for doc in raw_resources.values():
             _validate_local_refs(doc, local_ids)
 
-        registry: Registry[object] = Registry(retrieve=_refuse_external_ref)
+        registry: Any = registry_cls(retrieve=_refuse_external_ref)
         for uri, doc in raw_resources.items():
-            registry = registry.with_resource(uri, DRAFT202012.create_resource(doc))
+            registry = registry.with_resource(uri, draft202012.create_resource(doc))
 
         self._schemas = raw_schemas
         self._schema_ids = schema_ids
@@ -300,13 +324,22 @@ class SchemaRegistry:
         key = (document_kind, version)
         validator = self._validators.get(key)
         if validator is None:
-            validator = _StrictDraft202012Validator(schema, registry=self._ref_registry)
+            _draft_validator, strict_validator, *_ = _schema_runtime()
+            validator = strict_validator(schema, registry=self._ref_registry)
             self._validators[key] = validator
         return validator
 
     def validate(
         self, payload: dict[str, object], document_kind: str, version: int
     ) -> str:
+        (
+            _draft_validator,
+            _strict_validator,
+            _jsonschema_exceptions,
+            _registry_cls,
+            referencing_exceptions,
+            _draft202012,
+        ) = _schema_runtime()
         validator = self.validator_for(document_kind, version)
         try:
             errors = list(validator.iter_errors(payload))
@@ -329,6 +362,7 @@ class SchemaRegistry:
         return self._schema_ids[(document_kind, version)]
 
 
+@functools.cache
 def _load_bundled_schema(filename: str) -> dict[str, object]:
     raw = resources.files(__package__).joinpath("schemas", filename).read_bytes()
     parsed = json.loads(
@@ -340,6 +374,18 @@ def _load_bundled_schema(filename: str) -> dict[str, object]:
     if not isinstance(parsed, dict):
         raise WireError("document_schema_invalid")
     return parsed
+
+
+def bundled_schema_document(document_kind: str, version: int) -> Mapping[str, object]:
+    """Read one bundled versioned JSON Schema document without requiring validator deps."""
+    parsed_version = parse_version(version, "schema")
+    assert isinstance(parsed_version, int)
+    if not any(kind == document_kind for kind, _ver in _BUNDLED_SCHEMAS):
+        raise WireError("document_kind_unknown")
+    filename = _BUNDLED_SCHEMAS.get((document_kind, parsed_version))
+    if filename is None:
+        raise WireError("document_version_unsupported")
+    return _load_bundled_schema(filename)
 
 
 @functools.lru_cache(maxsize=1)

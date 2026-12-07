@@ -32,8 +32,11 @@ def declared_config_fields(
     registry: identity_wire.SchemaRegistry | None = None,
 ) -> frozenset[str]:
     """Return authoritative ``normalized`` field keys from the versioned JSON Schema."""
-    reg = identity_wire.default_schema_registry() if registry is None else registry
-    schema = reg.schema_for(document_kind, schema_version)
+    schema = (
+        identity_wire.bundled_schema_document(document_kind, schema_version)
+        if registry is None
+        else registry.schema_for(document_kind, schema_version)
+    )
     props = schema.get("properties")
     if not isinstance(props, dict):
         raise identity_wire.WireError("document_schema_invalid")
