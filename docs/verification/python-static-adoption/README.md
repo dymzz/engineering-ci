@@ -2,6 +2,22 @@
 
 本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
 
+## 复审 6223249670
+
+J01 的联合候选为 `f92258ae685ce986f8a76e36d02165b18e6f43c8`，两个父提交是 #192 受审 Head `b87ef78` 和已经合并 #191 的 `main` `a419bf3`。五个共同修改文件自动合并。根锁和 Dagger 模块锁均与该 `main` 一致，保留 #191 的 Schema 运行依赖、Hypothesis 测试依赖和共享配置实现。验收沿用同一 Windows 临时环境，按锁补齐缺少的五个依赖后通过标准 Python 入口。[复审](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6223249670) · [本轮原件](review-6223249670.zip)
+
+| 验收 | 实际结果 |
+| --- | --- |
+| J01 Windows 完整 Verify | 退出 `0/0`，五组通过，核心 pytest 2802 通过、8 跳过。已用标准入口读回 sealed Receipt 并核对 9 个原始子产物 |
+| J01 CI 适用性 | 相对 `a419bf3` 和 `503f2b1` 的实际 Git 候选均输出 `pyright_contracts=true`，原因为 `toolchain_inputs`。单路径对证分别覆盖 Schema、生成类型、锁和三个配置消费者 |
+| J02 固定生产 Check | Pyright `1.1.414` 使用锁定项目解释器，实际分析 17 个文件，三类诊断均为 0，Check 退出 `0` |
+| J02 同一 Check 的类型反例 | 按 #191 回执重放三类配置错误，加上原有 SourceRef 和原生退出类型错误。Dagger Check 与原生 Pyright 均退出 `1`，产生 5 条诊断，运行后已恢复工作树 |
+| J03 报告统计 | 固定版完整原生样本三类计数均为 `1`，各有一项诊断。保留原生退出 `0` 的缺项回放由 `clean` 变为 `failure / pyright_report_unavailable`。展示筛选不影响原生诊断和裁决 |
+
+本轮修订 5 个文件，新增 40 行、删除 10 行。沿用根 Pyright 配置、项目解释器准备、Dagger Check、Verify 和 `python-ci` 的原有接线。生成类型目录随项目范围一起检查。Windows 定向 pytest 261 通过、1 跳过，另有 86 个 subtest 通过。首次 pytest 临时目录位于主工作树下，隔离夹具触发 Source 绑定。原件保留该次退出及移到独立临时目录后整套通过的记录。CI 计划为本地原生证据。[#191 类型边界及反例](https://github.com/dymzz/engineering-ci/pull/191#issuecomment-7482461731) · [#191 最终对照](https://github.com/dymzz/engineering-ci/pull/191#issuecomment-7484531433)
+
+本次对账把 #191 已交付的 Schema、生成类型和配置消费接入 #162 B1、#178 C4/AC5 现有 Check。复用 F03、F04、F05、F07 的已验原件。J04 的生成漂移由 #178 承接，J05 资产身份由 #51/#53/#186 承接，J06 环境复用与成本由 #173/#54/#86/#162 D 承接，J07 Release 版本化证据由 #53/#189 承接，J08 的新候选 R0801 清册随 #167 S4 治理。其余迁移沿用各领域原任务。[#178](https://github.com/dymzz/engineering-ci/issues/178) · [#167](https://github.com/dymzz/engineering-ci/issues/167)
+
 ## 复审 6217407940
 
 本轮对应 [#192 复审](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6217407940) 的 F03。被审 Head 为 `7389797`，接线受检提交为 `6c1fb4367947dd9430f11b69ade1e1d49b95851b`。既有 `pyright-contracts` 由 Lefthook Verify 和 `python-ci` 的原生 step 消费。CI 使用共享 `CI_CHECKS` 的仓库 Source 输入、`pyright_contracts` output 与原有失败回退。[F03 原件](review-6217407940.zip)
