@@ -59,6 +59,10 @@ PYRIGHT_IMPORT_RULES = frozenset(
         "reportMissingTypeStubs",
     }
 )
+_PYRIGHT_FINDING_LEVELS = {
+    "error": ("error",),
+    "warning": ("error", "warning"),
+}
 
 # pylint encodes the emitted message categories in the exit status. 1/2/32 are
 # fatal, error and usage error; 4/8/16 are warning, refactor and convention.
@@ -246,7 +250,8 @@ def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
     args = ["--outputjson"]
     if policy["config"]:
         args += ["--project", policy["config"]]
-    if policy["level"]:
+    if policy["level"] == "information":
+        # Preserve the pinned native version's usage diagnostic for this value.
         args += ["--level", policy["level"]]
     if policy["python_path"]:
         args += ["--pythonpath", policy["python_path"]]
@@ -613,6 +618,13 @@ def static_report(
                 limitations.append(line)
                 break
     outcome, reason = CLASSIFIERS[tool](exit_code, findings, native, limitations)
+    # Project the findings after the full diagnostics have decided completeness.
+    if tool == "pyright" and (
+        severities := _PYRIGHT_FINDING_LEVELS.get(policy.get("level"))
+    ):
+        findings = [
+            finding for finding in findings if finding["severity"] in severities
+        ]
     truncated = len(structured_raw.encode("utf-8")) > MAX_NATIVE_BYTES
     return {
         "schema_version": 1,

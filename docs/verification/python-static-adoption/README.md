@@ -2,6 +2,20 @@
 
 本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
 
+## 复审 6216112514
+
+本轮以 `7322ee8` 的 [#192 回执](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6216112514) 为基线，处理 F07。复审已核销 F04 和 F05。本轮原生对照复用上一份原件的 `stub-only` 和 `migrated-warning` 输入，用配置、锁与源码摘要核对实际输入。[F07 原件](review-6216112514.zip)
+
+| 公共 `python-pyright` 调用 | 修订前 | 修订后 |
+| --- | --- | --- |
+| 缺模块源码，默认 level | `failure`，原生 JSON 有 1 条导入 warning | `failure / pyright_analysis_incomplete`，原生 JSON 和展示均有该 warning |
+| 缺模块源码，`level=error` | `clean`，原生统计记录 1 条 warning，诊断数组已被过滤 | `failure / pyright_analysis_incomplete`，原生 JSON 保留导入 warning，展示为 0 条 |
+| 普通 warning，`level=error` | `clean`，展示为 0 条 | `clean`，原生 JSON 保留普通 warning，展示为 0 条 |
+
+上述正常启动的 Pyright 调用原生退出均为 `0`，分析两个文件。普通 warning 使用 `level=warning` 时仍显示。固定版本对 `information` 的原生用法错误保持退出 `4`。同一次完整原生输出用于完整性裁决、原生报告保留和展示筛选。
+
+标准仓库 Check、锁定 Ruff 和 49 个定向 pytest 节点通过，另有 84 个 subtest 通过。原件保存调用前后的源码差分、实际命令、原生输出和 pytest 报告。资产、缓存、阶段接线和类型传播的交接见前一轮复审。
+
 ## 复审 6212039344
 
 本轮以 `6c563d3` 的 [#192 回执](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6212039344) 为基线。通过标准 Python 入口复用已准备的环境，锁定 Ruff 为 `0.16.10`。原始命令、报告、严格 Check 退出、输入文件、受检差分和 SHA256SUMS 已按同次执行保留。[复审原件](review-6212039344.zip)

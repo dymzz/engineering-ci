@@ -1373,6 +1373,8 @@ class EngineeringCi:
         import resolution defaults to the environment this check already synced.
         Unresolved imports are kept as diagnostics and reported as an explicit
         limitation; an incomplete type pass is never presented as a clean one.
+        The error and warning levels filter the report's findings. Completeness
+        is determined from the full native report from that execution.
         """
         report = await self._run_static(
             source,

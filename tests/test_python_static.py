@@ -192,8 +192,16 @@ class ArgumentTests(unittest.TestCase):
         arguments = static.pyright_arguments(policy)
         self.assertEqual(arguments[0], "--outputjson")
         self.assertEqual(arguments.count("--outputjson"), 1)
+        self.assertNotIn("--level", arguments)
         self.assertEqual(arguments[-1], "src")
         self.assertIn("/workspace/.venv/bin/python", arguments)
+
+    def test_pyright_preserves_native_validation_of_information_level(self):
+        policy = static.pyright_policy(level="information")
+        self.assertEqual(
+            static.pyright_arguments(policy),
+            ["--outputjson", "--level", "information", "."],
+        )
 
     def test_pyright_uses_configured_roots_without_an_explicit_scan_path(self):
         policy = static.pyright_policy(scan_path="", config="pyproject.toml")
@@ -254,13 +262,21 @@ class VultureSemanticsTests(unittest.TestCase):
 
 
 class PyrightSemanticsTests(unittest.TestCase):
-    def report(self, exit_code, native="", *, stderr=""):
+    def report(self, exit_code, native="", *, stderr="", level=""):
         return static.static_report(
-            static.pyright_policy("."), exit_code, stderr=stderr, native_raw=native
+            static.pyright_policy(".", level=level),
+            exit_code,
+            stderr=stderr,
+            native_raw=native,
         )
 
     def test_one_is_type_errors_and_zero_is_clean(self):
-        self.assertEqual(self.report(1, pyright_payload())["outcome"], "findings")
+        for level in ("", "error", "warning"):
+            with self.subTest(level=level):
+                report = self.report(1, pyright_payload(), level=level)
+                self.assertEqual(report["exit_code"], 1)
+                self.assertEqual(report["outcome"], "findings")
+                self.assertEqual(report["finding_count"], 1)
         self.assertEqual(self.report(0, pyright_payload(errors=0))["outcome"], "clean")
 
     def test_configuration_and_input_errors_stay_failures(self):
@@ -299,6 +315,35 @@ class PyrightSemanticsTests(unittest.TestCase):
                 self.assertEqual(report["findings"][0]["rule"], rule)
                 if outcome == "failure":
                     self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+
+                filtered = self.report(0, json.dumps(payload), level="error")
+                self.assertEqual(filtered["exit_code"], 0)
+                self.assertEqual(filtered["outcome"], outcome)
+                self.assertEqual(filtered["reason"], report["reason"])
+                self.assertEqual(filtered["limitations"], report["limitations"])
+                self.assertEqual(filtered["native_json"], payload)
+                self.assertEqual(filtered["finding_count"], 0)
+                self.assertEqual(filtered["findings"], [])
+
+    def test_warning_level_keeps_informational_import_limitations(self):
+        payload = json.loads(pyright_payload())
+        diagnostic = payload["generalDiagnostics"][0]
+        payload["generalDiagnostics"] = [
+            {**diagnostic, "severity": "warning", "rule": "reportUnusedImport"},
+            {
+                **diagnostic,
+                "severity": "information",
+                "rule": "reportMissingModuleSource",
+            },
+        ]
+        payload["summary"].update(errorCount=0, warningCount=1, informationCount=1)
+        native = json.dumps(payload)
+        report = self.report(0, native, level="warning")
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+        self.assertEqual(report["finding_count"], 1)
+        self.assertEqual(report["findings"][0]["rule"], "reportUnusedImport")
+        self.assertEqual(report["native_json"], payload)
 
     def test_missing_configured_source_makes_partial_analysis_incomplete(self):
         missing = 'File or directory "/workspace/src/contract.py" does not exist.'
@@ -783,7 +828,7 @@ class StdoutJsonChannelTests(unittest.TestCase):
                         ci._run_static(
                             object(),
                             "3.14",
-                            static.pyright_policy("src"),
+                            static.pyright_policy("src", level="error"),
                         )
                     )
                 self.assertEqual(
@@ -798,6 +843,7 @@ class StdoutJsonChannelTests(unittest.TestCase):
                 self.assertEqual(rep_pyright["findings"][0]["rule"], "reportReturnType")
                 self.assertEqual(len(calls), 1)
                 self.assertIn("--outputjson", calls[0])
+                self.assertNotIn("--level", calls[0])
                 self.assertIn(f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}", calls[0])
 
                 # Pylint stdout JSON:

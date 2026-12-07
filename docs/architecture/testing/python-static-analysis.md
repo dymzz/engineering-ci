@@ -156,6 +156,13 @@ scan is never repeated to produce a report. Streams are bounded to the last
 `observed_version` is filled only where the tool reports its own version inside
 its normal output.
 
+For Pyright, `level="error"` and `level="warning"` bound the severity of the
+reported `findings`. Their counts describe that filtered list. The adapter
+collects the full native diagnostics once and uses them for `outcome` and
+`limitations`. The unfiltered native JSON and streams remain available within
+the usual retention bounds. The pinned CLI continues to validate `information`
+and returns its native usage error for that value.
+
 ## Unresolved dependencies are a stated limit
 
 `use_project_environment` points Pyright's import resolution at the environment
