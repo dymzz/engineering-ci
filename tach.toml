@@ -60,7 +60,7 @@ depends_on = ["engineering_ci._io", "engineering_ci._paths"]
 
 [[modules]]
 path = "engineering_ci.configuration.wire"
-depends_on = ["engineering_ci.configuration.binding"]
+depends_on = ["engineering_ci.configuration.binding", "engineering_ci.identity.wire"]
 
 [[modules]]
 path = "engineering_ci.cli.download"
@@ -140,7 +140,7 @@ depends_on = ["engineering_ci.identity.digest"]
 
 [[modules]]
 path = "engineering_ci.native_producer"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.weaver_tool"]
+depends_on = ["engineering_ci.check_contract", "engineering_ci.tool_assets", "engineering_ci.weaver_tool"]
 
 [[modules]]
 path = "engineering_ci.plan_contract"

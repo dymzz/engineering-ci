@@ -52,30 +52,9 @@ MAX_CONFIG_BYTES = 1024 * 1024
 MAX_TEXT = 512
 
 _FRAMEWORKS = {"unittest", "pytest"}
-_CONFIG_KEYS = {
-    "schema_version",
-    "tach",
-    "tests_dir",
-    "src_root",
-    "framework",
-    "escalation_files",
-    "escalation_prefixes",
-    "ignored_files",
-    "ignored_prefixes",
-    "checks",
-    "module_tests",
-    "non_code_rules",
-    "prerequisites",
-    "prerequisite_actions",
-    "dependency_edges",
-    "strict_modules",
-    "coverage_required",
-    "check_scope",
-    "commit",
-    "push",
-    "effective_profile",
-    "workflow_checks",
-}
+_CONFIG_KEYS = config_wire.declared_config_fields(
+    "declared_config.selection", SCHEMA_VERSION
+)
 
 
 class SelectionError(ValueError):
@@ -853,6 +832,9 @@ def config_from_identity(identity):
         verify_ref=_verify_ref,
         build_model=_build,
         error_type=SelectionError,
+        document_kind="declared_config.selection",
+        schema_version=SCHEMA_VERSION,
+        max_bytes=MAX_CONFIG_BYTES,
     )
 
 
@@ -1147,13 +1129,13 @@ def _resolve_git_dir(root):
     return git_dir if git_dir.is_dir() else None
 
 
-def tree_content_id(root, tree, *, version=1):
+def tree_content_id(root, tree, *, version=1, observation=None):
     """Content identity of a Git tree in the selected wire version."""
     version = source_inventory.content_version({"source_tree_id_version": version})
     root = Path(root).resolve()
     try:
         if version == source_inventory.MEMBER_CONTENT_VERSION:
-            return source_inventory.git_content_id(root, tree)
+            return source_inventory.git_content_id(root, tree, observation=observation)
         if _resolve_git_dir(root) is None:
             return None
         with git_source.raw_checkout(root, tree) as (worktree, _env, _format):
@@ -1737,25 +1719,46 @@ def _pytest_source_path(path):
     return value.as_posix()
 
 
-def _pytest_source_lookup(root, tree=None):
+def _observe_tree_members(root, tree):
+    """Observe one immutable Git tree once via native git_source.observe_git_members."""
+    if not tree:
+        return None
+    try:
+        locator = git_source.locate_source(root, snapshot="commit", tree=tree)
+    except (OSError, git_source.GitSourceError):
+        return None
+    return git_source.observe_git_members(locator, include_trees=True)
+
+
+def _pytest_source_lookup_from_members(observation):
+    """Project pytest target kind lookup from one complete Git tree observation."""
+    if observation is None or observation.status != "complete":
+        raise SelectionError("pytest_target_tree_unavailable")
+    members = {".": "directory"}
+    for entry in observation.members:
+        try:
+            path = entry.path
+        except UnicodeError:
+            continue
+        members[path] = (
+            "directory"
+            if entry.mode == "040000"
+            else "file"
+            if entry.mode.startswith("100")
+            else "other"
+        )
+    return members.get
+
+
+def _pytest_source_lookup(root, tree=None, *, tree_observation=None):
     """Observe target membership in the requested Source, using Git for a Tree."""
     if tree is not None:
-        listing = _git(root, "ls-tree", "-rt", "-z", tree)
-        if listing.returncode != 0:
-            raise SelectionError("pytest_target_tree_unavailable")
-        members = {".": "directory"}
-        for row in listing.stdout.split("\0"):
-            if row:
-                metadata, path = row.split("\t", 1)
-                mode = metadata.split(" ", 1)[0]
-                members[path] = (
-                    "directory"
-                    if mode == "040000"
-                    else "file"
-                    if mode.startswith("100")
-                    else "other"
-                )
-        return members.get
+        observation = (
+            tree_observation
+            if tree_observation is not None and tree_observation.locator.tree == tree
+            else _observe_tree_members(root, tree)
+        )
+        return _pytest_source_lookup_from_members(observation)
 
     def lookup(path):
         try:
@@ -1796,22 +1799,40 @@ def _test_modules(root, tests_dir_rel, source_lookup):
     )
 
 
-def _tree_test_modules(root, tree, tests_dir_rel, source_lookup):
-    rel_dir = _normalized(tests_dir_rel).strip("/")
-    ls = _git(root, "ls-tree", "-r", "--name-only", "-z", tree, "--", rel_dir)
-    if ls.returncode != 0:
+def _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup):
+    """Project test module targets from one complete Git tree observation."""
+    if observation is None or observation.status != "complete":
         return None
+    rel_dir = _normalized(tests_dir_rel).strip("/")
+    rel_prefix = PurePosixPath(rel_dir)
     modules = []
-    for item in ls.stdout.split("\0"):
+    for entry in observation.members:
+        if entry.mode == "040000":
+            continue
+        try:
+            item = entry.path
+        except UnicodeError:
+            continue
         if not item or not item.endswith(".py"):
             continue
         p = PurePosixPath(item)
         if not p.name.startswith("test_"):
             continue
-        if not p.is_relative_to(PurePosixPath(rel_dir)):
+        if not p.is_relative_to(rel_prefix):
             continue
         modules.append(_discovered_test_target(p, source_lookup))
     return tuple(sorted(modules))
+
+
+def _tree_test_modules(
+    root, tree, tests_dir_rel, source_lookup, *, tree_observation=None
+):
+    observation = (
+        tree_observation
+        if tree_observation is not None and tree_observation.locator.tree == tree
+        else _observe_tree_members(root, tree)
+    )
+    return _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup)
 
 
 def _configured_pytest_target(target, lookup):
@@ -2044,7 +2065,16 @@ def _escalated(
     )
 
 
-def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None):
+def select(
+    changes,
+    config,
+    *,
+    root,
+    full=False,
+    tach_graph=None,
+    all_tests=None,
+    tree_observation=None,
+):
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
         raise SelectionError(changes.source_refusal)
@@ -2182,28 +2212,53 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             base_prerequisites=frozenset(),
         )
     exec_tree = getattr(changes, "execution_tree", None)
-    tree_in_odb = (
-        bool(exec_tree)
-        and _git(root, "cat-file", "-e", f"{exec_tree}^{{tree}}").returncode == 0
-    )
+    tree_obs = None
+    if exec_tree:
+        if tree_observation is not None and tree_observation.locator.tree == exec_tree:
+            tree_obs = tree_observation
+        else:
+            tree_obs = _observe_tree_members(root, exec_tree)
+    tree_in_odb = tree_obs is not None and tree_obs.status == "complete"
+    if (
+        exec_tree
+        and not tree_in_odb
+        and (
+            (
+                tree_obs is not None
+                and (
+                    tree_obs.status == "partial"
+                    or tree_obs.reason == "git_members_unreadable"
+                )
+            )
+            or _git(root, "cat-file", "-e", f"{exec_tree}^{{tree}}").returncode == 0
+        )
+    ):
+        raise SelectionError("pytest_target_tree_unavailable")
     source_lookup = (
-        _pytest_source_lookup(root, exec_tree if tree_in_odb else None)
+        (
+            _pytest_source_lookup_from_members(tree_obs)
+            if tree_in_odb
+            else _pytest_source_lookup(root, None)
+        )
         if config.framework == "pytest"
         else None
     )
+    tree_member_paths = None
     if tree_in_odb:
-        tree_tests = _tree_test_modules(
-            root, exec_tree, config.tests_dir, source_lookup
+        tree_tests = _tree_test_modules_from_members(
+            tree_obs, config.tests_dir, source_lookup
         )
-        resolved_all_tests = (
-            tree_tests
-            if tree_tests is not None
-            else (
-                tuple(all_tests)
-                if all_tests is not None
-                else _test_modules(root, config.tests_dir, source_lookup)
-            )
-        )
+        if tree_tests is None:
+            raise SelectionError("pytest_target_tree_unavailable")
+        resolved_all_tests = tree_tests
+        tree_member_paths = set()
+        for entry in tree_obs.members:
+            if entry.mode == "040000":
+                continue
+            try:
+                tree_member_paths.add(entry.path)
+            except UnicodeError:
+                continue
     elif all_tests is not None:
         resolved_all_tests = tuple(all_tests)
     else:
@@ -2289,9 +2344,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             elif path in deleted_set:
                 is_deleted_test = True
             elif tree_in_odb:
-                is_deleted_test = (
-                    _git(root, "cat-file", "-e", f"{exec_tree}:{path}").returncode != 0
-                )
+                is_deleted_test = path not in tree_member_paths
             else:
                 is_deleted_test = (
                     True
@@ -3192,6 +3245,7 @@ def _ref_source_snapshot(
     entry,
     sources_identity=None,
     content_version=1,
+    tree_observation=None,
 ):
     """Build a tamper-evident per-Ref source snapshot bound to the target tree."""
     tree = ref.get("tree")
@@ -3203,23 +3257,41 @@ def _ref_source_snapshot(
     source_tree_id = None
     if ref_action == "delete":
         source_origin = "ref_deleted"
-    elif tree and _git(root, "cat-file", "-e", f"{tree}^{{tree}}").returncode == 0:
-        source_tree_id = tree_content_id(root, tree, version=content_version)
-        source_origin = "git_target_tree" if source_tree_id else "unverifiable"
-        cat = _git(root, "cat-file", "-p", f"{tree}:{_normalized(config.tach)}")
-        if cat.returncode == 0:
-            tach_sha256 = hashlib.sha256(cat.stdout.encode("utf-8")).hexdigest()
-            try:
-                tg = _tach_graph_text(cat.stdout)
-                tach_graph_digest = f"sha256:{_json_sha256({'modules': list(tg[0]), 'reverse': {k: list(v) for k, v in sorted(tg[1].items())}})}"
-            except SelectionError:
-                tach_graph_digest = None
-        lookup = (
-            _pytest_source_lookup(root, tree) if config.framework == "pytest" else None
+    elif tree:
+        obs = (
+            tree_observation
+            if tree_observation is not None and tree_observation.locator.tree == tree
+            else _observe_tree_members(root, tree)
         )
-        tree_tests = _tree_test_modules(root, tree, config.tests_dir, lookup)
-        tests_modules = list(tree_tests) if tree_tests is not None else []
-        tests_digest = f"sha256:{_json_sha256(tests_modules)}"
+        if obs is not None and obs.status == "complete":
+            source_tree_id = tree_content_id(
+                root, tree, version=content_version, observation=obs
+            )
+            source_origin = "git_target_tree" if source_tree_id else "unverifiable"
+            tach_rel = _normalized(config.tach)
+            has_tach = any(
+                member.mode != "040000" and member.raw_path == os.fsencode(tach_rel)
+                for member in obs.members
+            )
+            if has_tach:
+                cat = _git(root, "cat-file", "-p", f"{tree}:{tach_rel}")
+                if cat.returncode == 0:
+                    tach_sha256 = hashlib.sha256(cat.stdout.encode("utf-8")).hexdigest()
+                    try:
+                        tg = _tach_graph_text(cat.stdout)
+                        tach_graph_digest = f"sha256:{_json_sha256({'modules': list(tg[0]), 'reverse': {k: list(v) for k, v in sorted(tg[1].items())}})}"
+                    except SelectionError:
+                        tach_graph_digest = None
+            lookup = (
+                _pytest_source_lookup_from_members(obs)
+                if config.framework == "pytest"
+                else None
+            )
+            tree_tests = _tree_test_modules_from_members(obs, config.tests_dir, lookup)
+            tests_modules = list(tree_tests) if tree_tests is not None else []
+            tests_digest = f"sha256:{_json_sha256(tests_modules)}"
+        else:
+            source_origin = "unverifiable"
     else:
         source_origin = "unverifiable"
     selection_digest = _selection_entry_digest(
@@ -3634,36 +3706,52 @@ def per_ref_selections_and_scopes(
         if not isinstance(ref, dict):
             continue
         ref_cs = ref_changeset(root, ref)
-        ref_sel = select(
-            ref_cs,
-            config,
-            root=root,
-            full=full,
-            tach_graph=tach_graph,
-            all_tests=all_tests,
+        tree = ref.get("tree")
+        ref_tree_obs = (
+            _observe_tree_members(root, tree)
+            if ref.get("ref_action") != "delete" and tree
+            else None
         )
+        tree_ok = ref_tree_obs is not None and ref_tree_obs.status == "complete"
+        if ref.get("ref_action") != "delete" and not tree_ok:
+            ref_sel = Selection(
+                changeset=ref_cs,
+                tests=(),
+                checks=(),
+                status="blocked",
+                escalated=True,
+                reasons={},
+            )
+        else:
+            ref_sel = select(
+                ref_cs,
+                config,
+                root=root,
+                full=full,
+                tach_graph=tach_graph,
+                all_tests=all_tests,
+                tree_observation=ref_tree_obs,
+            )
         config_binding = _ref_config_binding(
             root,
-            ref.get("tree"),
+            tree,
             config_path or root / "ci-selection.toml",
             hygiene_config_path,
             sources_config_path,
             ref_action=ref.get("ref_action"),
             bound_configs=bound_configs,
         )
-        if ref.get("ref_action") != "delete":
-            tree = ref.get("tree")
-            tree_ok = (
-                bool(tree)
-                and _git(root, "cat-file", "-e", f"{tree}^{{tree}}").returncode == 0
-            )
-            if not tree_ok and config_binding["status"] != "unverifiable":
-                config_binding = {
-                    **config_binding,
-                    "status": "unverifiable",
-                    "mismatched": list(config_binding["mismatched"])
-                    + ["target_tree_missing"],
-                }
+        if (
+            ref.get("ref_action") != "delete"
+            and not tree_ok
+            and config_binding["status"] != "unverifiable"
+        ):
+            config_binding = {
+                **config_binding,
+                "status": "unverifiable",
+                "mismatched": list(config_binding["mismatched"])
+                + ["target_tree_missing"],
+            }
         binding_ok = config_binding["status"] in {
             "verified",
             "event_shared",
@@ -3752,6 +3840,7 @@ def per_ref_selections_and_scopes(
             entry=entry,
             sources_identity=sources_identity,
             content_version=content_version,
+            tree_observation=ref_tree_obs,
         )
         per_ref_entries.append(entry)
         per_ref_scopes.append(ref_scope)

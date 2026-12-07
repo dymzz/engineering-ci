@@ -24,21 +24,7 @@ from .identity.digest import DigestDomain, canonical_digest
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-sources-report"
 MAX_CONFIG_BYTES = 1024 * 1024
-_KEYS = {
-    "schema_version",
-    "manifest",
-    "entries_key",
-    "path_field",
-    "sha256_field",
-    "size_field",
-    "acquired_roots",
-    "exempt_paths",
-    "environment_prefixes",
-    "require_text_unset",
-    "require_acquired_roots",
-    "environment_requires_no_digest",
-    "require_under_acquired_roots",
-}
+_KEYS = config_wire.declared_config_fields("declared_config.sources", SCHEMA_VERSION)
 
 
 class SourcesError(ValueError):
@@ -224,6 +210,9 @@ def config_from_identity(identity):
         build_model=_config_from_values,
         error_type=SourcesError,
         invalid_code="config_invalid",
+        document_kind="declared_config.sources",
+        schema_version=SCHEMA_VERSION,
+        max_bytes=MAX_CONFIG_BYTES,
     )
 
 

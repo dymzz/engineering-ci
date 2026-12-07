@@ -51,6 +51,7 @@ class ToolAccessRef:
     access_id: str
     authority: str = "eci_local_entry"
     group_id: str | None = None
+    tool_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class PreparedToolAsset:
     tool_identity: check_contract.ToolIdentity
     cache_scope: str
     executable_path: str | None = None
+    executable_sha256: str | None = None
     admission_ref: str | None = None
     admission_verified: bool = False
     computation_cache_key: None = None
@@ -116,6 +118,7 @@ def _coerce_access_ref(value: ToolAccessRef | Mapping[str, object]) -> ToolAcces
             access_id=value["access_id"],  # type: ignore[arg-type]
             authority=value.get("authority", "eci_local_entry"),  # type: ignore[arg-type]
             group_id=value.get("group_id"),  # type: ignore[arg-type]
+            tool_id=value.get("tool_id"),  # type: ignore[arg-type]
         )
     raise ToolAssetError("tool_access_ref_invalid")
 
@@ -126,6 +129,7 @@ def bind_prepared_asset(
     *,
     cache_scope: str = "tool_install_cache",
     executable_path: str | None = None,
+    executable_sha256: str | None = None,
     admission_ref: str | None = None,
 ) -> PreparedToolAsset:
     """Bind one verified prepared tool asset to an invocation access entry.
@@ -133,6 +137,8 @@ def bind_prepared_asset(
     Enforces separation between:
     - Check IDs vs ToolAsset ``tool_id`` / ``access_id``
     - ``eci_pinned_asset`` / ``eci_local_entry`` vs Runtime #27 ``runtime_tool_asset`` / ``runtime_tool_access``
+    - Authoritative Runtime ``ToolAccess.tool_id`` == ``ToolAsset.tool_id`` correlation
+    - Archive/package ``artifact_sha256`` vs extracted ``executable_sha256``
     - Tool-installation cache (``cache_scope``) vs computation cache and T2 evidence
     - Preparation vs independent #57 protected admission (``admission_verified`` stays ``False``)
     """
@@ -163,6 +169,18 @@ def bind_prepared_asset(
         if access_ref.group_id is not None
         else None
     )
+    access_tool_id = (
+        _require_text(access_ref.tool_id, "tool_access_tool_id_invalid")
+        if access_ref.tool_id is not None
+        else None
+    )
+    if authority == "runtime_tool_access":
+        if access_tool_id is None:
+            raise ToolAssetError("runtime_access_tool_id_missing")
+        if access_tool_id != tool_id:
+            raise ToolAssetError("runtime_access_tool_id_mismatch")
+    elif access_tool_id is not None and access_tool_id != tool_id:
+        raise ToolAssetError("tool_access_tool_id_mismatch")
 
     if not isinstance(cache_scope, str) or cache_scope not in TOOL_CACHE_SCOPES:
         raise ToolAssetError("tool_cache_scope_invalid")
@@ -172,6 +190,13 @@ def bind_prepared_asset(
         if executable_path is not None
         else None
     )
+    resolved_exe_sha = None
+    if executable_sha256 is not None:
+        resolved_exe_sha = _require_text(
+            executable_sha256, "tool_executable_sha256_invalid"
+        )
+        if not _HEX_SHA256.fullmatch(resolved_exe_sha):
+            raise ToolAssetError("tool_executable_sha256_invalid")
     resolved_admission_ref = (
         _require_text(admission_ref, "tool_admission_ref_invalid")
         if admission_ref is not None
@@ -204,6 +229,7 @@ def bind_prepared_asset(
         access_id=access_id,
         authority=authority,
         group_id=group_id,
+        tool_id=access_tool_id,
     )
     return PreparedToolAsset(
         asset=normalized_asset,
@@ -211,8 +237,80 @@ def bind_prepared_asset(
         tool_identity=identity,
         cache_scope=cache_scope,
         executable_path=resolved_exe,
+        executable_sha256=resolved_exe_sha,
         admission_ref=resolved_admission_ref,
         admission_verified=False,
         computation_cache_key=None,
         t2_evidence_eligible=False,
+    )
+
+
+def project_observed_tool_ref(
+    access_id: str,
+    *,
+    pinned_asset: ToolAssetRef | Mapping[str, object] | None = None,
+    observed_artifact_sha256: str | None = None,
+    observed_version: str | None = None,
+    executable: str | None = None,
+    executable_sha256: str | None = None,
+    runtime_asset: ToolAssetRef | Mapping[str, object] | None = None,
+    runtime_access: ToolAccessRef | Mapping[str, object] | None = None,
+    cache_scope: str = "tool_install_cache",
+) -> tuple[dict[str, object], PreparedToolAsset | None]:
+    """Project an observed tool invocation onto ``check_contract.tool_ref``.
+
+    - When Runtime #27 ``runtime_asset`` / ``runtime_access`` records are provided,
+      enforces strict ``ToolAccess.tool_id == ToolAsset.tool_id`` correlation and
+      fail-closed mismatch rejection.
+    - When an ECI ``pinned_asset`` is provided, binds the verified asset only when
+      the observed archive digest (and observed version, if recorded) match the pin;
+      otherwise preserves degraded unverified ``eci_local_entry`` semantics without
+      claiming a verified ``tool_id``.
+    """
+    if runtime_asset is not None or runtime_access is not None:
+        if runtime_asset is None or runtime_access is None:
+            raise ToolAssetError("runtime_tool_binding_incomplete")
+        bound = bind_prepared_asset(
+            runtime_asset,
+            runtime_access,
+            cache_scope=cache_scope,
+            executable_path=executable,
+            executable_sha256=executable_sha256,
+        )
+        if bound.access.authority != "runtime_tool_access":
+            raise ToolAssetError("runtime_access_authority_required")
+        if (
+            observed_artifact_sha256 is not None
+            and observed_artifact_sha256 != bound.asset.artifact_sha256
+        ):
+            raise ToolAssetError("runtime_asset_digest_mismatch")
+        if observed_version is not None and observed_version != bound.asset.version:
+            raise ToolAssetError("runtime_asset_version_mismatch")
+        return bound.to_tool_ref(), bound
+
+    if pinned_asset is not None:
+        pinned = _coerce_asset_ref(pinned_asset)
+        version_ok = observed_version is None or observed_version == pinned.version
+        if observed_artifact_sha256 == pinned.artifact_sha256 and version_ok:
+            bound = bind_prepared_asset(
+                pinned,
+                ToolAccessRef(
+                    access_id=access_id,
+                    authority="eci_local_entry",
+                    tool_id=pinned.tool_id,
+                ),
+                cache_scope=cache_scope,
+                executable_path=executable,
+                executable_sha256=executable_sha256,
+            )
+            return bound.to_tool_ref(), bound
+
+    return (
+        check_contract.tool_ref(
+            access_id,
+            executable=executable,
+            version=observed_version,
+            artifact_sha256=observed_artifact_sha256,
+        ),
+        None,
     )

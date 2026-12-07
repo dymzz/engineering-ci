@@ -160,3 +160,129 @@ def test_verify_report_and_hooks_reject_duplicate_or_nonfinite_json(tmp_path, ra
     event_path.write_bytes(raw)
     with pytest.raises(hooks.HookEventError, match="event_payload_invalid"):
         hooks.load_event(event_path)
+
+
+def test_r4_versioned_schema_registry_reuses_compiled_validators_and_local_refs():
+    """R4: Versioned schemas compile/reuse validators with controlled local URN $ref only."""
+    reg = wire.default_schema_registry()
+    v1_a = reg.validator_for("declared_config.hygiene", 1)
+    v1_b = reg.validator_for("declared_config.hygiene", 1)
+    assert v1_a is v1_b
+    assert (
+        reg.schema_id("declared_config.hygiene", 1)
+        == "urn:engineering-ci:schema:declared_config.hygiene:v1"
+    )
+
+    custom = wire.SchemaRegistry(
+        resources_by_uri={
+            "urn:test:common:v1": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "urn:test:common:v1",
+                "$defs": {
+                    "token": {"type": "string", "minLength": 1},
+                },
+            }
+        },
+        schemas={
+            ("demo", 1): {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "urn:test:demo:v1",
+                "type": "object",
+                "required": ["kind", "schema_version", "value"],
+                "additionalProperties": False,
+                "properties": {
+                    "kind": {"const": "demo"},
+                    "schema_version": {"type": "integer", "const": 1},
+                    "value": {"$ref": "urn:test:common:v1#/$defs/token"},
+                    "count": {"type": "integer", "minimum": 0},
+                },
+            },
+            ("demo", 2): {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "urn:test:demo:v2",
+                "type": "object",
+                "required": ["kind", "schema_version", "value", "v2_flag"],
+                "additionalProperties": False,
+                "properties": {
+                    "kind": {"const": "demo"},
+                    "schema_version": {"type": "integer", "const": 2},
+                    "value": {"$ref": "urn:test:common:v1#/$defs/token"},
+                    "v2_flag": {"type": "boolean"},
+                },
+            },
+        },
+    )
+
+    raw_v1 = b'{"kind":"demo","schema_version":1,"value":"ok","count":3}'
+    dec_v1 = wire.decode_document(
+        raw_v1, "demo", 1, max_bytes=len(raw_v1), registry=custom
+    )
+    assert dec_v1.raw_sha256 == hashlib.sha256(raw_v1).hexdigest()
+    assert dec_v1.schema_id == "urn:test:demo:v1"
+    assert dec_v1.schema_version == 1
+
+    raw_v2 = b'{"kind":"demo","schema_version":2,"value":"ok","v2_flag":true}'
+    dec_v2 = wire.decode_document(
+        raw_v2, "demo", max_bytes=len(raw_v2), registry=custom
+    )
+    assert dec_v2.schema_id == "urn:test:demo:v2"
+    assert dec_v2.schema_version == 2
+
+    # Strict Python int check rejects float (1.0) and bool (True) even inside JSON Schema integer fields.
+    for bad_int in (
+        b'{"kind":"demo","schema_version":1,"value":"ok","count":1.0}',
+        b'{"kind":"demo","schema_version":1,"value":"ok","count":true}',
+    ):
+        with pytest.raises(wire.WireError, match="document_shape_invalid"):
+            wire.decode_document(
+                bad_int, "demo", 1, max_bytes=len(bad_int), registry=custom
+            )
+
+    # Distinct unknown kind / unsupported version / invalid shape error codes.
+    with pytest.raises(wire.WireError, match="document_kind_unknown"):
+        wire.decode_document(
+            b'{"kind":"unregistered","schema_version":1}',
+            "unregistered",
+            1,
+            max_bytes=1024,
+            registry=custom,
+        )
+    with pytest.raises(wire.WireError, match="document_version_unsupported"):
+        wire.decode_document(
+            b'{"kind":"demo","schema_version":3,"value":"ok"}',
+            "demo",
+            max_bytes=1024,
+            registry=custom,
+        )
+    with pytest.raises(wire.WireError, match="document_shape_invalid"):
+        wire.decode_document(
+            b'{"kind":"demo","schema_version":1,"value":"","extra":1}',
+            "demo",
+            1,
+            max_bytes=1024,
+            registry=custom,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "https://example.invalid/schema.json",
+        "http://127.0.0.1/schema.json",
+        "file:///etc/passwd",
+        "../common.v1.schema.json",
+        "urn:test:unregistered:v1#/$defs/missing",
+    ],
+)
+def test_r4_external_or_unregistered_schema_refs_are_refused(bad_ref):
+    """R4: Controlled local URN registry never resolves external, relative, or unregistered $ref."""
+    with pytest.raises(wire.WireError, match="document_schema_ref_disallowed"):
+        wire.SchemaRegistry(
+            schemas={
+                ("blocked", 1): {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "urn:test:blocked:v1",
+                    "$ref": bad_ref,
+                }
+            }
+        )

@@ -321,10 +321,23 @@ def content_id(inventory, *, version):
     return digest.hexdigest()
 
 
-def git_content_id(root, tree):
+def git_content_id(root, tree, *, observation=None):
     """Frame native Tree membership and raw ODB bytes in the current version."""
-    locator = git_source.locate_source(root, snapshot="commit", tree=tree)
-    observation = git_source.observe_git_members(locator)
+    if observation is None:
+        locator = git_source.locate_source(root, snapshot="commit", tree=tree)
+        observation = git_source.observe_git_members(locator)
+    else:
+        if observation.status != "complete" or observation.locator.tree != tree:
+            raise SourcePathError(
+                observation.reason or "git_members_unreadable", Path(root)
+            )
+        locator = observation.locator
+        if any(member.kind == "tree" for member in observation.members):
+            observation = observation._replace(
+                members=tuple(
+                    member for member in observation.members if member.kind != "tree"
+                )
+            )
     facts = git_source.read_blob_facts(observation)
     members = tuple(
         MemberObservation(

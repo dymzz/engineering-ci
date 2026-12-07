@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -376,7 +375,7 @@ class TestProjectInvocationEnv:
             tool_environment.project_invocation_env({}, mode="consumer_isolation")
 
 
-class TestPythonVersionAlignmentAndDnsPreflight:
+class TestPythonVersionAlignment:
     def test_bind_environment_checks_python_version_pin_alignment(self, tmp_path: Path):
         repo = tmp_path / "repo"
         repo.mkdir()
@@ -462,35 +461,6 @@ class TestPythonVersionAlignmentAndDnsPreflight:
         assert ready.actual_version == "0.16.10"
         assert ready.pin_source == "pyproject.toml"
 
-    def test_dns_preflight_separates_scopes_and_records_errors(self):
-        def fake_resolver(host, port, type=0):
-            if host == "pypi.org":
-                return [(socket.AF_INET, type, 6, "", ("151.101.0.223", port))]
-            raise socket.gaierror("name resolution failed")
-
-        results = tool_environment.diagnose_dns_preflight(
-            ["pypi.org", "unreachable.invalid"],
-            scope="uv",
-            resolver=fake_resolver,
-        )
-        assert len(results) == 2
-        assert results[0] == tool_environment.DnsPreflightResult(
-            scope="uv",
-            host="pypi.org",
-            reachable=True,
-            addresses=("151.101.0.223",),
-            error=None,
-        )
-        assert results[1].scope == "uv"
-        assert results[1].reachable is False
-        assert results[1].addresses == ()
-        assert results[1].error
-
-        with pytest.raises(
-            tool_environment.ToolEnvironmentError, match="DNS preflight"
-        ):
-            tool_environment.diagnose_dns_preflight(["pypi.org"], scope="invalid")
-
 
 class TestPreparedToolAsset:
     def test_bind_prepared_asset_accepts_eci_pinned_and_runtime_tool_access(self):
@@ -539,11 +509,16 @@ class TestPreparedToolAsset:
                 "access_id": "trivy.scan",
                 "authority": "runtime_tool_access",
                 "group_id": "security",
+                "tool_id": "trivy",
             },
             cache_scope="runtime_asset_cache",
+            executable_sha256=SHA_A,
         )
         assert runtime_bound.access.authority == "runtime_tool_access"
         assert runtime_bound.access.group_id == "security"
+        assert runtime_bound.access.tool_id == "trivy"
+        assert runtime_bound.asset.artifact_sha256 == SHA_B
+        assert runtime_bound.executable_sha256 == SHA_A
         assert runtime_bound.to_tool_identity().access_id == "trivy.scan"
 
     @pytest.mark.parametrize(
@@ -560,8 +535,38 @@ class TestPreparedToolAsset:
                     "authority": "runtime_tool_access",
                     "access_id": "trivy.scan",
                     "tool_id_source": "eci_pinned_asset",
+                    "access_tool_id": "ruff",
                 },
                 "tool_asset_source_mismatch",
+            ),
+            (
+                {
+                    "authority": "runtime_tool_access",
+                    "access_id": "trivy.scan",
+                    "tool_id_source": "runtime_tool_asset",
+                },
+                "runtime_access_tool_id_missing",
+            ),
+            (
+                {
+                    "authority": "runtime_tool_access",
+                    "access_id": "trivy.scan",
+                    "tool_id_source": "runtime_tool_asset",
+                    "access_tool_id": "trivy",
+                },
+                "runtime_access_tool_id_mismatch",
+            ),
+            (
+                {
+                    "access_tool_id": "other-tool",
+                },
+                "tool_access_tool_id_mismatch",
+            ),
+            (
+                {
+                    "executable_sha256": "not-a-digest",
+                },
+                "tool_executable_sha256_invalid",
             ),
         ],
     )
@@ -580,15 +585,126 @@ class TestPreparedToolAsset:
             "access_id": "ruff/check",
             "authority": "eci_local_entry",
         }
+        overrides = dict(overrides)
         cache_scope = overrides.pop("cache_scope", "tool_install_cache")
+        executable_sha256 = overrides.pop("executable_sha256", None)
+        access_tool_id = overrides.pop("access_tool_id", None)
+        if access_tool_id is not None:
+            access["tool_id"] = access_tool_id
         for key, value in overrides.items():
             if key in asset:
                 asset[key] = value
             else:
                 access[key] = value
         with pytest.raises(tool_assets.ToolAssetError) as exc_info:
-            tool_assets.bind_prepared_asset(asset, access, cache_scope=cache_scope)
+            tool_assets.bind_prepared_asset(
+                asset,
+                access,
+                cache_scope=cache_scope,
+                executable_sha256=executable_sha256,
+            )
         assert exc_info.value.code == expected_code
+
+    def test_project_observed_tool_ref_separates_runtime_pinned_and_unverified_paths(
+        self,
+    ):
+        pinned = tool_assets.ToolAssetRef(
+            tool_id="weaver",
+            tool_id_source="eci_pinned_asset",
+            version="0.28.0",
+            platform="linux/amd64",
+            source="https://example.invalid/weaver.tar.xz",
+            artifact_sha256=SHA_A,
+        )
+        # 1. Exact pin match binds verified eci_pinned_asset and keeps executable digest separate.
+        ref, bound = tool_assets.project_observed_tool_ref(
+            "weaver/registry-check",
+            pinned_asset=pinned,
+            observed_artifact_sha256=SHA_A,
+            observed_version="0.28.0",
+            executable="/usr/local/bin/weaver",
+            executable_sha256=SHA_B,
+            cache_scope="dagger_tooling_cache",
+        )
+        assert bound is not None
+        assert bound.asset.artifact_sha256 == SHA_A
+        assert bound.executable_sha256 == SHA_B
+        assert ref["tool_id"] == "weaver"
+        assert ref["tool_id_source"] == "eci_pinned_asset"
+        assert ref["authority"] == "eci_local_entry"
+        assert ref["artifact_sha256"] == SHA_A
+
+        # 2. Digest or version mismatch degrades cleanly to unverified eci_local_entry.
+        unverified_digest, bound_none = tool_assets.project_observed_tool_ref(
+            "weaver/registry-check",
+            pinned_asset=pinned,
+            observed_artifact_sha256=SHA_B,
+            observed_version="0.28.0",
+        )
+        assert bound_none is None
+        assert unverified_digest["authority"] == "eci_local_entry"
+        assert unverified_digest["tool_id"] is None
+        assert unverified_digest["tool_id_source"] is None
+        assert unverified_digest["artifact_sha256"] == SHA_B
+
+        unverified_ver, bound_none_ver = tool_assets.project_observed_tool_ref(
+            "weaver/registry-check",
+            pinned_asset=pinned,
+            observed_artifact_sha256=SHA_A,
+            observed_version="0.27.0",
+        )
+        assert bound_none_ver is None
+        assert unverified_ver["tool_id"] is None
+        assert unverified_ver["tool_id_source"] is None
+
+        # 3. Runtime #27 adopter enforces authoritative ToolAccess.tool_id == ToolAsset.tool_id.
+        rt_asset = {
+            "tool_id": "weaver",
+            "tool_id_source": "runtime_tool_asset",
+            "version": "0.28.0",
+            "platform": "linux/amd64",
+            "source": "runtime_registry",
+            "artifact_sha256": SHA_A,
+        }
+        rt_access = {
+            "access_id": "runtime.weaver.check",
+            "authority": "runtime_tool_access",
+            "tool_id": "weaver",
+            "group_id": "semconv",
+        }
+        rt_ref, rt_bound = tool_assets.project_observed_tool_ref(
+            "weaver/registry-check",
+            pinned_asset=pinned,
+            observed_artifact_sha256=SHA_A,
+            observed_version="0.28.0",
+            runtime_asset=rt_asset,
+            runtime_access=rt_access,
+            cache_scope="runtime_asset_cache",
+        )
+        assert rt_bound is not None
+        assert rt_ref["authority"] == "runtime_tool_access"
+        assert rt_ref["tool_id_source"] == "runtime_tool_asset"
+        assert rt_ref["access_id"] == "runtime.weaver.check"
+
+        with pytest.raises(tool_assets.ToolAssetError) as mismatch:
+            tool_assets.project_observed_tool_ref(
+                "weaver/registry-check",
+                observed_artifact_sha256=SHA_A,
+                observed_version="0.28.0",
+                runtime_asset=rt_asset,
+                runtime_access={**rt_access, "tool_id": "other"},
+            )
+        assert mismatch.value.code == "runtime_access_tool_id_mismatch"
+
+        with pytest.raises(tool_assets.ToolAssetError) as digest_err:
+            tool_assets.project_observed_tool_ref(
+                "weaver/registry-check",
+                observed_artifact_sha256=SHA_B,
+                observed_version="0.28.0",
+                runtime_asset=rt_asset,
+                runtime_access=rt_access,
+            )
+        assert digest_err.value.code == "runtime_asset_digest_mismatch"
 
     @given(
         tool_id=st.from_regex(r"[a-z0-9][a-z0-9._-]{0,20}", fullmatch=True),

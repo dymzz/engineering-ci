@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:engineering-ci:schema:common:v1",
+  "title": "Engineering CI Common Wire Definitions v1",
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "prefixed_sha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "sha256_or_prefixed": {
+      "type": "string",
+      "pattern": "^(sha256:)?[0-9a-f]{64}$"
+    },
+    "non_empty_string": {
+      "type": "string",
+      "minLength": 1
+    },
+    "positive_int": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "string_array": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "non_empty_string_array": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/non_empty_string"
+      }
+    },
+    "config_ref": {
+      "type": "object",
+      "required": ["name", "version", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "version": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/positive_int"
+            },
+            {
+              "$ref": "#/$defs/non_empty_string"
+            }
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_or_prefixed"
+        },
+        "path": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "declared_config_base": {
+      "type": "object",
+      "required": ["normalized"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "path": {
+          "type": ["string", "null"]
+        },
+        "sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schema_version": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/positive_int"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_scope": {
+          "type": ["string", "null"]
+        },
+        "normalized": {
+          "type": "object"
+        },
+        "effective_config_ref": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/config_ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_check_config_ref": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/config_ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

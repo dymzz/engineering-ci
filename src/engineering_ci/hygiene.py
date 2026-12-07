@@ -41,15 +41,9 @@ SUPPORTED_CHECKS = (*_DEFAULT_CHECKS, "tach_external")
 _DEPENDENCY_FILES = frozenset(
     {"uv.lock", "poetry.lock", "pdm.lock", "requirements.txt"}
 )
-_TOP_KEYS = {
-    "schema_version",
-    "checks",
-    "docs",
-    "lychee",
-    "forwarding",
-    "vulture",
-    "tach",
-}
+_TOP_KEYS = config_wire.declared_config_fields(
+    "declared_config.hygiene", SCHEMA_VERSION
+)
 
 
 class HygieneError(ValueError):
@@ -492,6 +486,9 @@ def config_from_identity(identity):
         verify_roundtrip=lambda model, normalized: (
             _normalize_config(model) == normalized
         ),
+        document_kind="declared_config.hygiene",
+        schema_version=SCHEMA_VERSION,
+        max_bytes=MAX_CONFIG_BYTES,
     )
 
 

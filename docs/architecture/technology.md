@@ -18,6 +18,7 @@ relationships only. Maintenance rules: [documentation conventions](../convention
 | Technology | Status | Scope | Integration |
 | --- | --- | --- | --- |
 | Python | adopted | runtime | [python](integrations/python.md#python) |
+| jsonschema and referencing | adopted | runtime — versioned Draft 2020-12 wire validation and controlled local `$ref` resolution | [python](integrations/python.md#jsonschema-and-referencing) |
 | uv and uv_build | adopted | build, development, CI | [python](integrations/python.md#uv-and-uv_build) |
 | pytest | adopted | development, CI | [python](integrations/python.md#pytest) |
 | Hypothesis | adopted | wire contract properties in the development test suite | [python](integrations/python.md#hypothesis) |

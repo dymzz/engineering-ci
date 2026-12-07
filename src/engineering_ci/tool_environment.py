@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import sysconfig
@@ -37,7 +36,6 @@ ECI_BOUND_ENV_MARKERS: tuple[str, ...] = (
     "ECI_BOUND_HOOK_PREFLIGHT",
 )
 
-DNS_PREFLIGHT_SCOPES: frozenset[str] = frozenset({"host", "container", "dagger", "uv"})
 INVOCATION_ENV_MODES: frozenset[str] = frozenset(
     {"clean_tool", "pytest_session", "consumer_isolation"}
 )
@@ -106,17 +104,6 @@ class ProjectedInvocationEnv:
 
     def to_dict(self) -> dict[str, str]:
         return dict(self.env)
-
-
-@dataclass(frozen=True)
-class DnsPreflightResult:
-    """Read-only DNS reachability probe scoped to host/container/dagger/uv."""
-
-    scope: str
-    host: str
-    reachable: bool
-    addresses: tuple[str, ...] = ()
-    error: str | None = None
 
 
 def _python_version_major_minor(raw: str | None) -> str | None:
@@ -1007,61 +994,6 @@ def project_invocation_env(
         stripped_env_roots=tuple(stripped_envs),
         preserved_uv_environment=kept_uv_env,
     )
-
-
-def diagnose_dns_preflight(
-    hosts: Sequence[str],
-    *,
-    scope: str = "host",
-    resolver: Callable[..., Sequence[tuple[object, ...]]] = socket.getaddrinfo,
-) -> tuple[DnsPreflightResult, ...]:
-    """Run read-only DNS preflight probes separated by host/container/dagger/uv scope."""
-    if scope not in DNS_PREFLIGHT_SCOPES:
-        raise ToolEnvironmentError(
-            f"unsupported DNS preflight scope: {scope}",
-            code="unsupported_dns_scope",
-        )
-    results: list[DnsPreflightResult] = []
-    for raw_host in hosts:
-        host = raw_host.strip() if isinstance(raw_host, str) else ""
-        if not host:
-            raise ToolEnvironmentError(
-                "DNS preflight host must be a non-empty string",
-                code="invalid_dns_host",
-            )
-        try:
-            infos = resolver(host, 443, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            results.append(
-                DnsPreflightResult(
-                    scope=scope,
-                    host=host,
-                    reachable=False,
-                    addresses=(),
-                    error=str(exc),
-                )
-            )
-            continue
-        addresses = tuple(
-            dict.fromkeys(
-                str(entry[4][0])
-                for entry in infos
-                if len(entry) >= 5
-                and isinstance(entry[4], tuple)
-                and entry[4]
-                and isinstance(entry[4][0], str)
-            )
-        )
-        results.append(
-            DnsPreflightResult(
-                scope=scope,
-                host=host,
-                reachable=bool(addresses),
-                addresses=addresses,
-                error=None if addresses else "no addresses returned",
-            )
-        )
-    return tuple(results)
 
 
 def _tool_env_entry(arguments: Sequence[str]) -> int:

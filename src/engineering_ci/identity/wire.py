@@ -1,16 +1,47 @@
-"""Decode exact observed bytes and validate shared wire fields."""
+"""Decode exact observed bytes and validate versioned wire contracts."""
 
+from __future__ import annotations
+
+import functools
 import json
 import math
 import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from importlib import resources
 from typing import Literal
+from urllib.parse import urlsplit
+
+from jsonschema import Draft202012Validator, validators
+from jsonschema import exceptions as jsonschema_exceptions
+from referencing import Registry, Resource
+from referencing import exceptions as referencing_exceptions
+from referencing.jsonschema import DRAFT202012
 
 from .digest import document_digest
 
 _REFERENCE_FIELDS = frozenset({"name", "version", "path", "sha256"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+# JSON Schema Draft 2020-12 treats 1.0 as an integer mathematically; ECI wire
+# contracts enforce strict Python int (rejecting bool and float everywhere).
+_STRICT_TYPE_CHECKER = Draft202012Validator.TYPE_CHECKER.redefine(
+    "integer",
+    lambda _checker, instance: type(instance) is int,
+)
+_StrictDraft202012Validator = validators.extend(
+    Draft202012Validator,
+    type_checker=_STRICT_TYPE_CHECKER,
+)
+
+_BUNDLED_RESOURCES: tuple[str, ...] = ("common.v1.schema.json",)
+_BUNDLED_SCHEMAS: dict[tuple[str, int], str] = {
+    ("declared_config", 1): "declared_config.v1.schema.json",
+    ("declared_config.hygiene", 1): "declared_config.hygiene.v1.schema.json",
+    ("declared_config.sources", 1): "declared_config.sources.v1.schema.json",
+    ("declared_config.selection", 1): "declared_config.selection.v1.schema.json",
+}
 
 
 class WireError(ValueError):
@@ -43,9 +74,20 @@ class EvidenceRef:
 
 
 @dataclass(frozen=True, slots=True)
+class ValidatedDocument:
+    payload: dict[str, object]
+    document_kind: str
+    schema_version: int
+    schema_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class DecodedDocument:
     payload: dict[str, object]
     raw_sha256: str
+    document_kind: str | None = None
+    schema_version: int | None = None
+    schema_id: str | None = None
 
 
 def parse_version(
@@ -125,14 +167,250 @@ def _finite_number(token: str) -> float:
     return value
 
 
+def _refuse_external_ref(_uri: str) -> Resource[object]:
+    raise WireError("document_schema_ref_disallowed")
+
+
+def _collect_refs(node: object) -> Iterator[object]:
+    if isinstance(node, Mapping):
+        if "$ref" in node:
+            yield node["$ref"]
+        for value in node.values():
+            yield from _collect_refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _collect_refs(item)
+
+
+def _require_local_urn(uri: object) -> str:
+    if not isinstance(uri, str) or not uri or "#" in uri:
+        raise WireError("document_schema_ref_disallowed")
+    parsed = urlsplit(uri)
+    if parsed.scheme != "urn" or not parsed.path:
+        raise WireError("document_schema_ref_disallowed")
+    return uri
+
+
+def _validate_local_refs(
+    schema: Mapping[str, object], local_ids: frozenset[str]
+) -> None:
+    for ref in _collect_refs(schema):
+        if not isinstance(ref, str) or not ref:
+            raise WireError("document_schema_ref_disallowed")
+        if ref.startswith("#"):
+            continue
+        base_uri = ref.split("#", 1)[0]
+        parsed = urlsplit(base_uri)
+        if parsed.scheme != "urn" or base_uri not in local_ids:
+            raise WireError("document_schema_ref_disallowed")
+
+
+def _clone_schema(schema: Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(schema, Mapping):
+        raise WireError("document_schema_invalid")
+    try:
+        cloned = json.loads(json.dumps(dict(schema), allow_nan=False))
+    except (TypeError, ValueError) as error:
+        raise WireError("document_schema_invalid") from error
+    if not isinstance(cloned, dict):
+        raise WireError("document_schema_invalid")
+    return cloned
+
+
+class SchemaRegistry:
+    """Versioned Draft 2020-12 schema registry with controlled local URN $ref resolution."""
+
+    def __init__(
+        self,
+        *,
+        resources_by_uri: Mapping[str, Mapping[str, object]] | None = None,
+        schemas: Mapping[tuple[str, int], Mapping[str, object]] | None = None,
+    ) -> None:
+        raw_resources: dict[str, dict[str, object]] = {}
+        for uri, doc in (resources_by_uri or {}).items():
+            checked_uri = _require_local_urn(uri)
+            cloned = _clone_schema(doc)
+            if "$id" in cloned and cloned["$id"] != checked_uri:
+                raise WireError("document_schema_ref_disallowed")
+            cloned.setdefault("$id", checked_uri)
+            try:
+                Draft202012Validator.check_schema(cloned)
+            except jsonschema_exceptions.SchemaError as error:
+                raise WireError("document_schema_invalid") from error
+            raw_resources[checked_uri] = cloned
+
+        raw_schemas: dict[tuple[str, int], dict[str, object]] = {}
+        schema_ids: dict[tuple[str, int], str] = {}
+        for key, doc in (schemas or {}).items():
+            if not isinstance(key, tuple) or len(key) != 2:
+                raise WireError("document_schema_invalid")
+            kind, version = key
+            if not isinstance(kind, str) or not kind:
+                raise WireError("document_kind_unknown")
+            parsed_version = parse_version(version, "schema")
+            assert isinstance(parsed_version, int)
+            cloned = _clone_schema(doc)
+            schema_uri = _require_local_urn(cloned.get("$id"))
+            try:
+                Draft202012Validator.check_schema(cloned)
+            except jsonschema_exceptions.SchemaError as error:
+                raise WireError("document_schema_invalid") from error
+            raw_schemas[(kind, parsed_version)] = cloned
+            schema_ids[(kind, parsed_version)] = schema_uri
+            raw_resources[schema_uri] = cloned
+
+        local_ids = frozenset(raw_resources)
+        for doc in raw_resources.values():
+            _validate_local_refs(doc, local_ids)
+
+        registry: Registry[object] = Registry(retrieve=_refuse_external_ref)
+        for uri, doc in raw_resources.items():
+            registry = registry.with_resource(uri, DRAFT202012.create_resource(doc))
+
+        self._schemas = raw_schemas
+        self._schema_ids = schema_ids
+        self._ref_registry = registry
+        self._validators: dict[tuple[str, int], Draft202012Validator] = {}
+        self._kinds = frozenset(kind for kind, _version in raw_schemas)
+
+    def has_kind(self, document_kind: str) -> bool:
+        return document_kind in self._kinds
+
+    def supported_versions(self, document_kind: str) -> tuple[int, ...]:
+        return tuple(
+            sorted(version for kind, version in self._schemas if kind == document_kind)
+        )
+
+    def schema_for(self, document_kind: str, version: int) -> Mapping[str, object]:
+        if not self.has_kind(document_kind):
+            raise WireError("document_kind_unknown")
+        parsed_version = parse_version(version, "schema")
+        assert isinstance(parsed_version, int)
+        schema = self._schemas.get((document_kind, parsed_version))
+        if schema is None:
+            raise WireError("document_version_unsupported")
+        return schema
+
+    def schema_id(self, document_kind: str, version: int) -> str:
+        self.schema_for(document_kind, version)
+        return self._schema_ids[(document_kind, version)]
+
+    def validator_for(self, document_kind: str, version: int) -> Draft202012Validator:
+        schema = self.schema_for(document_kind, version)
+        key = (document_kind, version)
+        validator = self._validators.get(key)
+        if validator is None:
+            validator = _StrictDraft202012Validator(schema, registry=self._ref_registry)
+            self._validators[key] = validator
+        return validator
+
+    def validate(
+        self, payload: dict[str, object], document_kind: str, version: int
+    ) -> str:
+        validator = self.validator_for(document_kind, version)
+        try:
+            errors = list(validator.iter_errors(payload))
+        except WireError:
+            raise
+        except (
+            referencing_exceptions.Unresolvable,
+            referencing_exceptions.PointerToNowhere,
+            referencing_exceptions.InvalidAnchor,
+        ) as error:
+            raise WireError("document_schema_ref_disallowed") from error
+        if errors:
+            for err in errors:
+                if err.path and err.path[-1] == "schema_version":
+                    if err.validator in {"type", "minimum"}:
+                        raise WireError("wire_version_invalid")
+                    if err.validator == "const":
+                        raise WireError("document_version_unsupported")
+            raise WireError("document_shape_invalid")
+        return self._schema_ids[(document_kind, version)]
+
+
+def _load_bundled_schema(filename: str) -> dict[str, object]:
+    raw = resources.files(__package__).joinpath("schemas", filename).read_bytes()
+    parsed = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_finite_number,
+        parse_float=_finite_number,
+    )
+    if not isinstance(parsed, dict):
+        raise WireError("document_schema_invalid")
+    return parsed
+
+
+@functools.lru_cache(maxsize=1)
+def default_schema_registry() -> SchemaRegistry:
+    """Load and compile the bundled versioned Draft 2020-12 schemas once."""
+    shared_resources: dict[str, dict[str, object]] = {}
+    for filename in _BUNDLED_RESOURCES:
+        doc = _load_bundled_schema(filename)
+        uri = _require_local_urn(doc.get("$id"))
+        shared_resources[uri] = doc
+    schemas: dict[tuple[str, int], dict[str, object]] = {
+        key: _load_bundled_schema(filename)
+        for key, filename in _BUNDLED_SCHEMAS.items()
+    }
+    return SchemaRegistry(resources_by_uri=shared_resources, schemas=schemas)
+
+
+def validate_document(
+    payload: object,
+    document_kind: str,
+    version: int | None = None,
+    *,
+    registry: SchemaRegistry | None = None,
+    require_envelope_kind: bool = True,
+    require_envelope_version: bool = True,
+) -> ValidatedDocument:
+    """Validate one decoded object against a versioned local Draft 2020-12 schema."""
+    if not isinstance(payload, dict):
+        raise WireError("document_shape_invalid")
+    if not isinstance(document_kind, str) or not document_kind:
+        raise WireError("document_kind_unknown")
+    if require_envelope_kind:
+        if payload.get("kind") != document_kind:
+            raise WireError("document_kind_unknown")
+    elif payload.get("kind") is not None and payload.get("kind") != document_kind:
+        raise WireError("document_kind_unknown")
+
+    if version is not None:
+        expected = parse_version(version, "schema")
+        assert isinstance(expected, int)
+        if require_envelope_version or payload.get("schema_version") is not None:
+            actual = parse_version(payload.get("schema_version"), "schema")
+            if actual != expected:
+                raise WireError("document_version_unsupported")
+        target_version = expected
+    else:
+        parsed_actual = parse_version(payload.get("schema_version"), "schema")
+        assert isinstance(parsed_actual, int)
+        target_version = parsed_actual
+
+    reg = default_schema_registry() if registry is None else registry
+    schema_id = reg.validate(payload, document_kind, target_version)
+    return ValidatedDocument(
+        payload=payload,
+        document_kind=document_kind,
+        schema_version=target_version,
+        schema_id=schema_id,
+    )
+
+
 def decode_document(
     raw: bytes,
     document_kind: str | None = None,
     version: int | None = None,
     *,
     max_bytes: int,
+    registry: SchemaRegistry | None = None,
+    require_envelope_kind: bool = True,
+    require_envelope_version: bool = True,
 ) -> DecodedDocument:
-    """Parse one bounded UTF-8 object and hash the same input bytes."""
+    """Parse one bounded UTF-8 object, hash the exact bytes, and validate its schema."""
     if not isinstance(raw, bytes):
         raise WireError("document_bytes_invalid")
     if len(raw) > max_bytes:
@@ -150,11 +428,27 @@ def decode_document(
         raise WireError("document_json_invalid") from error
     if not isinstance(payload, dict):
         raise WireError("document_shape_invalid")
-    if document_kind is not None and payload.get("kind") != document_kind:
-        raise WireError("document_kind_unknown")
-    if version is not None:
-        expected = parse_version(version, "schema")
-        actual = parse_version(payload.get("schema_version"), "schema")
-        if actual != expected:
-            raise WireError("document_version_unsupported")
-    return DecodedDocument(payload, document_digest(raw).sha256)
+    raw_sha256 = document_digest(raw).sha256
+    if document_kind is None:
+        if version is not None:
+            expected = parse_version(version, "schema")
+            actual = parse_version(payload.get("schema_version"), "schema")
+            if actual != expected:
+                raise WireError("document_version_unsupported")
+        return DecodedDocument(payload, raw_sha256)
+
+    validated = validate_document(
+        payload,
+        document_kind,
+        version,
+        registry=registry,
+        require_envelope_kind=require_envelope_kind,
+        require_envelope_version=require_envelope_version,
+    )
+    return DecodedDocument(
+        payload=validated.payload,
+        raw_sha256=raw_sha256,
+        document_kind=validated.document_kind,
+        schema_version=validated.schema_version,
+        schema_id=validated.schema_id,
+    )

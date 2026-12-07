@@ -561,3 +561,158 @@ def test_f02_r1_logical_member_identity_across_projection_classification_and_sel
     assert wf_scopes["actionlint"]["status"] == "not_applicable"
     assert wf_scopes["shellcheck"]["status"] == "not_applicable"
     assert wf_scopes["zizmor"]["status"] == "not_applicable"
+
+
+def test_r1_same_tree_observation_converges_selection_and_per_ref_snapshot_and_fails_closed(
+    tmp_path, monkeypatch
+):
+    """R1: One Git tree observation serves Selection, pytest target discovery, and per-ref snapshot."""
+    import subprocess
+
+    from engineering_ci import git_source
+
+    repo = tmp_path / "r1_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "eci@example.invalid"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "ECI Test"], cwd=repo, check=True)
+
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "tests" / "sub.v1").mkdir(parents=True)
+    (repo / "tests" / "test_pkg.py").write_text(
+        "def test_ok(): pass\n", encoding="utf-8"
+    )
+    (repo / "tests" / "sub.v1" / "test_dotted.py").write_text(
+        "def test_dot(): pass\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_clash.py").write_text(
+        "def test_clash(): pass\n", encoding="utf-8"
+    )
+    # Path colliding with dotted label `tests.test_clash` forces path-form pytest target.
+    (repo / "tests.test_clash").write_text("shadow\n", encoding="utf-8")
+    (repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg"\ndepends_on = []\n',
+        encoding="utf-8",
+    )
+    (repo / "ci-selection.toml").write_text(
+        "schema_version = 1\n"
+        'tach = "tach.toml"\n'
+        'tests_dir = "tests"\n'
+        'src_root = "src"\n'
+        'framework = "pytest"\n'
+        'checks = ["tach"]\n'
+        "[module_tests]\n"
+        '"pkg" = ["tests/test_pkg.py"]\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+    base_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    (repo / "src" / "pkg" / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "update"], cwd=repo, check=True)
+    head_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    head_tree = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True
+    ).strip()
+
+    # Add an untracked worktree-only test file to prove ODB tree observation never falls back to live worktree.
+    (repo / "tests" / "test_live_only.py").write_text(
+        "def test_live(): pass\n", encoding="utf-8"
+    )
+
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    cs = selection.changeset(repo, base=base_commit, head=head_commit, mode="commit")
+
+    observed_calls: list[tuple[str | None, bool]] = []
+    real_observe = git_source.observe_git_members
+
+    def counting_observe(locator, paths=(), *, include_trees=False):
+        observed_calls.append((locator.tree, include_trees))
+        return real_observe(locator, paths=paths, include_trees=include_trees)
+
+    monkeypatch.setattr(git_source, "observe_git_members", counting_observe)
+
+    # 1. selection.select(..., full=True) observes the immutable tree ONCE and keeps exact dotted/path labels.
+    full_sel = selection.select(cs, cfg, root=repo, full=True)
+    assert observed_calls == [(head_tree, True)]
+    assert full_sel.tests == (
+        "tests.test_pkg",
+        "tests/sub.v1/test_dotted.py",
+        "tests/test_clash.py",
+    )
+    assert "tests.test_live_only" not in full_sel.tests
+
+    # 2. per_ref_selections_and_scopes observes the immutable ref tree ONCE across Selection + snapshot + git_content_id.
+    observed_calls.clear()
+    ref_record = {
+        "source_ref": "refs/heads/main",
+        "remote_ref": "refs/heads/main",
+        "local_ref": "refs/heads/main",
+        "before": base_commit,
+        "after": head_commit,
+        "tree": head_tree,
+        "ref_action": "update",
+        "paths": ["src/pkg/mod.py"],
+        "deleted_paths": [],
+        "complete": True,
+    }
+    entries, _ = selection.per_ref_selections_and_scopes(
+        [ref_record],
+        cfg,
+        repo,
+        full=True,
+        content_version=2,
+    )
+    assert observed_calls == [(head_tree, True)]
+    assert len(entries) == 1
+    entry = entries[0]
+    snap = entry["source_snapshot_ref"]
+    assert snap["source_origin"] == "git_target_tree"
+    assert snap["tests_modules"] == list(full_sel.tests)
+    assert entry["tests"] == list(full_sel.tests)
+    assert snap["source_tree_id"] == selection.tree_content_id(
+        repo, head_tree, version=2
+    )
+
+    # 3. Failed/partial tree observation fails closed and NEVER falls back to live worktree discovery.
+    for failure_status, reason in (
+        ("partial", "git_member_object_format_mismatch"),
+        ("unavailable", "git_ls-tree_128"),
+    ):
+        monkeypatch.setattr(
+            git_source,
+            "observe_git_members",
+            lambda locator, paths=(), *, include_trees=False, _s=failure_status, _r=reason: (
+                git_source.GitMembers(locator, (), _s, _r)
+            ),
+        )
+        with pytest.raises(
+            selection.SelectionError, match="pytest_target_tree_unavailable"
+        ):
+            selection.select(cs, cfg, root=repo, full=True)
+
+        blocked_entries, blocked_scopes = selection.per_ref_selections_and_scopes(
+            [ref_record],
+            cfg,
+            repo,
+            full=True,
+            content_version=2,
+        )
+        assert blocked_entries[0]["status"] == "blocked"
+        assert blocked_entries[0]["tests"] == []
+        assert blocked_entries[0]["config_source_binding"]["status"] == "unverifiable"
+        assert (
+            blocked_entries[0]["source_snapshot_ref"]["source_origin"] == "unverifiable"
+        )
+        assert blocked_entries[0]["source_snapshot_ref"]["tests_modules"] == []
+        assert all(item["status"] == "blocked" for item in blocked_scopes[0])

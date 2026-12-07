@@ -41,6 +41,14 @@ The [wire properties](../../../tests/test_identity_wire.py) exercise nested
 JSON, observed byte digests, and the existing reference grammars through
 the pytest entry and their real consumer boundaries.
 
+## jsonschema and referencing
+
+- **Status:** adopted
+- **Pin:** `jsonschema>=4.23.0`, `referencing>=0.35.0` — `pyproject.toml`, locked in `uv.lock` and `.dagger/uv.lock`
+- **Used by:** `src/engineering_ci/identity/wire.py` (`SchemaRegistry`, `decode_document`, `validate_document`), `src/engineering_ci/identity/schemas/*.schema.json`, and `src/engineering_ci/configuration/wire.py` (`restore_declared_config`)
+- **Contract:** Draft 2020-12 compiled validators with strict Python `int` checking and fail-closed local URN `$ref` registry (no network/external resolution)
+- **Verify:** `tests/test_identity_wire.py`, `tests/test_config_binding.py`
+
 ## pytest-cov
 
 - **Status:** adopted
