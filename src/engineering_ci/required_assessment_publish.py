@@ -26,9 +26,10 @@ import json
 import os
 import re
 from copy import deepcopy
-from datetime import UTC, datetime
 
 from . import required_assessment_check as rac
+from .authority import records as authority_records
+from .identity import wire
 
 DEFAULT_PROTECTED_WORKFLOW_PATHS = frozenset(
     {
@@ -45,7 +46,6 @@ _WORKFLOW_REF_RE = re.compile(
 )
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_EVIDENCE_REF_FIELDS = frozenset({"name", "version", "path", "sha256"})
 
 
 class RequiredAssessmentPublishError(ValueError):
@@ -77,18 +77,12 @@ def _sha1(value, code):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - _EVIDENCE_REF_FIELDS:
-        raise RequiredAssessmentPublishError(code)
-    record = {
-        "name": _text(value.get("name"), code),
-        "version": _text(value.get("version"), code),
-        "sha256": _text(value.get("sha256"), code).lower(),
-    }
-    if not re.fullmatch(r"[0-9a-f]{64}", record["sha256"]):
-        raise RequiredAssessmentPublishError(code)
-    if value.get("path") is not None:
-        record["path"] = _text(value.get("path"), code)
-    return record
+    try:
+        return wire.parse_evidence_ref(
+            value, wire.EvidenceReferenceKind.NORMALIZED
+        ).as_dict()
+    except wire.WireError as error:
+        raise RequiredAssessmentPublishError(code) from error
 
 
 def _canonical_evidence(value):
@@ -101,19 +95,6 @@ def _positive_int(value, code):
             return int(value)
         raise RequiredAssessmentPublishError(code)
     return value
-
-
-def _parse_iso8601(value, code):
-    if value is None:
-        return None
-    text = _text(value, code)
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as error:
-        raise RequiredAssessmentPublishError(code) from error
-    if parsed.tzinfo is None:
-        raise RequiredAssessmentPublishError(code)
-    return parsed.astimezone(UTC)
 
 
 def parse_workflow_ref(workflow_ref, code="actions_workflow_ref_invalid"):
@@ -205,16 +186,23 @@ def normalize_execution_identity(value):
 
 def _verify_approval_authority(approval_authority, context):
     verifier = _approval_authority(approval_authority)
-    try:
-        accepted = verifier(context)
-    except RequiredAssessmentPublishError:
-        raise
-    except Exception as error:
+    request = authority_records.bind_authority_request(
+        "publisher_approval_authority", context=context
+    )
+    decision = authority_records.validate_authority_decision(
+        verifier,
+        request,
+        allow_bool=True,
+        invalid_authority_code="approval_authority_invalid",
+        rejected_reason="approval_authority_rejected",
+        error_reason="approval_authority_verifier_error",
+        catch_exceptions=(Exception,),
+        passthrough_errors=(RequiredAssessmentPublishError,),
+    )
+    if decision.status != "accepted":
         raise RequiredAssessmentPublishError(
-            "approval_authority_verifier_error"
-        ) from error
-    if accepted is not True:
-        raise RequiredAssessmentPublishError("approval_authority_rejected")
+            decision.reason or "approval_authority_rejected"
+        )
 
 
 def normalize_publisher_approval(value, *, now=None):
@@ -224,106 +212,12 @@ def normalize_publisher_approval(value, *, now=None):
     ``approval_authority`` verifier that independently confirms the claim was
     issued by an authorized source outside the evaluated PR.
     """
-    if not isinstance(value, dict):
-        raise RequiredAssessmentPublishError("publisher_approval_invalid")
-    status = _text(value.get("status"), "publisher_approval_status_invalid")
-    if status not in APPROVAL_STATUSES:
-        raise RequiredAssessmentPublishError("publisher_approval_status_invalid")
-    repository = _text(value.get("repository"), "publisher_approval_repository_invalid")
-    if not _REPO_RE.fullmatch(repository):
-        raise RequiredAssessmentPublishError("publisher_approval_repository_invalid")
-    workflow_repository = _text(
-        value.get("workflow_repository"),
-        "publisher_approval_workflow_repository_invalid",
-    )
-    if not _REPO_RE.fullmatch(workflow_repository):
-        raise RequiredAssessmentPublishError(
-            "publisher_approval_workflow_repository_invalid"
+    try:
+        return authority_records.normalize_publisher_approval(
+            value, allowed_events=DEFAULT_ALLOWED_EVENTS, now=now
         )
-    workflow_path = _text(
-        value.get("workflow_path"), "publisher_approval_workflow_path_invalid"
-    )
-    if not workflow_path.startswith(".github/workflows/") or not workflow_path.endswith(
-        (".yml", ".yaml")
-    ):
-        raise RequiredAssessmentPublishError("publisher_approval_workflow_path_invalid")
-    workflow_sha = _sha1(
-        value.get("workflow_sha"), "publisher_approval_workflow_sha_invalid"
-    )
-    allowed_events = value.get("allowed_events")
-    if not isinstance(allowed_events, (list, tuple)) or not allowed_events:
-        raise RequiredAssessmentPublishError("publisher_approval_events_invalid")
-    events = []
-    for event in allowed_events:
-        text = _text(event, "publisher_approval_events_invalid")
-        if text not in DEFAULT_ALLOWED_EVENTS:
-            raise RequiredAssessmentPublishError("publisher_approval_events_invalid")
-        events.append(text)
-    evaluators = value.get("approved_evaluator_refs")
-    if not isinstance(evaluators, (list, tuple)) or not evaluators:
-        raise RequiredAssessmentPublishError("publisher_approval_evaluators_invalid")
-    approved_evaluators = [
-        _evidence_ref(item, "publisher_approval_evaluator_invalid")
-        for item in evaluators
-    ]
-    policies = value.get("approved_policy_refs")
-    if policies is None:
-        approved_policies = []
-    else:
-        if not isinstance(policies, (list, tuple)):
-            raise RequiredAssessmentPublishError("publisher_approval_policies_invalid")
-        approved_policies = [
-            _evidence_ref(item, "publisher_approval_policy_invalid")
-            for item in policies
-        ]
-    authority_ref = _evidence_ref(
-        value.get("authority_ref"), "publisher_approval_authority_invalid"
-    )
-    valid_from = _parse_iso8601(
-        value.get("valid_from"), "publisher_approval_valid_from_invalid"
-    )
-    valid_to = _parse_iso8601(
-        value.get("valid_to"), "publisher_approval_valid_to_invalid"
-    )
-    if valid_from is not None and valid_to is not None and valid_to <= valid_from:
-        raise RequiredAssessmentPublishError(
-            "publisher_approval_validity_window_invalid"
-        )
-    record = {
-        "kind": "engineering-ci-required-assessment-publisher-approval",
-        "schema_version": 1,
-        "status": status,
-        "repository": repository,
-        "workflow_repository": workflow_repository,
-        "workflow_path": workflow_path,
-        "workflow_sha": workflow_sha,
-        "allowed_events": sorted(set(events)),
-        "approved_evaluator_refs": approved_evaluators,
-        "approved_policy_refs": approved_policies,
-        "authority_ref": authority_ref,
-        "valid_from": None if valid_from is None else valid_from.isoformat(),
-        "valid_to": None if valid_to is None else valid_to.isoformat(),
-        "approval_ref": None,
-    }
-    if "source_app_id" in value:
-        record["source_app_id"] = value["source_app_id"]
-        if type(record["source_app_id"]) is not int or record["source_app_id"] <= 0:
-            raise RequiredAssessmentPublishError(
-                "publisher_approval_source_app_invalid"
-            )
-    clock = now or datetime.now(UTC)
-    if status == "revoked":
-        raise RequiredAssessmentPublishError("publisher_approval_revoked")
-    if status == "expired":
-        raise RequiredAssessmentPublishError("publisher_approval_expired")
-    if valid_from is not None and clock < valid_from:
-        raise RequiredAssessmentPublishError("publisher_approval_not_yet_valid")
-    if valid_to is not None and clock >= valid_to:
-        raise RequiredAssessmentPublishError("publisher_approval_expired")
-    record["approval_ref"] = _digest(
-        {key: value for key, value in record.items() if key != "approval_ref"}
-    )
-    return record
+    except authority_records.AuthorityError as error:
+        raise RequiredAssessmentPublishError(error.code) from error
 
 
 def _require_workflow_allowed(identity, *, allowed_workflow_paths, approval=None):

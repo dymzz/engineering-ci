@@ -27,9 +27,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from pathlib import PureWindowsPath
 
-from . import check_contract, expected_checks, terminal_expected
+from . import check_contract, expected_checks, source_inventory, terminal_expected
+from .identity import wire
 
 RECONCILIATION_KIND = "engineering-ci-expected-result-reconciliation"
 RECONCILIATION_VERSION = 1
@@ -123,16 +123,10 @@ def _optional_text(value, code):
 
 def _verified_deleted_paths(value, code):
     if not isinstance(value, (list, tuple)) or any(
-        not isinstance(path, str)
-        or not path
-        or "\\" in path
-        or "\0" in path
-        or PureWindowsPath(path).drive
-        or any(part in {"", ".", ".."} for part in path.split("/"))
-        for path in value
+        not source_inventory.is_valid_logical_member_path(path) for path in value
     ):
         raise ReconciliationError(code)
-    normalized = [str(path).replace("\\", "/") for path in value]
+    normalized = list(value)
     if len(set(normalized)) != len(normalized):
         raise ReconciliationError(code)
     return normalized
@@ -145,22 +139,10 @@ def _sha256_ref(value, code):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - {
-        "name",
-        "version",
-        "path",
-        "sha256",
-    }:
-        raise ReconciliationError(code)
-    _text(value.get("name"), code)
-    if not isinstance(value.get("version"), (str, int)) or not str(value["version"]):
-        raise ReconciliationError(code)
-    if not isinstance(value.get("sha256"), str) or not _SHA256_RE.fullmatch(
-        value["sha256"]
-    ):
-        raise ReconciliationError(code)
-    if value.get("path") is not None:
-        _text(value["path"], code)
+    try:
+        wire.parse_evidence_ref(value, wire.EvidenceReferenceKind.BARE)
+    except wire.WireError as error:
+        raise ReconciliationError(code) from error
     return value
 
 

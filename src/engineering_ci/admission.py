@@ -41,7 +41,9 @@ import hashlib
 import json
 import re
 
-from . import check_contract, reconciliation
+from . import check_contract, reconciliation, source_inventory
+from .authority import records as authority_records
+from .identity import wire
 
 ADMISSION_KIND = "engineering-ci-evidence-admission"
 ADMISSION_VERSION = 1
@@ -144,22 +146,10 @@ def _digest(value):
 
 
 def _evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - {
-        "name",
-        "version",
-        "path",
-        "sha256",
-    }:
-        raise AdmissionError(code)
-    _text(value.get("name"), code)
-    if not isinstance(value.get("version"), (str, int)) or not str(value["version"]):
-        raise AdmissionError(code)
-    if not isinstance(value.get("sha256"), str) or not _SHA256_RE.fullmatch(
-        value["sha256"]
-    ):
-        raise AdmissionError(code)
-    if value.get("path") is not None:
-        _text(value["path"], code)
+    try:
+        wire.parse_evidence_ref(value, wire.EvidenceReferenceKind.BARE)
+    except wire.WireError as error:
+        raise AdmissionError(code) from error
     return value
 
 
@@ -189,29 +179,12 @@ def _policy(value):
     for issuer in issuers:
         _evidence_ref(issuer, "admission_policy_issuers_invalid")
     implementations = value.get("approved_implementations")
-    if not isinstance(implementations, (list, tuple)) or not implementations:
-        raise AdmissionError("admission_policy_implementations_invalid")
-    normalized_implementations = []
-    for item in implementations:
-        if not isinstance(item, dict) or set(item) != IMPLEMENTATION_RECORD_KEYS:
-            raise AdmissionError("admission_policy_implementations_invalid")
-        _text(item.get("check_id"), "admission_policy_implementations_invalid")
-        version = item.get("definition_version")
-        if type(version) is not int or version < 1:
-            raise AdmissionError("admission_policy_implementations_invalid")
-        _text(
-            item.get("implementation_id"),
-            "admission_policy_implementations_invalid",
+    try:
+        approved_index = authority_records.index_approved_implementations(
+            implementations, error_code="admission_policy_implementations_invalid"
         )
-        implementation_version = item.get("implementation_version")
-        if not isinstance(implementation_version, (str, int)) or not str(
-            implementation_version
-        ):
-            raise AdmissionError("admission_policy_implementations_invalid")
-        digest = item.get("implementation_sha256")
-        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-            raise AdmissionError("admission_policy_implementations_invalid")
-        normalized_implementations.append(dict(item))
+    except authority_records.AuthorityError as error:
+        raise AdmissionError(error.code) from error
     allowed_runners = value.get("allowed_runner_refs")
     if allowed_runners is not None:
         if not isinstance(allowed_runners, (list, tuple)) or any(
@@ -228,7 +201,8 @@ def _policy(value):
         allowed_origins = tuple(allowed_origins)
     return {
         "trusted_issuers": tuple(issuers),
-        "approved_implementations": tuple(normalized_implementations),
+        "approved_implementations": approved_index.records,
+        "approved_implementation_index": approved_index,
         "allowed_runner_refs": allowed_runners,
         "allowed_result_origins": allowed_origins,
     }
@@ -262,18 +236,28 @@ def _index_job_receipts(receipts):
     return indexed
 
 
+def _approved_implementation_index(policy):
+    index = policy.get("approved_implementation_index")
+    if isinstance(index, authority_records.ApprovedImplementationIndex):
+        return index
+    return authority_records.index_approved_implementations(
+        policy.get("approved_implementations"),
+        allow_extra=True,
+        error_code="admission_policy_implementations_invalid",
+    )
+
+
 def _approved_implementation(policy, check, implementation):
-    for item in policy["approved_implementations"]:
-        if (
-            item["check_id"] == check["check_id"]
-            and item["definition_version"] == check["definition_version"]
-            and item["implementation_id"] == implementation["implementation_id"]
-            and item["implementation_version"]
-            == implementation["implementation_version"]
-            and item["implementation_sha256"] == implementation["implementation_sha256"]
-        ):
-            return item
-    return None
+    try:
+        index = _approved_implementation_index(policy)
+    except authority_records.AuthorityError:
+        return None
+    match = index.lookup(
+        check.get("check_id"), check.get("definition_version"), implementation
+    )
+    if match is None or match.status != "approved":
+        return None
+    return match.matched_record
 
 
 def _report_result(report, report_ref, result_id):
@@ -309,24 +293,14 @@ def _implementation(check):
     if not isinstance(check, dict):
         raise _EvidenceFailure("unverified", "verification_implementation_missing")
     implementation = check.get("verification_implementation")
-    if (
-        not isinstance(implementation, dict)
-        or set(implementation) != IMPLEMENTATION_KEYS
-    ):
-        raise _EvidenceFailure("unverified", "verification_implementation_missing")
-    implementation_id = implementation.get("implementation_id")
-    version = implementation.get("implementation_version")
-    digest = implementation.get("implementation_sha256")
-    if (
-        not isinstance(implementation_id, str)
-        or not implementation_id
-        or not isinstance(version, (str, int))
-        or not str(version)
-        or not isinstance(digest, str)
-        or not _SHA256_RE.fullmatch(digest)
-    ):
-        raise _EvidenceFailure("unverified", "verification_implementation_invalid")
-    return implementation
+    try:
+        return authority_records.parse_verification_implementation(
+            implementation,
+            error_code="verification_implementation_invalid",
+            missing_code="verification_implementation_missing",
+        )
+    except authority_records.AuthorityError as error:
+        raise _EvidenceFailure("unverified", error.code) from None
 
 
 class _EvidenceFailure(Exception):
@@ -652,8 +626,8 @@ def _normalize_sha256_hex(value):
 def _normalize_rel_path(value):
     if not isinstance(value, str) or not value.strip():
         return None
-    norm = value.replace("\\", "/").strip("/")
-    if not norm or any(part in {".", "..", ""} for part in norm.split("/")):
+    norm = value.strip("/")
+    if not source_inventory.is_valid_logical_member_path(norm):
         return None
     return norm
 
@@ -849,32 +823,17 @@ def _verified_path_digests(raw_result, report=None):
     if binding is None:
         return "none", None
     scope = sorted(source.get("verified_input_scope") or ())
-    if (
-        not isinstance(binding, dict)
-        or binding.get("algorithm") != "sha256-paths"
-        or not isinstance(binding.get("paths"), dict)
-        or not scope
-        or not source.get("content_digest")
-    ):
+    projected = source_inventory.project_member_binding(binding, scope)
+    if projected is None:
         return "invalid", None
-    paths = binding["paths"]
-    subset = {}
-    for item in scope:
-        norm = str(item).replace("\\", "/")
-        sha = _normalize_sha256_hex(paths.get(item, paths.get(norm)))
-        if sha is None:
-            return "invalid", None
-        subset[norm] = sha
-    recomputed = hashlib.sha256(
-        json.dumps(subset, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    recomputed = projected["digest"]
     if recomputed != _normalize_sha256_hex(source.get("content_digest")):
         return "invalid", None
     if binding.get("digest") is not None and (
         _normalize_sha256_hex(binding.get("digest")) != recomputed
     ):
         return "invalid", None
-    return "ok", subset
+    return "ok", projected["paths"]
 
 
 def _prerequisite_source_mismatch(
@@ -950,14 +909,9 @@ def _prerequisite_source_mismatch(
         return True
 
     prereq_scope = sorted(
-        {
-            str(p).replace("\\", "/")
-            for p in (prereq_src.get("verified_input_scope") or ())
-        }
+        {str(p) for p in (prereq_src.get("verified_input_scope") or ())}
     )
-    dep_scope = sorted(
-        {str(p).replace("\\", "/") for p in (dep_src.get("verified_input_scope") or ())}
-    )
+    dep_scope = sorted({str(p) for p in (dep_src.get("verified_input_scope") or ())})
     overlap = sorted(set(prereq_scope) & set(dep_scope))
     overlaid_overlap = [
         p
@@ -990,11 +944,7 @@ def _prerequisite_source_mismatch(
                 )
                 for item in dep_scope
             }
-            expected_digest = hashlib.sha256(
-                json.dumps(entries, sort_keys=True, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-            ).hexdigest()
+            expected_digest = source_inventory.canonical_path_map_digest(entries)
             if expected_digest != _normalize_sha256_hex(dep_src.get("content_digest")):
                 return True
         else:
@@ -1843,29 +1793,16 @@ def _reuse_policy(value):
             raise AdmissionError("reuse_policy_checks_invalid")
         permitted = tuple(permitted)
     implementations = value.get("approved_implementations")
-    if not isinstance(implementations, (list, tuple)) or not implementations:
-        raise AdmissionError("reuse_policy_implementations_invalid")
-    normalized = []
-    for item in implementations:
-        if not isinstance(item, dict) or set(item) != IMPLEMENTATION_RECORD_KEYS:
-            raise AdmissionError("reuse_policy_implementations_invalid")
-        _text(item.get("check_id"), "reuse_policy_implementations_invalid")
-        version = item.get("definition_version")
-        if type(version) is not int or version < 1:
-            raise AdmissionError("reuse_policy_implementations_invalid")
-        _text(item.get("implementation_id"), "reuse_policy_implementations_invalid")
-        implementation_version = item.get("implementation_version")
-        if not isinstance(implementation_version, (str, int)) or not str(
-            implementation_version
-        ):
-            raise AdmissionError("reuse_policy_implementations_invalid")
-        digest = item.get("implementation_sha256")
-        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-            raise AdmissionError("reuse_policy_implementations_invalid")
-        normalized.append(dict(item))
+    try:
+        approved_index = authority_records.index_approved_implementations(
+            implementations, error_code="reuse_policy_implementations_invalid"
+        )
+    except authority_records.AuthorityError as error:
+        raise AdmissionError(error.code) from error
     return {
         "permitted_check_ids": permitted,
-        "approved_implementations": tuple(normalized),
+        "approved_implementations": approved_index.records,
+        "approved_implementation_index": approved_index,
     }
 
 
@@ -1947,10 +1884,15 @@ def _recompute_closure_digest(proof):
 def _result_origin(value):
     if not isinstance(value, dict) or set(value) - RESULT_ORIGIN_KEYS:
         raise AdmissionError("historical_result_origin_invalid")
-    for key in ("result_id", "run_ref", "attempt_ref", "result_origin"):
-        _text(value.get(key), "historical_result_origin_invalid")
-    if value.get("runner_ref") is not None:
-        _text(value["runner_ref"], "historical_result_origin_invalid")
+    _text(value.get("result_id"), "historical_result_origin_invalid")
+    try:
+        origin = authority_records.parse_origin_ref(
+            value,
+            code="historical_result_origin_invalid",
+            allow_none_runner=True,
+        )
+    except authority_records.AuthorityError as error:
+        raise AdmissionError(error.code) from None
     report_ref = value.get("report_ref")
     if not isinstance(report_ref, dict):
         raise AdmissionError("historical_result_origin_invalid")
@@ -1970,30 +1912,19 @@ def _result_origin(value):
         raise AdmissionError("historical_result_origin_invalid")
     return {
         "result_id": value["result_id"],
-        "run_ref": value["run_ref"],
-        "attempt_ref": value["attempt_ref"],
-        "runner_ref": value.get("runner_ref"),
-        "result_origin": value["result_origin"],
+        **origin,
         "report_ref": report_ref,
         "job_receipt_ref": job_receipt_ref,
     }
 
 
 def _verification_implementation(value):
-    if not isinstance(value, dict) or set(value) != IMPLEMENTATION_KEYS:
-        raise AdmissionError("historical_implementation_invalid")
-    _text(value.get("implementation_id"), "historical_implementation_invalid")
-    version = value.get("implementation_version")
-    if not isinstance(version, (str, int)) or not str(version):
-        raise AdmissionError("historical_implementation_invalid")
-    digest = value.get("implementation_sha256")
-    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-        raise AdmissionError("historical_implementation_invalid")
-    return {
-        "implementation_id": value["implementation_id"],
-        "implementation_version": version,
-        "implementation_sha256": digest,
-    }
+    try:
+        return authority_records.parse_verification_implementation(
+            value, error_code="historical_implementation_invalid"
+        )
+    except authority_records.AuthorityError as error:
+        raise AdmissionError(error.code) from None
 
 
 def _historical_candidate(value):
@@ -2078,32 +2009,31 @@ def _policy_permits_reuse(policy, expected_entry):
 
 
 def _implementation_approved(policy, candidate):
-    implementation = candidate["verification_implementation"]
-    for item in policy["approved_implementations"]:
-        if (
-            item["check_id"] == candidate["check_id"]
-            and item["definition_version"] == candidate["definition_version"]
-            and item["implementation_id"] == implementation["implementation_id"]
-            and item["implementation_version"]
-            == implementation["implementation_version"]
-            and item["implementation_sha256"] == implementation["implementation_sha256"]
-        ):
-            return True
-    return False
+    return (
+        _approved_implementation(
+            policy, candidate, candidate["verification_implementation"]
+        )
+        is not None
+    )
 
 
 def _verify_callable(
     authority, context, *, missing_reason, rejected_reason, error_reason
 ):
-    if authority is None:
-        return False, missing_reason
-    try:
-        verified = authority(context)
-    except (KeyError, RuntimeError, TypeError, ValueError):
-        return False, error_reason
-    if verified is not True:
-        return False, rejected_reason
-    return True, None
+    request = authority_records.bind_authority_request(
+        "admission_callable", context=context
+    )
+    decision = authority_records.validate_authority_decision(
+        authority,
+        request,
+        allow_bool=True,
+        missing_reason=missing_reason,
+        rejected_reason=rejected_reason,
+        error_reason=error_reason,
+    )
+    if decision.status == "accepted":
+        return True, None
+    return False, decision.reason
 
 
 def _authenticate_pre_execution_proof(
@@ -2768,11 +2698,12 @@ def _projection_flag(value, code):
 
 
 def _gate_origin(value, code):
+    try:
+        parsed_origin = authority_records.parse_origin_ref(value, code=code)
+    except authority_records.AuthorityError as error:
+        raise AdmissionError(error.code) from None
     origin = {
-        **{
-            key: _text(value.get(key), code)
-            for key in ("run_ref", "attempt_ref", "runner_ref", "result_origin")
-        },
+        **parsed_origin,
         "report_ref": copy.deepcopy(value.get("report_ref")),
         "job_receipt_ref": value.get("job_receipt_ref"),
     }

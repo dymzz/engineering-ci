@@ -373,7 +373,9 @@ def test_generated_directory_materialized_gitfree_source_reaches_matched(tmp_pat
         **plan_gitfree,
         "git": {
             **plan_gitfree["git"],
-            "source_tree_id": selection.directory_content_id(mat_dir),
+            "source_tree_id": selection.directory_content_id_for(
+                mat_dir, plan_gitfree["git"]
+            ),
         },
     }
     plan_ref = execution._canonical_sha256(plan_gitfree)

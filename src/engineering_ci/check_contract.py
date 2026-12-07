@@ -23,6 +23,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from . import weaver_tool
+from .identity import wire
 
 CONTRACT_VERSION = 2
 SUPPORTED_RESULT_VERSIONS = frozenset({1, 2})
@@ -542,6 +543,10 @@ _CURRENT_BY_ID = MappingProxyType(_current)
 def _registered_definition(check_id, version):
     if check_id not in _CURRENT_BY_ID:
         raise CheckContractError("result_check_unknown")
+    try:
+        version = wire.parse_version(version, "definition")
+    except wire.WireError as error:
+        raise CheckContractError("result_check_version_mismatch") from error
     definition = _BUILTIN_BY_VERSION.get((check_id, version))
     if definition is None:
         raise CheckContractError("result_check_version_mismatch")

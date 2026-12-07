@@ -182,6 +182,7 @@ def implementation_sources():
     return {
         "engineering_ci/pytest_tool.py": launcher,
         "engineering_ci/git_source.py": launcher.with_name("git_source.py"),
+        "engineering_ci/tool_environment.py": launcher.with_name("tool_environment.py"),
     }
 
 
@@ -454,11 +455,16 @@ def run_pytest(
     capture=None,
 ):
     """Capture launcher readiness separately from the native pytest exit."""
-    inherited = environment.pop(_SESSION_PATH_ENV, environment.pop("PYTHONPATH", ""))
-    if lock_path is None:
-        inherited = os.pathsep.join(filter(None, (str(candidate_source), inherited)))
-        environment["PYTHONPATH"] = inherited
-    environment[_SESSION_PATH_ENV] = inherited
+    from engineering_ci.tool_environment import project_invocation_env
+
+    projected = project_invocation_env(
+        environment,
+        mode="pytest_session",
+        candidate_source=candidate_source,
+        lock_path=lock_path,
+        session_path_env=_SESSION_PATH_ENV,
+    )
+    projected_env = projected.to_dict()
     capturing = capture is not None
     with (
         tempfile.TemporaryDirectory(prefix="eci-pytest-")
@@ -481,7 +487,7 @@ def run_pytest(
             result = subprocess.run(
                 command,
                 cwd=root,
-                env=environment,
+                env=projected_env,
                 capture_output=capturing,
                 encoding="utf-8" if capturing else None,
                 errors="replace" if capturing else None,

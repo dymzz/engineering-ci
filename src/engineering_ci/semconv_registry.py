@@ -15,8 +15,7 @@ requirements are separate policies with their own rule IDs and evidence.
 
 from __future__ import annotations
 
-import hashlib
-import json
+from .identity.digest import DigestDomain, canonical_digest
 
 REPOSITORY = "https://github.com/open-telemetry/semantic-conventions"
 COMMIT = "fb30ca17193b551473b1f43c315482918ab6987c"
@@ -40,9 +39,7 @@ def registry_tree_digest(files: dict[str, str]) -> str:
     The container runtime recomputes this over the Registry it actually read,
     so both sides must agree on the canonicalisation.
     """
-    return hashlib.sha256(
-        json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return canonical_digest(files, DigestDomain.SEMCONV_REGISTRY, 1).sha256
 
 
 RECORD = {

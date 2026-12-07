@@ -91,14 +91,25 @@ class PerformanceTests(unittest.TestCase):
 
         def runner(args, **kwargs):
             calls.append(args)
-            data = (
-                [
-                    {"total_count": 2, "jobs": [job(1, "01", "02")]},
-                    {"total_count": 2, "jobs": [job(2, "01", "03")]},
-                ]
-                if "/jobs?" in args[-1]
-                else [{"id": 1}]
-            )
+            route = args[-1]
+            if (
+                route == "repos/example/project/actions/runs/1"
+                or route == "repos/example/project/actions/runs/1/attempts/1"
+            ):
+                data = {"id": 1, "run_attempt": 1}
+            elif (
+                route
+                == "repos/example/project/actions/runs/1/attempts/1/jobs?per_page=100&page=1"
+            ):
+                data = {
+                    "total_count": 2,
+                    "jobs": [
+                        {**job(1, "01", "02"), "run_id": 1, "run_attempt": 1},
+                        {**job(2, "01", "03"), "run_id": 1, "run_attempt": 1},
+                    ],
+                }
+            else:
+                raise AssertionError(f"unexpected route: {route}")
             return subprocess.CompletedProcess(
                 args, 0, json.dumps(data), "secret-not-persisted"
             )
@@ -108,6 +119,7 @@ class PerformanceTests(unittest.TestCase):
         self.assertTrue(
             all(args[args.index("--method") + 1] == "GET" for args in calls)
         )
+        self.assertTrue(any("/attempts/1/jobs?" in args[-1] for args in calls))
         self.assertEqual(run["id"], 1)
         with self.assertRaises(ValueError):
             performance.collect("https://token@example", 1, runner=runner)

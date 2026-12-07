@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import time
@@ -697,6 +698,7 @@ def otlp_replay(report, argv, otlp):
 
 
 def run(kind, config_path):
+    expected_version = os.environ.get("ECI_WEAVER_VERSION") or "0.28.0"
     report = {
         "name": "weaver_" + kind,
         "status": "failed",
@@ -704,7 +706,7 @@ def run(kind, config_path):
         "exit_code": None,
         "gate_exit_code": 1,
         "tool": "weaver",
-        "version": "0.28.0",
+        "version": expected_version,
         "trusted": False,
         "commands": [],
         "environment": {
@@ -720,9 +722,13 @@ def run(kind, config_path):
     }
     report["source_digest"] = os.environ.get("ECI_SOURCE_DIGEST")
     report["tool_asset_sha256"] = os.environ.get("ECI_WEAVER_ASSET_SHA256")
+    weaver_executable = shutil.which("weaver")
+    if weaver_executable and Path(weaver_executable).is_file():
+        report["tool_executable_sha256"] = digest(Path(weaver_executable))
     try:
         command(report, "version", ["weaver", "--version"])
-        if (OUT / "version.stdout").read_text().strip() != "weaver 0.28.0":
+        observed_version = (OUT / "version.stdout").read_text().strip()
+        if observed_version != f"weaver {expected_version}":
             raise ValueError("tool_version_mismatch")
         report["exit_code"] = None
         config_file = local_path(ROOT, config_path)

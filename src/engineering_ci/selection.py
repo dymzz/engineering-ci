@@ -19,6 +19,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path, PurePosixPath
+from typing import Final, Literal, cast, get_args
 from uuid import uuid4
 
 from engineering_ci import (
@@ -28,51 +29,51 @@ from engineering_ci import (
     hygiene,
     plan_contract,
     semconv_registry,
+    source_inventory,
     sources,
     workflow_analysis,
 )
+from engineering_ci._io import ReadContract, observe_bytes
 from engineering_ci._paths import (
-    SourcePathError,
-    read_internal_linked_source,
     read_source_entry,
-    read_source_file,
     stat_source_file,
 )
+from engineering_ci.authority import records as authority_records
+from engineering_ci.configuration import binding
+from engineering_ci.configuration import wire as config_wire
 from engineering_ci.git_source import eci_source_contract
+from engineering_ci.identity import wire as identity_wire
+from engineering_ci.identity.digest import DigestDomain, canonical_digest
+from engineering_ci.identity.wire_types.common_v1_schema import ConfigRef
+from engineering_ci.identity.wire_types.config_selection_v1_schema import (
+    CheckScope,
+    Commit,
+    ConsumerRef,
+    DependencyEdge,
+    EffectiveProfilePolicy,
+    Framework,
+    OutputRef,
+    PrerequisiteAction,
+    ProducerRef,
+    Push,
+    SelectionConfigWire,
+    WorkflowChecks,
+    ZizmorPersona,
+)
+from engineering_ci.identity.wire_types.declared_config_selection_v1_schema import (
+    DeclaredSelectionConfigWire,
+)
 from engineering_ci.pytest_tool import run_pytest
 from engineering_ci.weaver_tool import RECORD as _WEAVER_TOOL
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION: Final = 1
 PLAN_KIND = "engineering-ci-selection-plan"
 POST_COMPLETION_PHASE = "post_completion"
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_TEXT = 512
 
-_FRAMEWORKS = {"unittest", "pytest"}
-_CONFIG_KEYS = {
-    "schema_version",
-    "tach",
-    "tests_dir",
-    "src_root",
-    "framework",
-    "escalation_files",
-    "escalation_prefixes",
-    "ignored_files",
-    "ignored_prefixes",
-    "checks",
-    "module_tests",
-    "non_code_rules",
-    "prerequisites",
-    "prerequisite_actions",
-    "dependency_edges",
-    "strict_modules",
-    "coverage_required",
-    "check_scope",
-    "commit",
-    "push",
-    "effective_profile",
-    "workflow_checks",
-}
+_FRAMEWORKS = frozenset(get_args(Framework))
+_CONFIG_KEYS = config_wire.declared_config_fields("config.selection", SCHEMA_VERSION)
 
 
 class SelectionError(ValueError):
@@ -106,7 +107,7 @@ class WorkflowChecksConfig:
     actionlint_config: str = ""
     shellcheck_config: str = ""
     zizmor_config: str = ""
-    zizmor_persona: str = ""
+    zizmor_persona: ZizmorPersona = ""
     zizmor_offline: bool = True
     shellcheck_inline: bool = True
 
@@ -128,11 +129,11 @@ class PushPolicyConfig:
 
 @dataclass(frozen=True)
 class Config:
-    schema_version: int
+    schema_version: Literal[1]
     tach: str
     tests_dir: str
     src_root: str
-    framework: str
+    framework: Framework
     escalation_files: frozenset[str]
     escalation_prefixes: tuple[str, ...]
     ignored_files: frozenset[str]
@@ -141,14 +142,16 @@ class Config:
     module_tests: dict[str, tuple[str, ...]]
     non_code_rules: tuple[NonCodeRule, ...]
     prerequisites: dict[str, tuple[str, ...]]
-    prerequisite_actions: dict[str, dict]
+    prerequisite_actions: dict[str, PrerequisiteAction]
     strict_modules: bool
     coverage_required: bool
     check_scope: CheckScopeConfig
-    dependency_edges: tuple[dict, ...] = ()
+    dependency_edges: tuple[DependencyEdge, ...] = ()
     commit: CommitPolicyConfig = field(default_factory=CommitPolicyConfig)
     push: PushPolicyConfig = field(default_factory=PushPolicyConfig)
-    effective_profile_policy: dict | list[dict] | None = None
+    effective_profile_policy: (
+        EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None
+    ) = None
     workflow_checks: WorkflowChecksConfig = field(default_factory=WorkflowChecksConfig)
 
 
@@ -205,6 +208,9 @@ class Selection:
     full_tests: bool = False
     per_ref: tuple[dict, ...] = ()
     base_prerequisites: frozenset[str] | None = None
+    tree_observations: tuple[git_source.GitMembers, ...] = field(
+        default=(), repr=False, compare=False
+    )
 
 
 def _text(value, name):
@@ -218,59 +224,52 @@ def _text(value, name):
     return value
 
 
-def _string_list(value, name):
-    if not isinstance(value, list) or len(value) > 256:
-        raise SelectionError(f"{name}_invalid")
-    result = [_text(item, name) for item in value]
-    if len(set(result)) != len(result):
-        raise SelectionError(f"{name}_invalid")
-    return tuple(result)
-
-
-def _parse_dependency_edges(raw_edges):
-    if not isinstance(raw_edges, list) or len(raw_edges) > 256:
-        raise SelectionError("dependency_edges_invalid")
-    allowed_keys = {
-        "producer_ref",
-        "consumer_ref",
-        "dependency_kind",
-        "requires_pass",
-        "output_ref",
+def _selection_error_for_path(path: tuple[str | int, ...]) -> str:
+    section = path[0]
+    mapped = {
+        "framework": "framework_unsupported",
+        "commit": "commit_policy_invalid",
+        "push": "push_policy_invalid",
+        "effective_profile": "effective_profile_policy_invalid",
+        "check_scope": "check_scope_invalid",
+        "workflow_checks": "workflow_checks_invalid",
+        "non_code_rules": "non_code_rules_invalid",
+        "prerequisites": "prerequisites_invalid",
+        "prerequisite_actions": "prerequisite_actions_invalid",
+        "dependency_edges": "dependency_edges_invalid",
+        "module_tests": "module_tests_invalid",
     }
-    parsed = []
+    if isinstance(section, str):
+        if section in mapped:
+            return mapped[section]
+        if section in _CONFIG_KEYS:
+            return f"{section}_invalid"
+    return "config_invalid"
+
+
+def _parse_dependency_edges(
+    raw_edges: list[DependencyEdge],
+) -> tuple[DependencyEdge, ...]:
+    parsed: list[DependencyEdge] = []
     pre_pairs = []
     for edge in raw_edges:
-        if not isinstance(edge, dict) or set(edge) - allowed_keys:
-            raise SelectionError("dependency_edges_invalid")
-        kind = edge.get("dependency_kind")
-        if kind not in {"pre_execution_pass", "data"}:
-            raise SelectionError("dependency_edges_invalid")
-        producer = edge.get("producer_ref")
-        if (
-            not isinstance(producer, dict)
-            or set(producer) != {"kind", "name"}
-            or producer.get("kind") not in {"prerequisite_action", "check"}
-        ):
-            raise SelectionError("dependency_edges_invalid")
+        kind = edge["dependency_kind"]
+        producer = edge["producer_ref"]
         p_kind = producer["kind"]
-        p_name = _text(producer["name"], "dependency_producer")
+        p_name = producer["name"]
         if kind == "data" and p_kind != "prerequisite_action":
             raise SelectionError("dependency_edges_invalid")
-        consumer = edge.get("consumer_ref")
-        if not isinstance(consumer, dict):
-            raise SelectionError("dependency_edges_invalid")
-        c_kind = consumer.get("kind")
-        if c_kind == "tests" and set(consumer) == {"kind"}:
-            normalized_consumer = {"kind": "tests"}
-        elif c_kind == "check" and set(consumer) == {"kind", "name"}:
-            normalized_consumer = {
-                "kind": "check",
-                "name": _text(consumer["name"], "dependency_consumer"),
-            }
-        elif kind == "data" and consumer == {
-            "kind": "execution_report",
-            "name": "artifacts",
-        }:
+        consumer = edge["consumer_ref"]
+        c_kind = consumer["kind"]
+        if c_kind == "tests" and "name" not in consumer:
+            normalized_consumer: ConsumerRef = {"kind": "tests"}
+        elif c_kind == "check" and "name" in consumer:
+            normalized_consumer = {"kind": "check", "name": consumer["name"]}
+        elif (
+            kind == "data"
+            and c_kind == "execution_report"
+            and consumer.get("name") == "artifacts"
+        ):
             normalized_consumer = {
                 "kind": "execution_report",
                 "name": "artifacts",
@@ -281,12 +280,12 @@ def _parse_dependency_edges(raw_edges):
             requires_pass = edge.get("requires_pass", True)
             if requires_pass is not True or edge.get("output_ref") is not None:
                 raise SelectionError("dependency_edges_invalid")
-            normalized_output = None
+            normalized_output: OutputRef | None = None
         else:
             requires_pass = edge.get("requires_pass", True)
-            if type(requires_pass) is not bool:
-                raise SelectionError("dependency_edges_invalid")
             output_ref = edge.get("output_ref")
+            if output_ref is None:
+                raise SelectionError("dependency_edges_invalid")
             try:
                 plan_contract._validate_output_ref(output_ref)
             except plan_contract.PlanError:
@@ -295,9 +294,10 @@ def _parse_dependency_edges(raw_edges):
                 "kind": output_ref["kind"],
                 "path": output_ref["path"],
             }
-            if output_ref.get("sha256") is not None:
-                normalized_output["sha256"] = output_ref["sha256"]
-        normalized_producer = {"kind": p_kind, "name": p_name}
+            sha256 = output_ref.get("sha256")
+            if sha256 is not None:
+                normalized_output["sha256"] = sha256
+        normalized_producer: ProducerRef = {"kind": p_kind, "name": p_name}
         parsed.append(
             {
                 "producer_ref": normalized_producer,
@@ -320,7 +320,7 @@ def _parse_dependency_edges(raw_edges):
     return tuple(parsed)
 
 
-def _parse_config_bytes(raw):
+def _parse_config_bytes(raw: bytes) -> Config:
     """Parse and validate raw TOML bytes for one consumer selection config."""
     if len(raw) > MAX_CONFIG_BYTES:
         raise SelectionError("config_too_large")
@@ -328,207 +328,100 @@ def _parse_config_bytes(raw):
         value = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise SelectionError("config_invalid") from None
-    unknown = set(value) - _CONFIG_KEYS
-    if unknown:
-        raise SelectionError("config_invalid")
-    if value.get("schema_version") != SCHEMA_VERSION:
-        raise SelectionError("config_schema_unsupported")
-    tach = _text(value.get("tach", "tach.toml"), "tach")
-    tests_dir = _text(value.get("tests_dir", "tests"), "tests_dir")
-    src_root = _text(value.get("src_root", "src"), "src_root")
-    framework = value.get("framework", "unittest")
-    if framework not in _FRAMEWORKS:
-        raise SelectionError("framework_unsupported")
-    module_tests = value.get("module_tests", {})
-    if not isinstance(module_tests, dict):
-        raise SelectionError("module_tests_invalid")
+    validated = config_wire.validate_config_values(
+        value,
+        document_kind="config.selection",
+        schema_version=SCHEMA_VERSION,
+        error_type=SelectionError,
+        error_for_path=_selection_error_for_path,
+    )
+    return _config_from_values(cast(SelectionConfigWire, validated))
+
+
+def _config_from_values(value: SelectionConfigWire) -> Config:
+    tach = value.get("tach", "tach.toml")
+    tests_dir = value.get("tests_dir", "tests")
+    src_root = value.get("src_root", "src")
+    framework: Framework = value.get("framework", "unittest")
     module_tests = {
-        _text(module, "module"): _string_list(tests, "module_tests")
-        for module, tests in module_tests.items()
+        module: tuple(tests) for module, tests in value.get("module_tests", {}).items()
     }
-    rules = value.get("non_code_rules", [])
-    if not isinstance(rules, list):
-        raise SelectionError("non_code_rules_invalid")
-    parsed_rules = []
-    for rule in rules:
-        if not isinstance(rule, dict) or set(rule) - {
-            "prefix",
-            "exact",
-            "tests",
-            "reason",
-        }:
-            raise SelectionError("non_code_rules_invalid")
+    parsed_rules: list[NonCodeRule] = []
+    for rule in value.get("non_code_rules", []):
         prefix, exact = rule.get("prefix"), rule.get("exact")
         if (prefix is None) == (exact is None):
             raise SelectionError("non_code_rules_invalid")
         parsed_rules.append(
             NonCodeRule(
-                prefix=_text(prefix, "prefix") if prefix is not None else None,
-                exact=_text(exact, "exact") if exact is not None else None,
-                tests=_string_list(rule.get("tests"), "non_code_tests"),
-                reason=_text(rule.get("reason", "non-code input"), "reason"),
+                prefix=prefix,
+                exact=exact,
+                tests=tuple(rule["tests"]),
+                reason=rule.get("reason", "non-code input"),
             )
         )
-    prerequisites = value.get("prerequisites", {})
-    if not isinstance(prerequisites, dict):
-        raise SelectionError("prerequisites_invalid")
     prerequisites = {
-        _text(name, "prerequisite"): _string_list(tests, "prerequisite_tests")
-        for name, tests in prerequisites.items()
+        name: tuple(tests) for name, tests in value.get("prerequisites", {}).items()
     }
-    actions = value.get("prerequisite_actions", {})
-    if not isinstance(actions, dict):
-        raise SelectionError("prerequisite_actions_invalid")
-    prerequisite_actions = {}
-    for name, spec in actions.items():
-        key = _text(name, "prerequisite_action")
-        if not isinstance(spec, dict):
-            raise SelectionError("prerequisite_actions_invalid")
-        kind = _text(spec.get("type", ""), "prerequisite_type")
-        if kind == "git_commit_present":
-            prerequisite_actions[key] = {
-                "type": kind,
-                "commit": _text(spec.get("commit", ""), "prerequisite_commit"),
+    prerequisite_actions: dict[str, PrerequisiteAction] = {}
+    for name, spec in value.get("prerequisite_actions", {}).items():
+        if spec["type"] == "git_commit_present":
+            prerequisite_actions[name] = {
+                "type": "git_commit_present",
+                "commit": spec["commit"],
             }
-        elif kind in {"command", "dagger_command"}:
-            argv = _string_list(spec.get("argv", []), "prerequisite_argv")
-            if not argv:
-                raise SelectionError("prerequisite_actions_invalid")
-            prerequisite_actions[key] = {"type": kind, "argv": list(argv)}
-            if kind == "dagger_command":
-                try:
-                    plan_contract.validate_dagger_command(spec)
-                except plan_contract.PlanError as error:
-                    raise SelectionError(error.code) from error
-                prerequisite_actions[key] = dict(spec)
+        elif spec["type"] == "command":
+            prerequisite_actions[name] = {
+                "type": "command",
+                "argv": list(spec["argv"]),
+            }
         else:
-            raise SelectionError("prerequisite_type_invalid")
+            try:
+                plan_contract.validate_dagger_command(spec)
+            except plan_contract.PlanError as error:
+                raise SelectionError(error.code) from error
+            prerequisite_actions[name] = {
+                "type": "dagger_command",
+                "argv": list(spec["argv"]),
+                "image": spec["image"],
+                "platform": spec["platform"],
+                "cache": spec["cache"],
+            }
     dependency_edges = _parse_dependency_edges(value.get("dependency_edges", []))
-    checks = _string_list(value.get("checks", ["hygiene", "tach", "vulture"]), "checks")
+    checks = tuple(value.get("checks", ["hygiene", "tach", "vulture"]))
     strict_modules = value.get("strict_modules", True)
-    if type(strict_modules) is not bool:
-        raise SelectionError("strict_modules_invalid")
     coverage_required = value.get("coverage_required", False)
-    if type(coverage_required) is not bool:
-        raise SelectionError("coverage_required_invalid")
-    scope = value.get("check_scope", {})
-    if not isinstance(scope, dict) or set(scope) - {
-        "docs_suffixes",
-        "code_prefixes",
-        "source_prefixes",
-        "weaver_prefixes",
-        "workflow_prefixes",
-        "shell_prefixes",
-    }:
-        raise SelectionError("check_scope_invalid")
-    docs_suffixes = _string_list(
-        scope.get("docs_suffixes", [".md", ".html"]), "docs_suffixes"
-    )
-    if any(not suffix.startswith(".") for suffix in docs_suffixes):
-        raise SelectionError("check_scope_invalid")
+    scope: CheckScope = value.get("check_scope", {})
     check_scope = CheckScopeConfig(
-        docs_suffixes=docs_suffixes,
-        code_prefixes=_string_list(
-            scope.get("code_prefixes", ["src/", "scripts/", "tests/"]),
-            "code_prefixes",
-        ),
-        source_prefixes=_string_list(
-            scope.get("source_prefixes", ["data/", "sources/"]),
-            "source_prefixes",
-        ),
-        weaver_prefixes=_string_list(
+        docs_suffixes=tuple(scope.get("docs_suffixes", [".md", ".html"])),
+        code_prefixes=tuple(scope.get("code_prefixes", ["src/", "scripts/", "tests/"])),
+        source_prefixes=tuple(scope.get("source_prefixes", ["data/", "sources/"])),
+        weaver_prefixes=tuple(
             scope.get(
                 "weaver_prefixes", ["telemetry/", "ci-weaver.toml", ".weaver.toml"]
-            ),
-            "weaver_prefixes",
+            )
         ),
-        workflow_prefixes=_string_list(
-            scope.get("workflow_prefixes", [".github/workflows/"]),
-            "workflow_prefixes",
-        ),
-        shell_prefixes=_string_list(
-            scope.get("shell_prefixes", []),
-            "shell_prefixes",
-        ),
+        workflow_prefixes=tuple(scope.get("workflow_prefixes", [".github/workflows/"])),
+        shell_prefixes=tuple(scope.get("shell_prefixes", [])),
     )
-    wf_raw = value.get("workflow_checks", {})
-    if not isinstance(wf_raw, dict) or set(wf_raw) - {
-        "actionlint_config",
-        "shellcheck_config",
-        "zizmor_config",
-        "zizmor_persona",
-        "zizmor_offline",
-        "shellcheck_inline",
-    }:
-        raise SelectionError("workflow_checks_invalid")
-    z_offline = wf_raw.get("zizmor_offline", True)
-    sc_inline = wf_raw.get("shellcheck_inline", True)
-    if type(z_offline) is not bool or type(sc_inline) is not bool:
-        raise SelectionError("workflow_checks_invalid")
-    z_persona = (
-        _text(wf_raw["zizmor_persona"], "zizmor_persona")
-        if wf_raw.get("zizmor_persona") is not None
-        else ""
-    )
-    if z_persona not in {"", "regular", "pedantic", "auditor"}:
-        raise SelectionError("workflow_checks_invalid")
+    wf_raw: WorkflowChecks = value.get("workflow_checks", {})
     workflow_checks = WorkflowChecksConfig(
-        actionlint_config=(
-            _text(wf_raw["actionlint_config"], "actionlint_config")
-            if wf_raw.get("actionlint_config")
-            else ""
-        ),
-        shellcheck_config=(
-            _text(wf_raw["shellcheck_config"], "shellcheck_config")
-            if wf_raw.get("shellcheck_config")
-            else ""
-        ),
-        zizmor_config=(
-            _text(wf_raw["zizmor_config"], "zizmor_config")
-            if wf_raw.get("zizmor_config")
-            else ""
-        ),
-        zizmor_persona=z_persona,
-        zizmor_offline=z_offline,
-        shellcheck_inline=sc_inline,
+        actionlint_config=wf_raw.get("actionlint_config", ""),
+        shellcheck_config=wf_raw.get("shellcheck_config", ""),
+        zizmor_config=wf_raw.get("zizmor_config", ""),
+        zizmor_persona=wf_raw.get("zizmor_persona", ""),
+        zizmor_offline=wf_raw.get("zizmor_offline", True),
+        shellcheck_inline=wf_raw.get("shellcheck_inline", True),
     )
-    commit_raw = value.get("commit", {})
-    if not isinstance(commit_raw, dict) or set(commit_raw) - {"select_tests"}:
-        raise SelectionError("commit_policy_invalid")
-    select_commit_tests = commit_raw.get("select_tests", True)
-    if type(select_commit_tests) is not bool:
-        raise SelectionError("commit_policy_invalid")
-    commit_policy = CommitPolicyConfig(select_tests=select_commit_tests)
-    push_raw = value.get("push", {})
-    if not isinstance(push_raw, dict) or set(push_raw) - {
-        "new_ref_baseline",
-        "target_baselines",
-        "effective_profiles",
-        "select_tests",
-    }:
-        raise SelectionError("push_policy_invalid")
-    select_push_tests = push_raw.get("select_tests", True)
-    if type(select_push_tests) is not bool:
-        raise SelectionError("push_policy_invalid")
-    new_ref_base = (
-        _text(push_raw["new_ref_baseline"], "new_ref_baseline")
-        if push_raw.get("new_ref_baseline") is not None
-        else None
+    commit_raw: Commit = value.get("commit", {})
+    commit_policy = CommitPolicyConfig(
+        select_tests=commit_raw.get("select_tests", True)
     )
-    target_bases_raw = push_raw.get("target_baselines", {})
-    if not isinstance(target_bases_raw, dict):
-        raise SelectionError("push_policy_invalid")
-    target_bases = {
-        _text(k, "push_target_ref"): _text(v, "new_ref_baseline")
-        for k, v in target_bases_raw.items()
-    }
+    push_raw: Push = value.get("push", {})
     push_policy = PushPolicyConfig(
-        new_ref_baseline=new_ref_base,
-        target_baselines=target_bases,
-        effective_profiles=_string_list(
-            push_raw.get("effective_profiles", []), "push_effective_profiles"
-        ),
-        select_tests=select_push_tests,
+        new_ref_baseline=push_raw.get("new_ref_baseline"),
+        target_baselines=dict(push_raw.get("target_baselines", {})),
+        effective_profiles=tuple(push_raw.get("effective_profiles", [])),
+        select_tests=push_raw.get("select_tests", True),
     )
     effective_profile_policy = _parse_effective_profile_approvals(
         value.get("effective_profile")
@@ -539,18 +432,10 @@ def _parse_config_bytes(raw):
         tests_dir=tests_dir,
         src_root=src_root,
         framework=framework,
-        escalation_files=frozenset(
-            _string_list(value.get("escalation_files", []), "escalation_files")
-        ),
-        escalation_prefixes=_string_list(
-            value.get("escalation_prefixes", []), "escalation_prefixes"
-        ),
-        ignored_files=frozenset(
-            _string_list(value.get("ignored_files", []), "ignored_files")
-        ),
-        ignored_prefixes=_string_list(
-            value.get("ignored_prefixes", []), "ignored_prefixes"
-        ),
+        escalation_files=frozenset(value.get("escalation_files", [])),
+        escalation_prefixes=tuple(value.get("escalation_prefixes", [])),
+        ignored_files=frozenset(value.get("ignored_files", [])),
+        ignored_prefixes=tuple(value.get("ignored_prefixes", [])),
         checks=checks,
         module_tests=module_tests,
         non_code_rules=tuple(parsed_rules),
@@ -567,95 +452,57 @@ def _parse_config_bytes(raw):
     )
 
 
-def load_config(path):
+def load_config(path) -> Config:
     """Load one consumer selection config; unknown keys are refused."""
-    try:
-        raw = Path(path).read_bytes()
-    except OSError:
-        raise SelectionError("config_missing") from None
-    return _parse_config_bytes(raw)
+    return _parse_config_bytes(
+        binding.read_config_bytes(
+            path, limit=MAX_CONFIG_BYTES, error_type=SelectionError
+        )
+    )
 
 
-def _parse_effective_profile_approvals(raw):
+def _parse_effective_profile_approvals(
+    raw: EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None,
+) -> EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None:
+    if raw is None:
+        return None
     if not isinstance(raw, list):
         return _parse_effective_profile_policy(raw)
-    if not raw or any(not isinstance(item, dict) for item in raw):
-        raise SelectionError("effective_profile_policy_invalid")
     approvals = [_parse_effective_profile_policy(item) for item in raw]
-    if len({item["approval_digest"] for item in approvals}) != len(approvals):
-        raise SelectionError("effective_profile_policy_duplicate_approval")
+    try:
+        authority_records.index_effective_profile_approvals(
+            approvals, duplicate_code="effective_profile_policy_duplicate_approval"
+        )
+    except authority_records.AuthorityError as error:
+        raise SelectionError(error.code) from None
     return approvals
 
 
-def _parse_effective_profile_policy(raw):
-    if raw is None:
-        return None
-    if not isinstance(raw, dict) or set(raw) - {
-        "profile_ref",
-        "profile_revision",
-        "approval_source",
-        "approval_digest",
-        "effective_at",
-        "valid_from",
-        "valid_until",
-        "domain_complete",
-        "declared_checks",
-        "governed_rules",
-        "phase",
-    }:
+def _parse_effective_profile_policy(
+    raw: EffectiveProfilePolicy,
+) -> EffectiveProfilePolicy:
+    prof_ref = raw["profile_ref"]
+    name = prof_ref["name"].strip()
+    version = prof_ref["version"].strip()
+    if not name or not version:
         raise SelectionError("effective_profile_policy_invalid")
-    prof_ref = raw.get("profile_ref")
-    if (
-        not isinstance(prof_ref, dict)
-        or not isinstance(prof_ref.get("name"), str)
-        or not prof_ref["name"].strip()
-        or not isinstance(prof_ref.get("version"), str)
-        or not prof_ref["version"].strip()
-    ):
-        raise SelectionError("effective_profile_policy_invalid")
-    rev = _text(raw.get("profile_revision", ""), "profile_revision")
-    source = _text(raw.get("approval_source", ""), "approval_source")
-    digest = _text(raw.get("approval_digest", ""), "approval_digest")
-    domain_complete = raw.get("domain_complete", True)
-    if type(domain_complete) is not bool:
-        raise SelectionError("effective_profile_policy_invalid")
-    declared = (
-        list(_string_list(raw["declared_checks"], "declared_checks"))
-        if "declared_checks" in raw and raw["declared_checks"] is not None
-        else None
-    )
+    declared = raw.get("declared_checks")
     gov = raw.get("governed_rules")
-    if gov is not None and not isinstance(gov, dict):
-        raise SelectionError("effective_profile_policy_invalid")
     return {
         "profile_ref": {
-            "name": prof_ref["name"].strip(),
-            "version": prof_ref["version"].strip(),
+            "name": name,
+            "version": version,
         },
-        "profile_revision": rev,
-        "approval_source": source,
-        "approval_digest": digest,
-        "effective_at": (
-            _text(raw["effective_at"], "effective_at")
-            if raw.get("effective_at") is not None
-            else None
-        ),
-        "valid_from": (
-            _text(raw["valid_from"], "valid_from")
-            if raw.get("valid_from") is not None
-            else None
-        ),
-        "valid_until": (
-            _text(raw["valid_until"], "valid_until")
-            if raw.get("valid_until") is not None
-            else None
-        ),
-        "domain_complete": domain_complete,
-        "declared_checks": declared,
-        "governed_rules": dict(gov) if isinstance(gov, dict) else None,
-        "phase": (
-            _text(raw["phase"], "phase") if raw.get("phase") is not None else None
-        ),
+        "profile_revision": raw["profile_revision"],
+        "approval_source": raw["approval_source"],
+        "approval_digest": raw["approval_digest"],
+        "effective_at": raw.get("effective_at"),
+        "valid_from": raw.get("valid_from"),
+        "valid_until": raw.get("valid_until"),
+        "domain_complete": raw.get("domain_complete", True),
+        "declared_checks": list(declared) if declared is not None else None,
+        "governed_rules": dict(gov) if gov is not None else None,
+        "phase": raw.get("phase"),
     }
 
 
@@ -665,21 +512,16 @@ def _json_sha256(value):
     ).hexdigest()
 
 
-def _policy_file_scope(path, *, root=None):
-    if root is None or not path:
-        return "repo_target_tree"
-    root_resolved = Path(root).resolve()
-    raw = Path(path)
-    resolved = raw.resolve() if raw.is_absolute() else (root_resolved / raw).resolve()
-    try:
-        resolved.relative_to(root_resolved)
-        return "repo_target_tree"
-    except ValueError:
-        return "event_external"
-
-
-def _normalize_config(config):
-    return {
+def _normalize_config(config: Config) -> SelectionConfigWire:
+    push: Push = {
+        "new_ref_baseline": config.push.new_ref_baseline,
+        "target_baselines": dict(sorted(config.push.target_baselines.items())),
+    }
+    if config.push.effective_profiles:
+        push["effective_profiles"] = list(config.push.effective_profiles)
+    if not config.push.select_tests:
+        push["select_tests"] = False
+    normalized: SelectionConfigWire = {
         "schema_version": config.schema_version,
         "tach": config.tach,
         "tests_dir": config.tests_dir,
@@ -702,7 +544,8 @@ def _normalize_config(config):
         ],
         "prerequisites": {k: list(v) for k, v in sorted(config.prerequisites.items())},
         "prerequisite_actions": {
-            k: dict(v) for k, v in sorted(config.prerequisite_actions.items())
+            k: cast(PrerequisiteAction, dict(v))
+            for k, v in sorted(config.prerequisite_actions.items())
         },
         "strict_modules": config.strict_modules,
         "coverage_required": config.coverage_required,
@@ -722,80 +565,80 @@ def _normalize_config(config):
             "zizmor_offline": config.workflow_checks.zizmor_offline,
             "shellcheck_inline": config.workflow_checks.shellcheck_inline,
         },
-        # Omit commit when select_tests stays at the default True so undeclared
-        # consumers keep the same effective_config_ref digest under schema 1.
-        **(
-            {"commit": {"select_tests": False}}
-            if not config.commit.select_tests
-            else {}
-        ),
-        "push": {
-            "new_ref_baseline": config.push.new_ref_baseline,
-            "target_baselines": dict(sorted(config.push.target_baselines.items())),
-            **(
-                {"effective_profiles": list(config.push.effective_profiles)}
-                if config.push.effective_profiles
-                else {}
-            ),
-            **({"select_tests": False} if not config.push.select_tests else {}),
-        },
+        "push": push,
         "effective_profile": config.effective_profile_policy,
-        "dependency_edges": json.loads(
-            json.dumps(list(config.dependency_edges), sort_keys=True)
+        "dependency_edges": cast(
+            list[DependencyEdge],
+            json.loads(json.dumps(list(config.dependency_edges), sort_keys=True)),
         ),
     }
+    # Omit commit when select_tests stays at the default True so undeclared
+    # consumers keep the same effective_config_ref digest under schema 1.
+    if not config.commit.select_tests:
+        normalized["commit"] = {"select_tests": False}
+    return normalized
+
+
+def _config_ref_digest(raw_sha, normalized):
+    return canonical_digest(
+        {"sha256": raw_sha, "normalized": normalized}, DigestDomain.SELECTION_CONFIG, 1
+    ).sha256
+
+
+def _identify_config(
+    location: binding.ConfigLocation,
+    config: Config,
+    normalized: SelectionConfigWire,
+    sha: str,
+) -> DeclaredSelectionConfigWire:
+    return {
+        "path": str(location.declared),
+        "sha256": sha,
+        "schema_version": config.schema_version,
+        "policy_scope": location.policy_scope,
+        "normalized": normalized,
+        "effective_config_ref": {
+            "name": "engineering-ci.selection",
+            "version": str(config.schema_version),
+            "sha256": f"sha256:{_config_ref_digest(sha, normalized)}",
+        },
+        "effective_check_config_ref": cast(
+            ConfigRef,
+            check_contract.rule_ref(
+                "engineering-ci.selection",
+                config.schema_version,
+                path=(
+                    location.stored_path
+                    if location.root is not None
+                    else str(location.declared)
+                ),
+                digest=sha,
+            ),
+        ),
+    }
+
+
+_CONFIG_CODEC = binding.ConfigCodec(
+    _parse_config_bytes,
+    _normalize_config,
+    _identify_config,
+    SelectionError,
+    MAX_CONFIG_BYTES,
+)
+
+
+def bind_config(path, config=None, *, root=None):
+    location = (
+        path
+        if isinstance(path, binding.ConfigLocation)
+        else binding.ConfigLocation.resolve(path, root=root)
+    )
+    return binding.bind_config(location, _CONFIG_CODEC, expected=config)
 
 
 def config_identity(path, config, *, root=None):
     """Build a canonical, content-addressed identity for ci-selection.toml."""
-    resolved = Path(path)
-    if not resolved.is_absolute() and root is not None:
-        resolved = (Path(root) / resolved).resolve()
-    normalized = _normalize_config(config)
-    if resolved.is_file() and config is not None:
-        file_config = load_config(resolved)
-        if _normalize_config(file_config) != normalized:
-            raise SelectionError("config_identity_file_mismatch")
-    sha = _digest(resolved) if resolved.is_file() else _digest(path)
-    payload = {
-        "path": str(path),
-        "sha256": sha,
-        "schema_version": config.schema_version,
-        "policy_scope": _policy_file_scope(path, root=root),
-        "normalized": normalized,
-    }
-    ref_digest = hashlib.sha256(
-        json.dumps(
-            {"sha256": sha, "normalized": normalized},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    stored_path = str(path)
-    if root is not None:
-        base = Path(root).resolve()
-        try:
-            abs_resolved = resolved.resolve()
-            if abs_resolved.is_relative_to(base):
-                stored_path = abs_resolved.relative_to(base).as_posix()
-        except OSError:
-            pass
-    result = {
-        **payload,
-        "effective_config_ref": {
-            "name": "engineering-ci.selection",
-            "version": str(config.schema_version),
-            "sha256": f"sha256:{ref_digest}",
-        },
-    }
-    if isinstance(sha, str) and len(sha) == 64:
-        result["effective_check_config_ref"] = check_contract.rule_ref(
-            "engineering-ci.selection",
-            config.schema_version,
-            path=stored_path,
-            digest=sha,
-        )
-    return result
+    return bind_config(path, config, root=root).identity
 
 
 def verify_config_identity_matches_file(identity, *, root=None, require_file=False):
@@ -825,123 +668,45 @@ def verify_config_identity_matches_file(identity, *, root=None, require_file=Fal
             if require_file:
                 raise SelectionError("config_identity_file_outside_root")
             return config
-    if _digest(candidate) != identity.get("sha256"):
-        raise SelectionError("config_identity_file_mismatch")
-    file_config = load_config(candidate)
-    if _normalize_config(file_config) != identity["normalized"]:
+    bound = bind_config(candidate, root=root)
+    declared = binding.DeclaredConfig.from_input(identity)
+    if bound.identity.get("sha256") != declared.sha256 or not declared.matches_model(
+        bound.identity, include_scope=require_file
+    ):
         raise SelectionError("config_identity_file_mismatch")
     return config
 
 
 def config_from_identity(identity):
-    """Reconstruct a validated Config from inputs.config identity."""
-    if not isinstance(identity, dict):
-        raise SelectionError("config_identity_invalid")
-    norm = identity.get("normalized")
-    if not isinstance(norm, dict):
-        raise SelectionError("config_identity_invalid")
-    sha = identity.get("sha256")
-    eff_ref = identity.get("effective_config_ref")
-    expected_digest = hashlib.sha256(
-        json.dumps(
-            {"sha256": sha, "normalized": norm},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    if (
-        not isinstance(eff_ref, dict)
-        or eff_ref.get("sha256") != f"sha256:{expected_digest}"
-    ):
-        raise SelectionError("config_identity_mismatch")
-    scope = norm.get("check_scope") or {}
-    commit_raw = norm.get("commit") or {}
-    select_commit_tests = commit_raw.get("select_tests", True)
-    if type(select_commit_tests) is not bool:
-        raise SelectionError("config_identity_invalid")
-    push_raw = norm.get("push") or {}
-    select_push_tests = push_raw.get("select_tests", True)
-    if type(select_push_tests) is not bool:
-        raise SelectionError("config_identity_invalid")
-    return Config(
-        schema_version=int(norm.get("schema_version", SCHEMA_VERSION)),
-        tach=str(norm.get("tach", "tach.toml")),
-        tests_dir=str(norm.get("tests_dir", "tests")),
-        src_root=str(norm.get("src_root", "src")),
-        framework=str(norm.get("framework", "unittest")),
-        escalation_files=frozenset(norm.get("escalation_files") or ()),
-        escalation_prefixes=tuple(norm.get("escalation_prefixes") or ()),
-        ignored_files=frozenset(norm.get("ignored_files") or ()),
-        ignored_prefixes=tuple(norm.get("ignored_prefixes") or ()),
-        checks=tuple(norm.get("checks") or ()),
-        module_tests={
-            str(k): tuple(v) for k, v in (norm.get("module_tests") or {}).items()
-        },
-        non_code_rules=tuple(
-            NonCodeRule(
-                prefix=r.get("prefix"),
-                exact=r.get("exact"),
-                tests=tuple(r.get("tests") or ()),
-                reason=str(r.get("reason", "non-code input")),
-            )
-            for r in (norm.get("non_code_rules") or ())
-            if isinstance(r, dict)
-        ),
-        prerequisites={
-            str(k): tuple(v) for k, v in (norm.get("prerequisites") or {}).items()
-        },
-        prerequisite_actions={
-            str(k): dict(v)
-            for k, v in (norm.get("prerequisite_actions") or {}).items()
-            if isinstance(v, dict)
-        },
-        strict_modules=bool(norm.get("strict_modules", True)),
-        coverage_required=bool(norm.get("coverage_required", False)),
-        check_scope=CheckScopeConfig(
-            docs_suffixes=tuple(scope.get("docs_suffixes") or (".md", ".html")),
-            code_prefixes=tuple(
-                scope.get("code_prefixes") or ("src/", "scripts/", "tests/")
-            ),
-            source_prefixes=tuple(
-                scope.get("source_prefixes") or ("data/", "sources/")
-            ),
-            weaver_prefixes=tuple(scope.get("weaver_prefixes") or ()),
-            workflow_prefixes=tuple(
-                scope.get("workflow_prefixes") or (".github/workflows/",)
-            ),
-            shell_prefixes=tuple(scope.get("shell_prefixes") or ()),
-        ),
-        commit=CommitPolicyConfig(select_tests=select_commit_tests),
-        push=PushPolicyConfig(
-            new_ref_baseline=push_raw.get("new_ref_baseline"),
-            target_baselines=dict(push_raw.get("target_baselines") or {}),
-            effective_profiles=tuple(push_raw.get("effective_profiles") or ()),
-            select_tests=select_push_tests,
-        ),
-        effective_profile_policy=norm.get("effective_profile"),
-        workflow_checks=WorkflowChecksConfig(
-            actionlint_config=str(
-                (norm.get("workflow_checks") or {}).get("actionlint_config") or ""
-            ),
-            shellcheck_config=str(
-                (norm.get("workflow_checks") or {}).get("shellcheck_config") or ""
-            ),
-            zizmor_config=str(
-                (norm.get("workflow_checks") or {}).get("zizmor_config") or ""
-            ),
-            zizmor_persona=str(
-                (norm.get("workflow_checks") or {}).get("zizmor_persona") or ""
-            ),
-            zizmor_offline=bool(
-                (norm.get("workflow_checks") or {}).get("zizmor_offline", True)
-            ),
-            shellcheck_inline=bool(
-                (norm.get("workflow_checks") or {}).get("shellcheck_inline", True)
-            ),
-        ),
-        dependency_edges=tuple(
-            dict(e) for e in (norm.get("dependency_edges") or ()) if isinstance(e, dict)
-        ),
+    """Restore the model carried in Selection wire."""
+
+    def _verify_ref(raw_identity, norm):
+        eff_ref = raw_identity.get("effective_config_ref")
+        try:
+            digest = _config_ref_digest(raw_identity.get("sha256"), norm)
+        except (TypeError, ValueError) as error:
+            raise SelectionError("config_identity_invalid") from error
+        if not isinstance(eff_ref, dict) or eff_ref.get("sha256") != f"sha256:{digest}":
+            raise SelectionError("config_identity_mismatch")
+
+    def _build(norm: SelectionConfigWire) -> Config:
+        values = cast(SelectionConfigWire, {**norm})
+        if "checks" not in norm:
+            values["checks"] = []
+        scope: CheckScope = {**norm.get("check_scope", {})}
+        if "weaver_prefixes" not in scope:
+            scope["weaver_prefixes"] = []
+            values["check_scope"] = scope
+        return _config_from_values(values)
+
+    return config_wire.restore_declared_config(
+        identity,
+        verify_ref=_verify_ref,
+        build_model=_build,
+        error_type=SelectionError,
+        document_kind="declared_config.selection",
+        schema_version=SCHEMA_VERSION,
+        max_bytes=MAX_CONFIG_BYTES,
     )
 
 
@@ -1116,24 +881,6 @@ def _resolve(root, ref):
     return result.stdout.strip() or None
 
 
-def _parse_porcelain(data):
-    paths, tokens, index = [], data.split("\0"), 0
-    while index < len(tokens):
-        token = tokens[index]
-        if not token:
-            index += 1
-            continue
-        status, path = token[:2], token[3:]
-        if path:
-            paths.append(path)
-        if ("R" in status or "C" in status) and index + 1 < len(tokens):
-            index += 1
-            if tokens[index]:
-                paths.append(tokens[index])
-        index += 1
-    return paths
-
-
 def _tree_of(root, commit):
     result = _git(root, "rev-parse", "--verify", f"{commit}^{{tree}}")
     return result.stdout.strip() or None if result.returncode == 0 else None
@@ -1154,96 +901,79 @@ def unborn_index_base(root, *, base="HEAD"):
 
 
 def worktree_content_binding(root, paths, *, require_files=False):
-    """Bind regular bytes, requiring each listed member for an immutable snapshot."""
-    root = Path(root).resolve()
-    entries = {}
-    unverified_paths = []
-    link_bindings = {}
-    for path in sorted({str(item).replace("\\", "/") for item in paths}):
-        try:
-            entries[path] = hashlib.sha256(read_source_file(root, path)).hexdigest()
-        except (FileNotFoundError, NotADirectoryError):
-            entries[path] = None
-            if require_files:
-                unverified_paths.append(path)
-        except SourcePathError as error:
-            entries[path] = None
-            unverified_paths.append(path)
-            if error.kind == "link":
-                try:
-                    raw = os.fsencode(os.readlink(root / error.component))
-                    link_bindings[path] = {
-                        "components": [
-                            {
-                                "path": error.component.as_posix(),
-                                "sha256": hashlib.sha256(raw).hexdigest(),
-                            }
-                        ]
-                    }
-                    if not require_files:
-                        content, target, links = read_internal_linked_source(root, path)
-                        entries[path] = hashlib.sha256(content).hexdigest()
-                        link_bindings[path] = {
-                            "components": [
-                                {
-                                    "path": component,
-                                    "sha256": hashlib.sha256(raw_target).hexdigest(),
-                                }
-                                for component, raw_target in links
-                            ],
-                            "target_path": target,
-                        }
-                except (OSError, RuntimeError):
-                    pass
-        except OSError:
-            entries[path] = None
-            unverified_paths.append(path)
-    payload = (
-        {"paths": entries, "unverified_paths": unverified_paths}
-        if unverified_paths
-        else entries
+    """Bind the actual member bytes for a requested Source scope."""
+    inventory = source_inventory.observe_members(
+        root, paths, link_policy="refuse" if require_files else "internal"
     )
-    if link_bindings:
-        payload["link_bindings"] = link_bindings
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    binding = {"algorithm": "sha256-paths", "digest": digest, "paths": entries}
-    if unverified_paths:
-        binding["unverified_paths"] = unverified_paths
-    if link_bindings:
-        binding["link_bindings"] = link_bindings
-    return binding
+    return source_inventory.content_binding(inventory, require_files=require_files)
 
 
-def directory_content_id(root):
-    """Bind file bytes and literal link entries in a materialized Source."""
-    root = Path(root).resolve()
-    digest = hashlib.sha256()
-    paths = []
-    for directory, subdirs, names in root.walk():
-        if directory == root:
-            subdirs[:] = [name for name in subdirs if name != ".git"]
-            names = [name for name in names if name != ".git"]
-        for name in subdirs[:]:
-            if (directory / name).is_junction():
-                subdirs.remove(name)
-                names.append(name)
-        paths.extend((directory / name).relative_to(root).as_posix() for name in names)
-    for relative in sorted(paths):
-        try:
-            content, link = read_source_entry(root, relative)
-        except SourcePathError as error:
-            if error.kind == "non_regular":
-                continue
-            raise
-        if link:
-            digest.update(b"\0symlink\0")
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(content)
-        digest.update(b"\0")
-    return digest.hexdigest()
+def directory_content_id(root, *, version=1):
+    """Read a materialized Source using the declared content identity version."""
+    inventory = source_inventory.observe_members(root, legacy=version == 1)
+    return source_inventory.content_id(inventory, version=version)
+
+
+def directory_content_id_for(root, declaration):
+    return directory_content_id(
+        root, version=source_inventory.content_version(declaration)
+    )
+
+
+def verify_protected_source_content(root, declaration, *, git_root=None):
+    """Observe Source once and verify declared digest plus v2 protected proof.
+
+    Returns ``(ok, reason, observed_digest, inventory)`` so callers reuse the
+    same observation for digest reporting, failure classification, and member
+    inventory projection without re-walking or re-reading the Source.
+    """
+    if not isinstance(declaration, dict):
+        return False, "source_tree_mismatch", None, None
+    try:
+        version = source_inventory.content_version(declaration)
+    except ValueError:
+        return False, "source_tree_mismatch", None, None
+    declared = declaration.get("source_tree_id")
+    if not isinstance(declared, str) or not declared:
+        return False, "source_tree_mismatch", None, None
+    try:
+        observed = source_inventory.observe_members(root, legacy=version == 1)
+        observed_digest = source_inventory.content_id(observed, version=version)
+    except (OSError, ValueError):
+        return False, "source_tree_mismatch", None, None
+    if observed_digest != declared:
+        return False, "source_tree_mismatch", observed_digest, observed
+    if version == source_inventory.MEMBER_CONTENT_VERSION:
+        return True, None, observed_digest, observed
+    tree = (
+        declaration.get("execution_tree")
+        or declaration.get("tree")
+        or declaration.get("target_tree")
+        or declaration.get("index_tree")
+        or declaration.get("merge_tree")
+    )
+    if not tree:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    expected_v2 = tree_content_id(
+        git_root or root, tree, version=source_inventory.MEMBER_CONTENT_VERSION
+    )
+    if not expected_v2:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    try:
+        actual_v2 = source_inventory.content_id(
+            observed, version=source_inventory.MEMBER_CONTENT_VERSION
+        )
+    except (OSError, ValueError):
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    if expected_v2 != actual_v2:
+        return False, "source_tree_v1_proof_insufficient", observed_digest, observed
+    return True, None, observed_digest, observed
+
+
+def protected_source_content_matches(root, declaration, *, git_root=None):
+    """Require current v2 framing or independent native Tree v2 proof for a legacy v1 declaration."""
+    ok, _, _, _ = verify_protected_source_content(root, declaration, git_root=git_root)
+    return ok
 
 
 ZERO_OID = "0" * 40
@@ -1271,31 +1001,18 @@ def _resolve_git_dir(root):
     return git_dir if git_dir.is_dir() else None
 
 
-def _diff_deleted_paths(root, *diff_args, env=None):
-    result = _git(
-        root,
-        "diff",
-        "--no-renames",
-        "--diff-filter=D",
-        "--name-only",
-        "-z",
-        *diff_args,
-        env=env,
-    )
-    if result.returncode != 0:
-        return ()
-    return tuple(sorted({path for path in result.stdout.split("\0") if path}))
-
-
-def tree_content_id(root, tree):
-    """Content id for a Git tree, matching directory_content_id on a raw checkout."""
+def tree_content_id(root, tree, *, version=1, observation=None):
+    """Content identity of a Git tree in the selected wire version."""
+    version = source_inventory.content_version({"source_tree_id_version": version})
     root = Path(root).resolve()
-    if _resolve_git_dir(root) is None:
-        return None
     try:
+        if version == source_inventory.MEMBER_CONTENT_VERSION:
+            return source_inventory.git_content_id(root, tree, observation=observation)
+        if _resolve_git_dir(root) is None:
+            return None
         with git_source.raw_checkout(root, tree) as (worktree, _env, _format):
-            return directory_content_id(worktree)
-    except git_source.GitSourceError:
+            return directory_content_id(worktree, version=version)
+    except (OSError, git_source.GitSourceError):
         return None
 
 
@@ -1467,7 +1184,7 @@ def ref_changeset(root, ref):
         tree=None if is_delete else ref.get("tree"),
         paths=()
         if not isinstance(raw_paths, (list, tuple))
-        else tuple(str(p).replace("\\", "/") for p in raw_paths),
+        else tuple(str(p) for p in raw_paths),
         worktree_dirty=False,
         complete=True if is_delete else ref_complete,
         error=ref.get("error")
@@ -1475,7 +1192,7 @@ def ref_changeset(root, ref):
         snapshot="push",
         deleted_paths=()
         if not isinstance(raw_deleted, (list, tuple))
-        else tuple(str(p).replace("\\", "/") for p in raw_deleted),
+        else tuple(str(p) for p in raw_deleted),
         deleted_paths_resolved="deleted_paths" in ref,
         ref_action=ref_action,
         object_type=ref.get("object_type"),
@@ -1617,17 +1334,7 @@ def _push_changeset(
         ref_action = "force_update" if force_push else "update"
         base_label = before or ""
         baseline_status = "resolved"
-    diff = _git(
-        root,
-        "diff",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        before_commit,
-        after_commit,
-    )
-    paths = [path for path in diff.stdout.split("\0") if path]
-    deleted = _diff_deleted_paths(root, before_commit, after_commit)
+    diff = git_source.observe_changes(root, before_commit, after_commit, "--")
     return ChangeSet(
         root=root,
         base_ref=base_label,
@@ -1635,13 +1342,13 @@ def _push_changeset(
         base_commit=before_commit,
         head_commit=after_commit,
         tree=target_tree,
-        paths=tuple(sorted(set(paths))),
+        paths=diff.paths,
         worktree_dirty=False,
-        complete=diff.returncode == 0,
-        error=None if diff.returncode == 0 else "push_diff_failed",
+        complete=diff.complete,
+        error=None if diff.complete else "push_diff_failed",
         snapshot="push",
-        deleted_paths=deleted,
-        deleted_paths_resolved=True,
+        deleted_paths=diff.deleted_paths,
+        deleted_paths_resolved=diff.complete,
         ref_action=ref_action,
         object_type=obj_type,
         force_push=force_push,
@@ -1726,15 +1433,7 @@ def changeset(
             snapshot=mode,
         )
     if mode == "commit":
-        diff = _git(
-            root, "diff", "--no-renames", "--name-only", "-z", base_commit, head_commit
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, base_commit, head_commit)
-            if diff.returncode == 0
-            else ()
-        )
+        diff = git_source.observe_changes(root, base_commit, head_commit, "--")
         return ChangeSet(
             root,
             base,
@@ -1742,12 +1441,13 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
+            diff.paths,
             False,
-            diff.returncode == 0,
-            None if diff.returncode == 0 else "diff_failed",
+            diff.complete,
+            None if diff.complete else "diff_failed",
             snapshot="commit",
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
         )
     if mode == "index":
         baseline = base_commit or base_tree
@@ -1759,33 +1459,11 @@ def changeset(
         write_tree = _git(root, "write-tree", env=index_env)
         index_tree = write_tree.stdout.strip() if write_tree.returncode == 0 else None
         comparison = (baseline, index_tree) if index_tree else ("--cached", baseline)
-        diff = _git(
-            root,
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            *comparison,
-            "--",
-            env=index_env,
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, *comparison, "--", env=index_env)
-            if diff.returncode == 0
-            else ()
-        )
-        status = _git(
-            root,
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            env=index_env,
-        )
+        diff = git_source.observe_changes(root, *comparison, "--", env=index_env)
+        status = git_source.observe_worktree_changes(root, env=index_env)
         if index_tree is None:
             refusal = "index_tree_unavailable"
-        elif diff.returncode != 0:
+        elif not diff.complete:
             refusal = "index_diff_failed"
         else:
             refusal = index_source_refusal(root, index_tree, index_file=index_file)
@@ -1796,17 +1474,18 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
-            bool(status.stdout) if status.returncode == 0 else False,
-            diff.returncode == 0 and refusal is None,
-            refusal or (None if diff.returncode == 0 else "diff_failed"),
+            diff.paths,
+            bool(status.members),
+            diff.complete and refusal is None,
+            refusal,
             snapshot="index",
             index_tree=index_tree,
             index_file=str(Path(index_file).resolve())
             if index_file is not None
             else None,
             source_refusal=refusal,
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
             base_tree=base_tree,
             baseline_status="unborn" if base_tree is not None else None,
         )
@@ -1843,21 +1522,7 @@ def changeset(
                 snapshot="pr_merge",
                 base_tip=base_tip,
             )
-        diff = _git(
-            root,
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            base_tip,
-            merge_tree,
-        )
-        paths = [path for path in diff.stdout.split("\0") if path]
-        deleted = (
-            _diff_deleted_paths(root, base_tip, merge_tree)
-            if diff.returncode == 0
-            else ()
-        )
+        diff = git_source.observe_changes(root, base_tip, merge_tree, "--")
         return ChangeSet(
             root,
             base,
@@ -1865,14 +1530,15 @@ def changeset(
             base_commit,
             head_commit,
             tree,
-            tuple(sorted(set(paths))),
+            diff.paths,
             False,
-            diff.returncode == 0,
-            None if diff.returncode == 0 else "diff_failed",
+            diff.complete,
+            None if diff.complete else "diff_failed",
             snapshot="pr_merge",
             merge_tree=merge_tree,
             base_tip=base_tip,
-            deleted_paths=deleted,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
         )
     if mode != "worktree":
         return ChangeSet(
@@ -1888,23 +1554,16 @@ def changeset(
             "snapshot_mode_unsupported",
             snapshot=mode,
         )
-    diff = _git(
-        root, "diff", "--no-renames", "--name-only", "-z", base_commit, head_commit
-    )
-    paths = (
-        [path for path in diff.stdout.split("\0") if path]
-        if diff.returncode == 0
-        else []
-    )
-    complete = diff.returncode == 0
+    diff = git_source.observe_changes(root, base_commit, head_commit, "--")
+    paths = set(diff.paths)
+    complete = diff.complete
     error = None if complete else "diff_failed"
     worktree_dirty = False
     if include_worktree and head_commit == _resolve(root, "HEAD"):
-        status = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
-        if status.returncode == 0:
-            worktree_dirty = bool(status.stdout)
-            paths.extend(_parse_porcelain(status.stdout))
-        else:
+        status = git_source.observe_worktree_changes(root)
+        worktree_dirty = bool(status.members)
+        paths.update(status.paths)
+        if not status.complete:
             complete, error = False, "worktree_unresolved"
     return ChangeSet(
         root=root,
@@ -1913,7 +1572,7 @@ def changeset(
         base_commit=base_commit,
         head_commit=head_commit,
         tree=tree,
-        paths=tuple(sorted(set(paths))),
+        paths=tuple(sorted(paths)),
         worktree_dirty=worktree_dirty,
         complete=complete,
         error=error,
@@ -1932,25 +1591,65 @@ def _pytest_source_path(path):
     return value.as_posix()
 
 
-def _pytest_source_lookup(root, tree=None):
+def _matching_tree_observation(observations, root, tree):
+    """Return one complete GitMembers observation matching ``(root, tree)``."""
+    if not tree or not observations:
+        return None
+    try:
+        resolved_root = Path(root).resolve()
+    except OSError:
+        return None
+    for obs in observations:
+        if (
+            obs is not None
+            and obs.status == "complete"
+            and obs.locator.tree == tree
+            and obs.locator.logical_root == resolved_root
+        ):
+            return obs
+    return None
+
+
+def _observe_tree_members(root, tree):
+    """Observe one immutable Git tree once via native git_source.observe_git_members."""
+    if not tree:
+        return None
+    try:
+        locator = git_source.locate_source(root, snapshot="commit", tree=tree)
+    except (OSError, git_source.GitSourceError):
+        return None
+    return git_source.observe_git_members(locator, include_trees=True)
+
+
+def _pytest_source_lookup_from_members(observation):
+    """Project pytest target kind lookup from one complete Git tree observation."""
+    if observation is None or observation.status != "complete":
+        raise SelectionError("pytest_target_tree_unavailable")
+    members = {".": "directory"}
+    for entry in observation.members:
+        try:
+            path = entry.path
+        except UnicodeError:
+            continue
+        members[path] = (
+            "directory"
+            if entry.mode == "040000"
+            else "file"
+            if entry.mode.startswith("100")
+            else "other"
+        )
+    return members.get
+
+
+def _pytest_source_lookup(root, tree=None, *, tree_observation=None):
     """Observe target membership in the requested Source, using Git for a Tree."""
     if tree is not None:
-        listing = _git(root, "ls-tree", "-rt", "-z", tree)
-        if listing.returncode != 0:
-            raise SelectionError("pytest_target_tree_unavailable")
-        members = {".": "directory"}
-        for row in listing.stdout.split("\0"):
-            if row:
-                metadata, path = row.split("\t", 1)
-                mode = metadata.split(" ", 1)[0]
-                members[path] = (
-                    "directory"
-                    if mode == "040000"
-                    else "file"
-                    if mode.startswith("100")
-                    else "other"
-                )
-        return members.get
+        observation = (
+            tree_observation
+            if tree_observation is not None and tree_observation.locator.tree == tree
+            else _observe_tree_members(root, tree)
+        )
+        return _pytest_source_lookup_from_members(observation)
 
     def lookup(path):
         try:
@@ -1991,23 +1690,40 @@ def _test_modules(root, tests_dir_rel, source_lookup):
     )
 
 
-def _tree_test_modules(root, tree, tests_dir_rel, source_lookup):
-    rel_dir = _normalized(tests_dir_rel).strip("/")
-    ls = _git(root, "ls-tree", "-r", "--name-only", "-z", tree, "--", rel_dir)
-    if ls.returncode != 0:
+def _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup):
+    """Project test module targets from one complete Git tree observation."""
+    if observation is None or observation.status != "complete":
         return None
+    rel_dir = _normalized(tests_dir_rel).strip("/")
+    rel_prefix = PurePosixPath(rel_dir)
     modules = []
-    for item in ls.stdout.split("\0"):
-        norm = _normalized(item).strip("/")
-        if not norm.endswith(".py"):
+    for entry in observation.members:
+        if entry.mode == "040000":
             continue
-        p = Path(norm)
+        try:
+            item = entry.path
+        except UnicodeError:
+            continue
+        if not item or not item.endswith(".py"):
+            continue
+        p = PurePosixPath(item)
         if not p.name.startswith("test_"):
             continue
-        if not p.is_relative_to(Path(rel_dir)):
+        if not p.is_relative_to(rel_prefix):
             continue
         modules.append(_discovered_test_target(p, source_lookup))
     return tuple(sorted(modules))
+
+
+def _tree_test_modules(
+    root, tree, tests_dir_rel, source_lookup, *, tree_observation=None
+):
+    observation = (
+        tree_observation
+        if tree_observation is not None and tree_observation.locator.tree == tree
+        else _observe_tree_members(root, tree)
+    )
+    return _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup)
 
 
 def _configured_pytest_target(target, lookup):
@@ -2117,11 +1833,12 @@ def _reverse_closure(changed, reverse):
 
 
 def _module_for(path, modules, src_root):
-    prefix = src_root.rstrip("/") + "/"
-    normalized = _normalized(path)
-    if not normalized.startswith(prefix):
+    prefix = _normalized(src_root).rstrip("/") + "/"
+    if not path.startswith(prefix):
         return None
-    candidate = normalized[len(prefix) :]
+    candidate = path[len(prefix) :]
+    if "\\" in candidate:
+        return None
     candidate = candidate.removesuffix(".py").replace("/", ".")
     matched = None
     for module in modules:
@@ -2216,7 +1933,15 @@ def _selected_dependency_edges(tests, active_checks, base_prerequisites, config)
 
 
 def _escalated(
-    changeset, config, tests, reason, reasons=None, *, full_tests=False, root=None
+    changeset,
+    config,
+    tests,
+    reason,
+    reasons=None,
+    *,
+    full_tests=False,
+    root=None,
+    tree_observations=(),
 ):
     base_prereqs = frozenset(config.prerequisites)
     activated = set(base_prereqs)
@@ -2236,10 +1961,20 @@ def _escalated(
         prerequisites=frozenset(activated),
         full_tests=full_tests,
         base_prerequisites=base_prereqs,
+        tree_observations=tuple(tree_observations),
     )
 
 
-def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None):
+def select(
+    changes,
+    config,
+    *,
+    root,
+    full=False,
+    tach_graph=None,
+    all_tests=None,
+    tree_observation=None,
+):
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
         raise SelectionError(changes.source_refusal)
@@ -2249,10 +1984,12 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
     ):
         ref_sels = []
         per_ref_entries = []
+        seen_obs = {}
         for index, ref in enumerate(changes.references):
             if not isinstance(ref, dict):
                 continue
             ref_cs = ref_changeset(root, ref)
+            ref_tree = ref.get("tree")
             ref_sel = select(
                 ref_cs,
                 config,
@@ -2260,7 +1997,11 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                 full=full,
                 tach_graph=tach_graph,
                 all_tests=all_tests,
+                tree_observation=seen_obs.get(ref_tree) if ref_tree else None,
             )
+            for obs in ref_sel.tree_observations:
+                if obs.status == "complete" and obs.locator.tree:
+                    seen_obs.setdefault(obs.locator.tree, obs)
             ref_sels.append(ref_sel)
             source_label = (
                 ref.get("source_ref")
@@ -2335,6 +2076,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             full_tests=any_full,
             per_ref=tuple(per_ref_entries),
             base_prerequisites=merged_base_prereqs,
+            tree_observations=tuple(seen_obs.values()),
         )
     if getattr(changes, "ref_action", None) == "delete":
         return Selection(
@@ -2377,28 +2119,56 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             base_prerequisites=frozenset(),
         )
     exec_tree = getattr(changes, "execution_tree", None)
-    tree_in_odb = (
-        bool(exec_tree)
-        and _git(root, "cat-file", "-e", f"{exec_tree}^{{tree}}").returncode == 0
+    tree_obs = None
+    if exec_tree:
+        if tree_observation is not None and tree_observation.locator.tree == exec_tree:
+            tree_obs = tree_observation
+        else:
+            tree_obs = _observe_tree_members(root, exec_tree)
+    tree_in_odb = tree_obs is not None and tree_obs.status == "complete"
+    obs_bundle: tuple[git_source.GitMembers, ...] = (
+        (tree_obs,) if tree_obs is not None and tree_obs.status == "complete" else ()
     )
+    if (
+        exec_tree
+        and not tree_in_odb
+        and (
+            (
+                tree_obs is not None
+                and (
+                    tree_obs.status == "partial"
+                    or tree_obs.reason == "git_members_unreadable"
+                )
+            )
+            or _git(root, "cat-file", "-e", f"{exec_tree}^{{tree}}").returncode == 0
+        )
+    ):
+        raise SelectionError("pytest_target_tree_unavailable")
     source_lookup = (
-        _pytest_source_lookup(root, exec_tree if tree_in_odb else None)
+        (
+            _pytest_source_lookup_from_members(tree_obs)
+            if tree_in_odb
+            else _pytest_source_lookup(root, None)
+        )
         if config.framework == "pytest"
         else None
     )
-    if tree_in_odb:
-        tree_tests = _tree_test_modules(
-            root, exec_tree, config.tests_dir, source_lookup
+    tree_member_paths = None
+    if tree_in_odb and tree_obs is not None:
+        tree_tests = _tree_test_modules_from_members(
+            tree_obs, config.tests_dir, source_lookup
         )
-        resolved_all_tests = (
-            tree_tests
-            if tree_tests is not None
-            else (
-                tuple(all_tests)
-                if all_tests is not None
-                else _test_modules(root, config.tests_dir, source_lookup)
-            )
-        )
+        if tree_tests is None:
+            raise SelectionError("pytest_target_tree_unavailable")
+        resolved_all_tests = tree_tests
+        tree_member_paths = set()
+        for entry in tree_obs.members:
+            if entry.mode == "040000":
+                continue
+            try:
+                tree_member_paths.add(entry.path)
+            except UnicodeError:
+                continue
     elif all_tests is not None:
         resolved_all_tests = tuple(all_tests)
     else:
@@ -2411,6 +2181,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             "Explicitly requested full suite",
             full_tests=True,
             root=root,
+            tree_observations=obs_bundle,
         )
     if not changes.complete:
         return _escalated(
@@ -2419,8 +2190,9 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             resolved_all_tests,
             f"Git input could not be resolved: {changes.error}",
             root=root,
+            tree_observations=obs_bundle,
         )
-    paths = [_normalized(path) for path in changes.paths]
+    paths = list(changes.paths)
     if not paths:
         return Selection(
             changeset=changes,
@@ -2429,6 +2201,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             status="no_changes",
             escalated=False,
             reasons={"skipped": ["No changed files detected"]},
+            tree_observations=obs_bundle,
         )
     for path in paths:
         if path in config.escalation_files or any(
@@ -2440,9 +2213,10 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                 resolved_all_tests,
                 f"Global configuration modified: {path}",
                 root=root,
+                tree_observations=obs_bundle,
             )
     try:
-        if tree_in_odb:
+        if tree_in_odb and tree_obs is not None:
             modules, reverse = _tree_tach_graph(root, exec_tree, config.tach)
         elif tach_graph is not None:
             modules, reverse = tach_graph
@@ -2455,8 +2229,9 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             resolved_all_tests,
             f"Tach input unavailable: {error.code}",
             root=root,
+            tree_observations=obs_bundle,
         )
-    deleted_set = {_normalized(item) for item in getattr(changes, "deleted_paths", ())}
+    deleted_set = set(getattr(changes, "deleted_paths", ()))
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
 
@@ -2484,11 +2259,13 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             elif path in deleted_set:
                 is_deleted_test = True
             elif tree_in_odb:
-                is_deleted_test = (
-                    _git(root, "cat-file", "-e", f"{exec_tree}:{path}").returncode != 0
-                )
+                is_deleted_test = path not in tree_member_paths
             else:
-                is_deleted_test = not (root / path).is_file()
+                is_deleted_test = (
+                    True
+                    if os.name == "nt" and "\\" in path
+                    else not (root / path).is_file()
+                )
             if is_deleted_test:
                 return _escalated(
                     changes,
@@ -2496,8 +2273,9 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     resolved_all_tests,
                     f"Test file deleted or renamed: {path}",
                     root=root,
+                    tree_observations=obs_bundle,
                 )
-            test_path = Path(path)
+            test_path = PurePosixPath(path)
             target = _discovered_test_target(test_path, source_lookup)
             selected.add(target)
             reasons.setdefault(target, []).append(
@@ -2519,6 +2297,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
             f"Unknown or unmapped path changed: {', '.join(unmapped)}",
             {"all": [f"Unmapped: {path}" for path in unmapped]},
             root=root,
+            tree_observations=obs_bundle,
         )
     if changed_modules:
         impacted = _reverse_closure(changed_modules, reverse)
@@ -2533,6 +2312,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
                     resolved_all_tests,
                     f"Python module(s) lack registered test mappings: {', '.join(missing)}",
                     root=root,
+                    tree_observations=obs_bundle,
                 )
         for module in sorted(impacted):
             for test in config.module_tests.get(module, ()):
@@ -2573,6 +2353,7 @@ def select(changes, config, *, root, full=False, tach_graph=None, all_tests=None
         reasons=reasons,
         prerequisites=frozenset(prerequisites),
         base_prerequisites=base_prereqs,
+        tree_observations=obs_bundle,
     )
 
 
@@ -2617,6 +2398,18 @@ def _fallback_hygiene_config(config):
     )
 
 
+def _resolve_policy_input(root, config, path, *, model_type, binder, default_name):
+    if path is None and isinstance(config, (str, Path)):
+        path = config
+    model = config if isinstance(config, model_type) else None
+    if path is None:
+        if not (Path(root) / default_name).is_file():
+            return model, None
+        path = default_name
+    bound = binder(path, model, root=root)
+    return bound.model, bound
+
+
 def _resolve_hygiene_input(
     root,
     config,
@@ -2624,33 +2417,15 @@ def _resolve_hygiene_input(
     hygiene_config=None,
     hygiene_config_path=None,
 ):
-    root = Path(root)
-    if hygiene_config_path is not None:
-        raw_path = Path(hygiene_config_path)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = (
-            hygiene_config
-            if isinstance(hygiene_config, hygiene.Config)
-            else hygiene.load_config(resolved)
-        )
-        return loaded, hygiene.config_identity(resolved, loaded, root=root)
-    if isinstance(hygiene_config, (str, Path)):
-        raw_path = Path(hygiene_config)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = hygiene.load_config(resolved)
-        return loaded, hygiene.config_identity(resolved, loaded, root=root)
-    default_path = root / "ci-hygiene.toml"
-    if isinstance(hygiene_config, hygiene.Config):
-        identity = (
-            hygiene.config_identity(default_path, hygiene_config, root=root)
-            if default_path.is_file()
-            else None
-        )
-        return hygiene_config, identity
-    if default_path.is_file():
-        loaded = hygiene.load_config(default_path)
-        return loaded, hygiene.config_identity(default_path, loaded, root=root)
-    return _fallback_hygiene_config(config), None
+    model, bound = _resolve_policy_input(
+        root,
+        hygiene_config,
+        hygiene_config_path,
+        model_type=hygiene.Config,
+        binder=hygiene.bind_config,
+        default_name="ci-hygiene.toml",
+    )
+    return (model if model is not None else _fallback_hygiene_config(config)), bound
 
 
 def _resolve_sources_input(
@@ -2659,33 +2434,14 @@ def _resolve_sources_input(
     sources_config=None,
     sources_config_path=None,
 ):
-    root = Path(root)
-    if sources_config_path is not None:
-        raw_path = Path(sources_config_path)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = (
-            sources_config
-            if isinstance(sources_config, sources.Config)
-            else sources.load_config(resolved)
-        )
-        return loaded, sources.config_identity(resolved, loaded, root=root)
-    if isinstance(sources_config, (str, Path)):
-        raw_path = Path(sources_config)
-        resolved = raw_path if raw_path.is_absolute() else root / raw_path
-        loaded = sources.load_config(resolved)
-        return loaded, sources.config_identity(resolved, loaded, root=root)
-    default_path = root / "ci-sources.toml"
-    if isinstance(sources_config, sources.Config):
-        identity = (
-            sources.config_identity(default_path, sources_config, root=root)
-            if default_path.is_file()
-            else None
-        )
-        return sources_config, identity
-    if default_path.is_file():
-        loaded = sources.load_config(default_path)
-        return loaded, sources.config_identity(default_path, loaded, root=root)
-    return None, None
+    return _resolve_policy_input(
+        root,
+        sources_config,
+        sources_config_path,
+        model_type=sources.Config,
+        binder=sources.bind_config,
+        default_name="ci-sources.toml",
+    )
 
 
 def source_check_applicability(
@@ -2711,7 +2467,7 @@ def source_check_applicability(
             "inputs": [],
             "reason": "git input is incomplete; full applicability unknown",
         }
-    paths = [_normalized(path) for path in changes.paths]
+    paths = list(changes.paths)
     source_prefixes = list(config.check_scope.source_prefixes)
     exact_source_files = {"ci-sources.toml"}
     if sources_config is not None:
@@ -2762,7 +2518,8 @@ def _non_test_check_scopes(
     if hygiene_config is None:
         hygiene_config, _ = _resolve_hygiene_input(root, config)
     if sources_config is None and sources_identity is None:
-        sources_config, sources_identity = _resolve_sources_input(root)
+        sources_config, bound_sources = _resolve_sources_input(root)
+        sources_identity = bound_sources.identity if bound_sources is not None else None
     hygiene_scopes = hygiene.check_applicability(
         changes,
         hygiene_config,
@@ -2771,7 +2528,7 @@ def _non_test_check_scopes(
         code_prefixes=config.check_scope.code_prefixes,
     )
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [_normalized(path) for path in changes.paths]
+    paths = list(changes.paths)
     scopes = [hygiene_scopes[name] for name in hygiene.effective_checks(hygiene_config)]
     scopes.append(
         source_check_applicability(
@@ -2939,20 +2696,20 @@ def workflow_script_check_scopes(
     """Per-check applicability for actionlint, shellcheck, workflow_shellcheck and zizmor."""
     scopes = []
     is_delete = getattr(changes, "ref_action", None) == "delete"
-    paths = [_normalized(path) for path in changes.paths]
+    paths = list(changes.paths)
     wf_prefixes = config.check_scope.workflow_prefixes
     sh_prefixes = config.check_scope.shell_prefixes
     wf_cfg = config.workflow_checks
     repo_root = Path(root)
-    repo_workflows = None
-    repo_shells = None
-    triggers = None
-    changed_wf = None
-    changed_sh = None
-    al_cfg_changed = None
-    sc_cfg_changed = None
-    zz_cfg_changed = None
-    cfg_problems = None
+    repo_workflows: list[str] | None = None
+    repo_shells: list[str] = []
+    triggers: dict[str, bool] = {}
+    changed_wf: list[str] = []
+    changed_sh: list[str] = []
+    al_cfg_changed = False
+    sc_cfg_changed = False
+    zz_cfg_changed = False
+    cfg_problems: dict[str, str] = {}
     for name in config.checks:
         if name not in _WORKFLOW_SCRIPT_CHECK_NAMES:
             continue
@@ -3225,6 +2982,7 @@ def _ref_config_binding(
     sources_path=None,
     *,
     ref_action=None,
+    bound_configs=None,
 ):
     """Compare loaded policy files with the target Ref tree respecting policy scope."""
     if ref_action == "delete":
@@ -3262,32 +3020,77 @@ def _ref_config_binding(
     external_policies = []
     repo_policies = []
     for label, candidate, required in candidates:
-        candidate = candidate if candidate.is_absolute() else root / candidate
-        scope = _policy_file_scope(candidate, root=root)
+        bound = (bound_configs or {}).get(label)
+        if bound is not None:
+            if not bound.is_current():
+                raise SelectionError("config_changed_during_read")
+            location, observed = bound.location, bound.observation
+        else:
+            location = binding.ConfigLocation.resolve(candidate, root=root)
+            observed = observe_bytes(
+                location.path,
+                ReadContract(max_bytes=MAX_CONFIG_BYTES, follow_symlinks=False),
+                inspect=location.stat,
+            )
+        scope = location.policy_scope
         if scope == "event_external":
             external_policies.append(label)
             policies[label] = {
                 "slot": label,
                 "scope": "event_external",
-                "sha256": _digest(candidate) if candidate.is_file() else None,
+                "sha256": observed.sha256,
             }
             continue
-        rel = candidate.resolve().relative_to(root).as_posix()
-        if candidate.is_file():
+        rel = location.stored_path
+        if observed.status == "observed":
             repo_policies.append(rel)
-            policies[rel] = {
+            raw_bytes = observed.require_bytes()
+            shown = git_source._run(root, "show", f"{tree}:{rel}")
+            target_tree_sha256 = (
+                hashlib.sha256(shown.stdout).hexdigest()
+                if shown.returncode == 0
+                else None
+            )
+            try:
+                local_text = (
+                    raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                )
+                normalized_text_sha256 = hashlib.sha256(
+                    local_text.encode("utf-8")
+                ).hexdigest()
+            except UnicodeError:
+                local_text = None
+                normalized_text_sha256 = None
+            target_text = None
+            if shown.returncode == 0:
+                try:
+                    target_text = (
+                        shown.stdout.decode("utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                except UnicodeError:
+                    target_text = None
+            policy_record = {
                 "slot": label,
                 "scope": "repo_target_tree",
-                "sha256": _digest(candidate),
+                "sha256": observed.sha256,
             }
-            shown = _git(root, "show", f"{tree}:{rel}")
-            if shown.returncode != 0 or shown.stdout != candidate.read_text(
-                encoding="utf-8"
+            if target_tree_sha256 is not None:
+                policy_record["target_tree_sha256"] = target_tree_sha256
+            if normalized_text_sha256 is not None:
+                policy_record["normalized_text_sha256"] = normalized_text_sha256
+            policies[rel] = policy_record
+            if (
+                shown.returncode != 0
+                or local_text is None
+                or target_text is None
+                or target_text != local_text
             ):
                 mismatched.append(rel)
         else:
             shown = _git(root, "show", f"{tree}:{rel}")
-            if required or shown.returncode == 0:
+            if required or shown.returncode == 0 or observed.status != "missing":
                 repo_policies.append(rel)
                 policies[rel] = {
                     "slot": label,
@@ -3360,6 +3163,8 @@ def _ref_source_snapshot(
     config,
     entry,
     sources_identity=None,
+    content_version=1,
+    tree_observation=None,
 ):
     """Build a tamper-evident per-Ref source snapshot bound to the target tree."""
     tree = ref.get("tree")
@@ -3371,23 +3176,41 @@ def _ref_source_snapshot(
     source_tree_id = None
     if ref_action == "delete":
         source_origin = "ref_deleted"
-    elif tree and _git(root, "cat-file", "-e", f"{tree}^{{tree}}").returncode == 0:
-        source_tree_id = tree_content_id(root, tree)
-        source_origin = "git_target_tree" if source_tree_id else "unverifiable"
-        cat = _git(root, "cat-file", "-p", f"{tree}:{_normalized(config.tach)}")
-        if cat.returncode == 0:
-            tach_sha256 = hashlib.sha256(cat.stdout.encode("utf-8")).hexdigest()
-            try:
-                tg = _tach_graph_text(cat.stdout)
-                tach_graph_digest = f"sha256:{_json_sha256({'modules': list(tg[0]), 'reverse': {k: list(v) for k, v in sorted(tg[1].items())}})}"
-            except SelectionError:
-                tach_graph_digest = None
-        lookup = (
-            _pytest_source_lookup(root, tree) if config.framework == "pytest" else None
+    elif tree:
+        obs = (
+            tree_observation
+            if tree_observation is not None and tree_observation.locator.tree == tree
+            else _observe_tree_members(root, tree)
         )
-        tree_tests = _tree_test_modules(root, tree, config.tests_dir, lookup)
-        tests_modules = list(tree_tests) if tree_tests is not None else []
-        tests_digest = f"sha256:{_json_sha256(tests_modules)}"
+        if obs is not None and obs.status == "complete":
+            source_tree_id = tree_content_id(
+                root, tree, version=content_version, observation=obs
+            )
+            source_origin = "git_target_tree" if source_tree_id else "unverifiable"
+            tach_rel = _normalized(config.tach)
+            has_tach = any(
+                member.mode != "040000" and member.raw_path == os.fsencode(tach_rel)
+                for member in obs.members
+            )
+            if has_tach:
+                cat = _git(root, "cat-file", "-p", f"{tree}:{tach_rel}")
+                if cat.returncode == 0:
+                    tach_sha256 = hashlib.sha256(cat.stdout.encode("utf-8")).hexdigest()
+                    try:
+                        tg = _tach_graph_text(cat.stdout)
+                        tach_graph_digest = f"sha256:{_json_sha256({'modules': list(tg[0]), 'reverse': {k: list(v) for k, v in sorted(tg[1].items())}})}"
+                    except SelectionError:
+                        tach_graph_digest = None
+            lookup = (
+                _pytest_source_lookup_from_members(obs)
+                if config.framework == "pytest"
+                else None
+            )
+            tree_tests = _tree_test_modules_from_members(obs, config.tests_dir, lookup)
+            tests_modules = list(tree_tests) if tree_tests is not None else []
+            tests_digest = f"sha256:{_json_sha256(tests_modules)}"
+        else:
+            source_origin = "unverifiable"
     else:
         source_origin = "unverifiable"
     selection_digest = _selection_entry_digest(
@@ -3399,6 +3222,11 @@ def _ref_source_snapshot(
         "source_origin": source_origin,
         "target_tree": tree,
         "source_tree_id": source_tree_id,
+        **(
+            {"source_tree_id_version": content_version}
+            if source_tree_id and content_version != 1
+            else {}
+        ),
         "ref_action": ref_action,
         "tach_path": config.tach,
         "tach_sha256": tach_sha256,
@@ -3469,8 +3297,13 @@ def verify_per_ref_source_snapshot(
     snap = sel_entry.get("source_snapshot_ref")
     if not isinstance(snap, dict):
         raise SelectionError("expected_per_ref_source_unverifiable")
-    if snap.get("kind") != "engineering-ci-per-ref-source-snapshot" or (
-        snap.get("schema_version") != 1
+    try:
+        snap_version = identity_wire.parse_version(snap.get("schema_version"), "schema")
+    except identity_wire.WireError:
+        raise SelectionError("expected_per_ref_source_unverifiable") from None
+    if (
+        snap.get("kind") != "engineering-ci-per-ref-source-snapshot"
+        or snap_version != 1
     ):
         raise SelectionError("expected_per_ref_source_unverifiable")
     origin = snap.get("source_origin")
@@ -3500,6 +3333,10 @@ def verify_per_ref_source_snapshot(
         tree_id = snap.get("source_tree_id")
         if not isinstance(tree_id, str) or len(tree_id) != 64:
             raise SelectionError("expected_per_ref_source_unverifiable")
+        try:
+            source_inventory.content_version(snap)
+        except ValueError as error:
+            raise SelectionError("expected_per_ref_source_unverifiable") from error
         tests_modules = snap.get("tests_modules")
         if (
             not isinstance(tests_modules, list)
@@ -3621,7 +3458,7 @@ def verify_materialized_source_snapshot(
     mat_path = Path(materialized_root)
     if not mat_path.is_dir():
         raise SelectionError("expected_per_ref_source_unverifiable")
-    if directory_content_id(mat_path) != snap.get("source_tree_id"):
+    if not protected_source_content_matches(mat_path, snap):
         raise SelectionError("expected_per_ref_source_unverifiable")
     config_binding = sel_entry.get("config_source_binding") or {}
     if config_binding.get("status") == "verified":
@@ -3633,13 +3470,48 @@ def verify_materialized_source_snapshot(
                 continue
             pol_file = mat_path / rel_key
             expected_sha = pol_info.get("sha256")
-            if not pol_file.is_file() or not expected_sha:
+            expected_target_sha = pol_info.get("target_tree_sha256")
+            expected_norm_text_sha = pol_info.get("normalized_text_sha256")
+            if not expected_sha and not expected_target_sha:
                 raise SelectionError("expected_per_ref_source_unverifiable")
-            lf_sha = hashlib.sha256(
-                pol_file.read_text(encoding="utf-8").encode("utf-8")
-            ).hexdigest()
-            if _digest(pol_file) != expected_sha and lf_sha != expected_sha:
+            observed = observe_bytes(pol_file, ReadContract(max_bytes=MAX_CONFIG_BYTES))
+            if observed.status != "observed" or observed.raw is None:
                 raise SelectionError("expected_per_ref_source_unverifiable")
+            if expected_target_sha is not None:
+                # Separate raw Git ODB target-tree identity from legal UTF-8 LF
+                # text equivalence so CRLF checkout -> raw LF materialization
+                # and LF checkout -> CRLF checkout verify symmetrically.
+                if observed.sha256 != expected_target_sha:
+                    if not expected_norm_text_sha:
+                        raise SelectionError("expected_per_ref_source_unverifiable")
+                    try:
+                        lf_text = (
+                            observed.raw.decode("utf-8")
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")
+                        )
+                    except UnicodeError as error:
+                        raise SelectionError(
+                            "expected_per_ref_source_unverifiable"
+                        ) from error
+                    lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
+                    if lf_sha != expected_norm_text_sha:
+                        raise SelectionError("expected_per_ref_source_unverifiable")
+            elif observed.sha256 != expected_sha:
+                # Legacy per-ref snapshot without separated target/text digests.
+                try:
+                    lf_text = (
+                        observed.raw.decode("utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                except UnicodeError as error:
+                    raise SelectionError(
+                        "expected_per_ref_source_unverifiable"
+                    ) from error
+                lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
+                if lf_sha != expected_sha:
+                    raise SelectionError("expected_per_ref_source_unverifiable")
     mat_tach = mat_path / sel_cfg.tach
     tg = None
     if mat_tach.is_file():
@@ -3742,48 +3614,75 @@ def per_ref_selections_and_scopes(
     config_path=None,
     hygiene_config_path=None,
     sources_config_path=None,
+    bound_configs=None,
+    content_version=1,
+    tree_observations=(),
 ):
     """Run independent per-ref Selection and CheckScope for each ref in a multi-ref push."""
     root = Path(root) if root is not None else Path(".")
     if hygiene_config is None:
         hygiene_config, _ = _resolve_hygiene_input(root, config)
     if sources_config is None and not isinstance(sources_identity, dict):
-        sources_config, sources_identity = _resolve_sources_input(root)
+        sources_config, bound_sources = _resolve_sources_input(root)
+        sources_identity = bound_sources.identity if bound_sources is not None else None
     per_ref_entries = []
     per_ref_scopes = []
+    observed_trees = {}
     for index, ref in enumerate(references):
         if not isinstance(ref, dict):
             continue
         ref_cs = ref_changeset(root, ref)
-        ref_sel = select(
-            ref_cs,
-            config,
-            root=root,
-            full=full,
-            tach_graph=tach_graph,
-            all_tests=all_tests,
-        )
+        tree = ref.get("tree")
+        if ref.get("ref_action") != "delete" and tree:
+            ref_tree_obs = observed_trees.get(tree)
+            if ref_tree_obs is None:
+                ref_tree_obs = _matching_tree_observation(tree_observations, root, tree)
+            if ref_tree_obs is None:
+                ref_tree_obs = _observe_tree_members(root, tree)
+            if ref_tree_obs is not None:
+                observed_trees[tree] = ref_tree_obs
+        else:
+            ref_tree_obs = None
+        tree_ok = ref_tree_obs is not None and ref_tree_obs.status == "complete"
+        if ref.get("ref_action") != "delete" and not tree_ok:
+            ref_sel = Selection(
+                changeset=ref_cs,
+                tests=(),
+                checks=(),
+                status="blocked",
+                escalated=True,
+                reasons={},
+            )
+        else:
+            ref_sel = select(
+                ref_cs,
+                config,
+                root=root,
+                full=full,
+                tach_graph=tach_graph,
+                all_tests=all_tests,
+                tree_observation=ref_tree_obs,
+            )
         config_binding = _ref_config_binding(
             root,
-            ref.get("tree"),
+            tree,
             config_path or root / "ci-selection.toml",
             hygiene_config_path,
             sources_config_path,
             ref_action=ref.get("ref_action"),
+            bound_configs=bound_configs,
         )
-        if ref.get("ref_action") != "delete":
-            tree = ref.get("tree")
-            tree_ok = (
-                bool(tree)
-                and _git(root, "cat-file", "-e", f"{tree}^{{tree}}").returncode == 0
-            )
-            if not tree_ok and config_binding["status"] != "unverifiable":
-                config_binding = {
-                    **config_binding,
-                    "status": "unverifiable",
-                    "mismatched": list(config_binding["mismatched"])
-                    + ["target_tree_missing"],
-                }
+        if (
+            ref.get("ref_action") != "delete"
+            and not tree_ok
+            and config_binding["status"] != "unverifiable"
+        ):
+            config_binding = {
+                **config_binding,
+                "status": "unverifiable",
+                "mismatched": list(config_binding["mismatched"])
+                + ["target_tree_missing"],
+            }
         binding_ok = config_binding["status"] in {
             "verified",
             "event_shared",
@@ -3871,6 +3770,8 @@ def per_ref_selections_and_scopes(
             config=config,
             entry=entry,
             sources_identity=sources_identity,
+            content_version=content_version,
+            tree_observation=ref_tree_obs,
         )
         per_ref_entries.append(entry)
         per_ref_scopes.append(ref_scope)
@@ -4027,18 +3928,22 @@ def plan(
 ):
     """Machine-readable handoff shared by local CLI, Dagger and Actions."""
     root, config_path = Path(root), Path(config_path)
+    selected_config = bind_config(config_path, config, root=root)
+    config = selected_config.model
     tach_path = root / config.tach
-    loaded_hygiene, hygiene_identity = _resolve_hygiene_input(
+    loaded_hygiene, bound_hygiene = _resolve_hygiene_input(
         root,
         config,
         hygiene_config=hygiene_config,
         hygiene_config_path=hygiene_config_path,
     )
-    loaded_sources, sources_identity = _resolve_sources_input(
+    loaded_sources, bound_sources = _resolve_sources_input(
         root,
         sources_config=sources_config,
         sources_config_path=sources_config_path,
     )
+    hygiene_identity = bound_hygiene.identity if bound_hygiene is not None else None
+    sources_identity = bound_sources.identity if bound_sources is not None else None
     resolved_profile_path = None
     if effective_profile_path is not None:
         raw_prof_path = Path(effective_profile_path)
@@ -4072,9 +3977,7 @@ def plan(
             )
         except ValueError:
             prof_rel = None
-        if prof_rel is not None and prof_rel in {
-            _normalized(p) for p in selection.changeset.paths
-        }:
+        if prof_rel is not None and prof_rel in set(selection.changeset.paths):
             profile_changed = True
     scope = _check_scope(
         selection,
@@ -4100,7 +4003,10 @@ def plan(
     active_edges, effective_prereqs = _selected_dependency_edges(
         selection.tests, active_checks, base_prereqs, config
     )
-    declaration = {"path": str(config_path), "sha256": _digest(config_path)}
+    declaration = {
+        "path": str(config_path),
+        "sha256": selected_config.identity.get("sha256"),
+    }
     selected_by = (
         "full"
         if selection.full_tests
@@ -4132,6 +4038,13 @@ def plan(
             config_path=config_path,
             hygiene_config_path=hygiene_config_path,
             sources_config_path=sources_config_path,
+            bound_configs={
+                "ci-selection.toml": selected_config,
+                "ci-hygiene.toml": bound_hygiene,
+                "ci-sources.toml": bound_sources,
+            },
+            content_version=source_inventory.MEMBER_CONTENT_VERSION,
+            tree_observations=selection.tree_observations,
         )
     content_binding = (
         worktree_content_binding(root, selection.changeset.paths)
@@ -4146,6 +4059,7 @@ def plan(
         selection.changeset,
         scope,
         config_path=config_path,
+        selection_binding=selected_config,
         content_binding=content_binding,
         hygiene_config=loaded_hygiene,
         hygiene_identity=hygiene_identity,
@@ -4166,7 +4080,7 @@ def plan(
         tach_input["modules"] = list(tach_graph[0])
         tach_input["reverse"] = {k: list(v) for k, v in sorted(tach_graph[1].items())}
     tach_input["all_tests"] = list(all_tests)
-    config_id = config_identity(config_path, config, root=root)
+    config_id = dict(selected_config.identity)
     if wf_digests or any(c in _WORKFLOW_SCRIPT_CHECK_NAMES for c in config.checks):
         config_id["workflow_config_digests"] = wf_digests
     inputs_payload = {
@@ -4182,7 +4096,7 @@ def plan(
     generator_payload = {
         "name": "engineering-ci",
         "version": _version(),
-        "config_sha256": _digest(config_path),
+        "config_sha256": selected_config.identity.get("sha256"),
         "tach_sha256": _digest(tach_path),
     }
     if loaded_profile is not None:
@@ -4212,6 +4126,9 @@ def plan(
     }
     if per_ref_entries:
         selection_payload["per_ref"] = list(per_ref_entries)
+    for observed in (selected_config, bound_hygiene, bound_sources):
+        if observed is not None and not observed.is_current():
+            raise SelectionError("config_changed_during_read")
     return {
         "schema_version": plan_contract.PLAN_VERSION,
         "kind": PLAN_KIND,
@@ -4246,10 +4163,20 @@ def plan(
             "non_check_obligations": list(selection.changeset.non_check_obligations),
             "content_binding": content_binding,
             "source_tree_id": (
-                tree_content_id(root, selection.changeset.execution_tree)
+                tree_content_id(
+                    root,
+                    selection.changeset.execution_tree,
+                    version=source_inventory.MEMBER_CONTENT_VERSION,
+                    observation=_matching_tree_observation(
+                        selection.tree_observations,
+                        root,
+                        selection.changeset.execution_tree,
+                    ),
+                )
                 if selection.changeset.execution_tree
                 else None
             ),
+            "source_tree_id_version": source_inventory.MEMBER_CONTENT_VERSION,
         },
         "selection": selection_payload,
         "check_scope": scope,
@@ -4276,12 +4203,6 @@ def _file_binding(root, path):
     if not resolved.is_file():
         raise SelectionError("post_completion_input_missing")
     return {"path": relative, "sha256": _digest(resolved)}
-
-
-def _stable_digest(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _registry_closure(root, registry_rel, manifest_rel):
@@ -4335,7 +4256,11 @@ def _advice_closure(root, relative):
         raise SelectionError("post_completion_advice_default_missing")
     if "cicd-error-type.rego" not in files:
         raise SelectionError("post_completion_advice_conditional_missing")
-    return {"path": adv_rel, "sha256": _stable_digest(files), "files": files}
+    return {
+        "path": adv_rel,
+        "sha256": canonical_digest(files, DigestDomain.WEAVER_ADVICE, 1).sha256,
+        "files": files,
+    }
 
 
 def _capture_span_matches(capture, span):
@@ -4391,7 +4316,7 @@ def compute_weaver_input_closure(root, weaver_config):
         },
         "expected_matchers": list(data.get("expected_matchers") or []),
     }
-    closure["sha256"] = _stable_digest(
+    closure["sha256"] = canonical_digest(
         {
             "weaver_config": closure["weaver_config"],
             "registry": {
@@ -4408,8 +4333,10 @@ def compute_weaver_input_closure(root, weaver_config):
             "otlp": otlp,
             "expectations": expectations,
             "weaver_tool": closure["weaver_tool"],
-        }
-    )
+        },
+        DigestDomain.WEAVER_CLOSURE,
+        1,
+    ).sha256
     return closure
 
 
@@ -4675,7 +4602,7 @@ def validate_post_completion_binding(plan, root):
             return result
     source_tree_id = (plan.get("git") or {}).get("source_tree_id")
     if source_tree_id:
-        source_digest = directory_content_id(root)
+        source_digest = directory_content_id_for(root, plan["git"])
         result["source_digest"] = source_digest
         if source_digest != source_tree_id:
             result["reason"] = "source_tree_mismatch"
@@ -4856,6 +4783,9 @@ def run_tests(
         if tree:
             environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
+        native_targets: list[str] = []
+        managed = False
+        origin: Path | None = None
         if framework == "pytest":
             try:
                 if tree and _pytest_source_path(src_root) is None:

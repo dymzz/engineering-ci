@@ -132,6 +132,18 @@ verdict. A Git Hook using that result as a check of the captured Index also
 requires an independently verified byte binding and same-Invocation
 reconciliation. Evidence admission is a separate #63 decision.
 
+Selection Plans carry `git.source_tree_id_version` for the directory content
+identity. Version 2 binds each member's kind, length-framed path, byte length
+and SHA-256. Native Git Tree membership and raw object bytes supply the
+expected identity. The materialized directory supplies its own observations.
+Historical references with an omitted version use the version 1 encoding.
+Protected execution with a version 1 declaration also requires a matching
+version 2 observation derived from the native Git Tree.
+
+ChangeSet reads path changes and deletions together from a native Git
+name-status diff. An incomplete result can retain observed paths, and a
+deletion binding requires independently proved absence.
+
 PR merge-tree requires a Git version with `merge-tree --write-tree`; conflicts
 or missing objects produce `complete: false`, never a narrower pass. Multi-ref
 pre-push batches produce a union selection plus `references[]`, but the

@@ -263,7 +263,8 @@ def malformed_consumer_cases():
         ["src/./x.py"],
         ["src//x.py"],
         ["src/../x.py"],
-        ["src\\x.py"],
+        ["C:\\x.py"],
+        ["\\\\server\\share\\x.py"],
         ["C:/x.py"],
         ["src/x.py\0"],
     ],
@@ -273,6 +274,13 @@ def test_plan_rejects_malformed_deleted_paths(deleted_paths):
     value["git"]["deleted_paths"] = deleted_paths
     with pytest.raises(execution.ExecutionError, match="git_deleted_paths_invalid"):
         execution.validate_plan(value)
+
+
+def test_plan_preserves_posix_literal_backslash_deleted_paths():
+    value = policy_plan()
+    value["git"]["deleted_paths"] = ["a\\b", "dir/a\\b"]
+    validated = execution.validate_plan(value)
+    assert validated["git"]["deleted_paths"] == ["a\\b", "dir/a\\b"]
 
 
 @pytest.mark.parametrize("change,reason", invalid_cases() + malformed_consumer_cases())
@@ -771,18 +779,16 @@ def test_v2_failed_pre_execution_pass_blocks_dependent_only_while_peer_runs(
         tests=["tests.controlled"],
         checks=["source"],
     )
-    (tmp_path / "ci-sources.toml").write_text("schema_version = 1\n", encoding="utf-8")
+    (tmp_path / "ci-sources.toml").write_text(
+        'schema_version = 1\nmanifest = "sources.json"\nacquired_roots = ["data"]\n',
+        encoding="utf-8",
+    )
     from subprocess import CompletedProcess
 
     monkeypatch.setattr(
         execution.selection,
         "run_tests",
         lambda *a, **k: pytest.fail("blocked tests started after failed prerequisite"),
-    )
-    monkeypatch.setattr(
-        execution.sources,
-        "load_config",
-        lambda p: object(),
     )
     monkeypatch.setattr(
         execution.sources,

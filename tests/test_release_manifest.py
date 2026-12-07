@@ -201,7 +201,9 @@ def test_missing_duplicate_or_running_results_are_unavailable():
         if change == "missing":
             api.jobs.pop(0)
         elif change == "duplicate":
-            api.jobs.append(copy.deepcopy(api.jobs[0]))
+            duplicate = copy.deepcopy(api.jobs[0])
+            duplicate["id"] = 999
+            api.jobs.append(duplicate)
         elif change == "running":
             api.jobs[0]["status"] = "in_progress"
         else:
@@ -507,3 +509,19 @@ def test_no_extra_test_execution_or_consumer_defaults():
     assert "generate_release_notes" in (
         ROOT / "src/engineering_ci/release/publishing.py"
     ).read_text(encoding="utf-8")
+
+
+def test_workflow_jobs_enforces_attempt_provider_total_count_and_unique_job_ids():
+    class DriftTotalAPI(ManifestGitHub):
+        def __call__(self, path, method="GET", data=None):
+            if path.startswith("actions/runs/123/attempts/1/jobs?"):
+                return {"total_count": len(self.jobs) + 5, "jobs": self.jobs}
+            return super().__call__(path, method, data)
+
+    with pytest.raises(ValueError, match="GitHub metadata pagination invalid"):
+        evidence.workflow_jobs(DriftTotalAPI(), 123, 1, HEAD)
+
+    dup_id_api = ManifestGitHub()
+    dup_id_api.jobs.append(copy.deepcopy(dup_id_api.jobs[0]))
+    with pytest.raises(ValueError, match="jobs_snapshot_inconsistent"):
+        evidence.workflow_jobs(dup_id_api, 123, 1, HEAD)

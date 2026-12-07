@@ -11,6 +11,7 @@ import tomllib
 import zipfile
 from urllib.parse import quote
 
+from ..providers.github import attempts as github_attempts
 from . import manifest
 from .publishing import (
     find_release,
@@ -216,11 +217,45 @@ def manifest_artifact(api, repository, head, run_id, asset_id):
         raise ValueError("Corrupt validation Manifest archive") from error
 
 
-def validation(api, repository, identity, run_id):
+def validation(
+    api,
+    repository,
+    identity,
+    run_id,
+    *,
+    attempt=None,
+    allow_historical_attempt=False,
+):
     head, tag = identity["commit_sha"], identity["tag"]
-    run = api(f"actions/runs/{run_id}")
-    attempt = run["run_attempt"]
-    completed_run(api, repository, head, run_id, attempt, ref=identity["ref"])
+    if attempt is None:
+        run = api(f"actions/runs/{run_id}")
+        attempt = run["run_attempt"]
+    else:
+        try:
+            github_attempts.validate_attempt_membership(
+                {"id": run_id, "run_attempt": attempt},
+                run_id=run_id,
+                run_attempt=attempt,
+                allow_string_ids=False,
+            )
+        except github_attempts.AttemptProviderError as error:
+            raise ValueError("Invalid Run attempt identity") from error
+    if allow_historical_attempt:
+        run_attempt_payload = api(f"actions/runs/{run_id}/attempts/{attempt}")
+        manifest.run_context(api, repository, head, run_id, attempt)
+        if (
+            run_attempt_payload.get("status") != "completed"
+            or run_attempt_payload.get("conclusion") != "success"
+            or (
+                identity.get("ref") is not None
+                and run_attempt_payload.get("head_branch") != identity["ref"]
+            )
+        ):
+            raise ValueError(
+                "Verification Run did not complete successfully for this commit"
+            )
+    else:
+        completed_run(api, repository, head, run_id, attempt, ref=identity["ref"])
     asset_id = manifest.artifact_upload_id(
         api, "release-manifest", head, run_id, attempt
     )
@@ -230,14 +265,21 @@ def validation(api, repository, identity, run_id):
         or value["workflow"].get("run_attempt") != attempt
     ):
         raise ValueError("Validation Manifest belongs to another Run or attempt")
-    evidence(api, value, repository, tag, head)
+    if allow_historical_attempt:
+        manifest.validate(value, repository, tag, head)
+        if value["result"] != "passed":
+            raise ValueError("Required release verification did not pass")
+        manifest.verify_original_evidence(api, value, repository, head)
+    else:
+        evidence(api, value, repository, tag, head)
     return value
 
 
 def validation_state(api, repository, identity, run_id):
     run = api(f"actions/runs/{run_id}")
+    attempt = run["run_attempt"]
     context = manifest.run_context(
-        api, repository, identity["commit_sha"], run_id, run["run_attempt"]
+        api, repository, identity["commit_sha"], run_id, attempt
     )
     if run.get("head_branch") != identity["ref"]:
         raise ValueError("Validation Run belongs to another branch")
@@ -266,7 +308,8 @@ def validation_state(api, repository, identity, run_id):
         }
     if state != "completed" or conclusion != "success":
         return {**context, "status": "unavailable"}
-    value = validation(api, repository, identity, run_id)
+    # X26: pass the fixed run_attempt into validation so a retry cannot silently re-select latest.
+    value = validation(api, repository, identity, run_id, attempt=attempt)
     return {**value["workflow"], "status": "passed"}
 
 

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "eci-schema:///declared_config.selection.v1.schema.json",
+  "title": "DeclaredSelectionConfigWire",
+  "allOf": [
+    {
+      "$ref": "common.v1.schema.json#/$defs/declared_config_base"
+    }
+  ],
+  "properties": {
+    "workflow_config_digests": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "normalized": {
+      "$ref": "config.selection.v1.schema.json"
+    }
+  },
+  "unevaluatedProperties": false
+}

@@ -9,6 +9,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from ..providers.github import attempts as github_attempts
+
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PHASES = {"report-export", "check-list", "remaining-checks", "all-checks"}
 
@@ -187,17 +189,18 @@ def summarize(run, jobs, log=""):
     }
 
 
-def collect(repo, run_id, *, gh="gh", runner=subprocess.run):
+def collect(repo, run_id, *, attempt=None, gh="gh", runner=subprocess.run):
     if (
         not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
         or type(run_id) is not int
         or run_id < 1
+        or (attempt is not None and (type(attempt) is not int or attempt < 1))
     ):
         raise ValueError("Invalid repository or run id")
 
-    def get(route):
+    def api_get(route):
         result = runner(
-            [gh, "api", "--method", "GET", "--paginate", "--slurp", route],
+            [gh, "api", "--method", "GET", route],
             capture_output=True,
             text=True,
             timeout=60,
@@ -207,29 +210,42 @@ def collect(repo, run_id, *, gh="gh", runner=subprocess.run):
             raise RuntimeError("Read-only GitHub metadata request failed")
         if len(result.stdout.encode("utf-8")) > 8 * 1024 * 1024:
             raise ValueError("GitHub metadata exceeds 8 MiB")
-        data = json.loads(result.stdout)
-        return data if isinstance(data, list) else [data]
+        return json.loads(result.stdout)
 
-    prefix = f"repos/{repo}/actions/runs/{run_id}"
-    run_pages = get(prefix)
-    job_pages = get(prefix + "/jobs?per_page=100")
-    if len(run_pages) != 1 or len(job_pages) > 20:
-        raise ValueError("Unexpected metadata pagination")
-    jobs = [job for page in job_pages for job in page["jobs"]]
-    if not jobs or len(jobs) != job_pages[0]["total_count"]:
+    try:
+        snapshot = github_attempts.fetch_attempt_snapshot(
+            repo,
+            run_id,
+            attempt=attempt,
+            api_get=api_get,
+            max_job_pages=20,
+            require_total_count=True,
+            validate_statuses=False,
+        )
+    except github_attempts.AttemptProviderError as error:
+        if error.code in {
+            "jobs_pagination_limit_exceeded",
+            "provider_pagination_limit_exceeded",
+        }:
+            raise ValueError("Unexpected metadata pagination") from error
+        if error.code in {"jobs_page_incomplete", "jobs_snapshot_inconsistent"}:
+            raise ValueError("Job metadata is incomplete") from error
+        raise ValueError(f"GitHub attempt metadata invalid: {error.code}") from error
+    if not snapshot.jobs:
         raise ValueError("Job metadata is incomplete")
-    return run_pages[0], jobs
+    return snapshot.run, list(snapshot.jobs)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--run", type=int, required=True)
+    parser.add_argument("--attempt", type=int, default=None)
     parser.add_argument("--gh", default="gh")
     parser.add_argument("--dagger-log", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    run, jobs = collect(args.repo, args.run, gh=args.gh)
+    run, jobs = collect(args.repo, args.run, attempt=args.attempt, gh=args.gh)
     log = ""
     if args.dagger_log:
         with args.dagger_log.open("rb") as stream:
