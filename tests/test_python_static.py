@@ -356,6 +356,58 @@ class PyrightSemanticsTests(unittest.TestCase):
         self.assertEqual(report["limitations"], [missing])
         self.assertEqual(report["stderr"], stderr)
 
+    def test_ignored_configuration_members_make_the_run_incomplete(self):
+        # Messages observed from the pinned 1.1.414 CLI: the loader keeps running
+        # with the rest of the configuration and the exit status stays 0.
+        native_messages = (
+            'Ignoring path "C:/w/contract.py" in "include" array because it is not relative.',
+            'Ignoring path "C:/w/x" in "strict" array because it is not relative.',
+            'Index 1 of "include" array should be a string.',
+            'Config "include" entry must contain an array.',
+            'Config contains unrecognized setting "bogusSetting".',
+            'Config "reportArgumentType" entry must be true, false, "error", "warning", "information" or "none".',
+            'Config "pythonVersion" field contains unsupported version.',
+        )
+        for message in native_messages:
+            with self.subTest(message=message):
+                report = self.report(
+                    0,
+                    pyright_payload(errors=0),
+                    stderr=f"Installed 5 packages\n{message}\n",
+                )
+                self.assertEqual(report["exit_code"], 0)
+                self.assertEqual(report["outcome"], "failure")
+                self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+                self.assertEqual(report["limitations"], [message])
+
+    def test_every_configuration_diagnostic_is_kept_with_type_errors(self):
+        first = 'Ignoring path "/a" in "include" array because it is not relative.'
+        second = 'Config contains unrecognized setting "typo".'
+        report = self.report(1, pyright_payload(), stderr=f"{first}\n{second}\r\n")
+        self.assertEqual(report["outcome"], "findings")
+        self.assertEqual(report["limitations"], [first, second])
+
+    def test_configuration_diagnostics_are_bounded_but_counted(self):
+        stderr = "".join(
+            f'Index {index} of "include" array should be a string.\n'
+            for index in range(static.MAX_CONFIG_LIMITATIONS + 4)
+        )
+        report = self.report(0, pyright_payload(errors=0), stderr=stderr)
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(len(report["limitations"]), static.MAX_CONFIG_LIMITATIONS + 1)
+        self.assertIn("4 further", report["limitations"][-1])
+
+    def test_ordinary_stderr_does_not_limit_a_clean_run(self):
+        stderr = (
+            "Downloading pyright (5.9MiB)\n"
+            "Installed 5 packages in 5.68s\n"
+            "No configuration file found.\n"
+            "Config files are described in the documentation.\n"
+        )
+        report = self.report(0, pyright_payload(errors=0), stderr=stderr)
+        self.assertEqual(report["outcome"], "clean")
+        self.assertEqual(report["limitations"], [])
+
     def test_native_diagnostics_and_version_are_preserved(self):
         report = self.report(1, pyright_payload())
         self.assertTrue(report["native_json_available"])
@@ -555,6 +607,33 @@ class PylintSemanticsTests(unittest.TestCase):
         report = self.report(2 | 8, pylint_payload())
         self.assertEqual(report["outcome"], "failure")
 
+    def test_unparsable_target_is_not_a_complete_duplicate_scan(self):
+        # Observed with pinned 4.1.3 under `--disable=all --enable=duplicate-code`:
+        # an unparsable target still reports E0001, exits 2|8 and the R0801 for
+        # the parsable files is kept next to it.
+        payload = json.loads(pylint_payload("src/b.py"))
+        payload.insert(
+            0,
+            {
+                "type": "error",
+                "module": "c",
+                "obj": "",
+                "line": 1,
+                "column": 12,
+                "path": "src/c.py",
+                "symbol": "syntax-error",
+                "message": "Parsing failed: 'invalid syntax (c, line 1)'",
+                "message-id": "E0001",
+            },
+        )
+        report = self.report(2 | 8, json.dumps(payload))
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pylint_execution_error")
+        self.assertEqual(
+            [item["rule"] for item in report["findings"]], ["E0001", "R0801"]
+        )
+        self.assertIn("E0001", static.findings_summary(report))
+
     def test_zero_is_clean_and_unknown_bits_are_failures(self):
         self.assertEqual(self.report(0, "[]")["outcome"], "clean")
         self.assertEqual(self.report(64)["reason"], "unknown_pylint_exit_code")
@@ -656,6 +735,73 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("typed.py:6", summary)
         self.assertIn("reportReturnType", summary)
         self.assertIn("limitation:", summary)
+
+    @staticmethod
+    def warnings_then_error(warnings):
+        def diagnostic(severity, index, rule):
+            return {
+                "file": f"m{index}.py",
+                "severity": severity,
+                "message": f"{severity} {index}",
+                "range": {"start": {"line": index, "character": 0}},
+                "rule": rule,
+            }
+
+        diagnostics = [
+            diagnostic("warning", index, "reportUnusedImport")
+            for index in range(warnings)
+        ] + [diagnostic("error", warnings, "reportArgumentType")]
+        return json.dumps(
+            {
+                "version": static.SCANNER_VERSIONS["pyright"],
+                "generalDiagnostics": diagnostics,
+                "summary": {
+                    "filesAnalyzed": warnings + 1,
+                    "errorCount": 1,
+                    "warningCount": warnings,
+                    "informationCount": 0,
+                },
+            }
+        )
+
+    def test_decisive_error_survives_both_truncation_levels(self):
+        # 10 and 99 fit the summary and report; 11, 100 and 101 need one or both
+        # cuts, and the only error is the last native diagnostic.
+        for warnings in (10, 11, 99, 100, 101, 250):
+            with self.subTest(warnings=warnings):
+                report = static.static_report(
+                    static.pyright_policy("."),
+                    1,
+                    native_raw=self.warnings_then_error(warnings),
+                )
+                total = warnings + 1
+                self.assertEqual(report["outcome"], "findings")
+                self.assertEqual(report["finding_count"], total)
+                self.assertEqual(report["findings"][0]["severity"], "error")
+                self.assertEqual(
+                    report["omitted_findings"], max(0, total - static.MAX_FINDINGS)
+                )
+                summary = static.findings_summary(report)
+                self.assertIn(f"m{warnings}.py", summary)
+                self.assertIn("reportArgumentType", summary)
+                shown = min(total, static.MAX_SUMMARY_FINDINGS)
+                if total > shown:
+                    self.assertIn(
+                        f"{total - shown} additional findings omitted", summary
+                    )
+                else:
+                    self.assertNotIn("additional findings omitted", summary)
+
+    def test_severity_order_is_stable_within_one_severity(self):
+        report = static.static_report(
+            static.pyright_policy("."),
+            1,
+            native_raw=self.warnings_then_error(3),
+        )
+        self.assertEqual(
+            [item["path"] for item in report["findings"]],
+            ["m3.py", "m0.py", "m1.py", "m2.py"],
+        )
 
     def test_finding_free_failure_still_shows_native_output(self):
         report = static.static_report(

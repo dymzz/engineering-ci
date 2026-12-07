@@ -342,7 +342,11 @@ python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
 format、Pyright 合同、version/lock 和核心测试。Pyright Job 直接执行本仓
-`pyright-contracts` Check，原生诊断和退出随同一次 Verify 保存。核心测试组调用
+`pyright-contracts` Check，Job 的原生退出和 Dagger 输出保存在同一次 Verify 的 Lefthook 原始流中：
+失败时 Dagger 失败轨迹包含同次 `uvx` Pyright 的原生 JSON 及 Check 摘要；成功时只有通过摘要，
+不含完整 Pyright JSON，也没有 `child_references`。完整报告来自独立的 `python-pyright` 调用，其
+Source 使用 `tooling.SOURCE_NOISE`，与仓库 Check 的 `repository.SOURCE_EXCLUDES` 不同，不能当作同次执行的证据。
+核心测试组调用
 `repository-test-artifacts` 导出同一次 pytest 的原始退出、JSON、可用的 JUnit 与摘要，
 随后运行导出产物的原生 `ci.py gate`。裸 Lefthook 调用仍使用 `tests` Check。
 本次 Invocation 目录保存 `lefthook.stdout`、`lefthook.stderr` 和 `verify-timing.json`。

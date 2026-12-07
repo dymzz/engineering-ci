@@ -113,7 +113,7 @@ scanner cases. The repository review archive covers the Pyright completeness cas
 | vulture | `3` | dead code reported | `findings` |
 | vulture | `1` | unparsable file or missing path | `failure` |
 | pyright | `0` with a valid report, analyzed files, and complete observed inputs | no type errors or scope-limiting diagnostics | `clean` |
-| pyright | `0` with analyzed files and an unresolved import or missing configured path | partial analysis, with the native cause retained | `failure` |
+| pyright | `0` with analyzed files and an unresolved import or an ignored/missing configuration member reported on stderr | partial analysis, with the native cause retained | `failure` |
 | pyright | `0` with `filesAnalyzed: 0` | nothing applicable was analysed | `not_executed` |
 | pyright | `0` or `1` without a valid structured JSON report (missing/invalid `summary`, `generalDiagnostics`, or consistent error, warning and information counts) | structured output unavailable | `failure` |
 | pyright | `1` with valid structured JSON report and diagnostics | type errors reported | `findings` |
@@ -138,6 +138,14 @@ Three consequences are load-bearing:
 - Pylint reports a duplicate group as exactly one R0801 message naming both
   members inside its text, not one finding per file. Counting findings
   understates the scope; read the message for the participating files.
+- Under `--disable=all --enable=duplicate-code`, pinned Pylint 4.1.3 still
+  reports `E0001` for an unparsable target (exit `2|8`, with the R0801 for the
+  parsable files kept) and `F0001` for a missing path (exit `1`), so neither can
+  pass as a complete scan. Nested non-package and dash-named directories are
+  analysed. A directory with no Python file exits `0` with `[]`, and a
+  `# pylint: skip-file` file is skipped by Pylint's own semantics. The JSON
+  format carries no analysed-file count, so the adapter cannot tell an empty
+  scope from a clean one.
 - Pyright's default exclude contains `**/.*`, so a scope under a dot-directory
   is analysed as zero files and exits `0`. That is reported as `not_executed`,
   not `clean`.
@@ -165,6 +173,12 @@ scan is never repeated to produce a report. Streams are bounded to the last
 `observed_version` is filled only where the tool reports its own version inside
 its normal output.
 
+`findings` keeps at most 100 entries and `findings_summary` shows at most 10.
+For Pyright the entries are ordered by severity (error, warning, information,
+stable within one severity) before either cut, so a decisive error is never the
+entry dropped. `finding_count` counts every finding; `omitted_findings` counts
+what the report dropped, and the summary reports the number it did not show.
+
 For Pyright, `level="error"` and `level="warning"` bound the severity of the
 reported `findings`. Their counts describe that filtered list. The adapter
 collects the full native diagnostics once and uses them for `outcome` and
@@ -182,10 +196,18 @@ with exit `0`. When it also analyzes files, the adapter reports
 `pyright_analysis_incomplete` and the repository Check fails. Ordinary warnings
 remain diagnostics and preserve a clean outcome when the scope is complete.
 
-Pyright can report a missing explicit include on stderr and still analyze the
-remaining configured files with exit `0`. The adapter reads that native diagnostic
-before stream truncation and reports the incomplete analysis using the same
-outcome. The configured roots come from Pyright's project file.
+Pyright can report a configuration member it cannot honour on stderr and still
+analyze the rest with exit `0`. Observed with the pinned 1.1.414 CLI: a missing
+explicit include, an absolute path in `include`, `exclude` or `strict`, a
+non-string `include` entry, a non-array `include`, an unrecognized setting, an
+invalid rule value and an unsupported `pythonVersion`. An ignored `include`
+member can leave a file with a real type error unanalyzed while the report stays
+`errorCount: 0`. The adapter keeps each such loader line (shape-matched, never by
+re-parsing the configuration) before stream truncation, up to
+`MAX_CONFIG_LIMITATIONS`, and reports the incomplete analysis using the same
+outcome. With type errors present the lines stay in `limitations` next to the
+`findings`. uv's own download and progress lines do not match. The configured
+roots come from Pyright's project file.
 
 Pyright reads the consumer's own configuration by default. Passing `config`
 selects an explicit `--project` file; passing `target_python_version` sets the

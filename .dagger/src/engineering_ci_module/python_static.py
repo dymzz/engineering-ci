@@ -64,6 +64,24 @@ _PYRIGHT_FINDING_LEVELS = {
     "error": ("error",),
     "warning": ("error", "warning"),
 }
+# The report keeps at most MAX_FINDINGS entries and a summary shows fewer, so
+# the entries that decide the outcome must come first. Python's sort is stable,
+# so the native order is kept within one severity.
+_PYRIGHT_SEVERITY_ORDER = {"error": 0, "warning": 1, "information": 2}
+
+# Pyright's configuration loader reports a setting it cannot honour on stderr
+# and then keeps running with the rest of the configuration, so the exit status
+# can stay 0 for a run that never analysed an intended file or rule. These are
+# the loader's own messages, matched by shape and never by re-parsing the
+# configuration. Plain uv download/progress output does not match.
+_PYRIGHT_CONFIG_DIAGNOSTIC = re.compile(
+    r'^(?:File or directory ".+" does not exist\.'
+    r'|Ignoring path ".+" in "[^"]+" array because it is not relative\.'
+    r'|Index \d+ of "[^"]+" array should be a string\.'
+    r'|Config contains unrecognized setting ".+"\.'
+    r'|Config "[^"]+" (?:entry|field) .+\.)$'
+)
+MAX_CONFIG_LIMITATIONS = 10
 
 # pylint encodes the emitted message categories in the exit status. 1/2/32 are
 # fatal, error and usage error; 4/8/16 are warning, refactor and convention.
@@ -614,21 +632,29 @@ def static_report(
     if native_note:
         limitations.append(native_note)
     if tool == "pyright":
-        # The native enumerator can skip a missing configured path and return 0.
-        for line in stderr.splitlines():
-            if line.startswith('File or directory "') and line.endswith(
-                '" does not exist.'
-            ):
-                limitations.append(line)
-                break
+        # The native loader can ignore a configured path or setting and still
+        # return 0; keep each such diagnostic so the run is not called clean.
+        config_lines = [
+            line
+            for raw_line in stderr.splitlines()
+            if _PYRIGHT_CONFIG_DIAGNOSTIC.match(line := raw_line.strip())
+        ]
+        limitations.extend(config_lines[:MAX_CONFIG_LIMITATIONS])
+        if len(config_lines) > MAX_CONFIG_LIMITATIONS:
+            limitations.append(
+                f"{len(config_lines) - MAX_CONFIG_LIMITATIONS} further pyright "
+                "configuration diagnostics omitted"
+            )
     outcome, reason = CLASSIFIERS[tool](exit_code, findings, native, limitations)
     # Project the findings after the full diagnostics have decided completeness.
-    if tool == "pyright" and (
-        severities := _PYRIGHT_FINDING_LEVELS.get(policy.get("level"))
-    ):
-        findings = [
-            finding for finding in findings if finding["severity"] in severities
-        ]
+    if tool == "pyright":
+        if severities := _PYRIGHT_FINDING_LEVELS.get(policy.get("level")):
+            findings = [
+                finding for finding in findings if finding["severity"] in severities
+            ]
+        findings.sort(
+            key=lambda finding: _PYRIGHT_SEVERITY_ORDER.get(finding["severity"], 3)
+        )
     truncated = len(structured_raw.encode("utf-8")) > MAX_NATIVE_BYTES
     return {
         "schema_version": 1,
@@ -663,12 +689,15 @@ def findings_summary(report: dict) -> str:
             f"({report['outcome']}): {report['reason']}"
         )
     ]
-    for item in report["findings"][:MAX_SUMMARY_FINDINGS]:
+    shown = report["findings"][:MAX_SUMMARY_FINDINGS]
+    for item in shown:
         location = f"{item.get('path') or '?'}:{item.get('line') or '?'}"
         rule = f" [{item['rule']}]" if item.get("rule") else ""
         lines.append(f"- {location}{rule} {item.get('message') or ''}".rstrip())
-    if report["omitted_findings"]:
-        lines.append(f"{report['omitted_findings']} additional findings omitted")
+    # The report holds at most MAX_FINDINGS entries and this summary fewer, so
+    # count against what is shown here, not against what the report dropped.
+    if omitted := report["finding_count"] - len(shown):
+        lines.append(f"{omitted} additional findings omitted")
     lines += [f"limitation: {item}" for item in report["limitations"]]
     if not report["findings"]:
         tail = (report["stderr"] or report["stdout"] or "no diagnostics")[-1500:]
