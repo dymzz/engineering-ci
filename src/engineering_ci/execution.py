@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import (
+    _io,
     _paths,
     check_contract,
     expected_checks,
@@ -34,10 +34,12 @@ from . import (
     plan_contract,
     security_policy,
     selection,
+    source_inventory,
     sources,
     workflow_analysis,
 )
-from ._paths import SourcePathError, source_file_present
+from ._paths import source_file_present
+from .configuration import binding
 
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-execution-report"
@@ -232,61 +234,17 @@ def _consumer_view_binding_matches(binding, source_root, view_root, actual):
     return True
 
 
-def _stored_rule_path(config_path, root):
-    resolved = Path(config_path).resolve()
-    resolved_root = Path(root).resolve()
-    try:
-        if resolved.is_relative_to(resolved_root):
-            return resolved.relative_to(resolved_root).as_posix()
-    except OSError:
-        pass
-    return str(config_path)
-
-
-def _rule_ref_with_path(name, version, config_path, root, digest):
-    return check_contract.rule_ref(
-        name,
-        version,
-        path=_stored_rule_path(config_path, root),
-        digest=digest,
-    )
-
-
-def _resolved_rule_and_input(
-    identity_fn, error_type, config_path, config, root, *, fallback_name, digest_after
-):
-    rel_path = _stored_rule_path(config_path, root)
-    config_input = {"kind": "config", "path": rel_path, "sha256": digest_after}
-    identity = None
-    if hasattr(config, "schema_version"):
-        try:
-            identity = identity_fn(config_path, config, root=root)
-        except (OSError, error_type):
-            identity = None
-    eff_ref = (identity or {}).get("effective_check_config_ref")
-    if isinstance(eff_ref, dict):
-        return dict(eff_ref), config_input
-    return (
-        _rule_ref_with_path(
-            fallback_name,
-            getattr(config, "schema_version", 1),
-            config_path,
-            root,
-            digest_after,
-        ),
-        config_input,
-    )
+def _resolved_rule_and_input(bound):
+    return dict(bound.identity["effective_check_config_ref"]), {
+        "kind": "config",
+        "path": bound.location.stored_path,
+        "sha256": bound.identity["sha256"],
+    }
 
 
 def _hygiene_config_path(plan, root, hygiene_config):
     return _config_path(
         plan, root, hygiene_config, key="hygiene", default_name="ci-hygiene.toml"
-    )
-
-
-def _sources_config_path(plan, root, sources_config):
-    return _config_path(
-        plan, root, sources_config, key="sources", default_name="ci-sources.toml"
     )
 
 
@@ -366,6 +324,12 @@ def _verify_execution_binding(plan, root, *, execution_context="host"):
     return True, None, expected_tree
 
 
+def _verify_protected_source_content(root, git):
+    """Check declared Source content identity once and require v2 proof on protected paths."""
+    ok, reason, _, _ = selection.verify_protected_source_content(root, git)
+    return ok, reason
+
+
 def _verify_git_execution_binding(plan, root, *, execution_context="host"):
     git = plan["git"]
     expected_tree = git.get("execution_tree")
@@ -386,8 +350,9 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
             source_tree_id = git.get("source_tree_id")
             if not execution_tree or not index_tree or not source_tree_id:
                 return False, "dagger_export_index_source_unverified", execution_tree
-            if selection.directory_content_id(root) != source_tree_id:
-                return False, "source_tree_mismatch", execution_tree
+            verified, reason = _verify_protected_source_content(root, git)
+            if not verified:
+                return False, reason, execution_tree
             # This proves only the exported bytes. Git-dependent checks still
             # need the actual comparison baseline and object database.
             return True, None, execution_tree
@@ -441,8 +406,9 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
         if not has_git_root:
             source_tree_id = git.get("source_tree_id")
             if source_tree_id:
-                if selection.directory_content_id(root) != source_tree_id:
-                    return False, "source_tree_mismatch", expected_tree
+                verified, reason = _verify_protected_source_content(root, git)
+                if not verified:
+                    return False, reason, expected_tree
                 return True, None, expected_tree
             in_parent_repo = False
             if execution_context != "dagger_export":
@@ -543,15 +509,10 @@ def _is_git_oid(value):
     )
 
 
-def _admitted_external_config(
-    declared, resolved_path, *, ref_key="effective_check_config_ref"
-):
-    if (
-        not isinstance(declared, dict)
-        or declared.get("policy_scope") != "event_external"
-    ):
+def _admitted_external_config(declared, resolved_path, *, selection_input=False):
+    if declared.policy_scope != "event_external":
         return False
-    raw_path = declared.get("path")
+    raw_path = declared.path
     if not isinstance(raw_path, str) or not raw_path:
         return False
     declared_path = Path(raw_path)
@@ -562,71 +523,64 @@ def _admitted_external_config(
             return False
     except OSError:
         return False
-    if not _is_hex64(declared.get("sha256")):
+    if not _is_hex64(declared.sha256):
         return False
-    eff_ref = declared.get(ref_key)
+    eff_ref = (
+        declared.effective_config_ref
+        if selection_input
+        else declared.effective_check_config_ref
+    )
     return isinstance(eff_ref, dict) and isinstance(eff_ref.get("sha256"), str)
 
 
-def _load_verified_config(
-    plan,
-    root,
-    override,
-    *,
-    key,
-    default_name,
-    loader,
-    error_type,
-    identity_fn,
-):
-    resolved_root = Path(root).resolve()
+_CONFIG_READERS = {
+    "config": ("ci-selection.toml", selection.bind_config, selection.SelectionError),
+    "hygiene": ("ci-hygiene.toml", hygiene.bind_config, hygiene.HygieneError),
+    "sources": ("ci-sources.toml", sources.bind_config, sources.SourcesError),
+}
+
+
+def _load_verified_config(plan, root, override, *, key, config_bindings=None):
+    default_name, bind, error_type = _CONFIG_READERS[key]
     inputs = plan.get("inputs") or {}
-    declared = inputs.get(key) if isinstance(inputs, dict) else None
-    config_path = _config_path(
-        plan, resolved_root, override, key=key, default_name=default_name
+    declared = binding.DeclaredConfig.from_input(
+        inputs.get(key) if isinstance(inputs, dict) else None
     )
+    prefix = f"{key}_config"
     try:
-        resolved_path = config_path.resolve()
-    except OSError:
-        return None, None, None, f"{key}_config_read_failed"
-    if not resolved_path.is_relative_to(
-        resolved_root
-    ) and not _admitted_external_config(declared, resolved_path):
-        return None, None, None, f"{key}_config_outside_root"
-    if override is not None and isinstance(declared, dict) and declared.get("path"):
-        declared_raw = Path(declared["path"])
-        declared_resolved = (
-            declared_raw if declared_raw.is_absolute() else resolved_root / declared_raw
-        ).resolve()
-        if declared_resolved != resolved_path:
-            return None, None, None, f"{key}_config_override_mismatch"
-    try:
-        digest_before = check_contract.file_digest(resolved_path)
-        loaded = loader(resolved_path)
-        digest_after = check_contract.file_digest(resolved_path)
-    except (OSError, error_type) as error:
-        code = getattr(error, "code", "read_failed")
-        return None, None, None, f"{key}_config_{code}"
-    if digest_before != digest_after:
-        return None, None, None, f"{key}_config_changed_during_read"
-    if isinstance(declared, dict):
-        if declared.get("sha256") is not None and digest_after != declared["sha256"]:
-            return None, None, None, f"{key}_config_digest_mismatch"
-        if (
-            declared.get("normalized") is not None
-            or declared.get("effective_check_config_ref") is not None
+        candidate = override if override is not None else declared.path
+        location = binding.ConfigLocation.resolve(
+            default_name if candidate is None else candidate, root=root
+        )
+        if location.policy_scope == "event_external" and not _admitted_external_config(
+            declared, location.path, selection_input=key == "config"
         ):
-            actual_identity = identity_fn(resolved_path, loaded, root=resolved_root)
-            if (
-                declared.get("normalized") is not None
-                and actual_identity.get("normalized") != declared["normalized"]
-            ) or (
-                declared.get("effective_check_config_ref") is not None
-                and actual_identity.get("effective_check_config_ref")
-                != declared["effective_check_config_ref"]
-            ):
-                return None, None, None, f"{key}_config_identity_mismatch"
-    return loaded, resolved_path, digest_after, None
+            return None, f"{prefix}_outside_root"
+        if override is not None and declared.path is not None:
+            source = binding.ConfigLocation.resolve(declared.path, root=root)
+            if source.path != location.path:
+                return None, f"{prefix}_override_mismatch"
+        cache_key = (key, location.root, location.requested)
+        bound = config_bindings.get(cache_key) if config_bindings is not None else None
+        if bound is None:
+            bound = bind(location)
+        elif not bound.is_current():
+            return None, f"{prefix}_changed_during_read"
+    except error_type as error:
+        reason = {
+            "config_missing": "read_failed",
+            "config_changed_during_read": "changed_during_read",
+        }.get(error.code, error.code)
+        return None, f"{prefix}_{reason}"
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None, f"{prefix}_read_failed"
+    if declared.sha256 is not None and bound.identity["sha256"] != declared.sha256:
+        return None, f"{prefix}_digest_mismatch"
+    if not declared.matches_model(bound.identity):
+        return None, f"{prefix}_identity_mismatch"
+    if config_bindings is not None:
+        config_bindings[cache_key] = bound
+    return bound, None
 
 
 def _hygiene_failure_results(wanted, selected_by_name, reason):
@@ -643,7 +597,7 @@ def _hygiene_failure_results(wanted, selected_by_name, reason):
     ], True
 
 
-def _resolved_code_prefixes(plan, root):
+def _resolved_code_prefixes(plan, root, *, selection_config=None, config_bindings=None):
     selection_block = plan.get("selection") or {}
     code_prefixes = selection_block.get("code_prefixes")
     if code_prefixes is not None and not (
@@ -651,65 +605,33 @@ def _resolved_code_prefixes(plan, root):
         and all(isinstance(item, str) and item for item in code_prefixes)
     ):
         return None, "selection_code_prefixes_invalid"
-    resolved_root = Path(root).resolve()
+    prefixes = tuple(code_prefixes) if code_prefixes is not None else None
     inputs = plan.get("inputs") or {}
-    sel_decl = inputs.get("config") if isinstance(inputs, dict) else None
-    sel_path = resolved_root / "ci-selection.toml"
-    external_selection = False
-    if isinstance(sel_decl, dict) and sel_decl.get("path"):
-        raw_sel = Path(sel_decl["path"])
-        cand_path = raw_sel if raw_sel.is_absolute() else resolved_root / raw_sel
-        try:
-            resolved_sel = cand_path.resolve()
-        except OSError:
-            return None, "selection_config_read_failed"
-        if not resolved_sel.is_relative_to(resolved_root):
-            if not _admitted_external_config(
-                sel_decl, resolved_sel, ref_key="effective_config_ref"
-            ):
-                return None, "selection_config_outside_root"
-            sel_path = resolved_sel
-            external_selection = True
-    gen_sha = (plan.get("generator") or {}).get("config_sha256")
-    if external_selection:
-        if isinstance(gen_sha, str) and sel_decl.get("sha256") != gen_sha:
+    declared = inputs.get("config") if isinstance(inputs, dict) else None
+    generator_sha = (plan.get("generator") or {}).get("config_sha256")
+    if declared is not None or selection_config is not None:
+        bound, error = _load_verified_config(
+            plan, root, selection_config, key="config", config_bindings=config_bindings
+        )
+        if error is not None:
+            return None, f"selection_config_{error.removeprefix('config_config_')}"
+        if isinstance(generator_sha, str) and bound.identity["sha256"] != generator_sha:
             return None, "selection_config_digest_mismatch"
+    else:
         if (
-            sel_path.is_file()
-            and check_contract.file_digest(sel_path) != sel_decl["sha256"]
+            not isinstance(generator_sha, str)
+            or not (Path(root) / "ci-selection.toml").is_file()
         ):
-            return None, "selection_config_digest_mismatch"
-    if (
-        isinstance(gen_sha, str)
-        and sel_path.is_file()
-        and check_contract.file_digest(sel_path) == gen_sha
-    ):
-        try:
-            loaded_sel = selection.load_config(sel_path)
-        except (OSError, selection.SelectionError):
-            return None, "selection_config_invalid"
-        if isinstance(sel_decl, dict) and (
-            sel_decl.get("normalized") is not None
-            or sel_decl.get("effective_config_ref") is not None
-        ):
-            actual_identity = selection.config_identity(
-                sel_path, loaded_sel, root=resolved_root
-            )
-            if (
-                sel_decl.get("normalized") is not None
-                and actual_identity.get("normalized") != sel_decl["normalized"]
-            ) or (
-                sel_decl.get("effective_config_ref") is not None
-                and actual_identity.get("effective_config_ref")
-                != sel_decl["effective_config_ref"]
-            ):
-                return None, "selection_config_identity_mismatch"
-        expected_prefixes = list(loaded_sel.check_scope.code_prefixes)
-        if code_prefixes is None:
-            code_prefixes = expected_prefixes
-        elif list(code_prefixes) != expected_prefixes:
-            return None, "selection_code_prefixes_mismatch"
-    return (tuple(code_prefixes) if code_prefixes is not None else None), None
+            return prefixes, None
+        bound, _ = _load_verified_config(
+            plan, root, None, key="config", config_bindings=config_bindings
+        )
+        if bound is None or bound.identity["sha256"] != generator_sha:
+            return prefixes, None
+    expected = tuple(bound.model.check_scope.code_prefixes)
+    if prefixes is not None and prefixes != expected:
+        return None, "selection_code_prefixes_mismatch"
+    return expected, None
 
 
 def _find_omitted_hygiene_entries(
@@ -768,35 +690,24 @@ def omitted_hygiene_checks(
     root,
     hygiene_config=None,
     extra_paths=(),
+    config_bindings=None,
 ):
     """Return decorated not_executed entries for configured hygiene checks omitted from plan."""
     has_bound_hygiene = isinstance((plan.get("inputs") or {}).get("hygiene"), dict)
     if not has_bound_hygiene:
         return []
-    code_prefixes, prefix_reason = _resolved_code_prefixes(plan, root)
+    code_prefixes, prefix_reason = _resolved_code_prefixes(
+        plan, root, config_bindings=config_bindings
+    )
     if prefix_reason is not None:
         return []
-    config, config_path, digest_after, reason = _load_verified_config(
-        plan,
-        root,
-        hygiene_config,
-        key="hygiene",
-        default_name="ci-hygiene.toml",
-        loader=hygiene.load_config,
-        error_type=hygiene.HygieneError,
-        identity_fn=hygiene.config_identity,
+    bound, reason = _load_verified_config(
+        plan, root, hygiene_config, key="hygiene", config_bindings=config_bindings
     )
     if reason is not None:
         return []
-    rule, config_input = _resolved_rule_and_input(
-        hygiene.config_identity,
-        hygiene.HygieneError,
-        config_path,
-        config,
-        root,
-        fallback_name="engineering-ci.hygiene",
-        digest_after=digest_after,
-    )
+    config = bound.model
+    rule, config_input = _resolved_rule_and_input(bound)
     changes = _changeset_from_plan(plan, root, extra_paths=extra_paths)
     selected_names = {
         item.get("name") for item in selected if item.get("name") in _HYGIENE_CHECKS
@@ -825,6 +736,8 @@ def _run_hygiene_checks(
     extra_paths=(),
     generated_input_refs=(),
     check_omitted=True,
+    selection_config=None,
+    config_bindings=None,
 ):
     selected_by_name = {
         item["name"]: item for item in selected if item.get("name") in _HYGIENE_CHECKS
@@ -833,30 +746,18 @@ def _run_hygiene_checks(
     has_bound_hygiene = isinstance((plan.get("inputs") or {}).get("hygiene"), dict)
     if not wanted and not (has_bound_hygiene and check_omitted):
         return [], False
-    code_prefixes, prefix_reason = _resolved_code_prefixes(plan, root)
+    code_prefixes, prefix_reason = _resolved_code_prefixes(
+        plan, root, selection_config=selection_config, config_bindings=config_bindings
+    )
     if prefix_reason is not None:
         return _hygiene_failure_results(wanted, selected_by_name, prefix_reason)
-    config, config_path, digest_after, reason = _load_verified_config(
-        plan,
-        root,
-        hygiene_config,
-        key="hygiene",
-        default_name="ci-hygiene.toml",
-        loader=hygiene.load_config,
-        error_type=hygiene.HygieneError,
-        identity_fn=hygiene.config_identity,
+    bound, reason = _load_verified_config(
+        plan, root, hygiene_config, key="hygiene", config_bindings=config_bindings
     )
     if reason is not None:
         return _hygiene_failure_results(wanted, selected_by_name, reason)
-    rule, config_input = _resolved_rule_and_input(
-        hygiene.config_identity,
-        hygiene.HygieneError,
-        config_path,
-        config,
-        root,
-        fallback_name="engineering-ci.hygiene",
-        digest_after=digest_after,
-    )
+    config = bound.model
+    rule, config_input = _resolved_rule_and_input(bound)
     configured = hygiene.effective_checks(config)
     changes = _changeset_from_plan(plan, root, extra_paths=extra_paths)
     omitted_entries = (
@@ -982,19 +883,14 @@ def _run_hygiene_checks(
     return results, any_failed
 
 
-def _run_source_check(plan, selected, *, root, sources_config, runner):
+def _run_source_check(
+    plan, selected, *, root, sources_config, runner, config_bindings=None
+):
     item = next((entry for entry in selected if entry.get("name") == "source"), None)
     if item is None:
         return None, False
-    config, config_path, digest_after, reason = _load_verified_config(
-        plan,
-        root,
-        sources_config,
-        key="sources",
-        default_name="ci-sources.toml",
-        loader=sources.load_config,
-        error_type=sources.SourcesError,
-        identity_fn=sources.config_identity,
+    bound, reason = _load_verified_config(
+        plan, root, sources_config, key="sources", config_bindings=config_bindings
     )
     if reason is not None:
         return {
@@ -1006,16 +902,8 @@ def _run_source_check(plan, selected, *, root, sources_config, runner):
             "execution_kind": "not_started",
         }, True
     source_runner = runner or sources._run
-    report = sources.reconcile(config, root=root, runner=source_runner)
-    source_rule, config_input = _resolved_rule_and_input(
-        sources.config_identity,
-        sources.SourcesError,
-        config_path,
-        config,
-        root,
-        fallback_name="engineering-ci.sources",
-        digest_after=digest_after,
-    )
+    report = sources.reconcile(bound.model, root=root, runner=source_runner)
+    source_rule, config_input = _resolved_rule_and_input(bound)
     payload = {
         "name": "source",
         "selected": item.get("status"),
@@ -1031,40 +919,24 @@ def _run_source_check(plan, selected, *, root, sources_config, runner):
     return payload, report.status == "failed"
 
 
-def _load_optional_selection_config(plan, root, selection_config=None):
+def _load_optional_selection_config(
+    plan, root, selection_config=None, *, config_bindings=None
+):
     inputs = plan.get("inputs") or {}
     declared = inputs.get("config") if isinstance(inputs, dict) else None
     default_cfg = Path(root) / "ci-selection.toml"
     if selection_config is None and declared is None and not default_cfg.is_file():
         return None, None, None
-    config, config_path, digest_after, reason = _load_verified_config(
-        plan,
-        root,
-        selection_config,
-        key="config",
-        default_name="ci-selection.toml",
-        loader=selection.load_config,
-        error_type=selection.SelectionError,
-        identity_fn=selection.config_identity,
+    bound, reason = _load_verified_config(
+        plan, root, selection_config, key="config", config_bindings=config_bindings
     )
     if reason is not None:
         return None, None, reason
+    config = bound.model
     wf_drift = _workflow_config_drift_reason(plan, root, selection_config=config)
     if wf_drift is not None:
         return None, None, wf_drift
-    stored_path = str(config_path)
-    try:
-        resolved_root = Path(root).resolve()
-        if config_path.is_relative_to(resolved_root):
-            stored_path = config_path.relative_to(resolved_root).as_posix()
-    except OSError:
-        pass
-    rule = check_contract.rule_ref(
-        "engineering-ci.selection",
-        getattr(config, "schema_version", 1),
-        path=stored_path,
-        digest=digest_after,
-    )
+    rule, _ = _resolved_rule_and_input(bound)
     return config, rule, None
 
 
@@ -1144,13 +1016,14 @@ def omitted_workflow_script_checks(
     root,
     selection_config=None,
     extra_paths=(),
+    config_bindings=None,
 ):
     """Return decorated not_executed entries for configured workflow/script checks omitted from plan."""
     has_bound_cfg = isinstance((plan.get("inputs") or {}).get("config"), dict)
     if not has_bound_cfg:
         return []
     config, rule, reason = _load_optional_selection_config(
-        plan, root, selection_config=selection_config
+        plan, root, selection_config=selection_config, config_bindings=config_bindings
     )
     if reason is not None or config is None:
         return []
@@ -1221,6 +1094,7 @@ def _run_workflow_script_checks(
     admitted_external_targets=None,
     workflow_authority=None,
     consumer_source_root=None,
+    config_bindings=None,
 ):
     wanted = [item for item in selected if item.get("name") in _WORKFLOW_SCRIPT_CHECKS]
     omitted_entries = (
@@ -1230,6 +1104,7 @@ def _run_workflow_script_checks(
             root=root,
             selection_config=selection_config,
             extra_paths=extra_paths,
+            config_bindings=config_bindings,
         )
         if check_omitted
         else []
@@ -1238,7 +1113,7 @@ def _run_workflow_script_checks(
         return omitted_entries, False
     selected_by_name = {item.get("name"): item for item in wanted}
     config, rule, reason = _load_optional_selection_config(
-        plan, root, selection_config=selection_config
+        plan, root, selection_config=selection_config, config_bindings=config_bindings
     )
     if reason is not None:
         return [
@@ -1447,7 +1322,9 @@ def _workflow_source_authorizer(plan, verify):
     return authorize
 
 
-def _workflow_tree_materialization(git, root, tree, check_name, authority):
+def _workflow_tree_materialization(
+    git, root, tree, check_name, authority, *, source_verified=False
+):
     content_id = git.get("source_tree_id")
     if (
         authority is not None
@@ -1458,7 +1335,7 @@ def _workflow_tree_materialization(git, root, tree, check_name, authority):
             check_name,
             {"tree": tree, "source_tree_id": content_id},
         )
-        and selection.directory_content_id(root) == content_id
+        and (source_verified or selection.protected_source_content_matches(root, git))
     ):
         return content_id
     return None
@@ -3403,13 +3280,22 @@ def _profile_reference(plan, *, root=None, execution_context=None, profile_ref=N
     is_dagger = execution_context == "dagger_export"
     try:
         if root is not None:
+            git = plan.get("git") or {}
+            source_tree_id = git.get("source_tree_id")
+            needs_content_proof = is_dagger or (
+                bool(source_tree_id) and selection._resolve_git_dir(root) is None
+            )
+            if (
+                isinstance(expected_block, dict)
+                and needs_content_proof
+                and (
+                    not isinstance(source_tree_id, str)
+                    or not source_tree_id
+                    or not selection.protected_source_content_matches(root, git)
+                )
+            ):
+                return None
             if is_dagger:
-                source_tree_id = (plan.get("git") or {}).get("source_tree_id")
-                if isinstance(expected_block, dict):
-                    if not isinstance(source_tree_id, str) or not source_tree_id:
-                        return None
-                    if selection.directory_content_id(root) != source_tree_id:
-                        return None
                 require_file = cfg_decl.get("policy_scope") == "repo_target_tree"
                 sel_cfg = selection.verify_config_identity_matches_file(
                     cfg_decl, root=root, require_file=require_file
@@ -3420,7 +3306,7 @@ def _profile_reference(plan, *, root=None, execution_context=None, profile_ref=N
                 )
         else:
             sel_cfg = selection.config_from_identity(cfg_decl)
-    except (OSError, selection.SelectionError):
+    except (OSError, ValueError):
         return None
 
     if (
@@ -3516,16 +3402,19 @@ def _relative_existing_files(root, rel_dir):
     return out
 
 
-def _load_hygiene_for_closure(plan, resolved_root, hygiene_config=None):
+def _load_hygiene_for_closure(
+    plan, resolved_root, hygiene_config=None, *, config_bindings=None
+):
     if hygiene_config is not None and not isinstance(hygiene_config, (str, Path)):
         return hygiene_config
-    cfg_path = _hygiene_config_path(plan, resolved_root, hygiene_config)
-    if not Path(cfg_path).is_file():
-        return None
-    try:
-        return hygiene.load_config(cfg_path)
-    except (OSError, hygiene.HygieneError):
-        return None
+    bound, _ = _load_verified_config(
+        plan,
+        resolved_root,
+        hygiene_config,
+        key="hygiene",
+        config_bindings=config_bindings,
+    )
+    return bound.model if bound is not None else None
 
 
 def _closure_supported(
@@ -3568,10 +3457,13 @@ def _closure_paths_for_check(
     hygiene_config=None,
     sources_config=None,
     artifact_paths=(),
+    config_bindings=None,
 ):
     resolved_root = Path(root).resolve()
     loaded_hyg = (
-        _load_hygiene_for_closure(plan, resolved_root, hygiene_config)
+        _load_hygiene_for_closure(
+            plan, resolved_root, hygiene_config, config_bindings=config_bindings
+        )
         if name in _HYGIENE_CHECKS
         else None
     )
@@ -3583,16 +3475,31 @@ def _closure_paths_for_check(
         item=item,
     ):
         return None
+    declared_deleted = {
+        p
+        for p in ((plan.get("git") or {}).get("deleted_paths") or ())
+        if isinstance(p, str) and p
+    }
     paths: set[str] = set()
     for p in (plan.get("git") or {}).get("changed_paths") or ():
-        if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(p.replace("\\", "/"))
+        if (
+            isinstance(p, str)
+            and p
+            and not (os.name == "nt" and "\\" in p and p in declared_deleted)
+            and source_file_present(resolved_root, p)
+        ):
+            paths.add(p)
     for p in (item or {}).get("inputs") or ():
-        if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(p.replace("\\", "/"))
+        if (
+            isinstance(p, str)
+            and p
+            and not (os.name == "nt" and "\\" in p and p in declared_deleted)
+            and source_file_present(resolved_root, p)
+        ):
+            paths.add(p)
     for p in artifact_paths or ():
         if isinstance(p, str) and p and source_file_present(resolved_root, p):
-            paths.add(p.replace("\\", "/"))
+            paths.add(p)
 
     def add_rel_file(candidate):
         if candidate is None:
@@ -3616,8 +3523,8 @@ def _closure_paths_for_check(
         elif name == "docs":
             inv = (item or {}).get("inventory") or {}
             for p in inv.get("files") or ():
-                if isinstance(p, str) and (resolved_root / p).is_file():
-                    paths.add(p.replace("\\", "/"))
+                if isinstance(p, str) and source_file_present(resolved_root, p):
+                    paths.add(p)
             suffixes = (
                 tuple(s.lower() for s in loaded_hyg.docs.suffixes)
                 if loaded_hyg is not None
@@ -3655,104 +3562,44 @@ def _closure_paths_for_check(
     return sorted(paths)
 
 
-def _all_source_entries(root):
-    """Enumerate every materialized member under root without following links."""
-    resolved_root = Path(root).resolve()
-    if not resolved_root.is_dir():
-        return None
-    members = []
-
-    def _walk(directory, prefix):
-        try:
-            with os.scandir(directory) as iterator:
-                entries = sorted(iterator, key=lambda item: item.name)
-        except OSError:
-            return False
-        for entry in entries:
-            name = entry.name
-            if not prefix and name == ".git":
-                continue
-            rel = f"{prefix}/{name}" if prefix else name
-            try:
-                info = os.lstat(entry.path)
-            except OSError:
-                return False
-            is_link = stat.S_ISLNK(info.st_mode) or bool(
-                getattr(info, "st_file_attributes", 0)
-                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-            )
-            if is_link:
-                members.append(rel)
-            elif stat.S_ISDIR(info.st_mode):
-                if not _walk(entry.path, rel):
-                    return False
-            else:
-                members.append(rel)
-        return True
-
-    if not _walk(resolved_root, ""):
-        return None
-    return sorted(set(members))
-
-
-def _tree_files_for_snapshot(plan, root, execution_context):
+def _inventory_for_snapshot(plan, root, execution_context):
     git = plan.get("git") or {}
     snapshot = str(git.get("snapshot") or "worktree")
-    if execution_context == "host" and selection._resolve_git_dir(root) is not None:
-        if snapshot == "index":
-            env = (
-                {"GIT_INDEX_FILE": str(Path(git["index_file"]).resolve())}
-                if git.get("index_file")
-                else None
-            )
-            listed = selection._git(root, "ls-files", "-z", env=env)
-            if listed.returncode != 0:
-                return None
-            return sorted({p for p in listed.stdout.split("\0") if p})
-        if snapshot in {"commit", "push", "pr_merge"}:
-            tree_oid = (
-                git.get("execution_tree") or git.get("tree") or git.get("merge_tree")
-            )
-            if not tree_oid:
-                return None
-            listed = selection._git(
-                root, "ls-tree", "-r", "--name-only", "-z", tree_oid
-            )
-            if listed.returncode != 0:
-                return None
-            return sorted(p for p in listed.stdout.split("\0") if p)
-    source_tree_id = git.get("source_tree_id")
-    if _is_hex64(source_tree_id):
+    if execution_context == "host" and (Path(root) / ".git").exists():
         try:
-            actual_tree_id = selection.directory_content_id(root)
-        except (OSError, SourcePathError):
+            locator = git_source.locate_source(
+                root,
+                snapshot=snapshot,
+                tree=git.get("execution_tree")
+                or git.get("tree")
+                or git.get("merge_tree"),
+                index_file=git.get("index_file") if snapshot == "index" else None,
+            )
+        except (OSError, ValueError):
             return None
-        if actual_tree_id != source_tree_id:
-            return None
-        return _all_source_entries(root)
-    return None
+        return source_inventory.observe_git_view(
+            git_source.observe_git_members(locator)
+        )
+    source_tree_id = git.get("source_tree_id")
+    if not _is_hex64(source_tree_id):
+        return None
+    ok, _, _, inventory = selection.verify_protected_source_content(root, git)
+    return inventory if ok else None
 
 
-def _relative_view_entries(root_path):
-    """Map non-.git relative POSIX paths to ('file', sha256) or ('symlink', link)."""
-    root = Path(root_path).resolve()
+def _relative_view_entries(root):
+    inventory = source_inventory.observe_members(root, exclude_nested_git_dirs=True)
+    if inventory.status != "complete":
+        return None
     entries = {}
-    for current, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        cur_path = Path(current)
-        for d in list(dirnames):
-            dp = cur_path / d
-            if dp.is_symlink():
-                rel = dp.relative_to(root).as_posix()
-                entries[rel] = ("symlink", os.readlink(dp))
-                dirnames.remove(d)
-        for f in sorted(filenames):
-            fp = cur_path / f
-            rel = fp.relative_to(root).as_posix()
-            if fp.is_symlink():
-                entries[rel] = ("symlink", os.readlink(fp))
-            elif fp.is_file():
-                entries[rel] = ("file", hashlib.sha256(fp.read_bytes()).hexdigest())
+    for member in inventory.leaves:
+        if member.kind == "file":
+            entries[member.path] = ("file", member.sha256)
+        elif member.kind in {"link", "junction"} and member.links:
+            kind = "symlink" if member.kind == "link" else "junction"
+            entries[member.path] = (kind, os.fsdecode(member.links[0][1]))
+        else:
+            return None
     return entries
 
 
@@ -3777,6 +3624,8 @@ def _verify_consumer_view_closure(base_path, view_path, generated_refs):
         gen_files.update(checked.get("files") or ())
     base_entries = _relative_view_entries(base_root)
     view_entries = _relative_view_entries(view_root)
+    if base_entries is None or view_entries is None:
+        return False
     for rel, view_val in view_entries.items():
         if rel in gen_files:
             continue
@@ -3812,15 +3661,19 @@ def _prepare_source_snapshots(
     artifact_paths=(),
     workflow_authority=None,
     base_root=None,
+    config_bindings=None,
 ):
     git = plan.get("git") or {}
     snapshot = str(git.get("snapshot") or "worktree")
     base_path = Path(base_root) if base_root is not None else Path(root)
     if snapshot in {"index", "commit", "push", "pr_merge"}:
-        tree_files = _tree_files_for_snapshot(plan, base_path, execution_context)
-        if tree_files:
-            binding = selection.worktree_content_binding(
-                base_path, tree_files, require_files=True
+        inventory = _inventory_for_snapshot(plan, base_path, execution_context)
+        native = inventory.git_members if inventory is not None else None
+        if inventory is not None and (native is None or native.status == "complete"):
+            members = inventory.leaves if native is None else inventory.members
+            tree_files = [member.path for member in members]
+            binding = source_inventory.content_binding(
+                dataclasses.replace(inventory, members=members), require_files=True
             )
             snapshots = {
                 "kind": "full",
@@ -3843,17 +3696,29 @@ def _prepare_source_snapshots(
                 if git_root is None:
                     snapshots["workflow_materializations"] = {
                         name: _workflow_tree_materialization(
-                            git, base_path, tree, name, workflow_authority
+                            git,
+                            base_path,
+                            tree,
+                            name,
+                            workflow_authority,
+                            source_verified=True,
                         )
                         for name in sorted(workflow_checks)
                     }
                 elif (
                     execution_context == "host" or git_root is not None
                 ) and _is_git_oid(tree):
-                    content_id = selection.tree_content_id(base_path, tree)
-                    if (
-                        content_id
-                        and selection.directory_content_id(base_path) == content_id
+                    version = source_inventory.content_version(git)
+                    content_id = selection.tree_content_id(
+                        base_path, tree, version=version
+                    )
+                    if content_id and selection.protected_source_content_matches(
+                        base_path,
+                        {
+                            **git,
+                            "execution_tree": tree,
+                            "source_tree_id": content_id,
+                        },
                     ):
                         snapshots["workflow_tree_content_id"] = content_id
             return snapshots
@@ -3872,6 +3737,7 @@ def _prepare_source_snapshots(
             hygiene_config=hygiene_config,
             sources_config=sources_config,
             artifact_paths=artifact_paths,
+            config_bindings=config_bindings,
         )
         if cpaths:
             per_check[name] = {
@@ -3894,6 +3760,7 @@ def _verified_check_source_ref(
     artifact_paths=(),
     require_execution_started=True,
     base_root=None,
+    config_bindings=None,
 ):
     if (
         require_execution_started and item.get("execution_started") is False
@@ -3906,7 +3773,9 @@ def _verified_check_source_ref(
     if gen_refs and not retained and name in _WORKFLOW_SCRIPT_CHECKS:
         return None
     loaded_hyg = (
-        _load_hygiene_for_closure(plan, resolved_root, hygiene_config)
+        _load_hygiene_for_closure(
+            plan, resolved_root, hygiene_config, config_bindings=config_bindings
+        )
         if name in _HYGIENE_CHECKS
         else None
     )
@@ -3934,7 +3803,9 @@ def _verified_check_source_ref(
             or config_input.get("policy_scope") == "event_external"
             or (name == "zizmor" and not workflow_config.get("zizmor_offline", True))
             or item.get("target_source_problem")
-            or selection.directory_content_id(base_path) != workflow_tree
+            or not selection.protected_source_content_matches(
+                base_path, {**plan["git"], "source_tree_id": workflow_tree}
+            )
         ):
             return None
     elif (
@@ -3953,7 +3824,14 @@ def _verified_check_source_ref(
             hygiene_config=loaded_hyg,
             item=item,
         )
-        and not _closed_tree_check(plan, name, resolved_root, base_path, sources_config)
+        and not _closed_tree_check(
+            plan,
+            name,
+            resolved_root,
+            base_path,
+            sources_config,
+            config_bindings=config_bindings,
+        )
     ):
         return None
     git = plan.get("git") or {}
@@ -4002,7 +3880,7 @@ def _verified_check_source_ref(
         elif (
             execution_context == "dagger_export"
             and git.get("source_tree_id")
-            and selection.directory_content_id(base_path) != git["source_tree_id"]
+            and not selection.protected_source_content_matches(base_path, git)
         ):
             return None
         after = selection.worktree_content_binding(base_path, files, require_files=True)
@@ -4099,6 +3977,7 @@ def _verified_check_source_ref(
             hygiene_config=hygiene_config,
             sources_config=sources_config,
             artifact_paths=artifact_paths,
+            config_bindings=config_bindings,
         )
         if final_files is None or set(final_files) != set(before_files):
             return None
@@ -4135,33 +4014,29 @@ def _canonical_sha256(value):
     )
 
 
-def _closed_tree_check(plan, name, root, base_path, sources_config):
+def _closed_tree_check(
+    plan, name, root, base_path, sources_config, *, config_bindings=None
+):
     git = plan["git"]
     if (
         name not in {"forwarding", "source"}
         or root != base_path
         or git.get("snapshot") not in {"index", "commit", "push", "pr_merge"}
         or not git.get("source_tree_id")
-        or selection.directory_content_id(root) != git["source_tree_id"]
+        or not selection.protected_source_content_matches(root, git)
     ):
         return False
     if name == "forwarding":
         return True
-    config, path, _, error = _load_verified_config(
-        plan,
-        root,
-        sources_config,
-        key="sources",
-        default_name="ci-sources.toml",
-        loader=sources.load_config,
-        error_type=sources.SourcesError,
-        identity_fn=sources.config_identity,
+    bound, error = _load_verified_config(
+        plan, root, sources_config, key="sources", config_bindings=config_bindings
     )
+    if error is not None:
+        return False
+    config = bound.model
     return (
-        error is None
-        and config is not None
-        and not config.require_text_unset
-        and path.is_relative_to(root)
+        not config.require_text_unset
+        and bound.location.path.is_relative_to(root)
         and all(
             (root / candidate).resolve().is_relative_to(root)
             for candidate in (config.manifest, *config.acquired_roots)
@@ -4186,28 +4061,10 @@ def _snapshot_binding_for_check(snapshots, check_name):
 
 
 def _subset_digest_from_binding(binding, subset_paths, *, absent_paths=()):
-    """Digest a path subset using an existing snapshot binding's path hashes.
-
-    Uses the same canonical encoding as ``selection.worktree_content_binding`` so
-    the subset digest and full-closure digest describe one effective input view.
-    """
-    if not isinstance(binding, dict) or not isinstance(binding.get("paths"), dict):
-        return None
-    if not subset_paths:
-        return None
-    paths = binding["paths"]
-    absent = {str(item).replace("\\", "/") for item in (absent_paths or ())}
-    entries = {}
-    for path in sorted({str(item).replace("\\", "/") for item in subset_paths}):
-        if path in paths:
-            entries[path] = paths[path]
-        elif path in absent:
-            entries[path] = None
-        else:
-            return None
-    return hashlib.sha256(
-        json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    projected = source_inventory.project_member_binding(
+        binding, subset_paths, proved_deleted=absent_paths
+    )
+    return None if projected is None else projected["digest"]
 
 
 def _verified_deleted_scope(
@@ -4232,24 +4089,24 @@ def _verified_deleted_scope(
         return ()
     git = plan.get("git") or {}
     declared_deleted = {
-        str(path).replace("\\", "/")
+        str(path)
         for path in (git.get("deleted_paths") or ())
         if isinstance(path, str) and path
     }
     snapshot = str(git.get("snapshot") or "worktree")
     exp_scope = {
-        str(path).replace("\\", "/")
+        str(path)
         for path in (expected_source.get("verified_input_scope") or ())
         if isinstance(path, str) and path
     }
     res_scope = {
-        str(path).replace("\\", "/")
+        str(path)
         for path in (resolved_source.get("verified_input_scope") or ())
         if isinstance(path, str) and path
     }
     root_path = Path(root)
     overlays = {
-        str(path).replace("\\", "/")
+        str(path)
         for path in (verified_overlay_paths or ())
         if isinstance(path, str) and path
     }
@@ -4259,9 +4116,7 @@ def _verified_deleted_scope(
         candidates = sorted((exp_scope & declared_deleted) - res_scope)
         if not candidates:
             return ()
-        tree_files = {
-            str(path).replace("\\", "/") for path in (snapshots.get("files") or ())
-        }
+        tree_files = {str(path) for path in (snapshots.get("files") or ())}
         return tuple(
             path
             for path in candidates
@@ -4273,7 +4128,7 @@ def _verified_deleted_scope(
     content_binding = git.get("content_binding") or {}
     binding_paths = content_binding.get("paths")
     unverified_binding = {
-        str(path).replace("\\", "/")
+        str(path)
         for path in (content_binding.get("unverified_paths") or ())
         if isinstance(path, str) and path
     }
@@ -4297,19 +4152,17 @@ def _verified_deleted_scope(
 
 def _overlay_intersects_subset(overlay_paths, subset_paths):
     """Return subset paths covered by verified producer overlay targets."""
-    overlays = {
-        str(path).replace("\\", "/").rstrip("/") for path in (overlay_paths or ())
-    }
+    overlays = {str(path).rstrip("/") for path in (overlay_paths or ())}
     hits = []
     for raw in subset_paths or ():
-        path = str(raw).replace("\\", "/").rstrip("/")
+        path = str(raw).rstrip("/")
         if any(
             path == overlay
             or path.startswith(overlay + "/")
             or overlay.startswith(path + "/")
             for overlay in overlays
         ):
-            hits.append(str(raw).replace("\\", "/"))
+            hits.append(str(raw))
     return tuple(sorted(hits))
 
 
@@ -4576,6 +4429,7 @@ def _resolve_pre_execution_rule(
     hygiene_config=None,
     sources_config=None,
     selection_config=None,
+    config_bindings=None,
 ):
     inputs = scoped_plan.get("inputs")
     has_bound_input = isinstance(inputs, dict) and (
@@ -4596,6 +4450,7 @@ def _resolve_pre_execution_rule(
                 hygiene_config=hygiene_config,
                 sources_config=sources_config,
                 selection_config=selection_config,
+                config_bindings=config_bindings,
             )
         except ExecutionError as error:
             return None, None, error.code
@@ -4608,18 +4463,20 @@ def _resolve_pre_execution_rule(
             scoped_plan, Path(root).resolve(), hygiene_config
         )
         if Path(cfg_path).is_file():
-            try:
-                loaded = _load_hygiene_for_closure(
-                    scoped_plan, Path(root).resolve(), hygiene_config
-                )
-                ident = hygiene.config_identity(cfg_path, loaded, root=root)
-                rule_ref = dict(ident["effective_check_config_ref"])
-                exp_rule = (matched_expected or {}).get("rule_ref")
-                if exp_rule is not None and rule_ref != exp_rule:
-                    return None, None, "pre_execution_rule_mismatch"
-                return rule_ref, None, None
-            except (OSError, hygiene.HygieneError, check_contract.CheckContractError):
+            bound, error = _load_verified_config(
+                scoped_plan,
+                root,
+                hygiene_config,
+                key="hygiene",
+                config_bindings=config_bindings,
+            )
+            if error is not None:
                 return None, None, "hygiene_config_invalid"
+            rule_ref, _ = _resolved_rule_and_input(bound)
+            exp_rule = (matched_expected or {}).get("rule_ref")
+            if exp_rule is not None and rule_ref != exp_rule:
+                return None, None, "pre_execution_rule_mismatch"
+            return rule_ref, None, None
     return None, None, None
 
 
@@ -4631,6 +4488,7 @@ def _pre_execution_unproven_reason(
     root,
     execution_context,
     hygiene_config=None,
+    config_bindings=None,
 ):
     if execution_context != "host":
         return f"{execution_context}_pre_execution_unverified"
@@ -4660,7 +4518,12 @@ def _pre_execution_unproven_reason(
         ):
             return "head_commit_mismatch"
     loaded_hyg = (
-        _load_hygiene_for_closure(scoped_plan, Path(root).resolve(), hygiene_config)
+        _load_hygiene_for_closure(
+            scoped_plan,
+            Path(root).resolve(),
+            hygiene_config,
+            config_bindings=config_bindings,
+        )
         if check_name in _HYGIENE_CHECKS
         else None
     )
@@ -4898,6 +4761,7 @@ def build_pre_execution_source_proof(
     if not bound_ok:
         return unverified(bind_reason or "pre_execution_binding_failed")
 
+    config_bindings = {}
     rule_ref, rule_source_ref, rule_reason = _resolve_pre_execution_rule(
         scoped_plan,
         check_name,
@@ -4906,6 +4770,7 @@ def build_pre_execution_source_proof(
         hygiene_config=hygiene_config,
         sources_config=sources_config,
         selection_config=selection_config,
+        config_bindings=config_bindings,
     )
     if rule_reason is not None:
         return unverified(rule_reason)
@@ -4989,6 +4854,7 @@ def build_pre_execution_source_proof(
             hygiene_config=hygiene_config,
             sources_config=sources_config,
             artifact_paths=effective_artifact_paths,
+            config_bindings=config_bindings,
         )
         source = _verified_check_source_ref(
             effective_plan,
@@ -5001,6 +4867,7 @@ def build_pre_execution_source_proof(
             sources_config=sources_config,
             artifact_paths=effective_artifact_paths,
             require_execution_started=False,
+            config_bindings=config_bindings,
         )
         if source is None:
             unproven_reason = _pre_execution_unproven_reason(
@@ -5010,6 +4877,7 @@ def build_pre_execution_source_proof(
                 root=effective_root,
                 execution_context=execution_context,
                 hygiene_config=hygiene_config,
+                config_bindings=config_bindings,
             )
         else:
             # Derive the Expected changed-path subset digest from the same
@@ -5366,109 +5234,38 @@ def _independent_rule_for_check(
     hygiene_config=None,
     sources_config=None,
     selection_config=None,
+    config_bindings=None,
 ):
     if check_name in _HYGIENE_CHECKS:
-        cfg, cfg_path, raw_sha, reason = _load_verified_config(
-            plan,
-            root,
-            hygiene_config,
-            key="hygiene",
-            default_name="ci-hygiene.toml",
-            loader=hygiene.load_config,
-            error_type=hygiene.HygieneError,
-            identity_fn=hygiene.config_identity,
-        )
-        if reason is not None or cfg is None:
-            raise ExecutionError(reason or "hygiene_config_unverified")
-        rule_ref, cfg_input = _resolved_rule_and_input(
-            hygiene.config_identity,
-            hygiene.HygieneError,
-            cfg_path,
-            cfg,
-            root,
-            fallback_name="engineering-ci.hygiene",
-            digest_after=raw_sha,
-        )
-        return (
-            rule_ref,
-            {
-                "name": rule_ref["name"],
-                "version": str(rule_ref["version"]),
-                "path": cfg_input["path"],
-                "sha256": raw_sha,
-            },
-            cfg_input,
-        )
-    if check_name == "source":
-        cfg, cfg_path, raw_sha, reason = _load_verified_config(
-            plan,
-            root,
-            sources_config,
-            key="sources",
-            default_name="ci-sources.toml",
-            loader=sources.load_config,
-            error_type=sources.SourcesError,
-            identity_fn=sources.config_identity,
-        )
-        if reason is not None or cfg is None:
-            raise ExecutionError(reason or "sources_config_unverified")
-        rule_ref, cfg_input = _resolved_rule_and_input(
-            sources.config_identity,
-            sources.SourcesError,
-            cfg_path,
-            cfg,
-            root,
-            fallback_name="engineering-ci.sources",
-            digest_after=raw_sha,
-        )
-        return (
-            rule_ref,
-            {
-                "name": rule_ref["name"],
-                "version": str(rule_ref["version"]),
-                "path": cfg_input["path"],
-                "sha256": raw_sha,
-            },
-            cfg_input,
-        )
-    sel_cfg, cfg_path, raw_sha, reason = _load_verified_config(
-        plan,
-        root,
-        selection_config,
-        key="config",
-        default_name="ci-selection.toml",
-        loader=selection.load_config,
-        error_type=selection.SelectionError,
-        identity_fn=selection.config_identity,
+        key, override = "hygiene", hygiene_config
+    elif check_name == "source":
+        key, override = "sources", sources_config
+    else:
+        key, override = "config", selection_config
+    bound, reason = _load_verified_config(
+        plan, root, override, key=key, config_bindings=config_bindings
     )
-    if reason is not None or sel_cfg is None:
-        raise ExecutionError(reason or "selection_config_unverified")
-    rel_path = _stored_rule_path(cfg_path, root)
-    rule_ref = check_contract.rule_ref(
-        "engineering-ci.selection",
-        getattr(sel_cfg, "schema_version", 1),
-        path=rel_path,
-        digest=raw_sha,
-    )
+    if reason is not None:
+        raise ExecutionError(reason)
+    rule_ref, cfg_input = _resolved_rule_and_input(bound)
     if check_name in _WORKFLOW_SCRIPT_CHECKS:
         config_inputs = (plan.get("inputs") or {}).get("config") or {}
         rule_ref = workflow_analysis.effective_check_rule_ref(
             check_name,
             selection_rule_ref=rule_ref,
-            selection_config=sel_cfg,
+            selection_config=bound.model,
             root=root,
             admitted_external_configs=config_inputs.get("workflow_external_configs"),
         )
         if rule_ref is None:
             raise ExecutionError("workflow_config_unverified")
-    cfg_input = {"kind": "config", "path": rel_path, "sha256": raw_sha}
     return (
         rule_ref,
         {
             "name": rule_ref["name"],
             "version": str(rule_ref["version"]),
-            "path": rel_path,
-            "sha256": raw_sha,
+            "path": cfg_input["path"],
+            "sha256": cfg_input["sha256"],
         },
         cfg_input,
     )
@@ -5586,6 +5383,7 @@ def build_source_resolution(
         view_sel = _rebased_consumer_arg_path(
             selection_config, resolved_root, work_root
         )
+    config_bindings = {}
     try:
         rule_ref, rule_source_ref, cfg_input = _independent_rule_for_check(
             eval_plan,
@@ -5594,6 +5392,7 @@ def build_source_resolution(
             hygiene_config=view_hyg,
             sources_config=view_src,
             selection_config=view_sel,
+            config_bindings=config_bindings,
         )
         scope_item = next(
             (
@@ -5618,6 +5417,7 @@ def build_source_resolution(
             artifact_paths=art_paths,
             workflow_authority=authority,
             base_root=resolved_root if art_tuples else None,
+            config_bindings=config_bindings,
         )
         input_refs = [cfg_input]
         whitespace_comparison = None
@@ -5662,7 +5462,10 @@ def build_source_resolution(
                 functools.partial(authority, "external_target") if authority else None,
             )
             sel_cfg, _, sel_err = _load_optional_selection_config(
-                eval_plan, work_root, selection_config=view_sel
+                eval_plan,
+                work_root,
+                selection_config=view_sel,
+                config_bindings=config_bindings,
             )
             scope_cfg = (
                 sel_cfg.check_scope
@@ -6271,16 +6074,12 @@ def _check_source_content_binding(source_snapshots, check_name, source):
         or not isinstance(binding.get("paths"), dict)
     ):
         return None
-    sub_digest = _subset_digest_from_binding(binding, source["verified_input_scope"])
-    if sub_digest is None or sub_digest != source.get("content_digest"):
+    projected = source_inventory.project_member_binding(
+        binding, source["verified_input_scope"]
+    )
+    if projected is None or projected["digest"] != source.get("content_digest"):
         return None
-    return {
-        "algorithm": "sha256-paths",
-        "digest": sub_digest,
-        "paths": {
-            path: binding["paths"][path] for path in source["verified_input_scope"]
-        },
-    }
+    return projected
 
 
 def _decorate_checks(
@@ -6297,6 +6096,7 @@ def _decorate_checks(
     artifact_paths=(),
     base_root=None,
     index_offset=0,
+    config_bindings=None,
 ):
     fallback_source = _source_reference(plan, execution_context)
     baseline = _baseline_reference(plan)
@@ -6346,6 +6146,7 @@ def _decorate_checks(
                 sources_config=sources_config,
                 artifact_paths=artifact_paths,
                 base_root=base_root,
+                config_bindings=config_bindings,
             )
             if root is not None
             else None
@@ -6507,6 +6308,7 @@ def run_host_check(
         selection_config = _rebased_consumer_arg_path(
             selection_config, _consumer_source_root, root
         )
+    config_bindings = {}
     source_snapshots = _prepare_source_snapshots(
         plan,
         [item],
@@ -6517,6 +6319,7 @@ def run_host_check(
         artifact_paths=artifact_paths,
         workflow_authority=workflow_authority,
         base_root=_consumer_source_root,
+        config_bindings=config_bindings,
     )
     if name in _HYGIENE_CHECKS:
         results, _ = _run_hygiene_checks(
@@ -6530,6 +6333,8 @@ def run_host_check(
             extra_paths=artifact_paths,
             generated_input_refs=generated_input_refs,
             check_omitted=False,
+            selection_config=selection_config,
+            config_bindings=config_bindings,
         )
         raw = results or [
             {
@@ -6541,7 +6346,12 @@ def run_host_check(
         ]
     elif name == "source":
         result, _ = _run_source_check(
-            plan, [item], root=root, sources_config=sources_config, runner=runner
+            plan,
+            [item],
+            root=root,
+            sources_config=sources_config,
+            runner=runner,
+            config_bindings=config_bindings,
         )
         raw = [result] if result is not None else []
     elif name in _WORKFLOW_SCRIPT_CHECKS:
@@ -6559,6 +6369,7 @@ def run_host_check(
             admitted_external_targets=admitted_external_targets,
             workflow_authority=workflow_authority,
             consumer_source_root=_consumer_source_root,
+            config_bindings=config_bindings,
         )
         raw = results or [
             {
@@ -6592,6 +6403,7 @@ def run_host_check(
         hygiene_config=hygiene_config,
         sources_config=sources_config,
         artifact_paths=artifact_paths,
+        config_bindings=config_bindings,
         base_root=_consumer_source_root,
     )
     return decorated[0]
@@ -6611,9 +6423,19 @@ def _test_consumer_view(source, *, artifacts):
 
 def test_source_members(root):
     """Hash regular members of the observed test Source."""
-    if files := _all_source_entries(root):
-        return selection.worktree_content_binding(root, files, require_files=True)
-    return None
+    inventory = source_inventory.observe_members(root, link_policy="refuse")
+    if (
+        inventory.status == "unavailable"
+        or not inventory.leaves
+        or any(
+            reason in {"directory_unreadable", "directory_changed"}
+            for _, reason in inventory.issues
+        )
+    ):
+        return None
+    return source_inventory.content_binding(
+        dataclasses.replace(inventory, members=inventory.leaves), require_files=True
+    )
 
 
 def test_source_reference(plan, *, kind, content_id, binding):
@@ -6630,7 +6452,9 @@ def test_source_reference(plan, *, kind, content_id, binding):
     return source
 
 
-def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
+def _observe_test_source(
+    plan, base, checkout, *, kind, generated_inputs=(), git_root=None
+):
     """Retain the pre-execution Source for the invocation that consumes it."""
     materialized = kind.startswith("materialized_git_tree")
     expected = plan["git"].get("source_tree_id")
@@ -6655,22 +6479,42 @@ def _observe_test_source(plan, base, checkout, *, kind, generated_inputs=()):
             reason = "unverified_consumer_view"
             return {**proof, "source_equivalence_status": reason, "refusal": reason}
         proof["source_equivalence_status"] = "verified_consumer_view"
+    if expected is not None:
+        base_ok, base_reason, base_id, _ = selection.verify_protected_source_content(
+            base, plan["git"], git_root=git_root
+        )
+        if base_id is None and base_reason == "source_tree_mismatch":
+            try:
+                base_id = selection.directory_content_id_for(base, plan["git"])
+            except OSError as error:
+                proof["source_metadata_error"] = str(error)
+                return proof
+    else:
+        base_ok, base_reason = True, None
+        try:
+            base_id = selection.directory_content_id_for(base, plan["git"])
+        except OSError as error:
+            proof["source_metadata_error"] = str(error)
+            return proof
     try:
-        base_id = selection.directory_content_id(base)
         view_id = (
-            selection.directory_content_id(checkout) if base != checkout else base_id
+            selection.directory_content_id_for(checkout, plan["git"])
+            if base != checkout
+            else base_id
         )
     except OSError as error:
         proof["source_metadata_error"] = str(error)
         return proof
-    if kind == "worktree" and base_id != expected:
+    if kind == "worktree" and not base_ok:
+        if base_reason == "source_tree_v1_proof_insufficient":
+            proof["source_equivalence_reason"] = base_reason
         return proof
     proof.update(
         base_content_id=base_id,
         consumed_content_id=view_id,
     )
-    if materialized and expected not in (None, base_id):
-        reason = "source_tree_mismatch"
+    if materialized and expected is not None and not base_ok:
+        reason = base_reason or "source_tree_mismatch"
         return {**proof, "source_equivalence_status": reason, "refusal": reason}
     if base == checkout:
         proof["source_equivalence_status"] = (
@@ -6698,9 +6542,12 @@ def _blocked_consumer_entry(name, selected_status, reason, blocked_by):
 def test_source_implementation_files():
     """Source observation and member readers used by Host and Dagger tests."""
     return {
-        "engineering_ci/execution.py": Path(__file__),
-        "engineering_ci/selection.py": Path(selection.__file__),
+        "engineering_ci/_io.py": Path(_io.__file__),
         "engineering_ci/_paths.py": Path(_paths.__file__),
+        "engineering_ci/execution.py": Path(__file__),
+        "engineering_ci/git_source.py": Path(git_source.__file__),
+        "engineering_ci/selection.py": Path(selection.__file__),
+        "engineering_ci/source_inventory.py": Path(source_inventory.__file__),
     }
 
 
@@ -7126,7 +6973,10 @@ def _execute_with_dependencies(
                     full_suite=bool(chosen.get("full_tests")),
                     source_checkout=root.resolve(),
                     observe_source=functools.partial(
-                        _observe_test_source, plan, generated_inputs=generated_refs
+                        _observe_test_source,
+                        plan,
+                        generated_inputs=generated_refs,
+                        git_root=root.resolve(),
                     ),
                     generated_inputs=generated_refs,
                     **test_options,
@@ -7624,6 +7474,7 @@ def execute(
         return report
 
     workflow_authority = _workflow_source_authorizer(plan, workflow_source_authority)
+    config_bindings = {}
     source_snapshots = _prepare_source_snapshots(
         plan,
         selected,
@@ -7632,6 +7483,7 @@ def execute(
         hygiene_config=hygiene_config,
         sources_config=sources_config,
         workflow_authority=workflow_authority,
+        config_bindings=config_bindings,
     )
     hygiene_results, _ = _run_hygiene_checks(
         plan,
@@ -7642,6 +7494,8 @@ def execute(
         execution_context=execution_context,
         whitespace_runner=whitespace_runner,
         check_omitted=check_names is None,
+        selection_config=selection_config,
+        config_bindings=config_bindings,
     )
     source_result, _ = _run_source_check(
         plan,
@@ -7649,6 +7503,7 @@ def execute(
         root=root,
         sources_config=sources_config,
         runner=runner,
+        config_bindings=config_bindings,
     )
     workflow_script_results, _ = _run_workflow_script_checks(
         plan,
@@ -7660,6 +7515,7 @@ def execute(
         check_omitted=check_names is None,
         admitted_external_targets=admitted_external_targets,
         workflow_authority=workflow_authority,
+        config_bindings=config_bindings,
     )
     native_checks = [*hygiene_results, *workflow_script_results]
     if source_result is not None:
@@ -7674,6 +7530,7 @@ def execute(
         source_snapshots=source_snapshots,
         hygiene_config=hygiene_config,
         sources_config=sources_config,
+        config_bindings=config_bindings,
     )
 
     test_refused = False
@@ -7700,7 +7557,9 @@ def execute(
             junit_path=junit_path,
             full_suite=bool(chosen.get("full_tests")),
             source_checkout=root.resolve(),
-            observe_source=functools.partial(_observe_test_source, plan),
+            observe_source=functools.partial(
+                _observe_test_source, plan, git_root=root.resolve()
+            ),
         )
     else:
         report["tests"] = {"status": "not_executed", "exit_code": 3}

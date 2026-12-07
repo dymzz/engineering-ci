@@ -21,7 +21,10 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import check_contract, hygiene
+from . import check_contract, hygiene, source_inventory
+from ._io import ReadContract, observe_bytes
+from .authority import records as authority_records
+from .identity import wire
 
 EXPECTED_VERSION = 1
 EXPECTED_V2 = 2
@@ -172,9 +175,20 @@ def entry_identity(entry):
     return _digest(payload)
 
 
+def _parse_expected_version(value):
+    try:
+        version = wire.parse_version(value, "schema")
+    except wire.WireError:
+        raise ExpectedError("expected_checks_schema_unsupported") from None
+    if version not in EXPECTED_VERSIONS:
+        raise ExpectedError("expected_checks_schema_unsupported")
+    return version
+
+
 def set_identity(checks, non_check_obligations=(), *, schema_version=EXPECTED_VERSION):
+    version = _parse_expected_version(schema_version)
     non_check = list(non_check_obligations or ())
-    if schema_version == EXPECTED_VERSION and not non_check:
+    if version == EXPECTED_VERSION and not non_check:
         return _digest(checks)
     return _digest({"checks": checks, "non_check_obligations": non_check})
 
@@ -367,22 +381,32 @@ def build_effective_profile(
     return profile
 
 
+def _observe_effective_profile(path):
+    observed = observe_bytes(Path(path), ReadContract(follow_symlinks=True))
+    if observed.status == "changed":
+        raise ExpectedError("effective_profile_changed_during_read")
+    if observed.status != "observed":
+        raise ExpectedError("effective_profile_missing")
+    return observed
+
+
+def _decode_effective_profile(path, raw, *, git=None):
+    resolved = Path(path)
+    try:
+        if resolved.suffix.lower() == ".toml":
+            loaded = tomllib.loads(raw.decode("utf-8"))
+        else:
+            loaded = wire.decode_document(raw, max_bytes=len(raw)).payload
+    except (ValueError, UnicodeError, wire.WireError):
+        raise ExpectedError("effective_profile_invalid") from None
+    return validate_effective_profile(loaded, git=git)
+
+
 def load_effective_profile(path, *, git=None):
     """Load and validate an authoritative EffectiveProfile from JSON or TOML."""
     resolved = Path(path)
-    try:
-        raw = resolved.read_bytes()
-    except OSError:
-        raise ExpectedError("effective_profile_missing") from None
-    try:
-        text = raw.decode("utf-8")
-        if resolved.suffix.lower() == ".toml":
-            loaded = tomllib.loads(text)
-        else:
-            loaded = json.loads(text)
-    except (ValueError, UnicodeError):
-        raise ExpectedError("effective_profile_invalid") from None
-    return validate_effective_profile(loaded, git=git)
+    observed = _observe_effective_profile(resolved)
+    return _decode_effective_profile(resolved, observed.require_bytes(), git=git)
 
 
 def effective_profile_identity(path=None, profile=None, *, root=None):
@@ -395,17 +419,15 @@ def effective_profile_identity(path=None, profile=None, *, root=None):
             resolved = (Path(root) / raw_path).resolve()
         else:
             resolved = raw_path.resolve()
-        try:
-            raw_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        except OSError:
-            raise ExpectedError("effective_profile_missing") from None
+        observed = _observe_effective_profile(resolved)
+        raw_sha = observed.sha256
         stored_path = str(resolved)
         if root is not None:
             base = Path(root).resolve()
             if resolved.is_relative_to(base):
                 stored_path = resolved.relative_to(base).as_posix()
         if profile is None:
-            profile = load_effective_profile(resolved)
+            profile = _decode_effective_profile(resolved, observed.require_bytes())
     if not isinstance(profile, dict):
         raise ExpectedError("effective_profile_invalid")
     validate_effective_profile(profile)
@@ -714,18 +736,16 @@ def validate_effective_profile(profile, *, git=None):
     return profile
 
 
-def _policy_approval(config_policy, approval_digest):
-    if not isinstance(config_policy, list):
-        return config_policy
-    matches = [
-        approval
-        for approval in config_policy
-        if isinstance(approval, dict)
-        and approval.get("approval_digest") == approval_digest
-    ]
-    if len(matches) != 1:
-        raise ExpectedError("effective_profile_authority_untrusted")
-    return matches[0]
+def _policy_approval(config_policy, approval_digest, *, phase=None):
+    try:
+        return authority_records.lookup_effective_profile_approval(
+            config_policy,
+            approval_digest,
+            phase=phase,
+            untrusted_code="effective_profile_authority_untrusted",
+        )
+    except authority_records.AuthorityError as error:
+        raise ExpectedError(error.code) from None
 
 
 def _verify_profile_authority(
@@ -738,7 +758,11 @@ def _verify_profile_authority(
 ):
     """Verify whether EffectiveProfile authority is proven against governed repository rules/policy."""
     binding = profile.get("approval_binding") or {}
-    config_policy = _policy_approval(config_policy, binding.get("approval_digest"))
+    config_policy = _policy_approval(
+        config_policy,
+        binding.get("approval_digest"),
+        phase=profile.get("phase"),
+    )
     declared_domain = binding.get("declared_domain") or {}
     gov = profile.get("governed_rules")
     if gov is None and isinstance(declared_domain, dict):
@@ -1932,33 +1956,12 @@ def _derive_v2_from_profile(
 
 
 def _phase_evidence_ref(value, code):
-    if not isinstance(value, dict) or set(value) - {
-        "name",
-        "version",
-        "path",
-        "sha256",
-    }:
-        raise ExpectedError(code)
-    name = value.get("name")
-    version = value.get("version")
-    sha = value.get("sha256")
-    if (
-        not isinstance(name, str)
-        or not name.strip()
-        or not isinstance(version, str)
-        or not version.strip()
-        or not isinstance(sha, str)
-        or len(sha) != 64
-        or any(ch not in "0123456789abcdefABCDEF" for ch in sha)
-    ):
-        raise ExpectedError(code)
-    record = {"name": name, "version": version, "sha256": sha.lower()}
-    if value.get("path") is not None:
-        path = value.get("path")
-        if not isinstance(path, str) or not path.strip():
-            raise ExpectedError(code)
-        record["path"] = path
-    return record
+    try:
+        return wire.parse_evidence_ref(
+            value, wire.EvidenceReferenceKind.NORMALIZED
+        ).as_dict()
+    except wire.WireError as error:
+        raise ExpectedError(code) from error
 
 
 def validate_phase_proof(
@@ -2020,6 +2023,7 @@ def authenticate_phase_projection(
     if (
         not isinstance(projection, dict)
         or projection.get("kind") != EXPECTED_KIND
+        or type(projection.get("schema_version")) is not int
         or projection.get("schema_version") != EXPECTED_V2
         or projection.get("projection_source") != "effective_profile"
     ):
@@ -2115,6 +2119,7 @@ def derive_expected_checks(
     source_prefixes=None,
     weaver_prefixes=None,
     selection_config=None,
+    selection_binding=None,
     per_ref_scopes=None,
     per_ref_selections=None,
     root=None,
@@ -2123,10 +2128,17 @@ def derive_expected_checks(
     """Derive Expected Checks projection (Schema v1 partial, or Schema v2 with EffectiveProfile)."""
     from engineering_ci import selection as _selection
 
-    config_digest = _file_digest(config_path)
+    config_digest = (
+        f"sha256:{selection_binding.identity['sha256']}"
+        if selection_binding is not None
+        else _file_digest(config_path)
+    )
     selection_rule = _selection_rule_ref(config_digest)
     selection_check_rule = None
-    if (
+    if selection_binding is not None:
+        selection_check_rule = selection_binding.identity["effective_check_config_ref"]
+        selection_config = selection_binding.model
+    elif (
         config_path is not None
         and isinstance(config_digest, str)
         and config_digest.startswith("sha256:")
@@ -2188,12 +2200,7 @@ def derive_expected_checks(
         and changeset.snapshot == "multi"
         and changeset.references
     ):
-        sel_cfg = selection_config
-        if sel_cfg is None and config_path is not None and Path(config_path).is_file():
-            try:
-                sel_cfg = _selection.load_config(config_path)
-            except _selection.SelectionError:
-                sel_cfg = None
+        sel_cfg = effective_sel_cfg
         if sel_cfg is not None:
             per_ref_selections, per_ref_scopes = (
                 _selection.per_ref_selections_and_scopes(
@@ -2214,6 +2221,7 @@ def derive_expected_checks(
                         if isinstance(sources_identity, dict)
                         else None
                     ),
+                    content_version=source_inventory.MEMBER_CONTENT_VERSION,
                 )
             )
     per_ref = _derive_per_ref_projections(
@@ -2585,6 +2593,7 @@ def verify_per_ref_source_handoff(
                     or None,
                     sources_config_path=(inputs_block.get("sources") or {}).get("path")
                     or None,
+                    content_version=source_inventory.content_version(plan["git"]),
                 )
             )
             if sel_per_ref != recomputed_sel_entries:
@@ -2697,7 +2706,9 @@ def _validate_per_ref(
         return
     if not isinstance(per_ref, list) or len(per_ref) != len(refs):
         raise ExpectedError("expected_per_ref_mismatch")
-    schema_version = expected.get("schema_version", EXPECTED_VERSION)
+    schema_version = _parse_expected_version(
+        expected.get("schema_version", EXPECTED_VERSION)
+    )
     profile = (
         expected.get("effective_profile") if schema_version == EXPECTED_V2 else None
     )
@@ -2775,6 +2786,7 @@ def _validate_per_ref(
                     config_path=cfg_path_str,
                     hygiene_config_path=hyg_path_str,
                     sources_config_path=src_path_str,
+                    content_version=source_inventory.content_version(plan["git"]),
                 )
             )
             if (
@@ -3100,9 +3112,9 @@ def validate_projection(
         raise ExpectedError("expected_checks_invalid")
     if isinstance(plan, dict):
         _selection_for_validation(plan, root=root)
-    schema_version = expected.get("schema_version", EXPECTED_VERSION)
-    if schema_version not in EXPECTED_VERSIONS:
-        raise ExpectedError("expected_checks_schema_unsupported")
+    schema_version = _parse_expected_version(
+        expected.get("schema_version", EXPECTED_VERSION)
+    )
     projection_source = expected.get("projection_source")
     if projection_source not in PROJECTION_SOURCES:
         raise ExpectedError("expected_projection_source_unsupported")

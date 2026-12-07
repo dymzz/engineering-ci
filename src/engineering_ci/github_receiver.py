@@ -13,9 +13,10 @@ import base64
 import hashlib
 import hmac
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from .identity.time import parse_instant
 
 COLLECTOR_CONTRIB_VERSION = "0.165.0"
 COLLECTOR_CONTRIB_IMAGE = (
@@ -57,7 +58,6 @@ _GITHUB_JOB_STATUSES = frozenset(
 )
 _HEX_TRACE_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX_SPAN_RE = re.compile(r"^[0-9a-f]{16}$")
-_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _EXECUTED_WITNESS_SOURCES = frozenset(
     {
         "github_webhook_events",
@@ -86,15 +86,9 @@ def _parse_timestamp_ns(value: Any, code: str) -> int | None:
         raise GitHubReceiverError(code)
     normalized = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as err:
+        ns = parse_instant(normalized).unix_ns
+    except (OverflowError, ValueError) as err:
         raise GitHubReceiverError(code) from err
-    if parsed.tzinfo is None:
-        raise GitHubReceiverError(code)
-    delta = parsed.astimezone(UTC) - _EPOCH_UTC
-    ns = (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + (
-        delta.microseconds * 1_000
-    )
     if ns <= 0:
         raise GitHubReceiverError(code)
     return ns

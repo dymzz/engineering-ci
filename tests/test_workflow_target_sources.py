@@ -446,7 +446,7 @@ def test_git_free_tree_handoff_reaches_independent_resolution(tmp_path):
     directory = tmp_path / "materialized"
     shutil.copytree(repo, directory, ignore=shutil.ignore_patterns(".git"))
     assert selection._resolve_git_dir(directory) is None
-    assert selection.directory_content_id(directory) == content_id
+    assert selection.directory_content_id_for(directory, git) == content_id
 
     def authority(request):
         return (

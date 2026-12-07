@@ -149,17 +149,47 @@ async def _exec_capture(
 class EngineeringCi:
     weaver_source: dagger.Directory | None = dagger.field(default=None)
 
+    def _weaver_asset_requirement(self):
+        """Build the pinned Weaver preparation requirement for the Dagger container.
+
+        This binds the declared pinned release asset and local invocation entry
+        before container download/SHA-256 verification. Live binary observation
+        still happens inside the container (``weaver_runtime.py``), and neither
+        step substitutes for ``#186`` protected admission or a registered
+        Runtime ``#27`` authority.
+        """
+        from engineering_ci import tool_assets
+
+        return tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id="weaver",
+                tool_id_source="eci_pinned_asset",
+                version=tooling.WEAVER_VERSION,
+                platform="linux/amd64",
+                source=tooling.WEAVER_LINUX_ASSET,
+                artifact_sha256=tooling.WEAVER_LINUX_SHA256,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id="weaver/registry-check",
+                authority="eci_local_entry",
+                tool_id="weaver",
+            ),
+            cache_scope="dagger_tooling_cache",
+            executable_path="/usr/local/bin/weaver",
+        )
+
     def _weaver_container(self) -> dagger.Container:
+        requirement = self._weaver_asset_requirement()
         # Verify the complete release asset before extracting its one executable.
         install = (
             "import hashlib,io,os,tarfile,urllib.request;"
-            f"data=urllib.request.urlopen({tooling.WEAVER_LINUX_ASSET!r},timeout=60).read();"
-            f"assert hashlib.sha256(data).hexdigest()=={tooling.WEAVER_LINUX_SHA256!r},'Weaver checksum mismatch';"
+            f"data=urllib.request.urlopen({requirement.asset.source!r},timeout=60).read();"
+            f"assert hashlib.sha256(data).hexdigest()=={requirement.asset.artifact_sha256!r},'Weaver checksum mismatch';"
             "archive=tarfile.open(fileobj=io.BytesIO(data),mode='r:xz');"
             "members=[m for m in archive.getmembers() if m.isfile() and m.name.split('/')[-1]=='weaver'];"
             "assert len(members)==1,'Weaver executable missing or ambiguous';"
-            "open('/usr/local/bin/weaver','wb').write(archive.extractfile(members[0]).read());"
-            "os.chmod('/usr/local/bin/weaver',0o755)"
+            f"open({requirement.executable_path!r},'wb').write(archive.extractfile(members[0]).read());"
+            f"os.chmod({requirement.executable_path!r},0o755)"
         )
         return (
             dag.container(platform=dagger.Platform("linux/amd64"))
@@ -255,11 +285,15 @@ class EngineeringCi:
             if _bound_source is not None
             else self._bound_public_source(source)
         )
+        requirement = self._weaver_asset_requirement()
         result = (
             self._weaver_container()
             .with_directory("/workspace", bound)
             .with_env_variable("ECI_SOURCE_DIGEST", await bound.digest())
-            .with_env_variable("ECI_WEAVER_ASSET_SHA256", tooling.WEAVER_LINUX_SHA256)
+            .with_env_variable("ECI_WEAVER_VERSION", requirement.asset.version)
+            .with_env_variable(
+                "ECI_WEAVER_ASSET_SHA256", requirement.asset.artifact_sha256
+            )
             .with_env_variable(
                 "ECI_SEMCONV_OFFICIAL_SOURCE",
                 json.dumps(tooling.SEMCONV_OFFICIAL_SOURCE, sort_keys=True),
@@ -586,7 +620,7 @@ class EngineeringCi:
             dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
         ],
     ) -> None:
-        """Check this repository's public Source and Native Result boundaries."""
+        """Type-check this repository's public Source, Native Result and configuration boundaries."""
         report = json.loads(
             await self.python_pyright(
                 source, "3.14", scan_path="", config="pyproject.toml"
@@ -895,32 +929,40 @@ class EngineeringCi:
         consumed_digest = await bound.digest()
         container_source_filtered = consumed_digest != input_digest
         container = self._uv_tool_container(source, _bound_source=bound)
-        scan_source = Path(workflow_analysis.__file__).read_text(encoding="utf-8")
+        scan_files = {
+            "/tmp/eci_scan_pkg/engineering_ci/__init__.py": "",
+            **{
+                f"/tmp/eci_scan_pkg/{rel_path}": file_path.read_text(encoding="utf-8")
+                for rel_path, file_path in workflow_analysis.repository_scan_package_sources().items()
+            },
+        }
         scan_command = [
             "python",
             "-c",
             (
-                "import json, sys; sys.path.insert(0, '/tmp'); "
-                "from eci_scan_source import repository_scan_targets; "
+                "import json, sys; "
+                "sys.path = ['/tmp/eci_scan_pkg'] + [p for p in sys.path if p not in ('', '/workspace')]; "
+                "from engineering_ci.workflow_analysis import repository_scan_targets; "
                 "print(json.dumps(repository_scan_targets('/workspace', json.loads(sys.argv[1]))))"
             ),
             json.dumps(policy),
         ]
+
+        def _attach_scan_package(target_container):
+            attached = target_container
+            for dest, content in scan_files.items():
+                attached = attached.with_new_file(dest, content)
+            return attached
+
         # Inspect the exact filtered mount in the same immutable container
         # snapshot used by the native tool.
-        inspected = container.with_new_file(
-            "/tmp/eci_scan_source.py",
-            scan_source,
-        ).with_exec(scan_command)
+        inspected = _attach_scan_package(container).with_exec(scan_command)
         observed = json.loads(await inspected.stdout())
         if container_source_filtered and await self._needs_unfiltered_scan_cross_check(
             source, bound, policy
         ):
             raw_container = self._uv_tool_container(source, _bound_source=source)
-            raw_inspected = raw_container.with_new_file(
-                "/tmp/eci_scan_source.py",
-                scan_source,
-            ).with_exec(scan_command)
+            raw_inspected = _attach_scan_package(raw_container).with_exec(scan_command)
             raw_observed = json.loads(await raw_inspected.stdout())
             filter_refusal = workflow_analysis.repository_scan_filter_refusal(
                 policy, observed, raw_observed

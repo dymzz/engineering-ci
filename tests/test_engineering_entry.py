@@ -1117,8 +1117,11 @@ def test_metadata_job_preserves_dagger_exit_and_diagnoses_candidate(
     scripts.mkdir()
     for name in ("verify-metadata.sh", "eci-env.sh"):
         shutil.copyfile(ROOT / "scripts" / name, scripts / name)
-    helper = Path("src/engineering_ci/git_source.py")
-    shutil.copyfile(ROOT / helper, linked / helper)
+    for helper in (
+        Path("src/engineering_ci/git_source.py"),
+        Path("src/engineering_ci/tool_environment.py"),
+    ):
+        shutil.copyfile(ROOT / helper, linked / helper)
     (linked / ".dagger").mkdir()
     env["ECI_BOUND_PYTHON"] = str(tmp_path / "unrelated-interpreter")
     sh = shutil.which("sh", path=env["PATH"])

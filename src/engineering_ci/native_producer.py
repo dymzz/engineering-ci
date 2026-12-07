@@ -11,7 +11,7 @@ import json
 import uuid
 from pathlib import Path
 
-from . import check_contract, weaver_tool
+from . import check_contract, tool_assets, weaver_tool
 
 
 def digest(value):
@@ -225,6 +225,14 @@ def weaver_check(
         )
     requirements = {r.requirement_id: r for r in definition.tool_requirements}
     results, by_requirement = [], {}
+    pinned_weaver = tool_assets.ToolAssetRef(
+        tool_id="weaver",
+        tool_id_source="eci_pinned_asset",
+        version=weaver_tool.VERSION,
+        platform="linux/amd64",
+        source=weaver_tool.LINUX_ASSET,
+        artifact_sha256=weaver_tool.LINUX_SHA256,
+    )
     for index, command in enumerate(raw.get("commands") or ()):
         # The runtime records its actual output paths for each invocation.
         stage = str(command.get("stdout", "")).removesuffix(".stdout")
@@ -239,14 +247,16 @@ def weaver_check(
         if requirement is None or type(code) is not int:
             continue
         access = requirement.alternatives[0].access_id
-        verified_asset = raw.get("tool_asset_sha256") == weaver_tool.LINUX_SHA256
-        tool = check_contract.tool_ref(
+        tool, _ = tool_assets.project_observed_tool_ref(
             access,
+            pinned_asset=pinned_weaver,
+            observed_artifact_sha256=raw.get("tool_asset_sha256"),
+            observed_version=raw.get("version"),
             executable=(command.get("argv") or [None])[0],
-            tool_id="weaver" if verified_asset else None,
-            tool_id_source="eci_pinned_asset" if verified_asset else None,
-            version=raw.get("version"),
-            artifact_sha256=raw.get("tool_asset_sha256"),
+            executable_sha256=raw.get("tool_executable_sha256"),
+            runtime_asset=raw.get("runtime_tool_asset"),
+            runtime_access=raw.get("runtime_tool_access"),
+            cache_scope="dagger_tooling_cache",
         )
         consumed = [
             {"kind": "check_result", "result_id": by_requirement[p]["result_id"]}
@@ -278,6 +288,11 @@ def weaver_check(
                 "native_artifacts": raw.get("native_artifacts"),
                 "verification_implementation": impl,
                 "environment": raw.get("environment"),
+                **(
+                    {"tool_executable_sha256": raw["tool_executable_sha256"]}
+                    if raw.get("tool_executable_sha256")
+                    else {}
+                ),
                 "gate_status": raw.get("status"),
                 "gate_exit_code": raw.get("gate_exit_code"),
                 **(

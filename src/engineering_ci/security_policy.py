@@ -29,11 +29,13 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 
+from ._io import ReadContract, commit_bytes, observe_bytes
 from .github_cli import ApiError, GitHub
+from .identity import wire
+from .identity.time import evaluate_time_window, parse_instant
 from .release import manifest as release_manifest
 from .release import verification as release_verification
 
@@ -94,12 +96,9 @@ def _timestamp(value, code="policy_document_invalid"):
     if not isinstance(value, str) or len(value) > 64:
         raise PolicyError(code)
     try:
-        parsed = dt.datetime.fromisoformat(value)
-    except ValueError:
+        return parse_instant(value).utc
+    except (OverflowError, ValueError):
         raise PolicyError(code) from None
-    if parsed.tzinfo is None:
-        raise PolicyError(code)
-    return parsed.astimezone(dt.UTC)
 
 
 def _format(value):
@@ -120,36 +119,21 @@ def _object(name, value, keys):
     return value
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise PolicyError("policy_document_invalid")
-        value[key] = item
-    return value
-
-
 def _load_json(raw, code, limit=MAX_DOCUMENT_BYTES):
     if isinstance(raw, dict):
         return raw
-    if isinstance(raw, bytes):
-        try:
-            raw = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise PolicyError(code) from None
-    if not isinstance(raw, str) or not raw.strip():
-        raise PolicyError(code)
-    if len(raw.encode("utf-8")) > limit:
-        raise PolicyError("policy_size_exceeded")
     try:
-        value = json.loads(raw, object_pairs_hook=_unique)
-    except PolicyError:
-        raise
-    except ValueError:
-        raise PolicyError(code) from None
-    if not isinstance(value, dict):
-        raise PolicyError(code)
-    return value
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        return wire.decode_document(raw, max_bytes=limit).payload
+    except UnicodeEncodeError as error:
+        raise PolicyError(code) from error
+    except wire.WireError as error:
+        domain_code = {
+            "document_duplicate_key": "policy_document_invalid",
+            "document_size_exceeded": "policy_size_exceeded",
+        }.get(error.code, code)
+        raise PolicyError(domain_code) from error
 
 
 def encode(value):
@@ -535,28 +519,20 @@ def _state_lock(path):
             unlock()
 
 
+def _read_state(path, *, missing_ok=False):
+    observed = observe_bytes(path, ReadContract(max_bytes=MAX_DOCUMENT_BYTES))
+    if observed.status == "missing" and missing_ok:
+        return None
+    if observed.status == "oversized":
+        raise PolicyError("policy_state_corrupt")
+    return load_state(observed.require_bytes())
+
+
 def _write_state(path, state):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=path.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(encode(state))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None and temporary.exists():
-            with suppress(OSError):
-                temporary.unlink()
+    raw = encode(state).replace("\n", os.linesep).encode("utf-8")
+    commit_bytes(path, raw, durability="fsync_file", mode=0o600)
 
 
 def _snapshot(document, publication, publication_sha256, now, initialized, previous):
@@ -718,9 +694,15 @@ def receive(
         raise PolicyError("policy_size_mismatch")
     if publication["policy"]["revision"] != document["revision"]:
         raise PolicyError("policy_revision_mismatch")
-    if now < _timestamp(document["not_before"]):
+    window = evaluate_time_window(
+        now,
+        _timestamp(document["not_before"]),
+        _timestamp(document["expires_at"]),
+        include_end=True,
+    )
+    if window == "before":
         raise PolicyError("policy_not_yet_valid")
-    if now > _timestamp(document["expires_at"]):
+    if window == "after":
         raise PolicyError("policy_expired")
     if document["revision"] < trust["minimum_policy_revision"]:
         raise PolicyError("policy_below_minimum")
@@ -736,9 +718,7 @@ def receive(
 
 def _accept(document, publication, publication_bytes, state_file, now, bootstrap):
     """Read, compare and replace only while the concrete state lock is held."""
-    state = None
-    if state_file.exists():
-        state = load_state(state_file.read_bytes())
+    state = _read_state(state_file, missing_ok=True)
     if state is None:
         if not bootstrap:
             raise PolicyError("policy_state_missing")
@@ -823,9 +803,9 @@ def decide(
     identity = _snapshot_digest(snapshot)
     state_file = Path(state_path)
     with _state_lock(state_file):
-        if not state_file.exists():
+        state = _read_state(state_file, missing_ok=True)
+        if state is None:
             raise PolicyError("policy_state_missing")
-        state = load_state(state_file.read_bytes())
         if not isinstance(snapshot["policy"], dict):
             raise PolicyError("policy_snapshot_invalid")
         superseded = snapshot["policy"].get("revision") != state["revision"]
@@ -1000,7 +980,7 @@ def main(argv=None):
                 )
             )
             return 0
-        _print(load_state(args.state.read_bytes()))
+        _print(_read_state(args.state))
         return 0
     except PolicyError as error:
         parser.exit(1, f"policy rejected: {error.code}\n")

@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import suppress
@@ -25,6 +24,8 @@ from engineering_ci import (
     pytest_contracts,
     reconciliation,
 )
+from engineering_ci._io import ReadContract, commit_bytes, observe_bytes
+from engineering_ci.identity import wire
 
 MAX_OUTPUT_PARSE_BYTES = 8 * 1024 * 1024
 MAX_JSON_REPORT_BYTES = 16 * 1024 * 1024
@@ -85,18 +86,16 @@ def _read_bounded_bytes(
     path: Path, *, limit: int
 ) -> tuple[bytes | None, str | None, int]:
     """Read binary contents using an exact read ceiling instead of trusting pre-stat."""
-    if path.is_symlink():
+    observed = observe_bytes(path, ReadContract(max_bytes=limit, follow_symlinks=False))
+    if observed.status == "observed":
+        return observed.raw, None, observed.length
+    if observed.status == "oversized":
+        return None, "oversized", observed.length
+    if observed.reason == "link":
         return None, "symlink_rejected", 0
-    if not path.is_file():
+    if observed.status == "missing" or observed.reason == "non_regular":
         return None, "missing", 0
-    try:
-        with path.open("rb") as stream:
-            raw = stream.read(limit + 1)
-    except OSError:
-        return None, "unreadable", 0
-    if len(raw) > limit:
-        return None, "oversized", len(raw)
-    return raw, None, len(raw)
+    return None, "unreadable", 0
 
 
 def _read_bounded_text(
@@ -571,15 +570,9 @@ def _load_bounded_json(path: Path, *, max_bytes: int | None = None) -> dict[str,
         return out
     assert raw is not None
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "invalid", "path": str(path), "error": str(exc)}
-    if not isinstance(payload, dict):
-        return {
-            "status": "invalid",
-            "path": str(path),
-            "error": "expected JSON object",
-        }
+        payload = wire.decode_document(raw, max_bytes=limit).payload
+    except wire.WireError as exc:
+        return {"status": "invalid", "path": str(path), "error": exc.code}
     return {"status": "loaded", "path": str(path), "payload": payload, "raw": raw}
 
 
@@ -5168,27 +5161,9 @@ def _validate_output_destination(
 def write_text_atomic(out: Path, encoded: str) -> None:
     """Atomically write UTF-8 LF text via a sibling temporary file and fsync."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=out.parent,
-            prefix=f".{out.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(encoded)
-            handle.flush()
-            with suppress(OSError):
-                os.fsync(handle.fileno())
-        tmp_path.replace(out)
-    finally:
-        if tmp_path is not None:
-            with suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+    commit_bytes(
+        out, encoded.encode("utf-8"), durability="best_effort_fsync", mode=0o600
+    )
 
 
 def _write_report_atomic(out: Path, encoded: str) -> None:

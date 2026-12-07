@@ -63,18 +63,26 @@ preparation, and the uv cache retains the downloaded runtime and scanner package
 Lefthook Verify runs the repository type check. The `python-ci` job runs it
 for applicable repository Source changes and full verification. Use the
 single Check and report commands for review of the public Source, Expected,
-or Native Result contracts.
+Native Result and configuration boundaries.
 
 ```sh
 dagger check --engineering-ci --check=pyright-contracts
 dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
 ```
 
-Root `pyproject.toml` specifies Python 3.14, Pyright's standard rules and the two
-entry files `src/engineering_ci/check_contract.py` and
-`src/engineering_ci/native_producer.py`. They cover the validated `SourceRef`
-shared by Expected and Native Results and the producer's use of the public
-constructors for Git identity and native exit data. Pyright resolves imports
+Root `pyproject.toml` specifies Python 3.14 and Pyright's standard rules for these
+files under `src/engineering_ci/`:
+
+- `check_contract.py` and `native_producer.py` cover the validated `SourceRef`
+  shared by Expected and Native Results and the producer's use of the public
+  constructors for Git identity and native exit data.
+- `identity/wire.py`, the generated `identity/wire_types/` package,
+  `configuration/binding.py` and `configuration/wire.py` cover Schema validation
+  and typed configuration binding and restoration.
+- `hygiene.py`, `sources.py` and `selection.py` check the paths that consume
+  those types when loading TOML or restoring declared configuration.
+
+Pyright resolves imports
 through `/workspace/.venv/bin/python`, prepared from the current project's
 `uv.lock`. The repository Check requires `clean` from the existing report.
 The empty `scan_path` leaves the configured roots in effect. An explicit
@@ -107,7 +115,7 @@ scanner cases. The repository review archive covers the Pyright completeness cas
 | pyright | `0` with a valid report, analyzed files, and complete observed inputs | no type errors or scope-limiting diagnostics | `clean` |
 | pyright | `0` with analyzed files and an unresolved import or missing configured path | partial analysis, with the native cause retained | `failure` |
 | pyright | `0` with `filesAnalyzed: 0` | nothing applicable was analysed | `not_executed` |
-| pyright | `0` or `1` without a valid structured JSON report (missing/invalid `summary`, `generalDiagnostics`, or consistent error counts) | structured output unavailable | `failure` |
+| pyright | `0` or `1` without a valid structured JSON report (missing/invalid `summary`, `generalDiagnostics`, or consistent error, warning and information counts) | structured output unavailable | `failure` |
 | pyright | `1` with valid structured JSON report and diagnostics | type errors reported | `findings` |
 | pyright | `2` | fatal error | `failure` |
 | pyright | `3` | configuration could not be parsed | `failure` |

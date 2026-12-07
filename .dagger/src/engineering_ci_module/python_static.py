@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from pathlib import PurePosixPath
 
 SCANNER_VERSIONS = {
@@ -395,8 +396,11 @@ def _pyright_report_valid(payload: object) -> bool:
         )
     ):
         return False
-    error_count = sum(1 for item in diagnostics if item.get("severity") == "error")
-    return summary["errorCount"] == error_count
+    counts = Counter(item["severity"] for item in diagnostics)
+    return all(
+        summary[f"{severity}Count"] == counts[severity]
+        for severity in _PYRIGHT_VALID_SEVERITIES
+    )
 
 
 def _valid_pylint_diagnostic(item: object) -> bool:

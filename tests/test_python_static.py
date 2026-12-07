@@ -449,6 +449,17 @@ class PyrightSemanticsTests(unittest.TestCase):
                     self.assertTrue(report["native_truncated"])
                     self.assertIsNone(report["native_json"])
 
+    def test_missing_pyright_non_error_diagnostics_fail_closed(self):
+        for count_field in ("warningCount", "informationCount"):
+            with self.subTest(count_field=count_field):
+                payload = json.loads(pyright_payload(errors=0, files=2))
+                payload["summary"][count_field] = 1
+                report = self.report(0, json.dumps(payload), level="error")
+                self.assertEqual(report["outcome"], "failure")
+                self.assertEqual(report["reason"], "pyright_report_unavailable")
+                self.assertEqual(report["exit_code"], 0)
+                self.assertEqual(report["native_json"], payload)
+
     def test_fatal_error_preserves_available_diagnostics_without_passing(self):
         report = self.report(2, pyright_payload(errors=1, files=1))
         self.assertEqual(report["outcome"], "failure")

@@ -380,3 +380,101 @@ def test_partial_binding_without_verified_byte_tree_still_emits_source_limit():
     assert (
         item["native_result"]["evidence"]["source_limit"] == "input_closure_not_proven"
     )
+
+
+def test_r2_weaver_check_uses_tool_assets_separates_executable_digest_and_validates_runtime(
+    tmp_path,
+):
+    """R2: Weaver producer path binds pinned/Runtime assets and separates archive vs executable SHA-256."""
+    from engineering_ci import tool_assets
+
+    exe_sha = "e" * 64
+    raw = weaver_observation()
+    raw["tool_executable_sha256"] = exe_sha
+    verified = adapt(raw)
+    for result in verified["native_results"]:
+        check_contract.validate_result(result)
+        assert result["tool"]["tool_id"] == "weaver"
+        assert result["tool"]["tool_id_source"] == "eci_pinned_asset"
+        assert result["tool"]["authority"] == "eci_local_entry"
+        assert result["tool"]["artifact_sha256"] == weaver_tool.LINUX_SHA256
+        assert result["evidence"]["tool_executable_sha256"] == exe_sha
+        assert (
+            result["evidence"]["tool_executable_sha256"]
+            != result["tool"]["artifact_sha256"]
+        )
+
+    # Archive digest or version mismatch never invents tool_id; CheckContract refuses the mismatch.
+    for mutated in (
+        {**weaver_observation(), "tool_asset_sha256": "f" * 64},
+        {**weaver_observation(), "version": "0.0.0-other"},
+    ):
+        with pytest.raises(
+            check_contract.CheckContractError, match="result_tool_mismatch"
+        ):
+            adapt(mutated)
+
+    # Runtime #27 adopter enforces ToolAccess.tool_id == ToolAsset.tool_id and CheckContract declaration.
+    rt_raw = {
+        **weaver_observation(),
+        "runtime_tool_asset": {
+            "tool_id": "weaver",
+            "tool_id_source": "runtime_tool_asset",
+            "version": weaver_tool.VERSION,
+            "platform": "linux/amd64",
+            "source": "runtime_registry",
+            "artifact_sha256": weaver_tool.LINUX_SHA256,
+        },
+        "runtime_tool_access": {
+            "access_id": "runtime.weaver.registry",
+            "authority": "runtime_tool_access",
+            "tool_id": "weaver",
+            "group_id": "semconv",
+        },
+    }
+    # CheckDefinition for eci/weaver/registry declares eci_local_entry only, so undeclared Runtime access is refused.
+    with pytest.raises(
+        check_contract.CheckContractError, match="result_tool_undeclared"
+    ):
+        adapt(rt_raw)
+
+    bad_rt_raw = {
+        **rt_raw,
+        "runtime_tool_access": {
+            **rt_raw["runtime_tool_access"],
+            "tool_id": "mismatched-tool",
+        },
+    }
+    with pytest.raises(tool_assets.ToolAssetError) as exc_info:
+        adapt(bad_rt_raw)
+    assert exc_info.value.code == "runtime_access_tool_id_mismatch"
+
+    # R2-R2: tool_assets.py is scoped to the Dagger Weaver implementation fingerprint,
+    # not forced into unrelated Host pytest/unittest producer digests.
+    adapter_file = tmp_path / "adapter.py"
+    adapter_file.write_text("x = 1\n", encoding="utf-8")
+    _, base_hashes = native_producer.implementation(
+        "eci/test-r2", {"adapter.py": adapter_file}
+    )
+    assert "engineering_ci/tool_assets.py" not in base_hashes
+
+    import importlib.util
+    from pathlib import Path
+
+    native_results_path = (
+        Path(__file__).resolve().parents[1]
+        / ".dagger"
+        / "src"
+        / "engineering_ci_module"
+        / "native_results.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_eci_test_native_results", native_results_path
+    )
+    assert spec is not None and spec.loader is not None
+    native_results = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native_results)
+    _, weaver_hashes = native_results.implementation("weaver")
+    _, pytest_hashes = native_results.implementation("pytest")
+    assert "engineering_ci/tool_assets.py" in weaver_hashes
+    assert "engineering_ci/tool_assets.py" not in pytest_hashes

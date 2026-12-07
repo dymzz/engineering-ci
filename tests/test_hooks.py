@@ -842,6 +842,10 @@ def _copy_lefthook_command(root):
         source_root / "src/engineering_ci/git_source.py",
         root / "scripts/eci-source.py",
     )
+    shutil.copyfile(
+        source_root / "src/engineering_ci/tool_environment.py",
+        root / "scripts/eci-tool-env.py",
+    )
 
 
 def test_lefthook_installed_pre_commit_passes_no_stage_fixed_and_isolates_index(
