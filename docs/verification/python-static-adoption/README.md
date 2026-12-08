@@ -4,17 +4,19 @@
 
 ## #192 合并后修订（main `74c45de`）
 
-分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6226702841](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 遗留项。原件：[repair-192-followup.zip](repair-192-followup.zip) · 目录 [repair-192-followup/](repair-192-followup/)。
+分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6226702841](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 与 [#194 Review 6237215649](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6237215649)。**权威原件是 ZIP**：[repair-192-followup.zip](repair-192-followup.zip)；[展开目录](repair-192-followup/) 为 LF 阅读副本（`.gitattributes` `-text`）。
 
 | 项 | 实际结果 | 证据性质 |
 | --- | --- | --- |
-| A1 / K01 | 完整性 limitation 保留具体 path/line/rule/message，最多 `MAX_INTEGRITY_LIMITATIONS` 并计省略数。`level=error` 且 findings 被 100/10 截断后，决定失败的 import 诊断仍可在 limitation 与 `findings_summary` 定位 | 隔离函数测试（新增用例）；复用既有 F04/F07/K01 |
-| B1 / K03 | `pyright-contracts` 在同一次 `_run_static` 后打印 `static_same_run_evidence`（原生 exit、outcome、有界 findings、limitations、native_summary）。正例 `clean`/exit 0/17 文件；类型错误反例 `findings`/exit 1/`reportAssignmentType`，打印后抛 `findings_summary`。独立 `python-pyright` 不作同次证据。文档区分四层退出 | Dagger 原生执行（positive/negative log + evidence JSON） |
-| B2 / F05-R | 固定 1.1.414：字符串循环 `extends` 退出 0，stderr `Circular reference in configuration file "extends" setting:...`，`filesAnalyzed=1`；合法 `extends` 退出 0；缺失 extends 目标退出 3（既有 `configuration_error`）；`--verbose` 与 `--outputjson` 互斥。适配器新增匹配循环引用与 config read/parse 文案 | 原生 Pyright 执行 + 同次 stderr/stdout 回放进适配器 |
-| C1 / Pylint | 未改 Pylint 参数。复用 #192 已有 E0001/F0001、嵌套目录与 R0801 原生结论；空目录/`skip-file` 边界仍归 #167 S4 | 复用既有原件；本轮无新反例要求改码 |
-| A2 / K04 | 在 #162/#167/#178 登记 #192 已交付与本轮修订结果及剩余子义务 | Issue 评论交接 |
+| A1 / K01 | 完整性 limitation 保留具体 path/line/rule/message 与省略数；`level=error` 与 findings/summary 截断下仍可定位 | 隔离函数测试；复用 F04/F07/K01 |
+| F01 / K03 | 默认非交互 report frontend **不**输出 `print()`（CI Run 48015198466 反例成立）。Lefthook/CI 改为 `dagger check ... --progress=logs`；本地默认 vs logs、缓存命中、类型错误负例均含 `static_same_run_evidence`。仓库 Check 仍单次扫描 | Dagger 原生：`dagger/default-frontend.stderr.txt`、`progress-logs*.txt` |
+| F02 / B3 | 显式 `reportUnusedImport=error` 与 `--project .` 均 exit 1；`--project pyproject.toml` 无 `[tool.pyright]` 时默认规则 exit 0 且无 loader stderr。仓库 Check 在扫描前要求 `[tool.pyright]`；公共 `python_pyright` 保持原生发现 | 原生 Pyright 1.1.414 + 输入在 `inputs/f02/` |
+| B2 循环 extends | 保持有效；原生 stderr/JSON 在 `native/pyright/circular-extends.*` | 原生执行 |
+| F03b / Pylint | 本轮固定 4.1.3 原生：syn exit 10（E0001+R0801）、missing exit 1（F0001）、nested/dash exit 8（R0801）。参数未改。空范围/skip-file 归 #167 S4 | `native/pylint/*`；另见 `originals.zip` 的 `pylint-final-provider/`（130×R0801） |
+| F03a | ZIP CRC/内部 SHA 为权威；展开副本按 `-text` 保留 LF，避免 CRLF 假差异 | `.gitattributes` |
+| F04 / K04 | 校正“CI 已保存同次证据”的错误声明；以 `--progress=logs` 接线为准，待本 PR 托管 Job 再引用固定 Run | Issue 评论补正 |
 
-定向 pytest：`tests/test_python_static.py` 61 通过；连同 `test_link_check.py`、`test_ci_applicability.py` 共 143 通过。Ruff check/format 通过。本机 Dagger，非 GitHub 托管 Job。#192 声称的 173 项历史定向集合未整包重跑；按本轮实际变更选择上述目标。完整 Verify 未在本轮重跑，同次证据读取入口为 Lefthook/CI 保存的 Job 原始流中的 `static_same_run_evidence`。
+定向 pytest 以本轮实际变更为准，不重跑历史 173。完整 Verify 是否重跑由证据适用性决定；读回入口为 Lefthook/CI 在 `--progress=logs` 下的 Job 流。
 
 ## 复审 6226702841
 

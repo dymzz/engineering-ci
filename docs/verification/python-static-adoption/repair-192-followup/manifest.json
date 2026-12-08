@@ -1,18 +1,84 @@
 {
+  "authority": "ZIP is authoritative; unpacked tree is a LF reading copy",
   "base": "74c45de163cbaab6659b2511a19d87860bb4215d",
   "branch": "fix/eci-192-static-diagnostics-handoff",
-  "dagger_logs": [
-    "dagger/positive-check.txt",
-    "dagger/negative-check.txt"
+  "changed_paths_since_base": [
+    ".dagger/src/engineering_ci_module/main.py",
+    ".dagger/src/engineering_ci_module/python_static.py",
+    "docs/architecture/testing/python-static-analysis.md",
+    "docs/verification/python-static-adoption/README.md",
+    "docs/verification/python-static-adoption/repair-192-followup.zip",
+    "docs/verification/python-static-adoption/repair-192-followup/SHA256SUMS",
+    "docs/verification/python-static-adoption/repair-192-followup/dagger/negative-check.evidence.json",
+    "docs/verification/python-static-adoption/repair-192-followup/dagger/negative-check.txt",
+    "docs/verification/python-static-adoption/repair-192-followup/dagger/positive-check.evidence.json",
+    "docs/verification/python-static-adoption/repair-192-followup/dagger/positive-check.txt",
+    "docs/verification/python-static-adoption/repair-192-followup/manifest.json",
+    "docs/verification/python-static-adoption/repair-192-followup/native/pyright-circular-extends.stderr.txt",
+    "docs/verification/python-static-adoption/repair-192-followup/native/pyright-circular-extends.stdout.json",
+    "docs/verification/python-static-adoption/repair-192-followup/native/pyright-legal-extends.stderr.txt",
+    "docs/verification/python-static-adoption/repair-192-followup/native/pyright-legal-extends.stdout.json",
+    "docs/verification/python-static-adoption/repair-192-followup/pytest/invocation.txt",
+    "docs/verification/python-static-adoption/repair-192-followup/pytest/junit.xml",
+    "docs/verification/python-static-adoption/repair-192-followup/pytest/pytest-reportlog.jsonl",
+    "guides/common-tasks.md",
+    "tests/test_python_static.py"
   ],
-  "evidence_classes": {
-    "circular_extends_adapter": "report_replay_of_native_streams",
-    "dagger_pyright_contracts": "native_execution",
-    "pyright_extends": "native_execution",
-    "pytest_python_static": "isolated_function_and_integration_tests"
+  "dagger": {
+    "ci_wire": "dagger check --engineering-ci --check=pyright-contracts --progress=logs",
+    "default_frontend_hides_print": true,
+    "negative_outcome": "findings",
+    "negative_outer_exit": 1,
+    "positive_outcome": "clean",
+    "progress_logs_emits_same_run_evidence": true
   },
+  "evidence_classes": {
+    "dagger_default_frontend": "native_execution",
+    "dagger_progress_logs": "native_execution",
+    "pylint_scan_integrity": "native_execution",
+    "pyright_config": "native_execution",
+    "pytest": "isolated_function_and_integration_tests"
+  },
+  "f02_commands": {
+    "dir_cfg": "uvx pyright==1.1.414 --outputjson --project .",
+    "empty_pyproject": "uvx pyright==1.1.414 --outputjson --project pyproject.toml",
+    "explicit_err": "uvx pyright==1.1.414 --outputjson --project pyrightconfig.json",
+    "result": "explicit/dir fail unused-import; empty tool.pyright exits 0 with defaults"
+  },
+  "head_at_pack_time": "7fb7af43e286bd0006fdad3af1c89ebdc82103b6",
   "kind": "repair-192-followup-evidence",
-  "negative_outcome": "findings",
-  "positive_outcome": "clean",
-  "pytest_call_events": 244
+  "pylint_cases": {
+    "dash": {
+      "codes": [
+        "R0801"
+      ],
+      "expected_exit": 8
+    },
+    "missing": {
+      "codes": [
+        "F0001"
+      ],
+      "expected_exit": 1
+    },
+    "nested": {
+      "codes": [
+        "R0801"
+      ],
+      "expected_exit": 8
+    },
+    "syn": {
+      "codes": [
+        "E0001",
+        "R0801"
+      ],
+      "expected_exit": 10
+    },
+    "version": "4.1.3"
+  },
+  "pytest": {
+    "note": "244 prior call total mixed TestReport+SubTestReport; do not treat as distinct tests",
+    "subtestreport_calls": 101,
+    "testreport_calls_passed_or_run": 62
+  },
+  "schema_version": 2
 }

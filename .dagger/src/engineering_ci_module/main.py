@@ -625,9 +625,24 @@ class EngineeringCi:
         The printed JSON is the same-run evidence for this Check: native exit,
         outcome, bounded findings, limitations and native summary from the
         single `_run_static` execution that decided the gate. Lefthook Verify
-        and CI keep it with the Job's stdout/stderr; do not replace it with a
-        later independent `python-pyright` call.
+        and CI must invoke this Check with ``--progress=logs`` (or ``plain``);
+        the non-interactive report frontend hides ``print()``. Do not replace
+        this with a later independent ``python-pyright`` call.
         """
+        # Repository Check claims [tool.pyright]. A pyproject.toml without that
+        # table makes pinned Pyright fall back to defaults with exit 0 and no
+        # loader stderr at the default Error log level, so assert the section
+        # before the scan. Public python_pyright keeps native discovery.
+        pyproject = tomllib.loads(await source.file("pyproject.toml").contents())
+        tool = pyproject.get("tool")
+        pyright_tool = tool.get("pyright") if isinstance(tool, dict) else None
+        if not isinstance(pyright_tool, dict):
+            # Config contract failure for this Check, not a Python call-site type error.
+            raise RuntimeError(  # noqa: TRY004
+                "pyright-contracts requires [tool.pyright] in pyproject.toml; "
+                "without it Pyright uses defaults and may exit 0 without the "
+                "repository type boundaries"
+            )
         report = json.loads(
             await self.python_pyright(
                 source, "3.14", scan_path="", config="pyproject.toml"

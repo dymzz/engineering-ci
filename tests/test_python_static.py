@@ -465,7 +465,57 @@ class PyrightSemanticsTests(unittest.TestCase):
         self.assertIn("missing_mod.py:3 [reportMissingModuleSource]", summary)
         self.assertIn("missing_pkg", summary)
 
+    def test_integrity_locations_survive_unfiltered_findings_truncation(self):
+        # level="" keeps warnings in findings; the decisive import information is
+        # last and would fall past MAX_FINDINGS without the limitations copy.
+        diagnostics = [
+            {
+                "file": f"noise{index}.py",
+                "severity": "warning",
+                "message": f"unused {index}",
+                "range": {"start": {"line": index, "character": 0}},
+                "rule": "reportUnusedImport",
+            }
+            for index in range(static.MAX_FINDINGS + 5)
+        ]
+        diagnostics.append(
+            {
+                "file": "tail_import.py",
+                "severity": "information",
+                "message": "Import of missing_pkg could not be resolved from source",
+                "range": {"start": {"line": 3, "character": 0}},
+                "rule": "reportMissingModuleSource",
+            }
+        )
+        payload = {
+            "version": static.SCANNER_VERSIONS["pyright"],
+            "generalDiagnostics": diagnostics,
+            "summary": {
+                "filesAnalyzed": len(diagnostics),
+                "errorCount": 0,
+                "warningCount": static.MAX_FINDINGS + 5,
+                "informationCount": 1,
+            },
+        }
+        report = self.report(0, json.dumps(payload))
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["omitted_findings"], 6)
+        self.assertNotIn(
+            "tail_import.py", [item["path"] for item in report["findings"]]
+        )
+        self.assertTrue(
+            any(
+                "tail_import.py:4 [reportMissingModuleSource]" in item
+                for item in report["limitations"]
+            )
+        )
+        self.assertIn(
+            "tail_import.py:4 [reportMissingModuleSource]",
+            static.findings_summary(report),
+        )
+
     def test_integrity_diagnostics_are_bounded_but_counted(self):
+
         diagnostics = [
             {
                 "file": f"imp{index}.py",

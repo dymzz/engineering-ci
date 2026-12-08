@@ -341,18 +341,23 @@ python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 再用绑定的 Python 输出版本诊断，并用可用的宿主 uv 离线检查根项目和模块的锁。
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
-format、Pyright 合同、version/lock 和核心测试。Pyright Job 直接执行本仓
-`pyright-contracts` Check。该 Check 在同一次 `_run_static` 执行后向 stdout 打印
-`static_same_run_evidence` JSON：含原生 `exit_code`、`outcome`/`reason`、有界
-`findings`（含不阻断的普通 warning）、`limitations`、`native_summary` 与策略输入。
-成功、失败和长诊断均走同一打印；失败时额外抛出 `findings_summary`，Dagger 失败轨迹
-仍可能含同次完整 `uvx` 原生 JSON。Lefthook 的 `lefthook.stdout` / `lefthook.stderr`
-随同一次 Verify 保存，是读取该同次证据的入口。Pyright Job 没有
-`child_references`；`child_references` 仍专属于 `core-tests` 的 pytest 产物合同。
-独立 `python-pyright` 使用 `tooling.SOURCE_NOISE`，与仓库 Check 的
-`repository.SOURCE_EXCLUDES` 不同，不能冒充该 Check 的同次证据。
+format、Pyright 合同、version/lock 和核心测试。Pyright Job 执行
+`dagger check --engineering-ci --check=pyright-contracts --progress=logs`。
+固定 Dagger v1.0.0-beta.16 在非交互默认下使用 report frontend，只显示通过摘要，
+不会保留 Check 内 `print()`；`--progress=logs`（或 `plain`）是原生替代，能输出同一次
+`_run_static` 打印的 `static_same_run_evidence` JSON（原生 `exit_code`、`outcome`/
+`reason`、有界 `findings` 含不阻断的普通 warning、`limitations`、`native_summary`、
+策略输入）。成功、失败、长诊断和缓存命中复用均走同一打印；失败时额外抛出
+`findings_summary`，失败轨迹仍可能含同次完整 `uvx` 原生 JSON。
+Lefthook 的 `lefthook.stdout` / `lefthook.stderr` 随同一次 Verify 保存，是读取该
+同次证据的入口。CI `python-ci` 的 Pyright step 使用同一 `--progress=logs`，Step 日志
+是远端读回入口。Pyright Job 没有 `child_references`；`child_references` 仍专属于
+`core-tests` 的 pytest 产物合同。独立 `python-pyright` 使用 `tooling.SOURCE_NOISE`，
+与仓库 Check 的 `repository.SOURCE_EXCLUDES` 不同，不能冒充该 Check 的同次证据。
 区分四层退出：Pyright 原生进程退出、Dagger Check 退出、Lefthook 进程退出、
-GitHub Step/Job 结论。CI 的 `python-ci` 同一步日志同样保留上述打印。
+GitHub Step/Job 结论。`same_run_evidence` 中的 `policy` 是请求参数，
+`native_json_available` 只表示内部是否持有结构化报告，二者都不能代替“配置已生效”
+或外部产物交付证明。
 核心测试组调用
 `repository-test-artifacts` 导出同一次 pytest 的原始退出、JSON、可用的 JUnit 与摘要，
 随后运行导出产物的原生 `ci.py gate`。裸 Lefthook 调用仍使用 `tests` Check。

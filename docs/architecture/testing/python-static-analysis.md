@@ -220,10 +220,20 @@ configured roots come from Pyright's project file. `--verbose` cannot combine
 with `--outputjson` on this pinned CLI.
 
 The repository `pyright-contracts` Check prints `same_run_evidence(report)`
-from the single `_run_static` execution that decided the gate. That JSON is
-the Verify/CI same-run record for native exit, outcome, bounded findings,
-limitations and `native_summary`. Independent `python-pyright` calls use a
-different Source filter and are not that Check's same-run evidence.
+from the single `_run_static` execution that decided the gate. Lefthook Verify
+and `python-ci` invoke it with `--progress=logs` because Dagger v1.0.0-beta.16's
+non-interactive report frontend only shows the pass summary and drops
+`print()` output; `logs`/`plain` keep the JSON. That stream is the Verify/CI
+same-run record for native exit, outcome, bounded findings, limitations and
+`native_summary` (including cache hits). Independent `python-pyright` calls use
+a different Source filter and are not that Check's same-run evidence.
+
+Pinned 1.1.414 with `--project pyproject.toml` that has no `[tool.pyright]`
+table applies defaults, exits `0` for an unused-import sample, and emits no
+loader stderr at the default Error log level (`--verbose` cannot combine with
+`--outputjson`). The repository Check therefore requires `[tool.pyright]`
+before scanning. Public `python_pyright` still uses native config discovery
+when `config` is empty.
 
 Pyright reads the consumer's own configuration by default. Passing `config`
 selects an explicit `--project` file; passing `target_python_version` sets the
