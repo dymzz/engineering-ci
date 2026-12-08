@@ -40,6 +40,10 @@ from . import (
 )
 from ._paths import source_file_present
 from .configuration import binding
+from .configuration import selection as config_selection
+from .dependency import contract as dependency_contract
+from .planning import scope as planning_scope
+from .planning import view as planning_view
 
 SCHEMA_VERSION = 1
 REPORT_KIND = "engineering-ci-execution-report"
@@ -90,17 +94,9 @@ def plan_rejection(error):
 
 
 def _selected_checks(plan):
-    chosen = plan["selection"]
-    selected = [
-        item
-        for item in plan.get("check_scope", chosen.get("check_scope", []))
-        if item.get("status") in {"selected", "unknown"}
-    ]
-    if ("check_scope" not in plan and "check_scope" not in chosen) and chosen.get(
-        "checks"
-    ):
-        selected = [{"name": name, "status": "unknown"} for name in chosen["checks"]]
-    return selected
+    return list(
+        planning_view.read_plan_view(plan, error_type=ExecutionError).eligible_checks
+    )
 
 
 def _config_path(plan, root, override, *, key, default_name):
@@ -446,50 +442,8 @@ def _verify_git_execution_binding(plan, root, *, execution_context="host"):
 
 
 def _changeset_from_plan(plan, root, *, extra_paths=()):
-    git = plan["git"]
-    target_tree = git.get("execution_tree")
-    snapshot = str(git.get("snapshot") or ("commit" if target_tree else "worktree"))
-    paths = tuple(git.get("changed_paths") or ())
-    deleted = tuple(git.get("deleted_paths") or ())
-    generated = tuple(
-        sorted(
-            {
-                str(p).replace("\\", "/")
-                for p in extra_paths
-                if isinstance(p, str) and p.strip()
-            }
-        )
-    )
-    complete = (
-        bool(git.get("base_commit") or git.get("base_tree"))
-        or git.get("ref_action") == "delete"
-    ) and "changed_paths" in git
-    return selection.ChangeSet(
-        root=Path(root),
-        base_ref=str(git.get("base_ref") or ""),
-        head_ref=str(git.get("head_ref") or "HEAD"),
-        base_commit=git.get("base_commit"),
-        head_commit=git.get("head_commit"),
-        tree=git.get("tree")
-        or (target_tree if snapshot in {"commit", "push"} else None),
-        paths=paths,
-        worktree_dirty=bool(git.get("worktree_dirty")),
-        complete=complete,
-        error=None if complete else "incomplete_plan_git",
-        snapshot=snapshot,
-        index_tree=git.get("index_tree")
-        or (target_tree if snapshot == "index" else None),
-        index_file=git.get("index_file"),
-        merge_tree=git.get("merge_tree")
-        or (target_tree if snapshot == "pr_merge" else None),
-        base_tip=git.get("base_tip"),
-        deleted_paths=deleted,
-        generated_paths=generated,
-        ref_action=git.get("ref_action"),
-        object_type=git.get("object_type"),
-        force_push=bool(git.get("force_push", False)),
-        baseline_status=git.get("baseline_status"),
-        base_tree=git.get("base_tree"),
+    return planning_view.read_changeset(
+        plan, root, extra_paths=extra_paths, error_type=ExecutionError
     )
 
 
@@ -1541,21 +1495,13 @@ def verify_artifact_output(artifact_root, output_ref):
 
 
 def edge_node_key(ref):
-    kind = ref.get("kind")
-    if kind == "tests":
-        return "tests"
-    return (kind, ref.get("name"))
+    return dependency_contract.node_key(ref)
 
 
 def pre_execution_edges(plan):
-    contract = plan.get("dependency_contract")
-    if not isinstance(contract, dict) or contract.get("schema_version") != 2:
-        return {}
-    grouped = {}
-    for edge in contract.get("edges") or ():
-        if edge.get("execution_phase") == "pre_execution":
-            grouped.setdefault(edge_node_key(edge["consumer_ref"]), []).append(edge)
-    return grouped
+    return dependency_contract.index_pre_execution_edges(
+        plan, error_type=ExecutionError
+    ).incoming_lists()
 
 
 def artifact_target_paths(files):
@@ -1710,33 +1656,12 @@ def generated_input_refs(closures, consumer_ref):
 
 def evaluate_edge(edge, producer_result, *, artifact_root=None):
     """Evaluate PASS and derived-artifact closure for one pre-execution edge."""
-    if edge.get("resolution") == "unresolved":
-        return False, "prerequisite_unresolved", None
-    status = (producer_result or {}).get("status")
-    if edge.get("requires_pass") and status != "passed":
-        reason = (
-            "pre_execution_prerequisite_not_executed"
-            if status == "not_executed"
-            else "pre_execution_prerequisite_failed"
-        )
-        return False, reason, None
-    if edge["dependency_kind"] == "data":
-        closure = verify_artifact_output(artifact_root, edge["output_ref"])
-        entry = {
-            "producer_ref": edge["producer_ref"],
-            "consumer_ref": edge["consumer_ref"],
-            "output_ref": edge["output_ref"],
-            "verified": closure["ok"],
-            "reason": closure["reason"],
-            "sha256": closure["sha256"],
-            "materialized_files": closure["files"],
-            "materialized_file_digests": dict(closure.get("file_digests") or {}),
-            "materialized_objects": closure.get("materialized_objects", []),
-        }
-        if not closure["ok"]:
-            return False, closure["reason"], entry
-        return True, None, entry
-    return True, None, None
+    return dependency_contract.evaluate_edge(
+        edge,
+        producer_result,
+        artifact_root=artifact_root,
+        verify_artifact_output_fn=verify_artifact_output,
+    )
 
 
 PRODUCER_HANDOFF_UNVERIFIED_REASONS = frozenset(
@@ -5995,15 +5920,13 @@ def _native_results(
     requirement = (
         definition.tool_requirements[0] if definition.tool_requirements else None
     )
-    declared_access_ids = (
-        {alt.access_id for alt in requirement.alternatives} if requirement else set()
+    resolved_tool = check_contract.resolve_observed_tool(
+        definition,
+        item,
+        requirement=requirement,
+        fallback_access=name,
     )
-    requested_access = item.get("access_id")
-    access_id = (
-        requested_access
-        if requested_access in declared_access_ids
-        else (requirement.alternatives[0].access_id if requirement else name)
-    )
+    access_id = resolved_tool.access_id or f"unknown:{name}"
     extra_inputs = list(item.get("generated_input_refs") or ())
     for path in item.get("input_paths") or ():
         ref = {"kind": "changed_path", "path": path}
@@ -6012,6 +5935,13 @@ def _native_results(
     extra_inputs.extend(
         {"kind": "scan_target", **target} for target in item.get("target_sources", ())
     )
+    evidence_payload = with_context(_check_evidence(item, name))
+    if resolved_tool.reason is not None:
+        evidence_payload = {
+            **(evidence_payload or {}),
+            "tool_resolution_error": resolved_tool.reason,
+            "observed_access_id": item.get("access_id"),
+        }
     native = check_contract.native_result(
         definition,
         source=source,
@@ -6023,10 +5953,10 @@ def _native_results(
         input_refs=[*inputs, *extra_inputs],
         rule_ref=rule,
         profile_ref=profile_ref,
-        tool=_observed_tool(definition, access_id, item) if requirement else None,
-        evidence=with_context(_check_evidence(item, name)),
+        tool=resolved_tool.tool,
+        evidence=evidence_payload,
         baseline_ref=baseline,
-        reason=item.get("reason"),
+        reason=item.get("reason") or resolved_tool.reason,
     )
     return [native]
 
@@ -6544,8 +6474,10 @@ def test_source_implementation_files():
     return {
         "engineering_ci/_io.py": Path(_io.__file__),
         "engineering_ci/_paths.py": Path(_paths.__file__),
+        "engineering_ci/configuration/selection.py": Path(config_selection.__file__),
         "engineering_ci/execution.py": Path(__file__),
         "engineering_ci/git_source.py": Path(git_source.__file__),
+        "engineering_ci/planning/scope.py": Path(planning_scope.__file__),
         "engineering_ci/selection.py": Path(selection.__file__),
         "engineering_ci/source_inventory.py": Path(source_inventory.__file__),
     }
@@ -6749,15 +6681,7 @@ def _execute_with_dependencies(
                             }
                         )
             if data_failures:
-                if isinstance(consumer_key, tuple):
-                    consumer_ref = {
-                        "kind": consumer_key[0],
-                        "name": consumer_key[1],
-                    }
-                elif isinstance(consumer_key, dict):
-                    consumer_ref = dict(consumer_key)
-                else:
-                    consumer_ref = {"kind": str(consumer_key)}
+                consumer_ref = dependency_contract.consumer_ref_from_key(consumer_key)
                 delivery = report.setdefault(
                     "artifact_delivery", {"status": "blocked", "consumers": []}
                 )
@@ -6921,7 +6845,7 @@ def _execute_with_dependencies(
 
         test_refused = False
         gate = target_test_gate(plan)
-        test_block_reason, test_blocked_by, test_files = resolve_incoming("tests")
+        test_block_reason, test_blocked_by, test_files = resolve_incoming(("tests",))
         if not tests:
             report["tests"] = {"status": "not_executed", "exit_code": 3}
         elif gate is not None:
@@ -6947,8 +6871,9 @@ def _execute_with_dependencies(
                 test_options["source_overlay"] = functools.partial(
                     _test_consumer_view, artifacts=test_files
                 )
-            previous_env = os.environ.get("ENGINEERING_CI_ARTIFACT_DIR")
-            os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
+                test_options["delivered_outputs"] = tuple(
+                    rel for _, rel, _ in test_files
+                )
             test_expected_tree = (
                 expected_tree
                 if (
@@ -6957,35 +6882,30 @@ def _execute_with_dependencies(
                 )
                 else None
             )
-            try:
-                test_refused = _run_reported_tests(
-                    report,
-                    tests,
-                    root=root,
-                    framework=framework,
-                    src_root=chosen.get("src_root", "src"),
-                    expected_tree=test_expected_tree,
-                    index_tree=test_expected_tree
-                    if plan["git"].get("snapshot") == "index"
-                    else None,
-                    index_file=plan["git"].get("index_file"),
-                    junit_path=junit_path,
-                    full_suite=bool(chosen.get("full_tests")),
-                    source_checkout=root.resolve(),
-                    observe_source=functools.partial(
-                        _observe_test_source,
-                        plan,
-                        generated_inputs=generated_refs,
-                        git_root=root.resolve(),
-                    ),
+            test_refused = _run_reported_tests(
+                report,
+                tests,
+                root=root,
+                framework=framework,
+                src_root=chosen.get("src_root", "src"),
+                expected_tree=test_expected_tree,
+                index_tree=test_expected_tree
+                if plan["git"].get("snapshot") == "index"
+                else None,
+                index_file=plan["git"].get("index_file"),
+                junit_path=junit_path,
+                full_suite=bool(chosen.get("full_tests")),
+                source_checkout=root.resolve(),
+                observe_source=functools.partial(
+                    _observe_test_source,
+                    plan,
                     generated_inputs=generated_refs,
-                    **test_options,
-                )
-            finally:
-                if previous_env is None:
-                    os.environ.pop("ENGINEERING_CI_ARTIFACT_DIR", None)
-                else:
-                    os.environ["ENGINEERING_CI_ARTIFACT_DIR"] = previous_env
+                    git_root=root.resolve(),
+                ),
+                generated_inputs=generated_refs,
+                extra_env={"ENGINEERING_CI_ARTIFACT_DIR": str(artifact_root)},
+                **test_options,
+            )
 
     checks_out = [check_cache[item.get("name")] for item in selected]
     omitted = omitted_hygiene_checks(
@@ -7120,7 +7040,11 @@ def _finalize_report(report, *, plan, root):
     if tests.get("observation") and not tests.get("check_contract"):
         origin, _, parent = _result_origin_and_runner(report["execution_context"])
         observation = tests["observation"]
-        actual = observation.get("execution_source_kind", "worktree")
+        actual = (
+            observation.get("execution_source_kind")
+            or (observation.get("source_delivery") or {}).get("source_kind")
+            or "worktree"
+        )
         consumed_source = (observation.get("source_delivery") or {}).get("source_ref")
         native_producer.test_check(
             tests,

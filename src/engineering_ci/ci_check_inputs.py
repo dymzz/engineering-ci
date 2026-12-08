@@ -156,10 +156,17 @@ SELF_VERIFICATION_FILES = (
     "src/engineering_ci/ci_applicability.py",
     "src/engineering_ci/ci_check_inputs.py",
     "src/engineering_ci/cli/__init__.py",
+    "src/engineering_ci/cli/dispatch.py",
+    "src/engineering_ci/native_checks.py",
     "src/engineering_ci/selection.py",
     "tests/test_ci_applicability.py",
 )
-SELF_VERIFICATION_PREFIXES = (".dagger/src/engineering_ci_module/",)
+SELF_VERIFICATION_PREFIXES = (
+    "src/engineering_ci/planning/",
+    "src/engineering_ci/dependency/",
+    "src/engineering_ci/configuration/",
+    ".dagger/src/engineering_ci_module/",
+)
 
 
 @dataclass(frozen=True)

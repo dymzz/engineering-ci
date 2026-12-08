@@ -1262,8 +1262,6 @@ def _print(value):
 
 
 def main(argv=None):
-    from . import selection
-
     parser = argparse.ArgumentParser(
         prog="engineering-ci hygiene",
         description="Run configured repository hygiene checks and print native evidence.",
@@ -1286,7 +1284,7 @@ def main(argv=None):
     except HygieneError as error:
         parser.exit(1, f"hygiene rejected: {error.code}\n")
     report = run(
-        selection.changeset(root, base=args.base, head=args.head),
+        git_source.changeset(root, base=args.base, head=args.head),
         config,
         root=root,
         full=args.full,

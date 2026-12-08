@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1068,6 +1069,864 @@ def _source_entry(arguments):
             )
         )
     return 0
+
+
+ZERO_OID = "0" * 40
+
+
+def is_zero_oid(value: object) -> bool:
+    return isinstance(value, str) and len(value) in {40, 64} and set(value) == {"0"}
+
+
+@dataclass(frozen=True)
+class ChangeSet:
+    root: Path
+    base_ref: str
+    head_ref: str
+    base_commit: str | None
+    head_commit: str | None
+    tree: str | None
+    paths: tuple[str, ...]
+    worktree_dirty: bool
+    complete: bool
+    error: str | None = None
+    snapshot: str = "worktree"
+    index_tree: str | None = None
+    index_file: str | None = None
+    merge_tree: str | None = None
+    references: tuple[dict, ...] = ()
+    base_tip: str | None = None
+    source_refusal: str | None = None
+    deleted_paths: tuple[str, ...] = ()
+    deleted_paths_resolved: bool = False
+    generated_paths: tuple[str, ...] = ()
+    ref_action: str | None = None
+    object_type: str | None = None
+    force_push: bool = False
+    baseline_status: str | None = None
+    non_check_obligations: tuple[str, ...] = ()
+    base_tree: str | None = None
+
+    @property
+    def execution_tree(self) -> str | None:
+        if self.snapshot == "pr_merge":
+            return self.merge_tree
+        if self.snapshot in {"commit", "push"}:
+            return self.tree
+        if self.snapshot == "index":
+            return self.index_tree
+        return None
+
+    @property
+    def comparison_status(self) -> str:
+        if self.ref_action == "delete":
+            return "deleted"
+        return "complete" if self.complete else "incomplete"
+
+    @property
+    def comparison_reason(self) -> str | None:
+        return self.error
+
+    @property
+    def deleted_scope_status(self) -> str:
+        return "resolved" if self.deleted_paths_resolved else "unknown"
+
+
+def run_git_text(root, *args, env=None, data=None):
+    environment = {**os.environ, **env} if env else None
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            env=environment,
+            input=data,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(
+            ["git", *args], 127, "", "missing executable: git"
+        )
+
+
+def run_git_bytes(root, *args, env=None):
+    environment = {**os.environ, **env} if env else None
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            check=False,
+            env=environment,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(
+            ["git", *args], 127, b"", b"missing executable: git"
+        )
+
+
+def resolve_git_dir(root):
+    root = Path(root).resolve()
+    if not (root / ".git").exists():
+        return None
+    top = run_git_text(root, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.strip():
+        return None
+    if Path(top.stdout.strip()).resolve() != root:
+        return None
+    result = run_git_text(root, "rev-parse", "--absolute-git-dir")
+    if result.returncode == 0 and result.stdout.strip():
+        candidate = Path(result.stdout.strip())
+        if candidate.is_dir():
+            return candidate
+    git_dir = root / ".git"
+    return git_dir if git_dir.is_dir() else None
+
+
+def rev_parse(root, ref):
+    result = run_git_text(root, "rev-parse", "--verify", str(ref))
+    if result.returncode:
+        return None
+    return result.stdout.strip() or None
+
+
+def object_type(root, ref):
+    result = run_git_text(root, "cat-file", "-t", str(ref))
+    if result.returncode:
+        return None
+    return result.stdout.strip() or None
+
+
+def resolve_commit(root, ref):
+    result = run_git_text(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if result.returncode:
+        return None
+    return result.stdout.strip() or None
+
+
+def tree_of(root, commit):
+    result = run_git_text(root, "rev-parse", "--verify", f"{commit}^{{tree}}")
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def unborn_index_base(root, *, base="HEAD"):
+    """Return Git's empty tree for the current unborn branch, if applicable."""
+    branch = run_git_text(root, "symbolic-ref", "--quiet", "HEAD")
+    ref = branch.stdout.strip()
+    if branch.returncode or not ref.startswith("refs/heads/"):
+        return None
+    if base not in ("HEAD", ref):
+        return None
+    if run_git_text(root, "show-ref", "--exists", ref).returncode != 2:
+        return None
+    empty = run_git_text(root, "mktree", data="")
+    return (empty.stdout.strip() or None) if empty.returncode == 0 else None
+
+
+def _hidden_worktree_refusal(
+    root,
+    target_prefix,
+    *,
+    env=None,
+    skip_reason,
+    assume_reason,
+    error_reason,
+    git_runner=None,
+):
+    git_fn = git_runner or run_git_text
+    tracked = git_fn(root, "ls-files", "-v", "-z", env=env)
+    if tracked.returncode != 0:
+        return error_reason
+    for entry in tracked.stdout.split("\0"):
+        if not entry:
+            continue
+        tag, path = entry[0], entry[2:]
+        if tag != "S" and not tag.islower():
+            continue
+        blob = run_git_bytes(
+            root, "cat-file", "blob", f"{target_prefix}{path}", env=env
+        )
+        try:
+            from engineering_ci._paths import read_source_entry
+
+            content, _ = read_source_entry(root, path)
+        except OSError:
+            content = None
+        if blob.returncode != 0 or content != blob.stdout:
+            return skip_reason if tag == "S" else assume_reason
+    return None
+
+
+def index_source_refusal(root, expected_tree, *, index_file=None, git_runner=None):
+    """One Index source judgment shared by selection and execution."""
+    if not expected_tree:
+        return "index_tree_missing"
+    if resolve_git_dir(root) is None:
+        return "index_git_check_failed"
+    git_fn = git_runner or run_git_text
+    env = (
+        {"GIT_INDEX_FILE": str(Path(index_file).resolve())}
+        if index_file is not None
+        else None
+    )
+    written = git_fn(root, "write-tree", env=env)
+    if written.returncode != 0:
+        return "index_tree_unavailable"
+    if written.stdout.strip() != expected_tree:
+        return "index_tree_mismatch"
+    diff = git_fn(root, "diff", "--quiet", "--", env=env)
+    if diff.returncode == 1:
+        return "index_worktree_mismatch"
+    if diff.returncode != 0:
+        return "index_git_check_failed"
+    untracked = git_fn(
+        root, "ls-files", "--others", "--exclude-standard", "-z", env=env
+    )
+    if untracked.returncode != 0:
+        return "index_git_check_failed"
+    if untracked.stdout:
+        return "index_untracked_inputs"
+    return _hidden_worktree_refusal(
+        root,
+        ":",
+        env=env,
+        skip_reason="index_skip_worktree_bytes_mismatch",
+        assume_reason="index_assume_unchanged_bytes_mismatch",
+        error_reason="index_git_check_failed",
+        git_runner=git_fn,
+    )
+
+
+def worktree_tree_refusal(root, expected_tree, *, git_runner=None):
+    """Refuse immutable commit/push/pr_merge execution when the worktree diverges."""
+    if not expected_tree:
+        return "checkout_tree_missing"
+    if resolve_git_dir(root) is None:
+        return "source_git_root_mismatch"
+    if tree_of(root, "HEAD") != expected_tree:
+        return "checkout_tree_mismatch"
+    git_fn = git_runner or run_git_text
+    diff = git_fn(root, "diff-index", "--quiet", expected_tree, "--")
+    if diff.returncode == 1:
+        return "worktree_tree_mismatch"
+    if diff.returncode != 0:
+        return "worktree_git_query_failed"
+    untracked = git_fn(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if untracked.returncode != 0:
+        return "worktree_git_query_failed"
+    if untracked.stdout:
+        return "worktree_untracked_inputs"
+    return _hidden_worktree_refusal(
+        root,
+        f"{expected_tree}:",
+        skip_reason="checkout_skip_worktree_bytes_mismatch",
+        assume_reason="checkout_assume_unchanged_bytes_mismatch",
+        error_reason="worktree_git_query_failed",
+        git_runner=git_fn,
+    )
+
+
+def _resolve_new_ref_baseline(
+    config=None, *, remote_ref=None, local_ref=None, explicit_baseline=None
+):
+    if explicit_baseline:
+        return explicit_baseline
+    push_cfg = getattr(config, "push", None)
+    if push_cfg is None:
+        return None
+    target_ref = str(remote_ref or local_ref or "")
+    if target_ref:
+        if target_ref in push_cfg.target_baselines:
+            return push_cfg.target_baselines[target_ref]
+        for pattern, baseline in push_cfg.target_baselines.items():
+            if pattern.endswith("/*") and target_ref.startswith(pattern[:-1]):
+                return baseline
+    return push_cfg.new_ref_baseline
+
+
+def parse_pre_push_stdin(text, *, error_type=GitSourceError):
+    """Parse Git pre-push hook 4-tuple lines into structured ref updates."""
+    updates = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 4:
+            raise error_type("pre_push_input_invalid")
+        local_ref, local_oid, remote_ref, remote_oid = parts
+        updates.append(
+            {
+                "local_ref": local_ref,
+                "local_oid": local_oid,
+                "remote_ref": remote_ref,
+                "remote_oid": remote_oid,
+                "before": remote_oid,
+                "after": local_oid,
+            }
+        )
+    return updates
+
+
+def _normalize_push_ref(item, default_baseline=None, *, error_type=GitSourceError):
+    if isinstance(item, dict):
+        before = item.get("remote_oid", item.get("before"))
+        after = item.get("local_oid", item.get("after"))
+        return {
+            "before": before,
+            "after": after,
+            "local_ref": item.get("local_ref"),
+            "remote_ref": item.get("remote_ref"),
+            "new_ref_baseline": item.get("new_ref_baseline", default_baseline),
+        }
+    if isinstance(item, (tuple, list)) and len(item) == 4:
+        local_ref, local_oid, remote_ref, remote_oid = item
+        return {
+            "before": remote_oid,
+            "after": local_oid,
+            "local_ref": local_ref,
+            "remote_ref": remote_ref,
+            "new_ref_baseline": default_baseline,
+        }
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+        before, after = item
+        return {
+            "before": before,
+            "after": after,
+            "local_ref": None,
+            "remote_ref": None,
+            "new_ref_baseline": default_baseline,
+        }
+    raise error_type("multi_ref_item_invalid")
+
+
+def ref_changeset(root, ref):
+    """Build an authoritative per-ref ChangeSet from a multi-ref reference entry."""
+    root = Path(root) if root is not None else Path(".")
+    ref_action = ref.get("ref_action")
+    is_delete = ref_action == "delete"
+    ref_complete = bool(ref.get("complete", True))
+    if not is_delete and (
+        ref.get("baseline_status") in {"unknown", "old_object_unavailable"}
+        or ref.get("object_type") in {"blob", "tree", "unknown"}
+        or not ref.get("before")
+        or not ref.get("after")
+        or not ref.get("tree")
+    ):
+        ref_complete = False
+    raw_paths = ref.get("paths")
+    raw_deleted = ref.get("deleted_paths")
+    return ChangeSet(
+        root=root,
+        base_ref=str(ref.get("raw_before") or ref.get("before") or ""),
+        head_ref=str(
+            ref.get("remote_ref")
+            or ref.get("local_ref")
+            or ref.get("source_ref")
+            or ref.get("after")
+            or ""
+        ),
+        base_commit=ref.get("before"),
+        head_commit=None if is_delete else ref.get("after"),
+        tree=None if is_delete else ref.get("tree"),
+        paths=()
+        if not isinstance(raw_paths, (list, tuple))
+        else tuple(str(p) for p in raw_paths),
+        worktree_dirty=False,
+        complete=True if is_delete else ref_complete,
+        error=ref.get("error")
+        or (None if (is_delete or ref_complete) else "ref_incomplete"),
+        snapshot="push",
+        deleted_paths=()
+        if not isinstance(raw_deleted, (list, tuple))
+        else tuple(str(p) for p in raw_deleted),
+        deleted_paths_resolved="deleted_paths" in ref,
+        ref_action=ref_action,
+        object_type=ref.get("object_type"),
+        force_push=bool(ref.get("force_push", False)),
+        baseline_status=ref.get("baseline_status"),
+        non_check_obligations=tuple(ref.get("non_check_obligations") or ()),
+    )
+
+
+def _push_changeset(
+    root,
+    *,
+    before=None,
+    after=None,
+    local_ref=None,
+    remote_ref=None,
+    new_ref_baseline=None,
+):
+    head_label = remote_ref or local_ref or (after or "")
+    if after and is_zero_oid(after):
+        before_commit = (
+            resolve_commit(root, before) if before and not is_zero_oid(before) else None
+        )
+        return ChangeSet(
+            root=root,
+            base_ref=before or "",
+            head_ref=head_label,
+            base_commit=before_commit,
+            head_commit=None,
+            tree=None,
+            paths=(),
+            worktree_dirty=False,
+            complete=True,
+            error=None,
+            snapshot="push",
+            ref_action="delete",
+            object_type="delete",
+            baseline_status="not_applicable",
+            non_check_obligations=("ref_deletion",),
+        )
+    after_oid = rev_parse(root, after) if after else None
+    if after_oid is None:
+        return ChangeSet(
+            root=root,
+            base_ref=before or "",
+            head_ref=head_label,
+            base_commit=None,
+            head_commit=None,
+            tree=None,
+            paths=(),
+            worktree_dirty=False,
+            complete=False,
+            error="push_ref_unresolved",
+            snapshot="push",
+            baseline_status="unknown",
+        )
+    obj_type = object_type(root, after_oid) or "unknown"
+    after_commit = resolve_commit(root, after_oid)
+    if obj_type in {"blob", "tree"} or after_commit is None:
+        return ChangeSet(
+            root=root,
+            base_ref=before or "",
+            head_ref=head_label,
+            base_commit=None,
+            head_commit=None,
+            tree=None,
+            paths=(),
+            worktree_dirty=False,
+            complete=False,
+            error="non_commit_object",
+            snapshot="push",
+            object_type=obj_type,
+            baseline_status="unknown",
+        )
+    target_tree = tree_of(root, after_commit)
+    if before and is_zero_oid(before):
+        if not new_ref_baseline:
+            return ChangeSet(
+                root=root,
+                base_ref="",
+                head_ref=head_label,
+                base_commit=None,
+                head_commit=after_commit,
+                tree=target_tree,
+                paths=(),
+                worktree_dirty=False,
+                complete=False,
+                error="new_ref_baseline_unknown",
+                snapshot="push",
+                ref_action="create",
+                object_type=obj_type,
+                baseline_status="unknown",
+            )
+        before_commit = resolve_commit(root, new_ref_baseline)
+        if before_commit is None:
+            return ChangeSet(
+                root=root,
+                base_ref=str(new_ref_baseline),
+                head_ref=head_label,
+                base_commit=None,
+                head_commit=after_commit,
+                tree=target_tree,
+                paths=(),
+                worktree_dirty=False,
+                complete=False,
+                error="new_ref_baseline_unresolved",
+                snapshot="push",
+                ref_action="create",
+                object_type=obj_type,
+                baseline_status="unknown",
+            )
+        base_label = str(new_ref_baseline)
+        ref_action = "create"
+        force_push = False
+        baseline_status = "policy"
+    else:
+        before_commit = resolve_commit(root, before) if before else None
+        if before_commit is None:
+            return ChangeSet(
+                root=root,
+                base_ref=before or "",
+                head_ref=head_label,
+                base_commit=None,
+                head_commit=after_commit,
+                tree=target_tree,
+                paths=(),
+                worktree_dirty=False,
+                complete=False,
+                error="old_object_unavailable",
+                snapshot="push",
+                ref_action="update",
+                object_type=obj_type,
+                baseline_status="old_object_unavailable",
+            )
+        ancestor = run_git_text(
+            root, "merge-base", "--is-ancestor", before_commit, after_commit
+        )
+        if ancestor.returncode not in {0, 1}:
+            return ChangeSet(
+                root=root,
+                base_ref=before or "",
+                head_ref=head_label,
+                base_commit=before_commit,
+                head_commit=after_commit,
+                tree=target_tree,
+                paths=(),
+                worktree_dirty=False,
+                complete=False,
+                error="ancestry_check_failed",
+                snapshot="push",
+                ref_action="update",
+                object_type=obj_type,
+                baseline_status="unknown",
+            )
+        force_push = ancestor.returncode == 1
+        ref_action = "force_update" if force_push else "update"
+        base_label = before or ""
+        baseline_status = "resolved"
+    diff = observe_changes(root, before_commit, after_commit, "--")
+    return ChangeSet(
+        root=root,
+        base_ref=base_label,
+        head_ref=head_label,
+        base_commit=before_commit,
+        head_commit=after_commit,
+        tree=target_tree,
+        paths=diff.paths,
+        worktree_dirty=False,
+        complete=diff.complete,
+        error=None if diff.complete else "push_diff_failed",
+        snapshot="push",
+        deleted_paths=diff.deleted_paths,
+        deleted_paths_resolved=diff.complete,
+        ref_action=ref_action,
+        object_type=obj_type,
+        force_push=force_push,
+        baseline_status=baseline_status,
+    )
+
+
+def changeset(
+    root,
+    *,
+    base,
+    head="HEAD",
+    include_worktree=True,
+    mode="worktree",
+    before=None,
+    after=None,
+    index_file=None,
+    local_ref=None,
+    remote_ref=None,
+    new_ref_baseline=None,
+    config=None,
+):
+    """Describe the Git snapshot behind a change set."""
+    root = Path(root)
+    if mode == "push":
+        resolved_baseline = _resolve_new_ref_baseline(
+            config,
+            remote_ref=remote_ref,
+            local_ref=local_ref,
+            explicit_baseline=new_ref_baseline,
+        )
+        return _push_changeset(
+            root,
+            before=before,
+            after=after,
+            local_ref=local_ref,
+            remote_ref=remote_ref,
+            new_ref_baseline=resolved_baseline,
+        )
+    head_commit = resolve_commit(root, head)
+    base_tree = (
+        unborn_index_base(root, base=base)
+        if mode == "index" and head == "HEAD" and head_commit is None
+        else None
+    )
+    if head_commit is None and base_tree is None:
+        return ChangeSet(
+            root,
+            base,
+            head,
+            None,
+            None,
+            None,
+            (),
+            False,
+            False,
+            "head_unresolved",
+            snapshot=mode,
+        )
+    tree = None
+    base_commit = None
+    if head_commit is not None:
+        tree = tree_of(root, head_commit)
+        merge = run_git_text(root, "merge-base", head_commit, base)
+        base_commit = merge.stdout.strip() if merge.returncode == 0 else None
+    if base_commit is None and base_tree is None:
+        return ChangeSet(
+            root,
+            base,
+            head,
+            None,
+            head_commit,
+            tree,
+            (),
+            False,
+            False,
+            "base_unresolved",
+            snapshot=mode,
+        )
+    if mode == "commit":
+        diff = observe_changes(root, base_commit, head_commit, "--")
+        return ChangeSet(
+            root,
+            base,
+            head,
+            base_commit,
+            head_commit,
+            tree,
+            diff.paths,
+            False,
+            diff.complete,
+            None if diff.complete else "diff_failed",
+            snapshot="commit",
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
+        )
+    if mode == "index":
+        baseline = base_commit or base_tree
+        index_env = (
+            {"GIT_INDEX_FILE": str(Path(index_file).resolve())}
+            if index_file is not None
+            else None
+        )
+        write_tree = run_git_text(root, "write-tree", env=index_env)
+        index_tree = write_tree.stdout.strip() if write_tree.returncode == 0 else None
+        comparison = (baseline, index_tree) if index_tree else ("--cached", baseline)
+        diff = observe_changes(root, *comparison, "--", env=index_env)
+        status = observe_worktree_changes(root, env=index_env)
+        if index_tree is None:
+            refusal = "index_tree_unavailable"
+        elif not diff.complete:
+            refusal = "index_diff_failed"
+        else:
+            refusal = index_source_refusal(root, index_tree, index_file=index_file)
+        return ChangeSet(
+            root,
+            base,
+            head,
+            base_commit,
+            head_commit,
+            tree,
+            diff.paths,
+            bool(status.members),
+            diff.complete and refusal is None,
+            refusal,
+            snapshot="index",
+            index_tree=index_tree,
+            index_file=str(Path(index_file).resolve())
+            if index_file is not None
+            else None,
+            source_refusal=refusal,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
+            base_tree=base_tree,
+            baseline_status="unborn" if base_tree is not None else None,
+        )
+    if mode == "pr":
+        base_tip = resolve_commit(root, base)
+        if base_tip is None:
+            return ChangeSet(
+                root,
+                base,
+                head,
+                base_commit,
+                head_commit,
+                tree,
+                (),
+                False,
+                False,
+                "base_tip_unresolved",
+                snapshot="pr_merge",
+            )
+        merged = run_git_text(root, "merge-tree", "--write-tree", base_tip, head_commit)
+        merge_tree = merged.stdout.splitlines()[0].strip() if merged.stdout else None
+        if merged.returncode != 0 or not merge_tree:
+            return ChangeSet(
+                root,
+                base,
+                head,
+                base_commit,
+                head_commit,
+                tree,
+                (),
+                False,
+                False,
+                "merge_tree_failed" if merged.returncode else "merge_tree_missing",
+                snapshot="pr_merge",
+                base_tip=base_tip,
+            )
+        diff = observe_changes(root, base_tip, merge_tree, "--")
+        return ChangeSet(
+            root,
+            base,
+            head,
+            base_commit,
+            head_commit,
+            tree,
+            diff.paths,
+            False,
+            diff.complete,
+            None if diff.complete else "diff_failed",
+            snapshot="pr_merge",
+            merge_tree=merge_tree,
+            base_tip=base_tip,
+            deleted_paths=diff.deleted_paths,
+            deleted_paths_resolved=diff.complete,
+        )
+    if mode != "worktree":
+        return ChangeSet(
+            root,
+            base,
+            head,
+            base_commit,
+            head_commit,
+            tree,
+            (),
+            False,
+            False,
+            "snapshot_mode_unsupported",
+            snapshot=mode,
+        )
+    diff = observe_changes(root, base_commit, head_commit, "--")
+    paths = set(diff.paths)
+    complete = diff.complete
+    error = None if complete else "diff_failed"
+    worktree_dirty = False
+    if include_worktree and head_commit == resolve_commit(root, "HEAD"):
+        status = observe_worktree_changes(root)
+        worktree_dirty = bool(status.members)
+        paths.update(status.paths)
+        if not status.complete:
+            complete, error = False, "worktree_unresolved"
+    return ChangeSet(
+        root=root,
+        base_ref=base,
+        head_ref=head,
+        base_commit=base_commit,
+        head_commit=head_commit,
+        tree=tree,
+        paths=tuple(sorted(paths)),
+        worktree_dirty=worktree_dirty,
+        complete=complete,
+        error=error,
+        snapshot="worktree",
+    )
+
+
+def changeset_multi(
+    root, refs, *, new_ref_baseline=None, config=None, error_type=GitSourceError
+):
+    """Union of several push ref updates; execution still requires per-ref runs."""
+    root = Path(root)
+    normalized_refs = [
+        _normalize_push_ref(item, new_ref_baseline, error_type=error_type)
+        for item in refs
+    ]
+    parts = [
+        changeset(
+            root,
+            base=entry["before"] or "",
+            head=entry["after"] or "HEAD",
+            mode="push",
+            before=entry["before"],
+            after=entry["after"],
+            local_ref=entry["local_ref"],
+            remote_ref=entry["remote_ref"],
+            new_ref_baseline=entry["new_ref_baseline"],
+            config=config,
+        )
+        for entry in normalized_refs
+    ]
+    paths = sorted({path for part in parts for path in part.paths})
+    deleted_paths = sorted({path for part in parts for path in part.deleted_paths})
+    non_check = tuple(
+        sorted({ob for part in parts for ob in part.non_check_obligations})
+    )
+    references = []
+    for entry, part in zip(normalized_refs, parts, strict=True):
+        before_id = part.base_commit or (
+            entry["before"]
+            if entry["before"] and not is_zero_oid(entry["before"])
+            else "0" * 40
+        )
+        after_id = part.head_commit or (
+            entry["after"]
+            if entry["after"] and not is_zero_oid(entry["after"])
+            else "0" * 40
+        )
+        source_ref = (
+            entry["remote_ref"] or entry["local_ref"] or part.head_ref or after_id
+        )
+        references.append(
+            {
+                "local_ref": entry["local_ref"],
+                "remote_ref": entry["remote_ref"],
+                "source_ref": source_ref,
+                "baseline_ref": f"{before_id} -> {after_id}",
+                "before": part.base_commit,
+                "after": part.head_commit,
+                "raw_before": entry["before"],
+                "raw_after": entry["after"],
+                "tree": part.tree,
+                "ref_action": part.ref_action,
+                "object_type": part.object_type,
+                "force_push": part.force_push,
+                "baseline_status": part.baseline_status,
+                "non_check_obligations": list(part.non_check_obligations),
+                "paths": list(part.paths),
+                "deleted_paths": list(part.deleted_paths),
+                "complete": part.complete,
+                "error": part.error,
+            }
+        )
+    all_complete = all(part.complete for part in parts) and bool(parts)
+    return ChangeSet(
+        root=root,
+        base_ref=",".join(str(entry["before"] or "") for entry in normalized_refs),
+        head_ref=",".join(str(entry["after"] or "") for entry in normalized_refs),
+        base_commit=None,
+        head_commit=None,
+        tree=None,
+        paths=tuple(paths),
+        worktree_dirty=False,
+        complete=all_complete,
+        error=None if all_complete else "multi_ref_incomplete",
+        snapshot="multi",
+        references=tuple(references),
+        deleted_paths=tuple(deleted_paths),
+        deleted_paths_resolved=True,
+        non_check_obligations=non_check,
+    )
 
 
 if __name__ == "__main__":

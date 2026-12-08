@@ -454,24 +454,77 @@ def _pyright_facts(payload: object) -> tuple[list[dict], list[str], str | None]:
     return findings, limitations, version if isinstance(version, str) else None
 
 
+def _valid_deptry_diagnostic(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    module = item.get("module")
+    if not isinstance(module, str) or not module.strip():
+        return False
+    error = item.get("error")
+    if not isinstance(error, dict):
+        return False
+    code = error.get("code")
+    message = error.get("message")
+    if (
+        not isinstance(code, str)
+        or not code.strip()
+        or not isinstance(message, str)
+        or not message
+    ):
+        return False
+    location = item.get("location")
+    if not isinstance(location, dict):
+        return False
+    file_path = location.get("file")
+    if not isinstance(file_path, str) or not file_path:
+        return False
+    for coord in ("line", "column"):
+        val = location.get(coord)
+        if val is not None and not _nonneg_int(val):
+            return False
+    return True
+
+
+def _deptry_report_valid(payload: object) -> bool:
+    return isinstance(payload, list) and all(
+        _valid_deptry_diagnostic(item) for item in payload
+    )
+
+
 def _deptry_facts(payload: object) -> tuple[list[dict], list[str], None]:
-    if not isinstance(payload, list):
+    if payload is None:
         return [], [], None
+    if not isinstance(payload, list):
+        return [], ["deptry native structured report must be a JSON list"], None
     findings = []
+    malformed = 0
     for item in payload:
-        if not isinstance(item, dict):
+        if not _valid_deptry_diagnostic(item):
+            malformed += 1
             continue
-        error, location = item.get("error") or {}, item.get("location") or {}
+        assert isinstance(item, dict)
+        error = item["error"]
+        location = item["location"]
         findings.append(
             {
-                "rule": error.get("code") or "",
-                "path": location.get("file") or "",
+                "rule": error["code"],
+                "path": location["file"],
                 "line": location.get("line"),
-                "message": error.get("message") or "",
-                "module": item.get("module") or "",
+                "message": error["message"],
+                "module": item["module"],
             }
         )
-    return findings, [], None
+    limitations = (
+        [
+            (
+                f"deptry native structured report contained {malformed} malformed "
+                "or incomplete violation entry(ies)"
+            )
+        ]
+        if malformed
+        else []
+    )
+    return findings, limitations, None
 
 
 def _pylint_facts(payload: object) -> tuple[list[dict], list[str], None]:
@@ -535,11 +588,17 @@ def _classify_pyright(exit_code, findings, native, limitations) -> tuple[str, st
 
 def _classify_deptry(exit_code, findings, native, limitations) -> tuple[str, str]:
     if exit_code == 0:
+        if not _deptry_report_valid(native) or native:
+            return "failure", "deptry_report_unavailable"
         return "clean", "no_dependency_issues"
-    if exit_code == 1 and isinstance(native, list):
-        # deptry also exits 1 from an uncaught exception; only its structured
-        # report proves the run reached the point where issues are collected.
-        return "findings", "dependency_issues_found"
+    if exit_code == 1:
+        # deptry exits 1 both for violations and uncaught errors; only a valid
+        # non-empty structured report proves dependency findings were emitted.
+        if _deptry_report_valid(native) and findings:
+            return "findings", "dependency_issues_found"
+        if isinstance(native, list):
+            return "failure", "deptry_report_unavailable"
+        return "failure", "deptry_execution_error"
     if exit_code == 2:
         return "failure", "invalid_input"
     return "failure", "deptry_execution_error"

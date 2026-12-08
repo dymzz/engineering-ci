@@ -12,12 +12,10 @@ import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
 from engineering_ci import pytest_tool
+from engineering_ci.planning import scope as planning_scope
 from engineering_ci.selection import (
-    SelectionError,
-    pytest_native_target,
     pytest_target_arguments,
     pytest_target_candidates,
-    pytest_target_source_path,
 )
 
 from . import link_check, repository, tooling
@@ -1527,7 +1525,7 @@ class EngineeringCi:
             async def native_target(target: str) -> tuple[str, bool]:
                 test_policy(target)
                 literal, mapped, package = pytest_target_candidates(target)
-                members = {}
+                members: dict[str, str] = {}
                 if literal is not None and await target_source.exists(
                     literal, do_not_follow_symlinks=True
                 ):
@@ -1540,10 +1538,14 @@ class EngineeringCi:
                             do_not_follow_symlinks=True,
                         ):
                             members[path] = "file"
-                argument, is_module = pytest_native_target(target, members.get)
-                if not is_module and pytest_target_source_path(argument) is None:
-                    raise SelectionError("pytest_target_source_mismatch")
-                return argument, is_module
+                intents = planning_scope.resolve_target_intents([target])
+                bindings = planning_scope.bind_test_targets(
+                    intents,
+                    members.get,
+                    bound_source=True,
+                    overlaid=False,
+                )
+                return bindings[0].argument, bindings[0].is_module
 
             resolved = await asyncio.gather(
                 *(native_target(target) for target in _targets)

@@ -18,9 +18,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any, Literal
 
 from . import weaver_tool
 from .identity import wire
@@ -162,6 +164,23 @@ class CheckDefinition:
     requires_baseline: bool = False
     requires_post_completion: bool = False
     tool_requirements: tuple[ToolRequirement, ...] = ()
+
+
+@dataclass(frozen=True)
+class ObservedToolResolution:
+    """Result of resolving one observed native tool invocation against a requirement."""
+
+    access_id: str | None
+    tool: dict[str, Any] | None
+    status: Literal[
+        "resolved",
+        "not_executed",
+        "no_requirement",
+        "unknown_access",
+        "invalid_access",
+        "ambiguous",
+    ]
+    reason: str | None = None
 
 
 def _text(value, name):
@@ -587,6 +606,138 @@ def profile_ref(name, version):
 
 def file_digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def parse_check_definition(
+    raw_or_name: object,
+    *,
+    version: object = None,
+) -> CheckDefinition:
+    """Parse and strictly validate one registered CheckDefinition.
+
+    Accepts a built-in Check name (e.g. ``"whitespace"``), a registered
+    ``check_id`` (e.g. ``"eci/hygiene/whitespace"``), a :class:`CheckDefinition`
+    instance, or a mapping representation. Strictly rejects ``bool``/``float``
+    versions, unknown fields, unknown execution categories and unregistered
+    definitions.
+    """
+    if isinstance(raw_or_name, str):
+        check_id = check_id_for(raw_or_name) or raw_or_name
+        if check_id not in _CURRENT_BY_ID:
+            raise CheckContractError("result_check_unknown")
+        if version is None:
+            definition = _CURRENT_BY_ID[check_id]
+        else:
+            definition = _registered_definition(check_id, version)
+        return validate_definition(definition)
+    if isinstance(raw_or_name, Mapping):
+        allowed = {
+            "check_id",
+            "definition_version",
+            "tool_id",
+            "access_id",
+            "rule_ref",
+            "profile_ref",
+            "requires_baseline",
+            "requires_post_completion",
+            "tool_requirements",
+        }
+        extra = set(raw_or_name) - allowed
+        if extra or "check_id" not in raw_or_name:
+            raise CheckContractError("check_definition_invalid")
+        raw_version = raw_or_name.get(
+            "definition_version", 1 if version is None else version
+        )
+        try:
+            parsed_version = wire.parse_version(raw_version, "definition")
+        except wire.WireError as error:
+            raise CheckContractError("check_version_invalid") from error
+        payload = dict(raw_or_name)
+        payload["definition_version"] = parsed_version
+        try:
+            definition = CheckDefinition(**payload)
+        except TypeError as error:
+            raise CheckContractError("check_definition_invalid") from error
+        return validate_definition(definition)
+    if isinstance(raw_or_name, CheckDefinition):
+        return validate_definition(raw_or_name)
+    raise CheckContractError("check_definition_invalid")
+
+
+def resolve_observed_tool(
+    definition: CheckDefinition,
+    observed: Mapping[str, Any],
+    *,
+    requirement: ToolRequirement | None = None,
+    fallback_access: str | None = None,
+) -> ObservedToolResolution:
+    """Resolve actual tool evidence against one declared ToolRequirement.
+
+    Explicit ``access_id`` claims are validated strictly and never silently
+    substituted with a default alternative. When an explicit access is unknown
+    or invalid, ``tool`` stays ``None`` so raw native exit/evidence facts are
+    preserved while satisfaction fails closed.
+    """
+    if requirement is None:
+        return ObservedToolResolution(
+            access_id=fallback_access,
+            tool=None,
+            status="no_requirement",
+        )
+    has_explicit = "access_id" in observed and observed.get("access_id") is not None
+    alternative: ToolIdentity | None = None
+    if has_explicit:
+        requested = observed.get("access_id")
+        if not isinstance(requested, str) or not requested:
+            return ObservedToolResolution(
+                access_id=None,
+                tool=None,
+                status="invalid_access",
+                reason="observed_tool_access_invalid",
+            )
+        for candidate in requirement.alternatives:
+            if candidate.access_id == requested:
+                alternative = candidate
+                break
+        if alternative is None:
+            return ObservedToolResolution(
+                access_id=requested,
+                tool=None,
+                status="unknown_access",
+                reason="observed_tool_access_unknown",
+            )
+    elif len(requirement.alternatives) == 1:
+        alternative = requirement.alternatives[0]
+    else:
+        return ObservedToolResolution(
+            access_id=None,
+            tool=None,
+            status="ambiguous",
+            reason="observed_tool_access_ambiguous",
+        )
+
+    executable = observed.get("executable")
+    exit_code = observed.get("exit_code")
+    if executable is None and exit_code is None:
+        return ObservedToolResolution(
+            access_id=alternative.access_id,
+            tool=None,
+            status="not_executed",
+        )
+    resolved_ref = tool_ref(
+        alternative.access_id,
+        tool_id=observed.get("tool_id"),
+        tool_id_source=observed.get("tool_id_source"),
+        version=observed.get("tool_version"),
+        artifact_sha256=observed.get("artifact_sha256"),
+        authority=alternative.authority,
+        executable=executable,
+    )
+    return ObservedToolResolution(
+        access_id=alternative.access_id,
+        tool=resolved_ref,
+        status="resolved",
+    )
 
 
 def validate_definition(definition):

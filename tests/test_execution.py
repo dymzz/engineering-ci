@@ -3686,11 +3686,12 @@ def test_execution_propagates_code_prefixes_and_blocks_unplanned_tach_external(r
     without_ext["check_scope"] = [
         item for item in without_ext["check_scope"] if item["name"] != "tach_external"
     ]
-    without_ext["selection"]["check_scope"] = [
-        item
-        for item in without_ext["selection"].get("check_scope", [])
-        if item["name"] != "tach_external"
-    ]
+    if "check_scope" in without_ext["selection"]:
+        without_ext["selection"]["check_scope"] = [
+            item
+            for item in without_ext["selection"]["check_scope"]
+            if item["name"] != "tach_external"
+        ]
     if "expected_checks" in without_ext:
         without_ext["expected_checks"]["checks"] = [
             item
@@ -5940,7 +5941,9 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
                     "sha256": hashlib.sha256(hyg_path.read_bytes()).hexdigest(),
                 }
             },
-            "check_scope": [{"name": "whitespace", "inputs": list(changed)}],
+            "check_scope": [
+                {"name": "whitespace", "status": "selected", "inputs": list(changed)}
+            ],
             "expected_checks": {"checks": [entry]},
         }
 

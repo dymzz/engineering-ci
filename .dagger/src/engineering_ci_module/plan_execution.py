@@ -884,13 +884,9 @@ def _record_delivery_failure(report, consumer_ref, failures):
 
 
 def _consumer_ref_from_key(consumer_key):
-    if consumer_key == "tests":
-        return {"kind": "tests"}
-    if isinstance(consumer_key, tuple) and len(consumer_key) == 2:
-        return {"kind": consumer_key[0], "name": consumer_key[1]}
-    if isinstance(consumer_key, dict):
-        return dict(consumer_key)
-    return {"kind": str(consumer_key)}
+    from engineering_ci.dependency import contract as dependency_contract
+
+    return dependency_contract.consumer_ref_from_key(consumer_key)
 
 
 def _make_hygiene_runner(
@@ -1547,7 +1543,7 @@ async def _execute_dag(
                         temporary.cleanup()
                 return entry, None, {}
             if kind == "tests":
-                block_reason, blocked_by, delivered = await resolve_incoming("tests")
+                block_reason, blocked_by, delivered = await resolve_incoming(("tests",))
                 gate = execution.target_test_gate(value)
                 if gate is not None:
                     requirement, coverage_scope = gate
@@ -1864,6 +1860,7 @@ async def execute(
     import tempfile
 
     from engineering_ci import execution, native_producer, plan_contract, selection
+    from engineering_ci.planning import view as planning_view
 
     identity = native_producer.execution_identity(
         run_ref=run_ref, attempt_ref=attempt_ref
@@ -1885,26 +1882,16 @@ async def execute(
     declaration_consistent = (
         True if value["schema_version"] == plan_contract.PLAN_VERSION else None
     )
-    chosen = value.get("selection") or {}
-    targets = chosen.get("tests") or []
-    framework = chosen.get("framework", "unittest")
-    selected_checks = [
-        item
-        for item in value.get("check_scope", chosen.get("check_scope", []))
-        if item.get("status") in {"selected", "unknown"}
-    ]
-    if ("check_scope" not in value and "check_scope" not in chosen) and chosen.get(
-        "checks"
-    ):
-        selected_checks = [
-            {"name": name, "status": "unknown"} for name in chosen["checks"]
-        ]
+    plan_view = planning_view.read_plan_view(value, error_type=execution.ExecutionError)
+    targets = list(plan_view.test_targets)
+    framework = plan_view.framework
+    selected_checks = list(plan_view.eligible_checks)
     if targets:
         # A framework Check observes the existing tests producer.
         selected_checks = [
             item for item in selected_checks if item.get("name") != framework
         ]
-    prerequisites = list(chosen.get("prerequisites") or [])
+    prerequisites = list(plan_view.prerequisites)
     if value.get("git", {}).get("snapshot") == "multi":
         return make_result(
             {
