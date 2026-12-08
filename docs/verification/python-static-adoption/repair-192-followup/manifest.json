@@ -30,7 +30,8 @@
     "negative_outcome": "findings",
     "negative_outer_exit": 1,
     "positive_outcome": "clean",
-    "progress_logs_emits_same_run_evidence": true
+    "progress_logs_emits_same_run_evidence": true,
+    "verify_progress_logs_emits_same_run_evidence": true
   },
   "evidence_classes": {
     "dagger_default_frontend": "native_execution",
@@ -80,5 +81,25 @@
     "subtestreport_calls": 101,
     "testreport_calls_passed_or_run": 62
   },
-  "schema_version": 2
+  "schema_version": 2,
+  "verify": {
+    "invocation_id": "verify-dd957f1e2a7e45c68ab73ddb373d06b8",
+    "native_exit_code": 0,
+    "outer_exit_code": 0,
+    "jobs_passed": [
+      "lint",
+      "format",
+      "pyright-contracts",
+      "metadata",
+      "core-tests"
+    ],
+    "same_run_evidence_in_lefthook_stderr": true,
+    "core_tests": {
+      "passed": 2829,
+      "failed": 0,
+      "skipped": 8
+    },
+    "ci_root_cause_fix": "removed inputs/f02/*/unused.py from reading copy; tests accept --progress=logs"
+  },
+  "packaged_at": "2026-12-08T10:37:19Z"
 }

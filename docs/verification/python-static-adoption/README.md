@@ -4,7 +4,7 @@
 
 ## #192 合并后修订（main `74c45de`）
 
-分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6226702841](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 与 [#194 Review 6237215649](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6237215649)。**权威原件是 ZIP**：[repair-192-followup.zip](repair-192-followup.zip)；[展开目录](repair-192-followup/) 为 LF 阅读副本（`.gitattributes` `-text`）。
+分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6226702841](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 与 [#194 Review 6237215649](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6237215649)。**权威原件是 ZIP**：[repair-192-followup.zip](repair-192-followup.zip)；[展开目录](repair-192-followup/) 为 LF 阅读副本（`.gitattributes` `-text`）。F02 探针源 `inputs/f02/*/unused.py` 只保留在 ZIP，展开副本不落库，避免仓库 Ruff 把验收输入当产品源扫描。
 
 | 项 | 实际结果 | 证据性质 |
 | --- | --- | --- |
@@ -15,8 +15,9 @@
 | F03b / Pylint | 本轮固定 4.1.3 原生：syn exit 10（E0001+R0801）、missing exit 1（F0001）、nested/dash exit 8（R0801）。参数未改。空范围/skip-file 归 #167 S4 | `native/pylint/*`；另见 `originals.zip` 的 `pylint-final-provider/`（130×R0801） |
 | F03a | ZIP CRC/内部 SHA 为权威；展开副本按 `-text` 保留 LF，避免 CRLF 假差异 | `.gitattributes` |
 | F04 / K04 | 校正“CI 已保存同次证据”的错误声明；以 `--progress=logs` 接线为准，待本 PR 托管 Job 再引用固定 Run | Issue 评论补正 |
+| CI 修复 | `f8d4aef` Run 48031647876：展开副本 `unused.py` 触发仓库 Ruff/a1；测试未认 `--progress=logs`。已从展开副本移除探针源（ZIP 保留）、更新测试；入口 Verify `verify-dd957f1e2a7e45c68ab73ddb373d06b8` 退出 0，`lefthook.stderr` 含 `static_same_run_evidence` | 本地 Verify + 本包 `dagger/verify-*` |
 
-定向 pytest 以本轮实际变更为准，不重跑历史 173。完整 Verify 是否重跑由证据适用性决定；读回入口为 Lefthook/CI 在 `--progress=logs` 下的 Job 流。
+定向 pytest 以本轮实际变更为准，不重跑历史 173。完整 Verify 读回：`python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/verify-194-fix/verify-dd957f1e2a7e45c68ab73ddb373d06b8`。
 
 ## 复审 6226702841
 

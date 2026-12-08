@@ -1,0 +1,121 @@
+2026/12/08 18:27:33 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/08 18:27:33 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/08 18:27:33 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/08 18:27:33 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+2026/12/08 18:27:33 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+▼ connect
+18:28:01 WRN failed to get stable ID, defaulting to random value error="failed to rename stable ID temp file: rename C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id1064193953 C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id: The process cannot access the file because it is being used by another process."
+[dagger] 30.0s elapsed · 1 steps running
+
+▼ exec docker start dagger-engine-v1.0.0-beta.16
+dagger-engine-v1.0.0-beta.16
+
+▼ exec docker ps -a --format {{.Names}}
+docker-socket-proxy
+dagger-engine-v1.0.0-beta.16
+
+▼ connecting to engine
+18:28:04 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+[dagger] 30.0s elapsed · checks: 0/1 done · running: dag://?check=format-check (24.5s)
+[dagger] 30.0s elapsed · checks: 0/1 done · running: dag://?check=lint (24.6s)
+[dagger] 1m0s elapsed · 3 steps running
+[dagger] 30.0s elapsed · checks: 0/2 done · running: dag://?check=version (25.5s), dag://?check=lock (25.5s)
+
+▼ withExec uv sync --locked --refresh --python 3.14
+Using CPython 3.14.8 interpreter at: /usr/local/bin/python3.14
+Creating virtual environment at: .venv
+Resolved 26 packages in 2ms
+   Building engineering-ci @ file:///workspace
+warning: `build_system.requires = ["uv-build>=0.12.23,<0.13.0"]` does not contain the current uv version 0.13.0
+      Built engineering-ci @ file:///workspace
+Prepared 22 packages in 722ms
+Installed 22 packages in 398ms
+ + attrs==26.1.0
+ + coverage==7.16.2
+ + engineering-ci==0.7.0 (from file:///workspace)
+ + grpcio==1.85.1
+ + hypothesis==6.170.28
+ + iniconfig==2.3.1
+ + jsonschema==4.26.0
+ + jsonschema-specifications==2025.9.1
+ + lefthook==2.2.2
+ + opentelemetry-proto==1.45.2
+ + packaging==26.3
+ + pluggy==1.6.0
+ + protobuf==7.36.2
+ + pygments==2.21.0
+ + pytest==9.0.3
+ + pytest-cov==7.0.0
+ + pytest-reportlog==1.0.0
+ + referencing==0.37.0
+ + rpds-py==2026.9.1
+ + ruff==0.16.10
+ + sortedcontainers==2.4.0
+ + typing-extensions==4.16.0
+== TRACE ==  ✔ PASSED
+dagger.exe check --engineering-ci --check=version --check=lock  40.5s
+
+== CHECKS ==  ✔ 2 passed
+✔ dag://?check=lock 35.1s OK
+✔ dag://?check=version 35.1s OK
+== TRACE ==  ✔ PASSED
+dagger.exe check --engineering-ci --check=format-check  42.0s
+
+== CHECKS ==  ✔ 1 passed
+✔ dag://?check=format-check 36.2s OK
+== TRACE ==  ✔ PASSED
+dagger.exe check --engineering-ci --check=lint  41.9s
+
+== CHECKS ==  ✔ 1 passed
+✔ dag://?check=lint 36.3s OK
+
+▼ withExec uvx --from 'pyright[nodejs]==1.1.414' --with nodejs-wheel==24.19.0 pyright --outputjson --project pyproject.toml --pythonpath /workspace/.venv/bin/python (expect: ANY)
+{
+    "version": "1.1.414",
+    "time": "1796725728790",
+    "generalDiagnostics": [],
+    "summary": {
+        "filesAnalyzed": 17,
+        "errorCount": 0,
+        "warningCount": 0,
+        "informationCount": 0,
+        "timeInSec": 6.922
+    }
+}
+
+
+▼ dag://?check=pyright-contracts
+{"exit_code": 0, "finding_count": 0, "findings": [], "kind": "static_same_run_evidence", "limitations": [], "native_json_available": true, "native_summary": {"errorCount": 0, "filesAnalyzed": 17, "informationCount": 0, "timeInSec": 6.922, "warningCount": 0}, "native_truncated": false, "observed_version": "1.1.414", "omitted_findings": 0, "outcome": "clean", "pinned_version": "1.1.414", "policy": {"config": "pyproject.toml", "level": "", "python_path": "/workspace/.venv/bin/python", "python_version": "", "scan_path": ""}, "reason": "no_type_errors", "schema_version": 1, "stderr": "", "tool": "pyright"}
+[dagger] 1m30s elapsed · 3 steps running
+[dagger] 2m0s elapsed · 3 steps running
+[dagger] 2m30s elapsed · 3 steps running
+[dagger] 3m0s elapsed · 3 steps running
+[dagger] 3m30s elapsed · 3 steps running
+[dagger] 4m0s elapsed · 3 steps running
+[dagger] 4m30s elapsed · 3 steps running
+[dagger] 5m0s elapsed · 3 steps running
+[dagger] 5m30s elapsed · 3 steps running
+[dagger] 6m0s elapsed · 3 steps running
+[dagger] 6m30s elapsed · 3 steps running
+[dagger] 7m0s elapsed · 3 steps running
+[dagger] 7m30s elapsed · 3 steps running
+[dagger] 8m0s elapsed · 3 steps running
+== TRACE ==  ✔ PASSED
+repository-test-artifacts --core-evidence=false export --path C:\Users\Aurola\.codex\worktrees\eci-192-static-diagnostics-handoff\engineering-ci\.artifacts\verify-194-fix\verify-dd957f1e2a7e45c68ab73ddb373d06b8\core-tests  8m28s
+
+✔ connect 5.9s
+✔ load workspace: . 23.8s
+  ✔ uploading C:/Users/Aurola/.codex/worktrees/eci-192-static-diagnostics-handoff/engineering-ci 1.2s ████████████ 5.2 MB
+
+✔ engineeringCi: EngineeringCi! 5.3s
+✔ .repositoryTestArtifacts(
+  ┆ source: Host.directory(path: "C:/Users/Aurola/.codex/worktrees/eci-192-static-diagnostics-handoff/engineering-ci", exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"], noCache: true): Directory!
+  ┆ coreEvidence: false
+  ): Directory! 7m50s
+✔ .export(path: "C:\\Users\\Aurola\\.codex\\worktrees\\eci-192-static-diagnostics-handoff\\engineering-ci\\.artifacts\\verify-194-fix\\verify-dd957f1e2a7e45c68ab73ddb373d06b8\\core-tests"): String! 0.6s
+  ✔ downloading C:\Users\Aurola\.codex\worktrees\eci-192-static-diagnostics-handoff\engineering-ci\.artifacts\verify-194-fix\verify-dd957f1e2a7e45c68ab73ddb373d06b8\core-tests 0.3s ████████████ 6.9 MB
+
+✔ parsing command line arguments 0.0s
+
+
+Setup tracing at https://dagger.cloud/traces/setup. To hide set DAGGER_NO_NAG=1

@@ -98,6 +98,8 @@ extend-exclude = [
     ".weaver-74-probe",
     "dist",
     "build",
+    # Probe Source trees under verification evidence; ZIP remains authoritative.
+    "docs/verification/python-static-adoption/repair-192-followup/inputs",
 ]
 
 [tool.ruff.lint]

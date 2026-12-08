@@ -563,7 +563,9 @@ def test_step_fallback_truth_table(check, output_name):
     block = _job_block(workflow, "python-ci")
     match = re.search(
         r"^        if: \$\{\{ (.+) \}\}\n"
-        rf"        run: dagger check --engineering-ci --check={re.escape(check)}$",
+        r"(?:        #.*\n)*"
+        rf"        run: dagger check --engineering-ci --check={re.escape(check)}"
+        r"(?: --progress=logs)?$",
         block,
         re.MULTILINE,
     )

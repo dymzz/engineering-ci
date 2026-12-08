@@ -360,7 +360,10 @@ def test_repository_verify_declares_the_pyright_check(tmp_path):
         for entry in config["verify"]["jobs"]
         if entry["name"] == "pyright-contracts"
     ]
-    assert job["run"] == "dagger check --engineering-ci --check=pyright-contracts"
+    assert (
+        job["run"]
+        == "dagger check --engineering-ci --check=pyright-contracts --progress=logs"
+    )
 
 
 @pytest.mark.parametrize("job_exit", [0, 2])
