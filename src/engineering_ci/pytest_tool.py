@@ -15,9 +15,9 @@ import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
+from typing import NamedTuple
 
 _SESSION_PATH_ENV = "ECI_PYTEST_SESSION_PYTHONPATH"
 _TOOL_PACKAGES = ("pytest", "_pytest")
@@ -451,8 +451,7 @@ def launcher_command(
     ]
 
 
-@dataclass(frozen=True, slots=True)
-class BoundPytestInvocation:
+class BoundPytestInvocation(NamedTuple):
     """Single source-bound Host pytest invocation synthesized from actual checkout."""
 
     argv: tuple[str, ...]
