@@ -620,10 +620,24 @@ class EngineeringCi:
             dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
         ],
     ) -> None:
-        """Type-check this repository's public Source, Native Result and configuration boundaries."""
+        """Type-check this repository's public Source, Native Result and configuration boundaries.
+
+        The printed JSON is the same-run evidence for this Check: native exit,
+        outcome, bounded findings, limitations and native summary from the
+        single `_run_static` execution that decided the gate. Lefthook Verify
+        and CI keep it with the Job's stdout/stderr; do not replace it with a
+        later independent `python-pyright` call.
+        """
         report = json.loads(
             await self.python_pyright(
                 source, "3.14", scan_path="", config="pyproject.toml"
+            )
+        )
+        print(
+            json.dumps(
+                static.same_run_evidence(report),
+                ensure_ascii=False,
+                sort_keys=True,
             )
         )
         if report["outcome"] != "clean":

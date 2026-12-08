@@ -342,10 +342,17 @@ python -I -S src/engineering_ci/cli verify --out .artifacts/verify
 
 该入口启动一次原生 `lefthook run verify --no-auto-install`。Lefthook 并行调度 lint、
 format、Pyright 合同、version/lock 和核心测试。Pyright Job 直接执行本仓
-`pyright-contracts` Check，Job 的原生退出和 Dagger 输出保存在同一次 Verify 的 Lefthook 原始流中：
-失败时 Dagger 失败轨迹包含同次 `uvx` Pyright 的原生 JSON 及 Check 摘要；成功时只有通过摘要，
-不含完整 Pyright JSON，也没有 `child_references`。完整报告来自独立的 `python-pyright` 调用，其
-Source 使用 `tooling.SOURCE_NOISE`，与仓库 Check 的 `repository.SOURCE_EXCLUDES` 不同，不能当作同次执行的证据。
+`pyright-contracts` Check。该 Check 在同一次 `_run_static` 执行后向 stdout 打印
+`static_same_run_evidence` JSON：含原生 `exit_code`、`outcome`/`reason`、有界
+`findings`（含不阻断的普通 warning）、`limitations`、`native_summary` 与策略输入。
+成功、失败和长诊断均走同一打印；失败时额外抛出 `findings_summary`，Dagger 失败轨迹
+仍可能含同次完整 `uvx` 原生 JSON。Lefthook 的 `lefthook.stdout` / `lefthook.stderr`
+随同一次 Verify 保存，是读取该同次证据的入口。Pyright Job 没有
+`child_references`；`child_references` 仍专属于 `core-tests` 的 pytest 产物合同。
+独立 `python-pyright` 使用 `tooling.SOURCE_NOISE`，与仓库 Check 的
+`repository.SOURCE_EXCLUDES` 不同，不能冒充该 Check 的同次证据。
+区分四层退出：Pyright 原生进程退出、Dagger Check 退出、Lefthook 进程退出、
+GitHub Step/Job 结论。CI 的 `python-ci` 同一步日志同样保留上述打印。
 核心测试组调用
 `repository-test-artifacts` 导出同一次 pytest 的原始退出、JSON、可用的 JUnit 与摘要，
 随后运行导出产物的原生 `ci.py gate`。裸 Lefthook 调用仍使用 `tests` Check。

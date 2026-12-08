@@ -367,6 +367,11 @@ class PyrightSemanticsTests(unittest.TestCase):
             'Config contains unrecognized setting "bogusSetting".',
             'Config "reportArgumentType" entry must be true, false, "error", "warning", "information" or "none".',
             'Config "pythonVersion" field contains unsupported version.',
+            'Config file "/workspace/missing.json" could not be read.',
+            (
+                'Circular reference in configuration file "extends" setting: '
+                "/workspace/b.json extends /workspace/a.json"
+            ),
         )
         for message in native_messages:
             with self.subTest(message=message):
@@ -407,6 +412,95 @@ class PyrightSemanticsTests(unittest.TestCase):
         report = self.report(0, pyright_payload(errors=0), stderr=stderr)
         self.assertEqual(report["outcome"], "clean")
         self.assertEqual(report["limitations"], [])
+
+    def test_integrity_diagnostics_stay_locatable_under_filters_and_cuts(self):
+        # Many ordinary warnings would fill findings/summary; the decisive
+        # missing-import information must still be named in limitations under
+        # level=error, which drops it from the displayed findings entirely.
+        diagnostics = [
+            {
+                "file": f"noise{index}.py",
+                "severity": "warning",
+                "message": f"unused {index}",
+                "range": {"start": {"line": index, "character": 0}},
+                "rule": "reportUnusedImport",
+            }
+            for index in range(static.MAX_FINDINGS + 5)
+        ]
+        diagnostics.append(
+            {
+                "file": "missing_mod.py",
+                "severity": "information",
+                "message": "Import of missing_pkg could not be resolved from source",
+                "range": {"start": {"line": 2, "character": 0}},
+                "rule": "reportMissingModuleSource",
+            }
+        )
+        payload = {
+            "version": static.SCANNER_VERSIONS["pyright"],
+            "generalDiagnostics": diagnostics,
+            "summary": {
+                "filesAnalyzed": len(diagnostics),
+                "errorCount": 0,
+                "warningCount": static.MAX_FINDINGS + 5,
+                "informationCount": 1,
+            },
+        }
+        report = self.report(0, json.dumps(payload), level="error")
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+        self.assertEqual(report["finding_count"], 0)
+        self.assertEqual(report["findings"], [])
+        self.assertTrue(
+            any("did not resolve" in item for item in report["limitations"])
+        )
+        self.assertTrue(
+            any(
+                "missing_mod.py:3 [reportMissingModuleSource]" in item
+                and "missing_pkg" in item
+                for item in report["limitations"]
+            )
+        )
+        summary = static.findings_summary(report)
+        self.assertIn("missing_mod.py:3 [reportMissingModuleSource]", summary)
+        self.assertIn("missing_pkg", summary)
+
+    def test_integrity_diagnostics_are_bounded_but_counted(self):
+        diagnostics = [
+            {
+                "file": f"imp{index}.py",
+                "severity": "warning",
+                "message": f"missing {index}",
+                "range": {"start": {"line": 0, "character": 0}},
+                "rule": "reportMissingImports",
+            }
+            for index in range(static.MAX_INTEGRITY_LIMITATIONS + 3)
+        ]
+        payload = {
+            "version": static.SCANNER_VERSIONS["pyright"],
+            "generalDiagnostics": diagnostics,
+            "summary": {
+                "filesAnalyzed": len(diagnostics),
+                "errorCount": 0,
+                "warningCount": len(diagnostics),
+                "informationCount": 0,
+            },
+        }
+        report = self.report(0, json.dumps(payload), level="error")
+        self.assertEqual(report["outcome"], "failure")
+        integrity_lines = [
+            item for item in report["limitations"] if "reportMissingImports" in item
+        ]
+        self.assertEqual(len(integrity_lines), static.MAX_INTEGRITY_LIMITATIONS)
+        self.assertTrue(
+            any(
+                "3 further integrity diagnostics omitted" in item
+                for item in report["limitations"]
+            )
+        )
+        self.assertIn(
+            "imp0.py:1 [reportMissingImports]", static.findings_summary(report)
+        )
 
     def test_native_diagnostics_and_version_are_preserved(self):
         report = self.report(1, pyright_payload())
@@ -721,6 +815,62 @@ class ReportShapeTests(unittest.TestCase):
         self.assertTrue(report["native_truncated"])
         self.assertIsNone(report["native_json"])
         self.assertTrue(any("1 MiB" in x for x in report["limitations"]))
+
+
+class SameRunEvidenceTests(unittest.TestCase):
+    def test_same_run_evidence_keeps_native_exit_summary_and_diagnostics(self):
+        payload = json.loads(pyright_payload(errors=0))
+        payload["generalDiagnostics"] = [
+            {
+                "file": "mod.py",
+                "severity": "warning",
+                "message": "Import of pkg could not be resolved from source",
+                "range": {"start": {"line": 0, "character": 0}},
+                "rule": "reportMissingModuleSource",
+            }
+        ]
+        payload["summary"].update(errorCount=0, warningCount=1)
+        report = static.static_report(
+            static.pyright_policy(".", level="error"),
+            0,
+            native_raw=json.dumps(payload),
+        )
+        evidence = static.same_run_evidence(report)
+        self.assertEqual(evidence["kind"], "static_same_run_evidence")
+        self.assertEqual(evidence["exit_code"], 0)
+        self.assertEqual(evidence["outcome"], "failure")
+        self.assertEqual(evidence["native_summary"]["filesAnalyzed"], 1)
+        self.assertEqual(evidence["findings"], [])
+        self.assertTrue(
+            any(
+                "mod.py:1 [reportMissingModuleSource]" in item
+                for item in evidence["limitations"]
+            )
+        )
+        self.assertIsNone(evidence.get("native_json"))
+
+    def test_clean_same_run_evidence_still_exposes_ordinary_warnings(self):
+        payload = json.loads(pyright_payload(errors=0))
+        payload["generalDiagnostics"] = [
+            {
+                "file": "used.py",
+                "severity": "warning",
+                "message": "Import of os is not accessed",
+                "range": {"start": {"line": 0, "character": 0}},
+                "rule": "reportUnusedImport",
+            }
+        ]
+        payload["summary"].update(errorCount=0, warningCount=1)
+        report = static.static_report(
+            static.pyright_policy("."),
+            0,
+            native_raw=json.dumps(payload),
+        )
+        self.assertEqual(report["outcome"], "clean")
+        evidence = static.same_run_evidence(report)
+        self.assertEqual(evidence["finding_count"], 1)
+        self.assertEqual(evidence["findings"][0]["rule"], "reportUnusedImport")
+        self.assertEqual(evidence["limitations"], [])
 
 
 class SummaryTests(unittest.TestCase):

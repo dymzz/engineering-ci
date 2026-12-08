@@ -2,6 +2,20 @@
 
 本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
 
+## #192 合并后修订（main `74c45de`）
+
+分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6226702841](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 遗留项。原件：[repair-192-followup.zip](repair-192-followup.zip) · 目录 [repair-192-followup/](repair-192-followup/)。
+
+| 项 | 实际结果 | 证据性质 |
+| --- | --- | --- |
+| A1 / K01 | 完整性 limitation 保留具体 path/line/rule/message，最多 `MAX_INTEGRITY_LIMITATIONS` 并计省略数。`level=error` 且 findings 被 100/10 截断后，决定失败的 import 诊断仍可在 limitation 与 `findings_summary` 定位 | 隔离函数测试（新增用例）；复用既有 F04/F07/K01 |
+| B1 / K03 | `pyright-contracts` 在同一次 `_run_static` 后打印 `static_same_run_evidence`（原生 exit、outcome、有界 findings、limitations、native_summary）。正例 `clean`/exit 0/17 文件；类型错误反例 `findings`/exit 1/`reportAssignmentType`，打印后抛 `findings_summary`。独立 `python-pyright` 不作同次证据。文档区分四层退出 | Dagger 原生执行（positive/negative log + evidence JSON） |
+| B2 / F05-R | 固定 1.1.414：字符串循环 `extends` 退出 0，stderr `Circular reference in configuration file "extends" setting:...`，`filesAnalyzed=1`；合法 `extends` 退出 0；缺失 extends 目标退出 3（既有 `configuration_error`）；`--verbose` 与 `--outputjson` 互斥。适配器新增匹配循环引用与 config read/parse 文案 | 原生 Pyright 执行 + 同次 stderr/stdout 回放进适配器 |
+| C1 / Pylint | 未改 Pylint 参数。复用 #192 已有 E0001/F0001、嵌套目录与 R0801 原生结论；空目录/`skip-file` 边界仍归 #167 S4 | 复用既有原件；本轮无新反例要求改码 |
+| A2 / K04 | 在 #162/#167/#178 登记 #192 已交付与本轮修订结果及剩余子义务 | Issue 评论交接 |
+
+定向 pytest：`tests/test_python_static.py` 61 通过；连同 `test_link_check.py`、`test_ci_applicability.py` 共 143 通过。Ruff check/format 通过。本机 Dagger，非 GitHub 托管 Job。#192 声称的 173 项历史定向集合未整包重跑；按本轮实际变更选择上述目标。完整 Verify 未在本轮重跑，同次证据读取入口为 Lefthook/CI 保存的 Job 原始流中的 `static_same_run_evidence`。
+
 ## 复审 6226702841
 
 受审 HEAD 为 `1a6ad42`。[复审](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 的 K01、F05-R、Pylint 扫描完整性和 K03 在本轮处理。以下结果来自 Windows 本地固定 Pyright `1.1.414` 与 Pylint `4.1.3` 的原生执行，以及本机固定 Dagger Engine，不是 GitHub 托管 Job 的结果。
@@ -13,7 +27,7 @@
 | Pylint | 真实重复、无重复、含语法错误目标、嵌套非 package 目录、连字符目录、缺失路径和不可解码文件均已原生执行。语法错误输出 `E0001` 且退出 `10`，缺失路径输出 `F0001` 且退出 `1`，均为既有 `failure`；其余目录均被分析。因此未发现需要改动扫描参数的遗漏。无 Python 文件的目录退出 `0` 并输出 `[]`，`# pylint: skip-file` 按原生语义跳过；JSON 报告没有分析文件数，空范围与干净结果无法区分，保留为 #167 S4 治理时的剩余判断 |
 | K03 | `guides/common-tasks.md` 已校准：Verify 保存 Lefthook 原始流和 Job 退出；失败轨迹含同次 `uvx` 原生 JSON，成功只有通过摘要。完整 Pyright JSON 来自独立 `python-pyright`，其 Source 与仓库 Check 不同，不能当作同次执行证据 |
 
-仓库 `pyright-contracts` 在改动后的适配器上仍分析 17 个文件、三类诊断为 0，Dagger 退出 `0`。在 `native_producer.py` 注入 `reportAssignmentType` 后，Dagger 退出 `1` 并显示该诊断，之后已恢复。本轮新增 7 个 `test_python_static.py` 用例：5 个在旧实现上失败、新实现通过，另 2 个（普通 stderr 不误判、Pylint 语法错误对照）是行为不变的对照。相关 pytest 173 通过，Ruff 检查和格式通过。K05、K06 保持原任务归属，未修改。K04 的 #162/#167/#178 反向引用待 PR 更新时回到这些原 Issue 记录。
+仓库 `pyright-contracts` 在改动后的适配器上仍分析 17 个文件、三类诊断为 0，Dagger 退出 `0`。在 `native_producer.py` 注入 `reportAssignmentType` 后，Dagger 退出 `1` 并显示该诊断，之后已恢复。本轮新增 7 个 `test_python_static.py` 用例：5 个在旧实现上失败、新实现通过，另 2 个（普通 stderr 不误判、Pylint 语法错误对照）是行为不变的对照。相关 pytest 173 通过，Ruff 检查和格式通过。K05、K06 保持原任务归属，未修改。K04 的 #162/#167/#178 反向引用由合并后修订 PR 在上方章节及对应 Issue 评论完成。
 
 ## 复审 6223249670
 

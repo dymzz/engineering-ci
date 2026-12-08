@@ -1,0 +1,18 @@
+{
+  "base": "74c45de163cbaab6659b2511a19d87860bb4215d",
+  "branch": "fix/eci-192-static-diagnostics-handoff",
+  "dagger_logs": [
+    "dagger/positive-check.txt",
+    "dagger/negative-check.txt"
+  ],
+  "evidence_classes": {
+    "circular_extends_adapter": "report_replay_of_native_streams",
+    "dagger_pyright_contracts": "native_execution",
+    "pyright_extends": "native_execution",
+    "pytest_python_static": "isolated_function_and_integration_tests"
+  },
+  "kind": "repair-192-followup-evidence",
+  "negative_outcome": "findings",
+  "positive_outcome": "clean",
+  "pytest_call_events": 244
+}
