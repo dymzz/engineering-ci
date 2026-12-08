@@ -132,7 +132,8 @@ verify:
     - name: format
       run: dagger check --engineering-ci --check=format-check
     - name: pyright-contracts
-      run: dagger check --engineering-ci --check=pyright-contracts
+      # Keep same-run static evidence visible; default report frontend hides print().
+      run: dagger check --engineering-ci --check=pyright-contracts --progress=logs
     - name: metadata
       run: sh scripts/verify-metadata.sh
     - name: core-tests

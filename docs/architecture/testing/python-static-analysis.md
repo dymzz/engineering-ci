@@ -66,9 +66,13 @@ single Check and report commands for review of the public Source, Expected,
 Native Result and configuration boundaries.
 
 ```sh
-dagger check --engineering-ci --check=pyright-contracts
+dagger check --engineering-ci --check=pyright-contracts --progress=logs
 dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
 ```
+
+`--progress=logs` (or `plain`) keeps the Check `print()` same-run evidence visible;
+the non-interactive report frontend hides it. The independent `python-pyright`
+API call is a separate report, not the repository Check's same-run evidence.
 
 Root `pyproject.toml` specifies Python 3.14 and Pyright's standard rules for these
 files under `src/engineering_ci/`:
@@ -192,22 +196,48 @@ and returns its native usage error for that value.
 this check already synced, while the Pyright installation stays isolated.
 Missing imports, module source, and type stubs are retained as native diagnostics
 and summarised in `limitations`. Pyright may emit these diagnostics as warnings
-with exit `0`. When it also analyzes files, the adapter reports
-`pyright_analysis_incomplete` and the repository Check fails. Ordinary warnings
-remain diagnostics and preserve a clean outcome when the scope is complete.
+or information with exit `0`. When it also analyzes files, the adapter reports
+`pyright_analysis_incomplete` and the repository Check fails. Each
+completeness-driving diagnostic keeps its path, line, rule and message in
+`limitations` (up to `MAX_INTEGRITY_LIMITATIONS`, with an omission count), so
+`level=error` / `level=warning` filters and the findings/summary cuts cannot
+drop the reason the run failed. Ordinary warnings remain diagnostics and
+preserve a clean outcome when the scope is complete; the repository Check
+still prints them in the same-run evidence.
 
 Pyright can report a configuration member it cannot honour on stderr and still
 analyze the rest with exit `0`. Observed with the pinned 1.1.414 CLI: a missing
 explicit include, an absolute path in `include`, `exclude` or `strict`, a
 non-string `include` entry, a non-array `include`, an unrecognized setting, an
-invalid rule value and an unsupported `pythonVersion`. An ignored `include`
-member can leave a file with a real type error unanalyzed while the report stays
-`errorCount: 0`. The adapter keeps each such loader line (shape-matched, never by
-re-parsing the configuration) before stream truncation, up to
-`MAX_CONFIG_LIMITATIONS`, and reports the incomplete analysis using the same
-outcome. With type errors present the lines stay in `limitations` next to the
-`findings`. uv's own download and progress lines do not match. The configured
-roots come from Pyright's project file.
+invalid rule value, an unsupported `pythonVersion`, a circular `extends`
+reference, and an unreadable/unparsable config file message when the loader
+emits it. An ignored `include` member or a broken `extends` chain can leave a
+file with a real type error unanalyzed while the report stays `errorCount: 0`.
+The adapter keeps each such loader line (shape-matched, never by re-parsing
+the configuration) before stream truncation, up to `MAX_CONFIG_LIMITATIONS`,
+and reports the incomplete analysis using the same outcome. Config read/parse
+failures that set the native exit to `3` are already classified as
+`configuration_error`. With type errors present the lines stay in
+`limitations` next to the `findings`. uv's own download and progress lines and
+legitimate "no configuration file found" discovery messages do not match. The
+configured roots come from Pyright's project file. `--verbose` cannot combine
+with `--outputjson` on this pinned CLI.
+
+The repository `pyright-contracts` Check prints `same_run_evidence(report)`
+from the single `_run_static` execution that decided the gate. Lefthook Verify
+and `python-ci` invoke it with `--progress=logs` because Dagger v1.0.0-beta.16's
+non-interactive report frontend only shows the pass summary and drops
+`print()` output; `logs`/`plain` keep the JSON. That stream is the Verify/CI
+same-run record for native exit, outcome, bounded findings, limitations and
+`native_summary` (including cache hits). Independent `python-pyright` calls use
+a different Source filter and are not that Check's same-run evidence.
+
+Pinned 1.1.414 with `--project pyproject.toml` that has no `[tool.pyright]`
+table applies defaults, exits `0` for an unused-import sample, and emits no
+loader stderr at the default Error log level (`--verbose` cannot combine with
+`--outputjson`). The repository Check therefore requires `[tool.pyright]`
+before scanning. Public `python_pyright` still uses native config discovery
+when `config` is empty.
 
 Pyright reads the consumer's own configuration by default. Passing `config`
 selects an explicit `--project` file; passing `target_python_version` sets the

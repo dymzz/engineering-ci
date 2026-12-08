@@ -204,7 +204,9 @@ jobs:
         run: dagger check --engineering-ci --check=format-check
       - name: Pyright Contracts
         if: ${{ success() && !cancelled() && (needs.change-applicability.result != 'success' || needs.change-applicability.outputs.force_full != 'false' || needs.change-applicability.outputs.pyright_contracts != 'false') }}
-        run: dagger check --engineering-ci --check=pyright-contracts
+        # Non-interactive Dagger defaults to the report frontend, which hides
+        # Check print() output. logs keeps the same-run static evidence JSON.
+        run: dagger check --engineering-ci --check=pyright-contracts --progress=logs
       - name: Record release Ruff tool versions
         if: ${{ inputs.coverage }}
         run: dagger api call repository-ruff-tools export --path release-tools/tool-versions.json

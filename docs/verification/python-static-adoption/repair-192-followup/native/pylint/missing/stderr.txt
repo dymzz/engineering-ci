@@ -1,0 +1,2 @@
+C:\Users\Aurola\AppData\Local\Temp\cursor-sandbox-cache\04998cc227d73bcee6c63de702f1a04a\uv\archive-v0\7_YE8dWsEVrFpSGz\Lib\site-packages\pylint\__init__.py:34: ReporterWarning: Both NO_COLOR and FORCE_COLOR are set! (disabling colors)
+  PylintRun(argv or sys.argv[1:])

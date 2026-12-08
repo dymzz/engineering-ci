@@ -1,0 +1,1 @@
+uvx --from pylint==4.1.3 pylint --disable=all --enable=duplicate-code --min-similarity-lines 4 --persistent=no --output-format=json nosuch

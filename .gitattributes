@@ -17,4 +17,9 @@ docs/verification/authorization-closure/** -text
 # Original Windows decoded responses retain CRLF; spaces remain errors.
 docs/verification/authorization-closure/evidence/github-visibility.json whitespace=cr-at-eol
 docs/verification/authorization-closure/evidence/protection-observation.json whitespace=cr-at-eol
+# #192 follow-up originals: ZIP is authoritative; unpacked tree is an LF reading copy.
+docs/verification/python-static-adoption/repair-192-followup/** -text
+docs/verification/python-static-adoption/repair-192-followup.zip -text
+# Lefthook summary lines keep trailing spaces; preserve exact Verify stdout bytes.
+docs/verification/python-static-adoption/repair-192-followup/dagger/verify-lefthook.stdout.txt -text whitespace=-trailing-space,-space-before-tab
 scripts/*.sh text eol=lf

@@ -79,9 +79,14 @@ _PYRIGHT_CONFIG_DIAGNOSTIC = re.compile(
     r'|Ignoring path ".+" in "[^"]+" array because it is not relative\.'
     r'|Index \d+ of "[^"]+" array should be a string\.'
     r'|Config contains unrecognized setting ".+"\.'
-    r'|Config "[^"]+" (?:entry|field) .+\.)$'
+    r'|Config "[^"]+" (?:entry|field) .+\.'
+    r'|Config file ".+" could not be (?:read|parsed)\.'
+    r'|Circular reference in configuration file "extends" setting:.+)$'
 )
 MAX_CONFIG_LIMITATIONS = 10
+# Completeness-driving import diagnostics stay in limitations so level filters
+# and findings/summary truncation cannot drop the reason the run failed.
+MAX_INTEGRITY_LIMITATIONS = 10
 
 # pylint encodes the emitted message categories in the exit status. 1/2/32 are
 # fatal, error and usage error; 4/8/16 are warning, refactor and convention.
@@ -443,10 +448,16 @@ def _pylint_report_valid(payload: object) -> bool:
     )
 
 
+def _format_finding_location(finding: dict) -> str:
+    location = f"{finding.get('path') or '?'}:{finding.get('line') or '?'}"
+    rule = f" [{finding['rule']}]" if finding.get("rule") else ""
+    return f"{location}{rule} {finding.get('message') or ''}".rstrip()
+
+
 def _pyright_facts(payload: object) -> tuple[list[dict], list[str], str | None]:
     if not isinstance(payload, dict):
         return [], [], None
-    limitations, findings, unresolved = [], [], 0
+    limitations, findings, integrity = [], [], []
     raw_diagnostics = payload.get("generalDiagnostics")
     for item in raw_diagnostics if isinstance(raw_diagnostics, list) else ():
         if not isinstance(item, dict):
@@ -460,32 +471,37 @@ def _pyright_facts(payload: object) -> tuple[list[dict], list[str], str | None]:
         fallback_rule = (
             category if isinstance(category, str) and category else "diagnostic"
         )
-        findings.append(
-            {
-                "rule": rule or fallback_rule,
-                "path": item.get("file") if isinstance(item.get("file"), str) else "",
-                "line": raw_line + 1 if _nonneg_int(raw_line) else None,
-                "message": item.get("message")
-                if isinstance(item.get("message"), str)
-                else "",
-                "severity": item.get("severity")
-                if isinstance(item.get("severity"), str)
-                else "",
-            }
-        )
+        finding = {
+            "rule": rule or fallback_rule,
+            "path": item.get("file") if isinstance(item.get("file"), str) else "",
+            "line": raw_line + 1 if _nonneg_int(raw_line) else None,
+            "message": item.get("message")
+            if isinstance(item.get("message"), str)
+            else "",
+            "severity": item.get("severity")
+            if isinstance(item.get("severity"), str)
+            else "",
+        }
+        findings.append(finding)
         if rule in PYRIGHT_IMPORT_RULES:
-            unresolved += 1
+            integrity.append(_format_finding_location(finding))
     summary = payload.get("summary")
     if isinstance(summary, dict) and summary.get("filesAnalyzed") == 0:
         limitations.append(
             "pyright analyzed 0 files; the requested scope holds no applicable "
             "Python source under pyright's own exclude rules"
         )
-    if unresolved:
+    if integrity:
         limitations.append(
-            f"{unresolved} import(s) did not resolve in the check environment; "
+            f"{len(integrity)} import(s) did not resolve in the check environment; "
             "type results for those modules are incomplete"
         )
+        limitations.extend(integrity[:MAX_INTEGRITY_LIMITATIONS])
+        if len(integrity) > MAX_INTEGRITY_LIMITATIONS:
+            limitations.append(
+                f"{len(integrity) - MAX_INTEGRITY_LIMITATIONS} further integrity "
+                "diagnostics omitted"
+            )
     if not _pyright_report_valid(payload):
         limitations.append(
             "pyright native structured report is missing required fields or has invalid types"
@@ -681,6 +697,37 @@ def static_report(
     }
 
 
+def same_run_evidence(report: dict) -> dict:
+    """Facts from one finished scan for Verify/CI to keep with that Check.
+
+    Full native_json can exceed useful log size; the bounded findings,
+    limitations and native summary still identify the same execution's
+    configuration result, diagnostics and exit. Callers must emit this from
+    the Check that produced the report, never from a second scan.
+    """
+    native = report.get("native_json")
+    summary = native.get("summary") if isinstance(native, dict) else None
+    return {
+        "schema_version": 1,
+        "kind": "static_same_run_evidence",
+        "tool": report["tool"],
+        "pinned_version": report["pinned_version"],
+        "observed_version": report.get("observed_version"),
+        "policy": report.get("policy"),
+        "exit_code": report["exit_code"],
+        "outcome": report["outcome"],
+        "reason": report["reason"],
+        "finding_count": report["finding_count"],
+        "findings": report["findings"],
+        "omitted_findings": report["omitted_findings"],
+        "limitations": report["limitations"],
+        "native_json_available": report["native_json_available"],
+        "native_truncated": report["native_truncated"],
+        "native_summary": summary if isinstance(summary, dict) else None,
+        "stderr": report.get("stderr"),
+    }
+
+
 def findings_summary(report: dict) -> str:
     """Compact explanation for a Dagger function that raises on demand."""
     lines = [
@@ -691,9 +738,7 @@ def findings_summary(report: dict) -> str:
     ]
     shown = report["findings"][:MAX_SUMMARY_FINDINGS]
     for item in shown:
-        location = f"{item.get('path') or '?'}:{item.get('line') or '?'}"
-        rule = f" [{item['rule']}]" if item.get("rule") else ""
-        lines.append(f"- {location}{rule} {item.get('message') or ''}".rstrip())
+        lines.append(f"- {_format_finding_location(item)}")
     # The report holds at most MAX_FINDINGS entries and this summary fewer, so
     # count against what is shown here, not against what the report dropped.
     if omitted := report["finding_count"] - len(shown):

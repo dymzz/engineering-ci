@@ -1,0 +1,31 @@
+{
+  "exit_code": 0,
+  "finding_count": 0,
+  "findings": [],
+  "kind": "static_same_run_evidence",
+  "limitations": [],
+  "native_json_available": true,
+  "native_summary": {
+    "errorCount": 0,
+    "filesAnalyzed": 17,
+    "informationCount": 0,
+    "timeInSec": 4.388,
+    "warningCount": 0
+  },
+  "native_truncated": false,
+  "observed_version": "1.1.414",
+  "omitted_findings": 0,
+  "outcome": "clean",
+  "pinned_version": "1.1.414",
+  "policy": {
+    "config": "pyproject.toml",
+    "level": "",
+    "python_path": "/workspace/.venv/bin/python",
+    "python_version": "",
+    "scan_path": ""
+  },
+  "reason": "no_type_errors",
+  "schema_version": 1,
+  "stderr": "",
+  "tool": "pyright"
+}

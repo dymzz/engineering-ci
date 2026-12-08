@@ -1,0 +1,1 @@
+Circular reference in configuration file "extends" setting: c:\Users\Aurola\.codex\worktrees\eci-192-static-diagnostics-handoff\engineering-ci\.artifacts\f05r_extends\cycle\b.json extends c:\Users\Aurola\.codex\worktrees\eci-192-static-diagnostics-handoff\engineering-ci\.artifacts\f05r_extends\cycle\a.json

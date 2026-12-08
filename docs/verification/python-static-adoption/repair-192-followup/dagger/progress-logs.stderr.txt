@@ -1,0 +1,16 @@
+2026/12/08 17:20:46 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+▼ connect
+17:20:48 WRN failed to get stable ID, defaulting to random value error="failed to rename stable ID temp file: rename C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id875477768 C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id: The process cannot access the file because it is being used by another process."
+
+▼ exec docker start dagger-engine-v1.0.0-beta.16
+dagger-engine-v1.0.0-beta.16
+
+▼ exec docker ps -a --format {{.Names}}
+docker-socket-proxy
+dagger-engine-v1.0.0-beta.16
+
+▼ connecting to engine
+17:20:49 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+
+▼ dag://?check=pyright-contracts
+{"exit_code": 0, "finding_count": 0, "findings": [], "kind": "static_same_run_evidence", "limitations": [], "native_json_available": true, "native_summary": {"errorCount": 0, "filesAnalyzed": 17, "informationCount": 0, "timeInSec": 5.151, "warningCount": 0}, "native_truncated": false, "observed_version": "1.1.414", "omitted_findings": 0, "outcome": "clean", "pinned_version": "1.1.414", "policy": {"config": "pyproject.toml", "level": "", "python_path": "/workspace/.venv/bin/python", "python_version": "", "scan_path": ""}, "reason": "no_type_errors", "schema_version": 1, "stderr": "", "tool": "pyright"}

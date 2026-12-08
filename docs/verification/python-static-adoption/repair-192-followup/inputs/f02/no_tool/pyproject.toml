@@ -1,0 +1,4 @@
+[project]
+name = "probe"
+version = "0"
+requires-python = ">=3.14"
