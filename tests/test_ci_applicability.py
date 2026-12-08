@@ -555,17 +555,21 @@ def test_job_fallback_truth_table():
 
 
 @pytest.mark.parametrize(
-    ("check", "output_name"),
-    [("lint", "lint"), ("pyright-contracts", "pyright_contracts")],
+    ("check", "output_name", "progress_logs"),
+    [
+        ("lint", "lint", False),
+        ("pyright-contracts", "pyright_contracts", True),
+    ],
 )
-def test_step_fallback_truth_table(check, output_name):
+def test_step_fallback_truth_table(check, output_name, progress_logs):
     workflow = WORKFLOW.read_text(encoding="utf-8")
     block = _job_block(workflow, "python-ci")
+    progress = r" --progress=logs" if progress_logs else ""
     match = re.search(
         r"^        if: \$\{\{ (.+) \}\}\n"
         r"(?:        #.*\n)*"
         rf"        run: dagger check --engineering-ci --check={re.escape(check)}"
-        r"(?: --progress=logs)?$",
+        rf"{progress}$",
         block,
         re.MULTILINE,
     )

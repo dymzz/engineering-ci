@@ -1,15 +1,15 @@
 [38;2;56;56;56m╭──────────────────────────────────╮[m
 [38;2;56;56;56m│[m lefthook  v2.2.2   hook:  [1mverify[m [38;2;56;56;56m│[m
 [38;2;56;56;56m╰──────────────────────────────────╯[m
-┃  metadata ❯
+┃  metadata ❯ 
 
-┃  format ❯
+┃  format ❯ 
 
-┃  lint ❯
+┃  lint ❯ 
 
-┃  pyright-contracts ❯
+┃  pyright-contracts ❯ 
 
-┃  core-tests ❯
+┃  core-tests ❯ 
 C:/Users/Aurola/.codex/worktrees/eci-192-static-diagnostics-handoff/engineering-ci/.artifacts/verify-194-fix/verify-dd957f1e2a7e45c68ab73ddb373d06b8/core-testsOriginal pytest exit code: 0
 
 [38;2;56;56;56m  ────────────────────────────────────[m

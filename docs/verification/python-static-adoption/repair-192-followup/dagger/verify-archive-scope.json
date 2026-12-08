@@ -1,0 +1,31 @@
+{
+  "kind": "partial_verify_archive",
+  "invocation_id": "verify-dd957f1e2a7e45c68ab73ddb373d06b8",
+  "observed_git_head": "f8d4aef3818836e2a88f049c2babb269dc15af55",
+  "note": "Worktree at verify time included uncommitted F05/F06 fixes later committed as 7baed45; do not treat observed_git_head as the sole candidate identity.",
+  "present_same_run": [
+    "dagger/verify-timing.json",
+    "dagger/verify-lefthook.stdout.txt",
+    "dagger/verify-lefthook.stderr.txt",
+    "dagger/verify-progress-logs.evidence.json",
+    "pytest-verify/report.json",
+    "pytest-verify/exit-code.txt",
+    "pytest-verify/summary.md"
+  ],
+  "missing_declared_child_refs": [
+    "core-tests/junit.xml",
+    "core-tests/ci.py",
+    "core-tests/pytest-invocation/metadata.json",
+    "core-tests/pytest-invocation/summary.json",
+    "core-tests/pytest-invocation/pytest-reportlog.jsonl",
+    "core-tests/pytest-invocation/junit.xml"
+  ],
+  "still_valid_proofs": [
+    "lefthook.stderr contains static_same_run_evidence for pyright-contracts",
+    "verify-timing native_exit 0 and job pass counts",
+    "pytest-verify/report.json counts 2829 passed / 0 failed"
+  ],
+  "stdout_bytes_policy": "dagger/verify-lefthook.stdout.txt retains authentic Verify bytes (SHA matches verify-timing); .gitattributes disables trailing-space check for this path",
+  "host_readback_command": "python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/verify-194-fix/verify-dd957f1e2a7e45c68ab73ddb373d06b8",
+  "zip_cannot_fully_replay_verify_report": true
+}

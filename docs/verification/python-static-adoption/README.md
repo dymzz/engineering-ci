@@ -4,20 +4,24 @@
 
 ## #192 合并后修订（main `74c45de`）
 
-分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6226702841](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 与 [#194 Review 6237215649](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6237215649)。**权威原件是 ZIP**：[repair-192-followup.zip](repair-192-followup.zip)；[展开目录](repair-192-followup/) 为 LF 阅读副本（`.gitattributes` `-text`）。F02 探针源 `inputs/f02/*/unused.py` 只保留在 ZIP，展开副本不落库，避免仓库 Ruff 把验收输入当产品源扫描。
+分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6237215649](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6237215649) 与 [Review 6241942549](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6241942549)。**权威原件是 ZIP**：[repair-192-followup.zip](repair-192-followup.zip)；[展开目录](repair-192-followup/) 为 LF 阅读副本。F02 探针源 `unused.py` 只保留在 ZIP。
 
 | 项 | 实际结果 | 证据性质 |
 | --- | --- | --- |
 | A1 / K01 | 完整性 limitation 保留具体 path/line/rule/message 与省略数；`level=error` 与 findings/summary 截断下仍可定位 | 隔离函数测试；复用 F04/F07/K01 |
-| F01 / K03 | 默认非交互 report frontend **不**输出 `print()`（CI Run 48015198466 反例成立）。Lefthook/CI 改为 `dagger check ... --progress=logs`；本地默认 vs logs、缓存命中、类型错误负例均含 `static_same_run_evidence`。仓库 Check 仍单次扫描 | Dagger 原生：`dagger/default-frontend.stderr.txt`、`progress-logs*.txt` |
-| F02 / B3 | 显式 `reportUnusedImport=error` 与 `--project .` 均 exit 1；`--project pyproject.toml` 无 `[tool.pyright]` 时默认规则 exit 0 且无 loader stderr。仓库 Check 在扫描前要求 `[tool.pyright]`；公共 `python_pyright` 保持原生发现 | 原生 Pyright 1.1.414 + 输入在 `inputs/f02/` |
+| F01 / K03 | 默认 report frontend 隐藏 `print()`（Run 48015198466）。`--progress=logs` 后托管 [Job 147405938735](https://github.com/dymzz/engineering-ci/actions/runs/48045560420/job/147405938735) 与本地 Verify stderr 均含 `static_same_run_evidence`（17 文件、clean） | CI Run [48045560420](https://github.com/dymzz/engineering-ci/actions/runs/48045560420)；`dagger/verify-*` |
+| F02 / B3 | 显式 unused-import=error / `--project .` exit 1；**缺 `[tool.pyright]` 表**（非空表）原生 exit 0。仓库 `pyright-contracts` 前置拒绝：外层 exit 1、扫描未启动 | 原生 + `dagger/f02-gate-missing-tool-pyright/` |
 | B2 循环 extends | 保持有效；原生 stderr/JSON 在 `native/pyright/circular-extends.*` | 原生执行 |
-| F03b / Pylint | 本轮固定 4.1.3 原生：syn exit 10（E0001+R0801）、missing exit 1（F0001）、nested/dash exit 8（R0801）。参数未改。空范围/skip-file 归 #167 S4 | `native/pylint/*`；另见 `originals.zip` 的 `pylint-final-provider/`（130×R0801） |
-| F03a | ZIP CRC/内部 SHA 为权威；展开副本按 `-text` 保留 LF，避免 CRLF 假差异 | `.gitattributes` |
-| F04 / K04 | 校正“CI 已保存同次证据”的错误声明；以 `--progress=logs` 接线为准，待本 PR 托管 Job 再引用固定 Run | Issue 评论补正 |
-| CI 修复 | `f8d4aef` Run 48031647876：展开副本 `unused.py` 触发仓库 Ruff/a1；测试未认 `--progress=logs`。已从展开副本移除探针源（ZIP 保留）、更新测试；入口 Verify `verify-dd957f1e2a7e45c68ab73ddb373d06b8` 退出 0，`lefthook.stderr` 含 `static_same_run_evidence` | 本地 Verify + 本包 `dagger/verify-*` |
+| F03b / Pylint | 固定 4.1.3：syn 10 / missing 1 / nested·dash 8；另见 `originals.zip/pylint-final-provider/`。空范围/skip-file 归 #167 S4 | `native/pylint/*` |
+| F03a / F03b-R | ZIP 权威。Verify 为**部分**同次归档（`dagger/verify-archive-scope.json`）；stdout 已恢复为与 `verify-timing` 一致的原字节；6 个 pytest 子引用未入 ZIP，不以 ZIP 冒充完整 `verify report` 重放 | ZIP + scope 声明 |
+| F04 / K04 | 候选 `7baed45` / CI 合成 `50cb27e5` / Run 48045560420；AC6 成本见下。不以绿 CI 代替其他验收 | Issue/PR 交接 |
+| F05 / F06 | 展开 `unused.py` 触发 Ruff/a1 已修；测试强制 Pyright `--progress=logs` | CI 绿 + 测试 |
 
-定向 pytest 以本轮实际变更为准，不重跑历史 173。完整 Verify 读回：`python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/verify-194-fix/verify-dd957f1e2a7e45c68ab73ddb373d06b8`。
+**身份**：Verify 观察到的 git HEAD `f8d4aef`（当时工作树已含后写入 `7baed45` 的修复）；打包/当前候选见 `manifest.json` → `identities`。
+
+**AC6（#178）实测成本（不可跨环境比基线）**：[Job 147405938735](https://github.com/dymzz/engineering-ci/actions/runs/48045560420/job/147405938735) 原生分析约 3.909s、命令至报告约 13.68s；Node 58.3MiB、Pyright 5.9MiB。本地 Verify Pyright Job 87.86s、完整 Verify 511.04s。无可比历史基线，不宣称收益。
+
+定向 pytest 按实际变更；不重跑历史 173。宿主读回：`python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/verify-194-fix/verify-dd957f1e2a7e45c68ab73ddb373d06b8`（不等于 ZIP 可完整重放）。
 
 ## 复审 6226702841
 

@@ -66,9 +66,13 @@ single Check and report commands for review of the public Source, Expected,
 Native Result and configuration boundaries.
 
 ```sh
-dagger check --engineering-ci --check=pyright-contracts
+dagger check --engineering-ci --check=pyright-contracts --progress=logs
 dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
 ```
+
+`--progress=logs` (or `plain`) keeps the Check `print()` same-run evidence visible;
+the non-interactive report frontend hides it. The independent `python-pyright`
+API call is a separate report, not the repository Check's same-run evidence.
 
 Root `pyproject.toml` specifies Python 3.14 and Pyright's standard rules for these
 files under `src/engineering_ci/`:

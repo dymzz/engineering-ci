@@ -44,9 +44,9 @@
     "dir_cfg": "uvx pyright==1.1.414 --outputjson --project .",
     "empty_pyproject": "uvx pyright==1.1.414 --outputjson --project pyproject.toml",
     "explicit_err": "uvx pyright==1.1.414 --outputjson --project pyrightconfig.json",
-    "result": "explicit/dir fail unused-import; empty tool.pyright exits 0 with defaults"
+    "result": "explicit/dir fail unused-import; pyproject without [tool.pyright] table (not an empty table) exits 0 under native defaults; repository pyright-contracts preflight rejects missing table before scan (outer exit 1)"
   },
-  "head_at_pack_time": "7fb7af43e286bd0006fdad3af1c89ebdc82103b6",
+  "head_at_pack_time": "7baed4555b410a55afafef0354a378303ee8b365",
   "kind": "repair-192-followup-evidence",
   "pylint_cases": {
     "dash": {
@@ -99,7 +99,26 @@
       "failed": 0,
       "skipped": 8
     },
-    "ci_root_cause_fix": "removed inputs/f02/*/unused.py from reading copy; tests accept --progress=logs"
+    "ci_root_cause_fix": "removed inputs/f02/*/unused.py from reading copy; tests accept --progress=logs",
+    "archive_scope": "partial; see dagger/verify-archive-scope.json",
+    "stdout_sha256_authentic": "f4e220997d43c5466e530fc494012cb2ae10d0d641a9e22d5db6aeb17fcfc81c"
   },
-  "packaged_at": "2026-12-08T10:37:19Z"
+  "packaged_at": "2026-12-08T14:14:14Z",
+  "identities": {
+    "base": "74c45de163cbaab6659b2511a19d87860bb4215d",
+    "verify_observed_git_head": "f8d4aef3818836e2a88f049c2babb269dc15af55",
+    "verify_worktree_note": "Verify ran with uncommitted F05/F06 fixes present; committed as 7baed45",
+    "candidate_after_f05_f06": "7baed4555b410a55afafef0354a378303ee8b365",
+    "ci_synthetic_candidate_for_7baed45": "50cb27e5b2ba011dbd7b4c12006b341bc6b446e4",
+    "ci_run": "48045560420",
+    "ci_pyright_job": "147405938735"
+  },
+  "f02_gate": {
+    "command": "dagger check --engineering-ci --check=pyright-contracts --progress=logs",
+    "input": "repository pyproject.toml with [tool.pyright] removed",
+    "outer_exit": 1,
+    "scan_started": false,
+    "evidence": "dagger/f02-gate-missing-tool-pyright/"
+  },
+  "changed_paths_scope": "changed_paths_since_base below is the earlier 7fb7af4-era path list retained for history; see Git for cumulative paths through current candidate"
 }

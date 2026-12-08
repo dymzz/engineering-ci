@@ -9,7 +9,7 @@ dagger check -l --format cli
 dagger check
 dagger check --engineering-ci --check=lint
 dagger check --engineering-ci --check=format-check
-dagger check --engineering-ci --check=pyright-contracts
+dagger check --engineering-ci --check=pyright-contracts --progress=logs
 dagger check --engineering-ci --check=tests
 dagger check --engineering-ci --check=version --check=lock
 ```

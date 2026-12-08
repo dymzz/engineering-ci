@@ -1,0 +1,6 @@
+observed_head_before_probe: 7baed4555b410a55afafef0354a378303ee8b365
+input_diff: removed [tool.pyright] table from repository pyproject.toml; restored after probe
+outer_exit: 1
+rejection: RuntimeError pyright-contracts requires [tool.pyright] in pyproject.toml
+scan_started: false (no uvx/pyright withExec in stderr)
+native_pyright_exit: not applicable; preflight before python_pyright
