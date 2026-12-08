@@ -18,11 +18,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from . import weaver_tool
 from .identity import wire
@@ -183,7 +183,22 @@ class ObservedToolResolution:
     reason: str | None = None
 
 
-def _text(value, name):
+class SourceRef(TypedDict):
+    """Validated Source identity shared by Native Results and Expected checks."""
+
+    snapshot: str
+    verified_input_scope: list[str]
+    scope_kind: str
+    binding_status: str
+    declared_target_tree: NotRequired[str | None]
+    actual_execution_source: NotRequired[str | None]
+    head_commit: NotRequired[str | None]
+    index_tree: NotRequired[str | None]
+    content_digest: NotRequired[str | None]
+    materialization_ref: NotRequired[str | None]
+
+
+def _text(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise CheckContractError(f"{name}_invalid")
     return value
@@ -578,16 +593,24 @@ def _version(value, name):
     return _text(value, name)
 
 
-def rule_ref(name, version, *, path=None, digest=None, baseline_required=None):
+def rule_ref(
+    name: str,
+    version: str | int,
+    *,
+    path: str | None = None,
+    digest: str | None = None,
+    baseline_required: bool | None = None,
+) -> dict[str, str | bool]:
     """A versioned consumer rule reference; not a Required/trust decision."""
-    ref = {
+    ref: dict[str, str | bool] = {
         "name": _text(name, "rule_name"),
         "version": _version(version, "rule_version"),
     }
     if path is not None:
         ref["path"] = _text(path, "rule_path")
     if digest is not None:
-        ref["sha256"] = _sha256(digest, "rule_sha256", allow_prefix=True)
+        _sha256(digest, "rule_sha256", allow_prefix=True)
+        ref["sha256"] = digest
     if baseline_required is not None:
         if type(baseline_required) is not bool:
             raise CheckContractError("rule_baseline_required_invalid")
@@ -783,25 +806,25 @@ def validate_definition(definition):
 
 
 def source_ref(
-    snapshot,
+    snapshot: str,
     *,
-    declared_target_tree=None,
-    actual_execution_source=None,
-    head_commit=None,
-    index_tree=None,
-    content_digest=None,
-    verified_scope=(),
-    binding_status=None,
-    scope_kind="changed_paths",
-    materialization_ref=None,
-):
+    declared_target_tree: str | None = None,
+    actual_execution_source: str | None = None,
+    head_commit: str | None = None,
+    index_tree: str | None = None,
+    content_digest: str | None = None,
+    verified_scope: Iterable[str] = (),
+    binding_status: str | None = None,
+    scope_kind: str = "changed_paths",
+    materialization_ref: str | None = None,
+) -> SourceRef:
     """Describe checked source levels without inferring byte binding.
 
     ``declared_target_tree`` is what the plan intended; it is not proof a tool
     read those bytes. ``byte_tree`` requires an explicit verified scope from a
     materializer; a plain Tree field is never enough.
     """
-    result = {"snapshot": _text(snapshot, "snapshot")}
+    result: dict[str, str | list[str]] = {"snapshot": _text(snapshot, "snapshot")}
     if declared_target_tree is not None:
         result["declared_target_tree"] = _text(
             declared_target_tree, "declared_target_tree"
@@ -835,7 +858,7 @@ def source_ref(
     return validate_source_ref(result)
 
 
-def validate_source_ref(source):
+def validate_source_ref(source: object) -> SourceRef:
     if not isinstance(source, dict):
         raise CheckContractError("source_ref_invalid")
     _text(source.get("snapshot"), "snapshot")
@@ -884,7 +907,7 @@ def validate_source_ref(source):
         status != "content_digest" or not source.get("materialization_ref")
     ):
         raise CheckContractError("source_members_binding_unproven")
-    return source
+    return cast(SourceRef, source)
 
 
 def _canonical(value):
@@ -1094,11 +1117,11 @@ def _validated_result_tool(definition, tool, result_origin):
 def native_result(
     definition,
     *,
-    source,
-    status,
-    result_origin,
-    result_instance,
-    native_exit_code=None,
+    source: object,
+    status: str,
+    result_origin: str,
+    result_instance: str,
+    native_exit_code: int | None = None,
     input_refs=(),
     artifact_refs=(),
     coverage=None,
@@ -1128,7 +1151,7 @@ def native_result(
     if phase is not None and phase not in EXECUTION_PHASES:
         raise CheckContractError("result_phase_invalid")
     _text(result_instance, "result_instance")
-    validate_source_ref(source)
+    source = validate_source_ref(source)
     _validate_reference(rule_ref, "rule_ref")
     _validate_reference(profile_ref, "profile_ref")
     if not isinstance(input_refs, (list, tuple)) or any(
@@ -1366,8 +1389,7 @@ def validate_expected_instance(expected):
         raise CheckContractError("expected_baseline_rule_unproven")
     if _unresolved_conditions(definition, rule=rule):
         raise CheckContractError("expected_baseline_rule_unresolved")
-    source = expected.get("source_ref")
-    validate_source_ref(source)
+    source = validate_source_ref(expected.get("source_ref"))
     if source["binding_status"] not in {"byte_tree", "content_digest"}:
         raise CheckContractError("expected_source_unproven")
     if (

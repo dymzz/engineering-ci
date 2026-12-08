@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from pathlib import PurePosixPath
 
 SCANNER_VERSIONS = {
@@ -40,6 +41,7 @@ SCANNER_VERSIONS = {
     "deptry": "0.25.1",
     "pylint": "4.1.3",
 }
+PYRIGHT_NODE_VERSION = "24.19.0"
 
 STDOUT_JSON_TOOLS = frozenset({"pyright", "pylint"})
 
@@ -58,6 +60,28 @@ PYRIGHT_IMPORT_RULES = frozenset(
         "reportMissingTypeStubs",
     }
 )
+_PYRIGHT_FINDING_LEVELS = {
+    "error": ("error",),
+    "warning": ("error", "warning"),
+}
+# The report keeps at most MAX_FINDINGS entries and a summary shows fewer, so
+# the entries that decide the outcome must come first. Python's sort is stable,
+# so the native order is kept within one severity.
+_PYRIGHT_SEVERITY_ORDER = {"error": 0, "warning": 1, "information": 2}
+
+# Pyright's configuration loader reports a setting it cannot honour on stderr
+# and then keeps running with the rest of the configuration, so the exit status
+# can stay 0 for a run that never analysed an intended file or rule. These are
+# the loader's own messages, matched by shape and never by re-parsing the
+# configuration. Plain uv download/progress output does not match.
+_PYRIGHT_CONFIG_DIAGNOSTIC = re.compile(
+    r'^(?:File or directory ".+" does not exist\.'
+    r'|Ignoring path ".+" in "[^"]+" array because it is not relative\.'
+    r'|Index \d+ of "[^"]+" array should be a string\.'
+    r'|Config contains unrecognized setting ".+"\.'
+    r'|Config "[^"]+" (?:entry|field) .+\.)$'
+)
+MAX_CONFIG_LIMITATIONS = 10
 
 # pylint encodes the emitted message categories in the exit status. 1/2/32 are
 # fatal, error and usage error; 4/8/16 are warning, refactor and convention.
@@ -159,7 +183,7 @@ def pyright_policy(
             raise ValueError("python_path must be an absolute container path")
     return _policy(
         "pyright",
-        scan_path=_relative_path("scan_path", scan_path),
+        scan_path=_relative_path("scan_path", scan_path) if scan_path != "" else "",
         config=_relative_path("config", config) if config else "",
         level=level,
         python_path=python_path,
@@ -218,6 +242,15 @@ def runner_prefix(tool: str, pinned_version: str) -> list[str]:
     name, version = _tool(tool)
     if pinned_version != version:
         raise ValueError(f"{name} is pinned to {version}")
+    if name == "pyright":
+        return [
+            "uvx",
+            "--from",
+            f"pyright[nodejs]=={version}",
+            "--with",
+            f"nodejs-wheel=={PYRIGHT_NODE_VERSION}",
+            name,
+        ]
     return ["uvx", "--from", f"{name}=={version}", name]
 
 
@@ -236,13 +269,17 @@ def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
     args = ["--outputjson"]
     if policy["config"]:
         args += ["--project", policy["config"]]
-    if policy["level"]:
+    if policy["level"] == "information":
+        # Preserve the pinned native version's usage diagnostic for this value.
         args += ["--level", policy["level"]]
     if policy["python_path"]:
         args += ["--pythonpath", policy["python_path"]]
     if policy["python_version"]:
         args += ["--pythonversion", policy["python_version"]]
-    return args + [policy["scan_path"]]
+    # A positional path (even ".") overrides Pyright's configured include roots.
+    if policy["scan_path"]:
+        args.append(policy["scan_path"])
+    return args
 
 
 def deptry_arguments(policy: dict, native_output: str = "") -> list[str]:
@@ -377,8 +414,11 @@ def _pyright_report_valid(payload: object) -> bool:
         )
     ):
         return False
-    error_count = sum(1 for item in diagnostics if item.get("severity") == "error")
-    return summary["errorCount"] == error_count
+    counts = Counter(item["severity"] for item in diagnostics)
+    return all(
+        summary[f"{severity}Count"] == counts[severity]
+        for severity in _PYRIGHT_VALID_SEVERITIES
+    )
 
 
 def _valid_pylint_diagnostic(item: object) -> bool:
@@ -574,6 +614,8 @@ def _classify_pyright(exit_code, findings, native, limitations) -> tuple[str, st
             return "failure", "pyright_report_unavailable"
         if native["summary"]["filesAnalyzed"] == 0:
             return "not_executed", "no_applicable_source"
+        if limitations:
+            return "failure", "pyright_analysis_incomplete"
         return "clean", "no_type_errors"
     if exit_code == 1:
         if (
@@ -648,7 +690,30 @@ def static_report(
     )
     if native_note:
         limitations.append(native_note)
+    if tool == "pyright":
+        # The native loader can ignore a configured path or setting and still
+        # return 0; keep each such diagnostic so the run is not called clean.
+        config_lines = [
+            line
+            for raw_line in stderr.splitlines()
+            if _PYRIGHT_CONFIG_DIAGNOSTIC.match(line := raw_line.strip())
+        ]
+        limitations.extend(config_lines[:MAX_CONFIG_LIMITATIONS])
+        if len(config_lines) > MAX_CONFIG_LIMITATIONS:
+            limitations.append(
+                f"{len(config_lines) - MAX_CONFIG_LIMITATIONS} further pyright "
+                "configuration diagnostics omitted"
+            )
     outcome, reason = CLASSIFIERS[tool](exit_code, findings, native, limitations)
+    # Project the findings after the full diagnostics have decided completeness.
+    if tool == "pyright":
+        if severities := _PYRIGHT_FINDING_LEVELS.get(policy.get("level")):
+            findings = [
+                finding for finding in findings if finding["severity"] in severities
+            ]
+        findings.sort(
+            key=lambda finding: _PYRIGHT_SEVERITY_ORDER.get(finding["severity"], 3)
+        )
     truncated = len(structured_raw.encode("utf-8")) > MAX_NATIVE_BYTES
     return {
         "schema_version": 1,
@@ -683,12 +748,15 @@ def findings_summary(report: dict) -> str:
             f"({report['outcome']}): {report['reason']}"
         )
     ]
-    for item in report["findings"][:MAX_SUMMARY_FINDINGS]:
+    shown = report["findings"][:MAX_SUMMARY_FINDINGS]
+    for item in shown:
         location = f"{item.get('path') or '?'}:{item.get('line') or '?'}"
         rule = f" [{item['rule']}]" if item.get("rule") else ""
         lines.append(f"- {location}{rule} {item.get('message') or ''}".rstrip())
-    if report["omitted_findings"]:
-        lines.append(f"{report['omitted_findings']} additional findings omitted")
+    # The report holds at most MAX_FINDINGS entries and this summary fewer, so
+    # count against what is shown here, not against what the report dropped.
+    if omitted := report["finding_count"] - len(shown):
+        lines.append(f"{omitted} additional findings omitted")
     lines += [f"limitation: {item}" for item in report["limitations"]]
     if not report["findings"]:
         tail = (report["stderr"] or report["stdout"] or "no diagnostics")[-1500:]

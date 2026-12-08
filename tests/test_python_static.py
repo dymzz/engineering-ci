@@ -96,10 +96,14 @@ class PinnedVersionsTests(unittest.TestCase):
         for tool, version in static.SCANNER_VERSIONS.items():
             with self.subTest(tool=tool):
                 self.assertRegex(version, r"^\d+\.\d+(\.\d+)?$")
-                self.assertEqual(
-                    static.runner_prefix(tool, version),
-                    ["uvx", "--from", f"{tool}=={version}", tool],
-                )
+                expected = ["uvx", "--from", f"{tool}=={version}", tool]
+                if tool == "pyright":
+                    expected[2:3] = [
+                        f"pyright[nodejs]=={version}",
+                        "--with",
+                        f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}",
+                    ]
+                self.assertEqual(static.runner_prefix(tool, version), expected)
 
     def test_runner_cannot_drift_from_the_pinned_version(self):
         with self.assertRaises(ValueError):
@@ -188,8 +192,23 @@ class ArgumentTests(unittest.TestCase):
         arguments = static.pyright_arguments(policy)
         self.assertEqual(arguments[0], "--outputjson")
         self.assertEqual(arguments.count("--outputjson"), 1)
+        self.assertNotIn("--level", arguments)
         self.assertEqual(arguments[-1], "src")
         self.assertIn("/workspace/.venv/bin/python", arguments)
+
+    def test_pyright_preserves_native_validation_of_information_level(self):
+        policy = static.pyright_policy(level="information")
+        self.assertEqual(
+            static.pyright_arguments(policy),
+            ["--outputjson", "--level", "information", "."],
+        )
+
+    def test_pyright_uses_configured_roots_without_an_explicit_scan_path(self):
+        policy = static.pyright_policy(scan_path="", config="pyproject.toml")
+        self.assertEqual(
+            static.pyright_arguments(policy),
+            ["--outputjson", "--project", "pyproject.toml"],
+        )
 
     def test_deptry_keeps_native_root_semantics(self):
         self.assertEqual(
@@ -243,13 +262,21 @@ class VultureSemanticsTests(unittest.TestCase):
 
 
 class PyrightSemanticsTests(unittest.TestCase):
-    def report(self, exit_code, native=""):
+    def report(self, exit_code, native="", *, stderr="", level=""):
         return static.static_report(
-            static.pyright_policy("."), exit_code, native_raw=native
+            static.pyright_policy(".", level=level),
+            exit_code,
+            stderr=stderr,
+            native_raw=native,
         )
 
     def test_one_is_type_errors_and_zero_is_clean(self):
-        self.assertEqual(self.report(1, pyright_payload())["outcome"], "findings")
+        for level in ("", "error", "warning"):
+            with self.subTest(level=level):
+                report = self.report(1, pyright_payload(), level=level)
+                self.assertEqual(report["exit_code"], 1)
+                self.assertEqual(report["outcome"], "findings")
+                self.assertEqual(report["finding_count"], 1)
         self.assertEqual(self.report(0, pyright_payload(errors=0))["outcome"], "clean")
 
     def test_configuration_and_input_errors_stay_failures(self):
@@ -272,6 +299,114 @@ class PyrightSemanticsTests(unittest.TestCase):
         self.assertTrue(
             any("did not resolve" in item for item in report["limitations"])
         )
+
+    def test_only_import_warnings_make_type_analysis_incomplete(self):
+        for rule, outcome in (
+            ("reportMissingModuleSource", "failure"),
+            ("reportUnusedImport", "clean"),
+        ):
+            with self.subTest(rule=rule):
+                payload = json.loads(pyright_payload(rule=rule))
+                payload["generalDiagnostics"][0]["severity"] = "warning"
+                payload["summary"].update(errorCount=0, warningCount=1)
+                report = self.report(0, json.dumps(payload))
+                self.assertEqual(report["exit_code"], 0)
+                self.assertEqual(report["outcome"], outcome)
+                self.assertEqual(report["findings"][0]["rule"], rule)
+                if outcome == "failure":
+                    self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+
+                filtered = self.report(0, json.dumps(payload), level="error")
+                self.assertEqual(filtered["exit_code"], 0)
+                self.assertEqual(filtered["outcome"], outcome)
+                self.assertEqual(filtered["reason"], report["reason"])
+                self.assertEqual(filtered["limitations"], report["limitations"])
+                self.assertEqual(filtered["native_json"], payload)
+                self.assertEqual(filtered["finding_count"], 0)
+                self.assertEqual(filtered["findings"], [])
+
+    def test_warning_level_keeps_informational_import_limitations(self):
+        payload = json.loads(pyright_payload())
+        diagnostic = payload["generalDiagnostics"][0]
+        payload["generalDiagnostics"] = [
+            {**diagnostic, "severity": "warning", "rule": "reportUnusedImport"},
+            {
+                **diagnostic,
+                "severity": "information",
+                "rule": "reportMissingModuleSource",
+            },
+        ]
+        payload["summary"].update(errorCount=0, warningCount=1, informationCount=1)
+        native = json.dumps(payload)
+        report = self.report(0, native, level="warning")
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+        self.assertEqual(report["finding_count"], 1)
+        self.assertEqual(report["findings"][0]["rule"], "reportUnusedImport")
+        self.assertEqual(report["native_json"], payload)
+
+    def test_missing_configured_source_makes_partial_analysis_incomplete(self):
+        missing = 'File or directory "/workspace/src/contract.py" does not exist.'
+        stderr = f"{missing}\n"
+        report = self.report(0, pyright_payload(errors=0), stderr=stderr)
+        self.assertEqual(report["native_json"]["summary"]["filesAnalyzed"], 1)
+        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+        self.assertEqual(report["limitations"], [missing])
+        self.assertEqual(report["stderr"], stderr)
+
+    def test_ignored_configuration_members_make_the_run_incomplete(self):
+        # Messages observed from the pinned 1.1.414 CLI: the loader keeps running
+        # with the rest of the configuration and the exit status stays 0.
+        native_messages = (
+            'Ignoring path "C:/w/contract.py" in "include" array because it is not relative.',
+            'Ignoring path "C:/w/x" in "strict" array because it is not relative.',
+            'Index 1 of "include" array should be a string.',
+            'Config "include" entry must contain an array.',
+            'Config contains unrecognized setting "bogusSetting".',
+            'Config "reportArgumentType" entry must be true, false, "error", "warning", "information" or "none".',
+            'Config "pythonVersion" field contains unsupported version.',
+        )
+        for message in native_messages:
+            with self.subTest(message=message):
+                report = self.report(
+                    0,
+                    pyright_payload(errors=0),
+                    stderr=f"Installed 5 packages\n{message}\n",
+                )
+                self.assertEqual(report["exit_code"], 0)
+                self.assertEqual(report["outcome"], "failure")
+                self.assertEqual(report["reason"], "pyright_analysis_incomplete")
+                self.assertEqual(report["limitations"], [message])
+
+    def test_every_configuration_diagnostic_is_kept_with_type_errors(self):
+        first = 'Ignoring path "/a" in "include" array because it is not relative.'
+        second = 'Config contains unrecognized setting "typo".'
+        report = self.report(1, pyright_payload(), stderr=f"{first}\n{second}\r\n")
+        self.assertEqual(report["outcome"], "findings")
+        self.assertEqual(report["limitations"], [first, second])
+
+    def test_configuration_diagnostics_are_bounded_but_counted(self):
+        stderr = "".join(
+            f'Index {index} of "include" array should be a string.\n'
+            for index in range(static.MAX_CONFIG_LIMITATIONS + 4)
+        )
+        report = self.report(0, pyright_payload(errors=0), stderr=stderr)
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(len(report["limitations"]), static.MAX_CONFIG_LIMITATIONS + 1)
+        self.assertIn("4 further", report["limitations"][-1])
+
+    def test_ordinary_stderr_does_not_limit_a_clean_run(self):
+        stderr = (
+            "Downloading pyright (5.9MiB)\n"
+            "Installed 5 packages in 5.68s\n"
+            "No configuration file found.\n"
+            "Config files are described in the documentation.\n"
+        )
+        report = self.report(0, pyright_payload(errors=0), stderr=stderr)
+        self.assertEqual(report["outcome"], "clean")
+        self.assertEqual(report["limitations"], [])
 
     def test_native_diagnostics_and_version_are_preserved(self):
         report = self.report(1, pyright_payload())
@@ -365,6 +500,17 @@ class PyrightSemanticsTests(unittest.TestCase):
                 if len(raw.encode("utf-8")) > static.MAX_NATIVE_BYTES:
                     self.assertTrue(report["native_truncated"])
                     self.assertIsNone(report["native_json"])
+
+    def test_missing_pyright_non_error_diagnostics_fail_closed(self):
+        for count_field in ("warningCount", "informationCount"):
+            with self.subTest(count_field=count_field):
+                payload = json.loads(pyright_payload(errors=0, files=2))
+                payload["summary"][count_field] = 1
+                report = self.report(0, json.dumps(payload), level="error")
+                self.assertEqual(report["outcome"], "failure")
+                self.assertEqual(report["reason"], "pyright_report_unavailable")
+                self.assertEqual(report["exit_code"], 0)
+                self.assertEqual(report["native_json"], payload)
 
     def test_fatal_error_preserves_available_diagnostics_without_passing(self):
         report = self.report(2, pyright_payload(errors=1, files=1))
@@ -460,6 +606,33 @@ class PylintSemanticsTests(unittest.TestCase):
     def test_failure_bit_wins_over_a_finding_bit(self):
         report = self.report(2 | 8, pylint_payload())
         self.assertEqual(report["outcome"], "failure")
+
+    def test_unparsable_target_is_not_a_complete_duplicate_scan(self):
+        # Observed with pinned 4.1.3 under `--disable=all --enable=duplicate-code`:
+        # an unparsable target still reports E0001, exits 2|8 and the R0801 for
+        # the parsable files is kept next to it.
+        payload = json.loads(pylint_payload("src/b.py"))
+        payload.insert(
+            0,
+            {
+                "type": "error",
+                "module": "c",
+                "obj": "",
+                "line": 1,
+                "column": 12,
+                "path": "src/c.py",
+                "symbol": "syntax-error",
+                "message": "Parsing failed: 'invalid syntax (c, line 1)'",
+                "message-id": "E0001",
+            },
+        )
+        report = self.report(2 | 8, json.dumps(payload))
+        self.assertEqual(report["outcome"], "failure")
+        self.assertEqual(report["reason"], "pylint_execution_error")
+        self.assertEqual(
+            [item["rule"] for item in report["findings"]], ["E0001", "R0801"]
+        )
+        self.assertIn("E0001", static.findings_summary(report))
 
     def test_zero_is_clean_and_unknown_bits_are_failures(self):
         self.assertEqual(self.report(0, "[]")["outcome"], "clean")
@@ -562,6 +735,73 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("typed.py:6", summary)
         self.assertIn("reportReturnType", summary)
         self.assertIn("limitation:", summary)
+
+    @staticmethod
+    def warnings_then_error(warnings):
+        def diagnostic(severity, index, rule):
+            return {
+                "file": f"m{index}.py",
+                "severity": severity,
+                "message": f"{severity} {index}",
+                "range": {"start": {"line": index, "character": 0}},
+                "rule": rule,
+            }
+
+        diagnostics = [
+            diagnostic("warning", index, "reportUnusedImport")
+            for index in range(warnings)
+        ] + [diagnostic("error", warnings, "reportArgumentType")]
+        return json.dumps(
+            {
+                "version": static.SCANNER_VERSIONS["pyright"],
+                "generalDiagnostics": diagnostics,
+                "summary": {
+                    "filesAnalyzed": warnings + 1,
+                    "errorCount": 1,
+                    "warningCount": warnings,
+                    "informationCount": 0,
+                },
+            }
+        )
+
+    def test_decisive_error_survives_both_truncation_levels(self):
+        # 10 and 99 fit the summary and report; 11, 100 and 101 need one or both
+        # cuts, and the only error is the last native diagnostic.
+        for warnings in (10, 11, 99, 100, 101, 250):
+            with self.subTest(warnings=warnings):
+                report = static.static_report(
+                    static.pyright_policy("."),
+                    1,
+                    native_raw=self.warnings_then_error(warnings),
+                )
+                total = warnings + 1
+                self.assertEqual(report["outcome"], "findings")
+                self.assertEqual(report["finding_count"], total)
+                self.assertEqual(report["findings"][0]["severity"], "error")
+                self.assertEqual(
+                    report["omitted_findings"], max(0, total - static.MAX_FINDINGS)
+                )
+                summary = static.findings_summary(report)
+                self.assertIn(f"m{warnings}.py", summary)
+                self.assertIn("reportArgumentType", summary)
+                shown = min(total, static.MAX_SUMMARY_FINDINGS)
+                if total > shown:
+                    self.assertIn(
+                        f"{total - shown} additional findings omitted", summary
+                    )
+                else:
+                    self.assertNotIn("additional findings omitted", summary)
+
+    def test_severity_order_is_stable_within_one_severity(self):
+        report = static.static_report(
+            static.pyright_policy("."),
+            1,
+            native_raw=self.warnings_then_error(3),
+        )
+        self.assertEqual(
+            [item["path"] for item in report["findings"]],
+            ["m3.py", "m0.py", "m1.py", "m2.py"],
+        )
 
     def test_finding_free_failure_still_shows_native_output(self):
         report = static.static_report(
@@ -667,11 +907,6 @@ class StdoutJsonChannelTests(unittest.TestCase):
         class FakeContainer:
             def __init__(self, payload_by_tool):
                 self._payload = payload_by_tool
-                self.mounted_caches = []
-
-            def with_mounted_cache(self, target, *args, **kwargs):
-                self.mounted_caches.append(target)
-                return self
 
             def with_exec(self, args, **kwargs):
                 calls.append(list(args))
@@ -750,15 +985,12 @@ class StdoutJsonChannelTests(unittest.TestCase):
                         ci._run_static(
                             object(),
                             "3.14",
-                            static.pyright_policy("src"),
+                            static.pyright_policy("src", level="error"),
                         )
                     )
                 self.assertEqual(
                     mock_uv.call_args.kwargs.get("system_packages"),
                     ("libatomic1",),
-                )
-                self.assertIn(
-                    "/root/.cache/pyright-python", pyright_container.mounted_caches
                 )
                 self.assertEqual(rep_pyright["outcome"], "findings")
                 self.assertTrue(rep_pyright["native_json_available"])
@@ -768,6 +1000,8 @@ class StdoutJsonChannelTests(unittest.TestCase):
                 self.assertEqual(rep_pyright["findings"][0]["rule"], "reportReturnType")
                 self.assertEqual(len(calls), 1)
                 self.assertIn("--outputjson", calls[0])
+                self.assertNotIn("--level", calls[0])
+                self.assertIn(f"nodejs-wheel=={static.PYRIGHT_NODE_VERSION}", calls[0])
 
                 # Pylint stdout JSON:
                 calls.clear()
@@ -785,7 +1019,6 @@ class StdoutJsonChannelTests(unittest.TestCase):
                         )
                     )
                 self.assertEqual(mock_uv.call_args.kwargs.get("system_packages"), ())
-                self.assertEqual(pylint_container.mounted_caches, [])
                 self.assertEqual(rep_pylint["outcome"], "findings")
                 self.assertEqual(rep_pylint["reason"], "duplicate_code_found")
                 self.assertTrue(rep_pylint["native_json_available"])
@@ -928,13 +1161,10 @@ class SourceBoundaryTests(unittest.TestCase):
         )
         for weaver_method in ("weaver_registry", "weaver_live", "weaver_terminal"):
             self.assertIn("WEAVER_DEFAULT_EXCLUDES", methods[weaver_method])
-        # P2-01: system_packages installs libatomic1 inside _uv_container before mounting source
+        # The scanner and native version fixture prepare the same Node runtime.
         self.assertIn("system_packages", methods["_uv_container"])
-        self.assertIn("libatomic1", methods["_run_static"])
-        self.assertIn("libatomic1", methods["_static_fixture_versions"])
-        self.assertIn(
-            "engineering-ci-pyright-node", methods["_static_fixture_versions"]
-        )
+        self.assertIn("_PYRIGHT_SYSTEM_PACKAGES", methods["_run_static"])
+        self.assertIn("_PYRIGHT_SYSTEM_PACKAGES", methods["_static_fixture_versions"])
         uv_src = methods["_uv_container"]
         self.assertLess(uv_src.index("system_packages"), uv_src.index('"/workspace"'))
 

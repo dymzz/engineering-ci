@@ -1347,7 +1347,7 @@ def _resolve_new_ref_baseline(
     return push_cfg.new_ref_baseline
 
 
-def parse_pre_push_stdin(text, *, error_type=GitSourceError):
+def parse_pre_push_stdin(text, *, error_type: type[ValueError] = GitSourceError):
     """Parse Git pre-push hook 4-tuple lines into structured ref updates."""
     updates = []
     for raw_line in text.splitlines():
@@ -1371,7 +1371,9 @@ def parse_pre_push_stdin(text, *, error_type=GitSourceError):
     return updates
 
 
-def _normalize_push_ref(item, default_baseline=None, *, error_type=GitSourceError):
+def _normalize_push_ref(
+    item, default_baseline=None, *, error_type: type[ValueError] = GitSourceError
+):
     if isinstance(item, dict):
         before = item.get("remote_oid", item.get("before"))
         after = item.get("local_oid", item.get("after"))
@@ -1844,7 +1846,12 @@ def changeset(
 
 
 def changeset_multi(
-    root, refs, *, new_ref_baseline=None, config=None, error_type=GitSourceError
+    root,
+    refs,
+    *,
+    new_ref_baseline=None,
+    config=None,
+    error_type: type[ValueError] = GitSourceError,
 ):
     """Union of several push ref updates; execution still requires per-ref runs."""
     root = Path(root)
