@@ -1769,6 +1769,38 @@ def test_p3_single_profile_parse_and_single_odb_replay_in_verify_plan_projection
     assert replay_calls == 1
 
 
+def test_automatic_selected_without_native_graph_is_unverifiable():
+    plan = {
+        "git": {"snapshot": "worktree"},
+        "selection": {
+            "status": "targeted",
+            "tests": ["tests.test_core"],
+            "full_tests": False,
+            "escalated": False,
+            "decision_origin": "automatic",
+        },
+        "inputs": {"tach": {"graph_status": "declared_toml"}},
+    }
+    assert (
+        planning_verification._independently_verify_single_source_tach(plan, root=None)
+        == "unverifiable"
+    )
+    explicit = json.loads(json.dumps(plan))
+    explicit["selection"]["decision_origin"] = "explicit"
+    assert (
+        planning_verification._independently_verify_single_source_tach(
+            explicit, root=None
+        )
+        == "not_applicable"
+    )
+    full = json.loads(json.dumps(plan))
+    full["selection"]["full_tests"] = True
+    assert (
+        planning_verification._independently_verify_single_source_tach(full, root=None)
+        == "not_applicable"
+    )
+
+
 def test_native_map_rejects_distinct_raw_paths_that_normalize_together():
     merged = planning_scope._normalize_native_tach_map(
         json.dumps({r"src\pkg\core.py": [r"src\pkg\app.py"]})

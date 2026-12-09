@@ -487,7 +487,13 @@ def plan(
     ):
         same_worktree = (
             observed_graph.source_content_id
-            == planning_scope._live_source_content_id(Path(root))
+            == planning_scope._live_source_content_id(
+                Path(root),
+                roots=observed_graph.source_roots or (config.src_root,),
+                tests_dir=config.tests_dir,
+                tach_path=observed_graph.tach_path,
+                exclude=observed_graph.exclude,
+            )
         )
     if (
         isinstance(observed_graph, ImpactGraphObservation)
@@ -512,6 +518,7 @@ def plan(
             config.tach,
             src_root=config.src_root,
             tree=obs_tree,
+            tests_dir=config.tests_dir,
             use_native_cli=use_native_tach,
             tach_executable=tach_executable,
             runner=tach_runner,
@@ -530,6 +537,7 @@ def plan(
 
     per_ref_entries = ()
     per_ref_scopes = None
+    decision_origin = "automatic"
     if is_multi:
         prior_sels = getattr(selection, "per_ref_selections", ())
         per_ref_full = (
@@ -580,6 +588,7 @@ def plan(
                 config.tach,
                 src_root=config.src_root,
                 tree=None,
+                tests_dir=config.tests_dir,
                 use_native_cli=False,
             )
         scope = planning_scope.check_scope(
@@ -620,6 +629,7 @@ def plan(
         if selection.config_digest is None:
             explicit_selection = dc_replace(selection, checks=tuple(config.checks))
             recorded_selection = None
+            decision_origin = "explicit"
         decision = planning_scope.evaluate_scope(
             selection.changeset,
             config,
@@ -828,12 +838,18 @@ def plan(
         "weaver_prefixes": weaver_prefixes_map,
         "coverage_required": config.coverage_required,
         "tach_graph_validation": graph,
-        # Selecting the Tach hygiene check does not make it a pre-execution
-        # predecessor of pytest. No dependency edge in this plan establishes
-        # that obligation; a caller may still set the field when a real
-        # pre_execution_pass edge exists. The execution gate only enforces a
-        # value that is actually present.
-        "requires_tach_check": False,
+        "decision_origin": decision_origin,
+        # A Tach hygiene check is not a pytest precondition unless a real
+        # pre_execution_pass edge says so. The execution gate reads this field;
+        # it is not inferred from check applicability.
+        "requires_tach_check": any(
+            edge.get("dependency_kind") == "pre_execution_pass"
+            and edge.get("requires_pass") is True
+            and (edge.get("producer_ref") or {}).get("name") == "tach"
+            and (edge.get("producer_ref") or {}).get("kind") == "check"
+            and (edge.get("consumer_ref") or {}).get("kind") == "tests"
+            for edge in active_edges
+        ),
         "reasons": {
             name: list(items) for name, items in sorted(final_selection.reasons.items())
         },

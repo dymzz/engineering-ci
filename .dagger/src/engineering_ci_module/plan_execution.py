@@ -1274,7 +1274,7 @@ async def _execute_dag(
                     and p_ref["kind"] != "prerequisite_action"
                 ):
                     reason = "data_check_producer_unsupported"
-                    _blocked, _failure, closure = (
+                    blocked, failure, closure = (
                         dependency_contract.project_blocked_edge(
                             producer_ref=p_ref,
                             consumer_ref=edge["consumer_ref"],
@@ -1283,7 +1283,9 @@ async def _execute_dag(
                             data=True,
                         )
                     )
-                    record_data_failure(p_ref, edge, reason)
+                    block_reasons.append(reason)
+                    blocked_by.append(blocked)
+                    data_failures.append(failure)
                     closure_records.append(closure)
                     continue
                 producer_root = (

@@ -2086,6 +2086,46 @@ def _record_tach_verification(
     return status
 
 
+def _independent_changed_paths(
+    root: Path | str, git: Mapping[str, Any]
+) -> set[str] | None:
+    """Changed paths from Git itself. None when this snapshot cannot be listed."""
+    snapshot = git.get("snapshot")
+    base = git.get("base_commit") or git.get("base_ref")
+    head = git.get("head_commit") or git.get("head_ref")
+    if (
+        snapshot in {"commit", "push"}
+        and isinstance(base, str)
+        and isinstance(head, str)
+    ):
+        listed = git_source.run_git_text(
+            root, "diff", "--name-only", "--no-renames", base, head
+        )
+    elif snapshot == "worktree" and isinstance(base, str) and base:
+        listed = git_source.run_git_text(
+            root, "diff", "--name-only", "--no-renames", base
+        )
+    else:
+        return None
+    if listed.returncode != 0:
+        return None
+    names = {
+        line.replace("\\", "/") for line in listed.stdout.splitlines() if line.strip()
+    }
+    if snapshot == "worktree":
+        untracked = git_source.run_git_text(
+            root, "ls-files", "--others", "--exclude-standard"
+        )
+        if untracked.returncode != 0:
+            return None
+        names.update(
+            line.replace("\\", "/")
+            for line in untracked.stdout.splitlines()
+            if line.strip()
+        )
+    return names
+
+
 def _independently_verify_single_source_tach(
     plan: Mapping[str, Any],
     *,
@@ -2120,17 +2160,21 @@ def _independently_verify_single_source_tach(
     claims_native = (
         isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
     )
-    if not claims_native:
+    explicit = chosen.get("decision_origin") == "explicit"
+    if not selected_mode or explicit:
+        if not claims_native or explicit:
+            return _record_tach_verification(
+                _handoff_sink, "not_applicable", "no_native_replay_obligation"
+            )
+    elif not claims_native:
+        # Automatic selected impact without a native graph is missing proof,
+        # not a case with no proof obligation.
         return _record_tach_verification(
-            _handoff_sink, "not_applicable", "no_native_impact_decision"
+            _handoff_sink, "unverifiable", "native_graph_not_bound"
         )
     if root is None:
         return _record_tach_verification(
             _handoff_sink, "unverifiable", "root_unavailable"
-        )
-    if not isinstance(tach, Mapping) or not claims_native:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "native_graph_not_bound"
         )
     tach_path = tach.get("path") if isinstance(tach.get("path"), str) else "tach.toml"
     # Tree vs worktree follows the Plan git snapshot, not the self-reported
@@ -2149,6 +2193,11 @@ def _independently_verify_single_source_tach(
         tach_path,
         src_root=src_root,
         tree=tree,
+        tests_dir=(
+            chosen.get("tests_dir")
+            if isinstance(chosen.get("tests_dir"), str)
+            else "tests"
+        ),
         use_native_cli=True,
         tach_executable=tach_executable,
         runner=tach_runner,
@@ -2188,6 +2237,16 @@ def _independently_verify_single_source_tach(
     if not changeset.complete:
         return _record_tach_verification(
             _handoff_sink, "unverifiable", "changeset_incomplete"
+        )
+    actual_paths = _independent_changed_paths(root, git)
+    if actual_paths is None:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "comparison_scope_unreadable"
+        )
+    declared_paths = set(changeset.paths) | set(changeset.deleted_paths)
+    if actual_paths != declared_paths:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "comparison_scope_mismatch"
         )
     try:
         replayed = planning_scope.select(

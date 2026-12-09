@@ -881,6 +881,7 @@ def observe_tach_impact_graph(
     *,
     src_root: str = "src",
     tree: str | None = None,
+    tests_dir: str = "tests",
     use_native_cli: bool = False,
     tach_executable: str | Sequence[str] = "tach",
     runner: Callable[..., Any] | None = None,
@@ -969,6 +970,18 @@ def observe_tach_impact_graph(
         "git_odb_blob"
         if tree is not None
         else ("worktree" if (root_path / ".git").exists() else "materialized_dir")
+    )
+    # Identity is taken before the tool runs, over the roots this observation uses.
+    live_content_id = (
+        _live_source_content_id(
+            root_path,
+            roots=source_roots or (src_root,),
+            tests_dir=tests_dir,
+            tach_path=rel,
+            exclude=exclude,
+        )
+        if tree is None
+        else None
     )
 
     if use_native_cli:
@@ -1149,29 +1162,47 @@ def observe_tach_impact_graph(
         reason=reason,
         tree=tree,
         source_origin=source_origin,
-        source_content_id=(
-            _live_source_content_id(root_path) if tree is None else None
-        ),
+        source_content_id=live_content_id,
     )
 
 
-def _live_source_content_id(root: Path) -> str | None:
-    """Content identity of the Source trees a Tach graph can actually read.
+def _live_source_content_id(
+    root: Path,
+    *,
+    roots: Sequence[str] = (),
+    tests_dir: str = "tests",
+    tach_path: str = "tach.toml",
+    exclude: Sequence[str] = (),
+) -> str | None:
+    """Content identity of the configured Source roots and test directory.
 
-    Immutable Git trees use their OID instead. This does not walk ``.venv`` or
-    other non-source directories.
+    Computed from the same roots, excludes and tach path the graph uses.
+    Immutable Git trees keep their OID instead of this scan.
     """
+    prefixes: list[str] = []
+    for item in (*roots, tests_dir):
+        norm = _normalized(str(item)).strip("/")
+        if norm and norm not in prefixes:
+            prefixes.append(norm)
+    excluded = tuple(_normalized(item).strip("/") for item in exclude if item)
     paths: list[str] = []
-    for prefix in ("src", "tests", ".dagger"):
+    for prefix in prefixes:
         base = root / prefix
+        if base.is_file():
+            paths.append(prefix)
+            continue
         if not base.is_dir():
             continue
         for path in base.rglob("*"):
-            if path.is_file() and ".git" not in path.parts:
-                paths.append(path.relative_to(root).as_posix())
-    for name in ("tach.toml", ".tach.toml"):
-        if (root / name).is_file():
-            paths.append(name)
+            if not path.is_file() or ".git" in path.parts:
+                continue
+            rel = path.relative_to(root).as_posix()
+            if any(rel == item or rel.startswith(item + "/") for item in excluded):
+                continue
+            paths.append(rel)
+    tach_norm = _normalized(tach_path)
+    if tach_norm and (root / tach_norm).is_file() and tach_norm not in paths:
+        paths.append(tach_norm)
     if not paths:
         return None
     inventory = source_inventory.observe_members(
@@ -1285,6 +1316,7 @@ def resolve_impact(
                 config.tach,
                 src_root=config.src_root,
                 tree=exec_tree,
+                tests_dir=config.tests_dir,
                 use_native_cli=use_native_tach,
                 tach_executable=tach_executable,
                 runner=tach_runner,
@@ -1309,6 +1341,7 @@ def resolve_impact(
             config.tach,
             src_root=config.src_root,
             tree=None,
+            tests_dir=config.tests_dir,
             use_native_cli=use_native_tach,
             tach_executable=tach_executable,
             runner=tach_runner,
@@ -3224,6 +3257,7 @@ def ref_source_snapshot(
                         config.tach,
                         src_root=config.src_root,
                         tree=tree,
+                        tests_dir=config.tests_dir,
                         use_native_cli=use_native_tach,
                         tach_executable=tach_executable,
                         runner=tach_runner,
@@ -3555,6 +3589,7 @@ def verify_materialized_source_snapshot(
             mat_path,
             sel_cfg.tach,
             src_root=sel_cfg.src_root,
+            tests_dir=sel_cfg.tests_dir,
             use_native_cli=require_native,
             tach_executable=tach_executable,
             runner=tach_runner,
