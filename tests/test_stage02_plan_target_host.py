@@ -1140,6 +1140,14 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
     assert plan_payload["inputs"]["tach"]["graph_status"] == "native_tach"
     assert plan_payload["inputs"]["tach"]["source_origin"] == "git_materialized_tree"
     plan_contract.validate(plan_payload, root=repo, tach_runner=runner)
+    unproven = planning_verification.verify_plan_projection(plan_payload)
+    assert unproven["status"] == "unverifiable"
+    assert unproven["tach_graph_verification"]["status"] == "unverifiable"
+    proven = planning_verification.verify_plan_projection(
+        plan_payload, root=repo, tach_runner=runner
+    )
+    assert proven["status"] == "verified"
+    assert proven["tach_graph_verification"]["status"] == "verified"
 
     # Independent single-Source verifier refuses a forged native graph that stays
     # internally digest-consistent but does not match Source re-observation.

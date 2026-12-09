@@ -473,15 +473,26 @@ def plan(
         selection.changeset.references
     )
 
-    # Reuse the Tach ImpactGraphObservation already captured by select() ONLY
-    # when its target tree, config path, status and native mode match the final
-    # effective inputs (preventing select/plan graph identity drift).
+    # Reuse a graph only when it is bound to the same immutable Tree, or to the
+    # same live content identity. tree=None is not an identity.
     observed_graph = getattr(selection, "impact_graph", None)
     tach_obs: ImpactGraphObservation | None = None
+    same_tree = bool(exec_tree) and getattr(observed_graph, "tree", None) == exec_tree
+    same_worktree = False
+    if (
+        not exec_tree
+        and isinstance(observed_graph, ImpactGraphObservation)
+        and observed_graph.tree is None
+        and observed_graph.source_content_id
+    ):
+        same_worktree = (
+            observed_graph.source_content_id
+            == planning_scope._live_source_content_id(Path(root))
+        )
     if (
         isinstance(observed_graph, ImpactGraphObservation)
         and observed_graph.tach_path == config.tach
-        and observed_graph.tree == exec_tree
+        and (same_tree or same_worktree)
         and observed_graph.status in {"declared_toml", "native_tach"}
         and (not use_native_tach or observed_graph.status == "native_tach")
     ):
@@ -616,7 +627,6 @@ def plan(
             selection_result=recorded_selection,
             explicit_selection=explicit_selection,
             full=selection.full_tests,
-            all_tests=getattr(selection, "resolved_all_tests", None),
             hygiene_config=loaded_hygiene,
             sources_config=loaded_sources,
             sources_identity=sources_identity,
@@ -822,13 +832,18 @@ def plan(
         "weaver_prefixes": weaver_prefixes_map,
         "coverage_required": config.coverage_required,
         "tach_graph_validation": graph,
-        # Only a bound Check result is a prerequisite the test gate can consume.
-        # not_executed is not a PASS and is not claimed as one; later proof uses
-        # the existing check/evidence path instead of forging this field.
+        # Obligation comes from the selected Tach check, not from whether a
+        # result happens to be present. Satisfaction stays on tach_graph_validation.
         "requires_tach_check": bool(
-            graph.get("status") not in {None, "not_executed"}
+            any(
+                isinstance(item, dict)
+                and item.get("name") == "tach"
+                and item.get("status") in {"selected", "unknown"}
+                for item in scope
+            )
             and final_selection.tests
             and not final_selection.full_tests
+            and not final_selection.escalated
         ),
         "reasons": {
             name: list(items) for name, items in sorted(final_selection.reasons.items())

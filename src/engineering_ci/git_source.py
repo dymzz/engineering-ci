@@ -1332,19 +1332,15 @@ def worktree_tree_refusal(root, expected_tree, *, git_runner=None):
 def _resolve_new_ref_baseline(
     config=None, *, remote_ref=None, local_ref=None, explicit_baseline=None
 ):
-    if explicit_baseline:
-        return explicit_baseline
-    push_cfg = getattr(config, "push", None)
-    if push_cfg is None:
-        return None
-    target_ref = str(remote_ref or local_ref or "")
-    if target_ref:
-        if target_ref in push_cfg.target_baselines:
-            return push_cfg.target_baselines[target_ref]
-        for pattern, baseline in push_cfg.target_baselines.items():
-            if pattern.endswith("/*") and target_ref.startswith(pattern[:-1]):
-                return baseline
-    return push_cfg.new_ref_baseline
+    """Pure push-baseline rule. Config loading stays with the caller."""
+    from .configuration.selection import resolve_new_ref_baseline
+
+    return resolve_new_ref_baseline(
+        config,
+        remote_ref=remote_ref,
+        local_ref=local_ref,
+        explicit_baseline=explicit_baseline,
+    )
 
 
 def parse_pre_push_stdin(text, *, error_type: type[ValueError] = GitSourceError):

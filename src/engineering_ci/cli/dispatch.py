@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .. import ci_applicability, git_source, selection
+from .. import ci_applicability, ci_check_inputs, git_source, selection
 from .._io import ReadContract, commit_bytes, observe_bytes
 from ..identity import wire as identity_wire
 from ..identity.wire_types.ci_plan_bundle_manifest_v1_schema import (
@@ -197,29 +197,41 @@ def _extract_applicability_facts(
         if isinstance(inv.get("gate"), str):
             entry["gate"] = inv["gate"]
         job_mapping.append(entry)
-    if all(
-        isinstance(item, Mapping)
-        and isinstance(item.get("job"), str)
-        and isinstance(item.get("dagger_check"), str)
-        and isinstance(item.get("name"), str)
-        and item.get("status") in {"applicable", "not_applicable"}
-        for item in raw_checks
-    ):
-        expected_invocations = ci_applicability._planned_invocations(
-            [dict(item) for item in raw_checks]
+    catalog = {check.name: check for check in ci_check_inputs.CI_CHECKS}
+    catalog_checks = []
+    for item in raw_checks:
+        if not isinstance(item, Mapping):
+            raise DispatchError("plan_bundle_applicability_invalid")
+        spec = catalog.get(item.get("name"))
+        if spec is None or item.get("status") not in {"applicable", "not_applicable"}:
+            raise DispatchError("plan_bundle_applicability_invalid")
+        if "job" in item and item.get("job") != spec.job:
+            raise DispatchError("plan_bundle_applicability_invalid")
+        if "dagger_check" in item and item.get("dagger_check") != spec.dagger_check:
+            raise DispatchError("plan_bundle_applicability_invalid")
+        catalog_checks.append(
+            {
+                "name": spec.name,
+                "job": spec.job,
+                "dagger_check": spec.dagger_check,
+                "status": item["status"],
+            }
+        )
+    expected_invocations = ci_applicability._planned_invocations(catalog_checks)
+
+    def _planned_signature(item: Mapping[str, Any]) -> tuple[Any, ...]:
+        return (
+            item.get("job"),
+            tuple(item.get("checks") or ()),
+            bool(item.get("planned")),
+            item.get("entry_point"),
+            item.get("gate"),
         )
 
-        def _planned_signature(item: Mapping[str, Any]) -> tuple[Any, ...]:
-            return (
-                item.get("job"),
-                tuple(item.get("checks") or ()),
-                bool(item.get("planned")),
-            )
-
-        if [_planned_signature(item) for item in expected_invocations] != [
-            _planned_signature(item) for item in job_mapping
-        ]:
-            raise DispatchError("plan_bundle_applicability_invalid")
+    if [_planned_signature(item) for item in expected_invocations] != [
+        _planned_signature(item) for item in job_mapping
+    ]:
+        raise DispatchError("plan_bundle_applicability_invalid")
     candidate: Candidate = {
         "snapshot": layer2.get("snapshot"),
         "base_commit": layer2.get("base_commit"),

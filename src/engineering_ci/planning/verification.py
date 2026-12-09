@@ -1968,7 +1968,7 @@ def _validate_dependency_v2(
         if "output_ref" in edge:
             shape_edge["output_ref"] = edge["output_ref"]
         try:
-            dependency_contract.validate_edge_wire_shape(
+            shaped = dependency_contract.validate_edge_wire_shape(
                 shape_edge,
                 version=2,
                 allow_policy_only=True,
@@ -1995,10 +1995,8 @@ def _validate_dependency_v2(
                     edge.get("output_ref"), error_type=error_type
                 )
             raise
-        producer, consumer = edge.get("producer_ref"), edge.get("consumer_ref")
-        if not isinstance(producer, dict):
-            raise error_type("dependency_producer_invalid")
-        p_kind, p_name = producer.get("kind"), producer.get("name")
+        producer, consumer = shaped["producer_ref"], shaped["consumer_ref"]
+        p_kind, p_name = producer["kind"], producer["name"]
         if p_kind == "prerequisite_action":
             if not isinstance(p_name, str) or p_name not in names:
                 raise error_type("dependency_producer_invalid")
@@ -2023,50 +2021,22 @@ def _validate_dependency_v2(
             _validate_declaration_ref(edge, generator, error_type=error_type)
         else:
             raise error_type("dependency_producer_invalid")
-        if not isinstance(consumer, dict):
-            raise error_type("dependency_consumer_unsupported")
+        # Grammar already checked kind/consumer/condition values. Plan still
+        # requires the keys to be present and the consumer to be in scope.
+        if "requires_pass" not in edge or "output_ref" not in edge:
+            raise error_type("dependency_condition_unsupported")
         if kind == "policy_only":
-            if consumer != {"kind": "execution_report", "name": "prerequisites"}:
-                raise error_type("dependency_consumer_unsupported")
-            if (
-                edge.get("requires_pass") is not False
-                or "output_ref" not in edge
-                or edge["output_ref"] is not None
-            ):
-                raise error_type("dependency_condition_unsupported")
             if edge.get("execution_phase") != "post_check":
                 raise error_type("dependency_phase_unsupported")
             continue
         c_kind = consumer.get("kind")
-        valid_check_consumer = (
-            c_kind == "check"
-            and isinstance(consumer.get("name"), str)
-            and consumer["name"] in selected_checks
-            and set(consumer) == {"kind", "name"}
-        )
-        valid_artifact_consumer = kind == "data" and consumer == {
+        in_scope = c_kind == "check" and consumer.get("name") in selected_checks
+        artifact_consumer = kind == "data" and consumer == {
             "kind": "execution_report",
             "name": "artifacts",
         }
-        if not (
-            (c_kind == "tests" and set(consumer) == {"kind"})
-            or valid_check_consumer
-            or valid_artifact_consumer
-        ):
+        if c_kind != "tests" and not in_scope and not artifact_consumer:
             raise error_type("dependency_consumer_unsupported")
-        if kind == "pre_execution_pass":
-            if (
-                edge.get("requires_pass") is not True
-                or "output_ref" not in edge
-                or edge["output_ref"] is not None
-            ):
-                raise error_type("dependency_condition_unsupported")
-        else:
-            if type(edge.get("requires_pass")) is not bool:
-                raise error_type("dependency_condition_unsupported")
-            dependency_contract.validate_output_ref(
-                edge.get("output_ref"), error_type=error_type
-            )
         if edge.get("execution_phase") != "pre_execution":
             raise error_type("dependency_phase_unsupported")
         pre_pairs.append(
@@ -2205,39 +2175,16 @@ def _independently_verify_single_source_tach(
         return _record_tach_verification(
             _handoff_sink, "unverifiable", "selection_config_unavailable"
         )
-    paths = tuple(
-        path
-        for path in (git.get("changed_paths") or git.get("paths") or ())
-        if isinstance(path, str)
-    )
-    deleted = tuple(
-        path for path in (git.get("deleted_paths") or ()) if isinstance(path, str)
-    )
-    changeset = git_source.ChangeSet(
-        root=Path(root),
-        base_ref=str(git.get("base_ref") or ""),
-        head_ref=str(git.get("head_ref") or "HEAD"),
-        base_commit=git.get("base_commit")
-        if isinstance(git.get("base_commit"), str)
-        else None,
-        head_commit=git.get("head_commit")
-        if isinstance(git.get("head_commit"), str)
-        else None,
-        tree=git.get("tree") if isinstance(git.get("tree"), str) else None,
-        paths=paths,
-        worktree_dirty=bool(git.get("worktree_dirty")),
-        complete=True,
-        snapshot=str(git.get("snapshot") or "worktree"),
-        index_tree=git.get("index_tree")
-        if isinstance(git.get("index_tree"), str)
-        else None,
-        deleted_paths=deleted,
-    )
-    all_tests = (
-        tuple(tach.get("all_tests"))
-        if isinstance(tach.get("all_tests"), list)
-        else None
-    )
+    try:
+        changeset = planning_view.read_changeset(plan, root, error_type=error_type)
+    except error_type:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "changeset_unreadable"
+        )
+    if not changeset.complete:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "changeset_incomplete"
+        )
     try:
         replayed = planning_scope.select(
             changeset,
@@ -2245,7 +2192,6 @@ def _independently_verify_single_source_tach(
             root=root,
             full=False,
             tach_graph=observed,
-            all_tests=all_tests,
             use_native_tach=True,
             tach_executable=tach_executable,
             tach_runner=tach_runner,
@@ -2254,7 +2200,13 @@ def _independently_verify_single_source_tach(
         return _record_tach_verification(
             _handoff_sink, "unverifiable", "selection_replay_failed"
         )
-    if tuple(replayed.tests) != tuple(chosen.get("tests") or ()):
+    # Same test list with a different escalation/full/status is a different mode.
+    if (
+        tuple(replayed.tests) != tuple(chosen.get("tests") or ())
+        or bool(replayed.full_tests) != bool(chosen.get("full_tests"))
+        or bool(replayed.escalated) != bool(chosen.get("escalated"))
+        or replayed.status != chosen.get("status")
+    ):
         raise error_type("tach_selection_mismatch")
     return _record_tach_verification(_handoff_sink, "verified", None)
 
@@ -2379,13 +2331,22 @@ def verify_plan_projection(
             error_type=error_type,
         )
     )
+    tach_proof = handoff_sink.get("tach_graph_verification") or {
+        "status": "not_applicable"
+    }
+    handoff_status = handoff.get("status")
+    if tach_proof.get("status") == "unverifiable":
+        # A per-ref handoff of not_applicable must not promote an unproven
+        # single-Source graph into an overall verified admission.
+        overall = "unverifiable"
+    elif handoff_status in {"verified", "not_applicable"}:
+        overall = "verified"
+    else:
+        overall = handoff_status or "unknown"
     return {
-        "status": (
-            "verified"
-            if handoff.get("status") in {"verified", "not_applicable"}
-            else handoff.get("status", "unknown")
-        ),
+        "status": overall,
         "plan_schema_version": view.schema_version,
         "scope_source": view.scope_source,
         "per_ref_handoff": handoff,
+        "tach_graph_verification": tach_proof,
     }

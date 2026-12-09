@@ -619,6 +619,7 @@ class ImpactGraphObservation:
     reason: str | None = None
     tree: str | None = None
     source_origin: str = "worktree"
+    source_content_id: str | None = None
 
     def as_pair(self) -> tuple[tuple[str, ...], dict[str, list[str]]]:
         return self.modules, {k: list(v) for k, v in self.reverse.items()}
@@ -1142,7 +1143,23 @@ def observe_tach_impact_graph(
         reason=reason,
         tree=tree,
         source_origin=source_origin,
+        source_content_id=(
+            _live_source_content_id(root_path) if tree is None else None
+        ),
     )
+
+
+def _live_source_content_id(root: Path) -> str | None:
+    """Content identity of a mutable worktree. Immutable Git trees use their OID."""
+    inventory = source_inventory.observe_members(root, exclude_nested_git_dirs=True)
+    if getattr(inventory, "status", None) == "unavailable":
+        return None
+    try:
+        return source_inventory.content_id(
+            inventory, version=source_inventory.MEMBER_CONTENT_VERSION
+        )
+    except (OSError, ValueError):
+        return None
 
 
 def _is_ignored(path: str, config: Config) -> bool:
