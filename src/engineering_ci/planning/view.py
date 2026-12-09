@@ -426,12 +426,14 @@ def read_changeset(
     extra_paths: Sequence[str] = (),
     error_type: type[ValueError] = PlanViewError,
 ) -> git_source.ChangeSet:
-    """Reconstruct a ChangeSet from a Plan ``git`` payload without presence-based lies.
+    """Reconstruct a ChangeSet from a Plan ``git`` payload strictly from explicit facts.
 
-    When explicit ``comparison_status`` is present it is authoritative: an
-    ``incomplete`` comparison stays incomplete even if ``base_commit`` and
-    ``changed_paths`` exist. Legacy Plans without ``comparison_status`` keep
-    historical compatibility while refusing explicit error/unknown baselines.
+    ``comparison_status`` is authoritative and must be explicit; missing
+    ``comparison_status`` never infers ``complete=True`` from ``base_commit`` /
+    ``changed_paths`` presence. Contradictory combinations (such as
+    ``comparison_status="complete"`` alongside a non-empty ``comparison_reason`` /
+    ``error`` or an ``unknown`` / ``old_object_unavailable`` baseline) fail closed
+    to ``complete=False``.
     """
     if not isinstance(plan_or_git, Mapping):
         raise error_type("git_invalid")
@@ -450,42 +452,71 @@ def read_changeset(
     comparison_reason = git.get("comparison_reason")
     if comparison_reason is None and isinstance(git.get("error"), str):
         comparison_reason = git.get("error")
+    reason_str = (
+        comparison_reason.strip()
+        if isinstance(comparison_reason, str) and comparison_reason.strip()
+        else None
+    )
+    unknown_baseline = ref_action != "delete" and baseline_status in {
+        "unknown",
+        "old_object_unavailable",
+    }
 
     has_baseline = bool(git.get("base_commit") or git.get("base_tree"))
     if comparison_status is not None:
         if comparison_status == "deleted":
-            complete = ref_action == "delete"
-            error = None if complete else "plan_git_deleted_mismatch"
+            complete = ref_action == "delete" and reason_str is None
+            error = None if complete else (reason_str or "plan_git_deleted_mismatch")
         elif comparison_status == "complete":
-            complete = (has_baseline or ref_action == "delete") and has_changed
-            error = None if complete else (comparison_reason or "plan_git_incomplete")
+            complete = (
+                reason_str is None
+                and not unknown_baseline
+                and (has_baseline or ref_action == "delete")
+                and has_changed
+            )
+            error = (
+                None
+                if complete
+                else (
+                    reason_str
+                    or (
+                        "plan_git_baseline_unknown"
+                        if unknown_baseline
+                        else "plan_git_incomplete"
+                    )
+                )
+            )
         elif comparison_status == "incomplete":
             complete = False
-            error = (
-                str(comparison_reason)
-                if isinstance(comparison_reason, str) and comparison_reason
-                else "plan_git_incomplete"
-            )
+            error = reason_str or "plan_git_incomplete"
         else:
             complete = False
             error = "plan_git_comparison_status_unsupported"
     else:
-        # Legacy Plans without explicit comparison_status.
-        explicitly_incomplete = (
-            isinstance(comparison_reason, str) and bool(comparison_reason)
-        ) or (
-            ref_action != "delete"
-            and baseline_status in {"unknown", "old_object_unavailable"}
-        )
+        # Never infer complete=True from field presence for current Plans
+        # (schema_version >= 2) or bare git payloads without comparison_status.
+        # Only historical schema_version == 1 Plans (which pre-dated explicit
+        # comparison_status) retain their original v1 baseline/paths contract
+        # while still refusing explicit errors or unknown baselines.
+        is_legacy_v1 = "git" in plan_or_git and plan_or_git.get("schema_version") == 1
         complete = (
-            not explicitly_incomplete
+            is_legacy_v1
+            and reason_str is None
+            and not unknown_baseline
             and (has_baseline or ref_action == "delete")
             and has_changed
         )
         error = (
-            str(comparison_reason)
-            if isinstance(comparison_reason, str) and comparison_reason
-            else (None if complete else "plan_git_incomplete")
+            None
+            if complete
+            else (
+                reason_str
+                or (
+                    "plan_git_baseline_unknown"
+                    if unknown_baseline
+                    else "plan_git_comparison_status_missing"
+                )
+            )
         )
 
     deleted_scope_status = git.get("deleted_scope_status")

@@ -52,7 +52,7 @@ depends_on = ["engineering_ci.cli"]
 
 [[modules]]
 path = "engineering_ci.cli.dispatch"
-depends_on = ["engineering_ci._io", "engineering_ci.ci_applicability", "engineering_ci.git_source", "engineering_ci.identity.wire", "engineering_ci.planning.verification", "engineering_ci.selection"]
+depends_on = ["engineering_ci._io", "engineering_ci.ci_applicability", "engineering_ci.git_source", "engineering_ci.identity.wire", "engineering_ci.identity.wire_types", "engineering_ci.planning.verification", "engineering_ci.selection"]
 
 [[modules]]
 path = "engineering_ci.configuration"
@@ -132,7 +132,7 @@ depends_on = ["engineering_ci.hook_checks", "engineering_ci.hygiene", "engineeri
 
 [[modules]]
 path = "engineering_ci.hygiene"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.git_source", "engineering_ci._paths", "engineering_ci.configuration.binding", "engineering_ci.configuration.wire", "engineering_ci.identity.digest", "engineering_ci.identity.wire_types"]
+depends_on = ["engineering_ci.check_contract", "engineering_ci.git_source", "engineering_ci.native_checks", "engineering_ci._paths", "engineering_ci.configuration.binding", "engineering_ci.configuration.wire", "engineering_ci.identity.digest", "engineering_ci.identity.wire_types"]
 
 [[modules]]
 path = "engineering_ci.local_actions_handoff"
@@ -180,7 +180,7 @@ depends_on = ["engineering_ci.check_contract", "engineering_ci.configuration.sel
 
 [[modules]]
 path = "engineering_ci.planning.scope"
-depends_on = ["engineering_ci._io", "engineering_ci._paths", "engineering_ci.authority.records", "engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.sources", "engineering_ci.workflow_analysis"]
+depends_on = ["engineering_ci._io", "engineering_ci._paths", "engineering_ci.authority.records", "engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci.identity.time", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.sources", "engineering_ci.workflow_analysis"]
 
 [[modules]]
 path = "engineering_ci.planning.verification"
@@ -332,4 +332,4 @@ depends_on = ["engineering_ci.release.publishing", "engineering_ci.tools.securit
 
 [[modules]]
 path = "engineering_ci.workflow_analysis"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.source_inventory", "engineering_ci._io", "engineering_ci._paths"]
+depends_on = ["engineering_ci.check_contract", "engineering_ci.native_checks", "engineering_ci.source_inventory", "engineering_ci._io", "engineering_ci._paths"]

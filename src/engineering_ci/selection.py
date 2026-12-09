@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from collections.abc import Sequence
 from contextlib import ExitStack
 from importlib import metadata
 from pathlib import Path
@@ -362,7 +363,9 @@ def plan(
     sources_config_path=None,
     effective_profile=None,
     effective_profile_path=None,
-    use_native_tach=False,
+    use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner=None,
     independent_approval=None,
 ):
     """Machine-readable handoff shared by local CLI, Dagger and Actions."""
@@ -402,38 +405,49 @@ def plan(
         else None
     )
 
-    # Reuse the Tach ImpactGraphObservation already captured by select() when
-    # it matches config.tach (preventing select/plan graph identity drift).
+    exec_tree = getattr(selection.changeset, "execution_tree", None)
+    matching_obs = (
+        _matching_tree_observation(selection.tree_observations, root, exec_tree)
+        if exec_tree
+        else None
+    )
+    is_multi = selection.changeset.snapshot == "multi" and bool(
+        selection.changeset.references
+    )
+
+    # Reuse the Tach ImpactGraphObservation already captured by select() ONLY
+    # when its target tree, config path, status and native mode match the final
+    # effective inputs (preventing select/plan graph identity drift).
     observed_graph = getattr(selection, "impact_graph", None)
+    tach_obs: ImpactGraphObservation | None = None
     if (
         isinstance(observed_graph, ImpactGraphObservation)
         and observed_graph.tach_path == config.tach
-        and observed_graph.status != "unavailable"
+        and observed_graph.tree == exec_tree
+        and observed_graph.status in {"declared_toml", "native_tach"}
+        and (not use_native_tach or observed_graph.status == "native_tach")
     ):
         tach_obs = observed_graph
-    else:
+    elif not is_multi:
+        obs_tree = exec_tree if exec_tree else None
+        if obs_tree is not None and (
+            matching_obs is None or matching_obs.status != "complete"
+        ):
+            tree_check = planning_scope.observe_tree_members(root, obs_tree)
+            if tree_check is not None and tree_check.status == "complete":
+                matching_obs = tree_check
+            else:
+                obs_tree = None
         tach_obs = planning_scope.observe_tach_impact_graph(
             root,
             config.tach,
             src_root=config.src_root,
-            tree=None,
+            tree=obs_tree,
             use_native_cli=use_native_tach,
+            tach_executable=tach_executable,
+            runner=tach_runner,
         )
-    tach_graph = tach_obs.as_pair() if tach_obs.status != "unavailable" else None
-    tach_sha256 = (
-        tach_obs.tach_sha256 if tach_obs.tach_sha256 is not None else _digest(tach_path)
-    )
 
-    if (
-        selection.changeset.snapshot == "worktree"
-        and getattr(selection, "resolved_all_tests", None) is not None
-    ):
-        all_tests = selection.resolved_all_tests
-    else:
-        lookup = _pytest_source_lookup(root) if config.framework == "pytest" else None
-        all_tests = _test_modules(root, config.tests_dir, lookup)
-
-    graph = _graph_validation(selection, config, root, tach_validation)
     profile_changed = False
     if resolved_profile_path is not None:
         try:
@@ -445,43 +459,16 @@ def plan(
         if prof_rel is not None and prof_rel in set(selection.changeset.paths):
             profile_changed = True
 
-    decision = planning_scope.evaluate_scope(
-        selection.changeset,
-        config,
-        root,
-        selection_result=selection,
-        hygiene_config=loaded_hygiene,
-        sources_config=loaded_sources,
-        sources_identity=sources_identity,
-        config_path=config_path,
-        effective_profile_changed=profile_changed,
-    )
-    scope = list(decision.check_scope)
-    active_edges = decision.active_edges
-    effective_prereqs = decision.effective_prerequisites
-
-    declaration = {
-        "path": str(config_path),
-        "sha256": selected_config.identity.get("sha256"),
-    }
-    selected_by = (
-        "full"
-        if selection.full_tests
-        else "escalated"
-        if selection.escalated
-        else "targeted"
-    )
-    dep_contract = _build_dependency_contract(
-        active_edges,
-        effective_prereqs,
-        config,
-        declaration=declaration,
-        selected_by=selected_by,
-        reason=selection.escalation_reason,
-    )
     per_ref_entries = ()
     per_ref_scopes = None
-    if selection.changeset.snapshot == "multi" and selection.changeset.references:
+    if is_multi:
+        prior_sels = getattr(selection, "per_ref_selections", ())
+        per_ref_full = (
+            [bool(item.full_tests) for item in prior_sels]
+            if len(prior_sels) == len(selection.changeset.references)
+            else None
+        )
+        final_ref_sels: list[planning_scope.Selection] = []
         per_ref_entries, per_ref_scopes = per_ref_selections_and_scopes(
             selection.changeset.references,
             config,
@@ -490,8 +477,8 @@ def plan(
             hygiene_config=loaded_hygiene,
             sources_config=loaded_sources,
             sources_identity=sources_identity,
-            tach_graph=tach_obs if tach_obs.status != "unavailable" else None,
-            all_tests=all_tests,
+            tach_graph=None,
+            all_tests=None,
             config_path=config_path,
             hygiene_config_path=hygiene_config_path,
             sources_config_path=sources_config_path,
@@ -502,11 +489,173 @@ def plan(
             },
             content_version=source_inventory.MEMBER_CONTENT_VERSION,
             tree_observations=selection.tree_observations,
-            prior_per_ref_selections=getattr(selection, "per_ref_selections", ()),
+            prior_per_ref_selections=prior_sels,
+            use_native_tach=use_native_tach,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            per_ref_full=per_ref_full,
+            collect_selections=final_ref_sels,
         )
+        final_selection = planning_scope.aggregate_selection_from_per_ref(
+            selection.changeset,
+            config,
+            per_ref_entries,
+            per_ref_selections=final_ref_sels,
+            tree_observations=selection.tree_observations,
+        )
+        if final_selection.impact_graph is not None:
+            tach_obs = final_selection.impact_graph
+        elif tach_obs is None:
+            tach_obs = planning_scope.observe_tach_impact_graph(
+                root,
+                config.tach,
+                src_root=config.src_root,
+                tree=None,
+                use_native_cli=False,
+            )
+        scope = planning_scope.check_scope(
+            final_selection,
+            config,
+            root,
+            hygiene_config=loaded_hygiene,
+            sources_config=loaded_sources,
+            sources_identity=sources_identity,
+            config_path=config_path,
+            full=final_selection.full_tests,
+            effective_profile_changed=profile_changed,
+        )
+        active_checks = frozenset(
+            item["name"]
+            for item in scope[1:]
+            if item.get("status") in {"selected", "unknown"}
+        )
+        base_prereqs = (
+            final_selection.prerequisites
+            if final_selection.base_prerequisites is None
+            else final_selection.base_prerequisites
+        )
+        active_edges, effective_prereqs = dependency_contract.activate_edges(
+            config.dependency_edges,
+            final_selection.tests,
+            active_checks,
+            base_prereqs,
+            configured_prerequisites=config.prerequisites,
+        )
+    else:
+        assert tach_obs is not None
+        decision = planning_scope.evaluate_scope(
+            selection.changeset,
+            config,
+            root,
+            selection_result=selection,
+            full=selection.full_tests,
+            hygiene_config=loaded_hygiene,
+            sources_config=loaded_sources,
+            sources_identity=sources_identity,
+            config_path=config_path,
+            effective_profile_changed=profile_changed,
+            tach_graph=(
+                tach_obs
+                if tach_obs.status in {"declared_toml", "native_tach"}
+                else None
+            ),
+            tree_observation=matching_obs,
+            use_native_tach=use_native_tach,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+        )
+        final_selection = decision.selection
+        scope = list(decision.check_scope)
+        active_edges = decision.active_edges
+        effective_prereqs = decision.effective_prerequisites
+        if final_selection.impact_graph is not None:
+            tach_obs = final_selection.impact_graph
+
+    assert tach_obs is not None
+
+    tach_graph = (
+        tach_obs.as_pair()
+        if tach_obs.status in {"declared_toml", "native_tach"}
+        else None
+    )
+    tach_sha256 = (
+        tach_obs.tach_sha256 if tach_obs.tach_sha256 is not None else _digest(tach_path)
+    )
+
+    resolved_tests = final_selection.resolved_all_tests
+    if resolved_tests is not None:
+        all_tests: tuple[str, ...] = resolved_tests
+    elif is_multi and per_ref_entries:
+        per_ref_test_union = sorted(
+            {
+                str(test_name)
+                for entry in per_ref_entries
+                if entry.get("ref_action") != "delete"
+                for test_name in (
+                    (entry.get("source_snapshot_ref") or {}).get("tests_modules") or ()
+                )
+                if isinstance(test_name, str)
+            }
+        )
+        if per_ref_test_union or all(
+            entry.get("ref_action") == "delete"
+            or (entry.get("source_snapshot_ref") or {}).get("inventory_status")
+            == "complete"
+            for entry in per_ref_entries
+        ):
+            all_tests = tuple(per_ref_test_union)
+        else:
+            lookup = (
+                _pytest_source_lookup(root) if config.framework == "pytest" else None
+            )
+            all_tests = _test_modules(root, config.tests_dir, lookup)
+    elif (
+        matching_obs is not None and matching_obs.status == "complete" and not is_multi
+    ):
+        tree_lookup = (
+            planning_scope.pytest_source_lookup_from_members(matching_obs)
+            if config.framework == "pytest"
+            else None
+        )
+        tree_tests = planning_scope.tree_test_modules_from_members(
+            matching_obs, config.tests_dir, tree_lookup
+        )
+        if tree_tests is not None:
+            all_tests = tree_tests
+        else:
+            lookup = (
+                _pytest_source_lookup(root) if config.framework == "pytest" else None
+            )
+            all_tests = _test_modules(root, config.tests_dir, lookup)
+    else:
+        lookup = _pytest_source_lookup(root) if config.framework == "pytest" else None
+        all_tests = _test_modules(root, config.tests_dir, lookup)
+
+    graph = _graph_validation(final_selection, config, root, tach_validation)
+
+    declaration = {
+        "path": str(config_path),
+        "sha256": selected_config.identity.get("sha256"),
+    }
+    selected_by = (
+        "full"
+        if final_selection.full_tests
+        else "escalated"
+        if final_selection.escalated
+        else "targeted"
+    )
+    dep_contract = _build_dependency_contract(
+        active_edges,
+        effective_prereqs,
+        config,
+        declaration=declaration,
+        selected_by=selected_by,
+        reason=final_selection.escalation_reason,
+    )
     content_binding = (
-        worktree_content_binding(root, selection.changeset.paths)
-        if selection.changeset.snapshot == "worktree" and selection.changeset.paths
+        worktree_content_binding(root, final_selection.changeset.paths)
+        if final_selection.changeset.snapshot == "worktree"
+        and final_selection.changeset.paths
         else None
     )
     weaver_prefixes_map = {
@@ -514,7 +663,7 @@ def plan(
     }
     wf_digests = workflow_analysis.workflow_config_digests(root, config.workflow_checks)
     expected = expected_checks.derive_expected_checks(
-        selection.changeset,
+        final_selection.changeset,
         scope,
         config_path=config_path,
         selection_binding=selected_config,
@@ -541,6 +690,27 @@ def plan(
     }
     if tach_obs.graph_digest is not None:
         tach_input["graph_digest"] = tach_obs.graph_digest
+    if tach_obs.status == "native_tach":
+        tach_input["module_graph_digest"] = tach_obs.module_graph_digest
+        tach_input["file_graph_digest"] = tach_obs.file_graph_digest
+        tach_input["file_reverse"] = {
+            k: list(v) for k, v in sorted(tach_obs.file_reverse.items())
+        }
+        tach_input["source_roots"] = list(tach_obs.source_roots)
+        tach_input["exclude"] = list(tach_obs.exclude)
+        tach_input["tool_version"] = tach_obs.tool_version
+        tach_input["native_argv"] = list(tach_obs.native_argv)
+        tach_input["native_exit_code"] = tach_obs.native_exit_code
+        tach_input["native_stdout_sha256"] = tach_obs.native_stdout_sha256
+        tach_input["source_origin"] = tach_obs.source_origin
+    elif tach_obs.status == "native_tach_failed":
+        tach_input["native_tach_status"] = tach_obs.native_tach_status
+        tach_input["reason"] = tach_obs.reason
+        tach_input["tool_version"] = tach_obs.tool_version
+        tach_input["native_argv"] = list(tach_obs.native_argv)
+        tach_input["native_exit_code"] = tach_obs.native_exit_code
+        tach_input["native_stderr"] = tach_obs.native_stderr
+        tach_input["source_origin"] = tach_obs.source_origin
     if tach_graph is not None:
         tach_input["modules"] = list(tach_graph[0])
         tach_input["reverse"] = {k: list(v) for k, v in sorted(tach_graph[1].items())}
@@ -569,13 +739,13 @@ def plan(
             "profile_sha256"
         )
     selection_payload = {
-        "status": selection.status,
-        "tests": list(selection.tests),
-        "checks": list(selection.checks),
+        "status": final_selection.status,
+        "tests": list(final_selection.tests),
+        "checks": list(final_selection.checks),
         "prerequisites": sorted(effective_prereqs),
-        "escalated": selection.escalated,
-        "escalation_reason": selection.escalation_reason,
-        "full_tests": selection.full_tests,
+        "escalated": final_selection.escalated,
+        "escalation_reason": final_selection.escalation_reason,
+        "full_tests": final_selection.full_tests,
         "framework": config.framework,
         "tests_dir": config.tests_dir,
         "src_root": config.src_root,
@@ -586,7 +756,7 @@ def plan(
         "tach_graph_validation": graph,
         "requires_tach_check": True,
         "reasons": {
-            name: list(items) for name, items in sorted(selection.reasons.items())
+            name: list(items) for name, items in sorted(final_selection.reasons.items())
         },
     }
     if per_ref_entries:
@@ -594,22 +764,23 @@ def plan(
     for observed in (selected_config, bound_hygiene, bound_sources):
         if observed is not None and not observed.is_current():
             raise SelectionError("config_changed_during_read")
+    final_obs = final_selection.tree_observations or selection.tree_observations
     source_tree_id = (
         tree_content_id(
             root,
-            selection.changeset.execution_tree,
+            final_selection.changeset.execution_tree,
             version=source_inventory.MEMBER_CONTENT_VERSION,
             observation=_matching_tree_observation(
-                selection.tree_observations,
+                final_obs,
                 root,
-                selection.changeset.execution_tree,
+                final_selection.changeset.execution_tree,
             ),
         )
-        if selection.changeset.execution_tree
+        if final_selection.changeset.execution_tree
         else None
     )
     git_payload = planning_view.project_changeset(
-        selection.changeset,
+        final_selection.changeset,
         root=root,
         content_binding=content_binding,
         source_tree_id=source_tree_id,

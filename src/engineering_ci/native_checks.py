@@ -4,6 +4,10 @@ Domain adapters (``hygiene``, ``workflow_analysis``, Dagger static scanners)
 keep their own native tool invocation, argument grammar and platform rules;
 this module provides the shared typed input and fail-closed diagnostic summary
 boundary defined by ``CHK.adapters``.
+
+Module-level imports stay stdlib-only so minimal container scan bundles (such
+as ``workflow_analysis.repository_scan_package_sources``) can ship this module
+without pulling in ``identity`` or third-party schema dependencies.
 """
 
 from __future__ import annotations
@@ -11,9 +15,10 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from . import check_contract
+if TYPE_CHECKING:
+    from . import check_contract
 
 DiagnosticOutcome = Literal[
     "clean",
@@ -27,12 +32,16 @@ DiagnosticOutcome = Literal[
 
 @dataclass(frozen=True, slots=True)
 class NativeCheckInput:
-    """Bound per-check input snapshot derived from a ChangeSet and Definition."""
+    """Bound per-check execution input derived from Source, Config and Definition."""
 
     check_name: str
     check_id: str | None
     definition_version: int | None
     root: Path
+    source_tree: str | None
+    config_ref: Mapping[str, Any] | None
+    executable: str | None
+    argv: tuple[str, ...]
     changed_paths: tuple[str, ...]
     deleted_paths: tuple[str, ...]
     generated_input_paths: tuple[str, ...]
@@ -64,12 +73,18 @@ def resolve_native_check_input(
     *,
     root: Path | str,
     full: bool = False,
+    source_tree: str | None = None,
+    config_ref: Mapping[str, Any] | None = None,
+    executable: str | None = None,
+    argv: Sequence[str] = (),
     generated_input_paths: Sequence[str] = (),
     definition_version: int | None = None,
     require_registered: bool = False,
     extra: Mapping[str, Any] | None = None,
 ) -> NativeCheckInput:
-    """Resolve one typed native check input bound to its registered CheckDefinition."""
+    """Resolve one typed native check input bound to Source, Config and Definition."""
+    from . import check_contract
+
     if not isinstance(check_name, str) or not check_name:
         raise check_contract.CheckContractError("check_name_invalid")
     definition: check_contract.CheckDefinition | None
@@ -84,6 +99,19 @@ def resolve_native_check_input(
         sorted(str(path) for path in (getattr(changes, "deleted_paths", ()) or ()))
     )
     generated = tuple(sorted(str(path) for path in generated_input_paths))
+    resolved_tree = (
+        source_tree
+        if source_tree is not None
+        else (
+            getattr(changes, "execution_tree", None) or getattr(changes, "tree", None)
+        )
+    )
+    bound_argv = tuple(str(arg) for arg in argv)
+    resolved_exe = (
+        executable
+        if executable is not None
+        else (bound_argv[0] if bound_argv else None)
+    )
     return NativeCheckInput(
         check_name=check_name,
         check_id=definition.check_id if definition is not None else None,
@@ -91,6 +119,10 @@ def resolve_native_check_input(
             definition.definition_version if definition is not None else None
         ),
         root=Path(root),
+        source_tree=str(resolved_tree) if isinstance(resolved_tree, str) else None,
+        config_ref=dict(config_ref) if config_ref is not None else None,
+        executable=resolved_exe,
+        argv=bound_argv,
         changed_paths=changed,
         deleted_paths=deleted,
         generated_input_paths=generated,
@@ -112,24 +144,46 @@ def reduce_native_diagnostics(
     limitations: Sequence[str] = (),
     finding_exit_codes: Collection[int] = (1,),
     advisory_exit_codes: Collection[int] = (),
+    unavailable_exit_codes: Collection[int] = (),
     require_findings_on_finding_exit: bool = True,
     forbid_findings_on_zero: bool = True,
+    advisory_on_zero: bool = False,
+    findings_on_zero_outcome: Literal["failure", "advisory", "findings"] | None = None,
     malformed: bool = False,
     reason: str | None = None,
+    clean_reason: str | None = None,
+    finding_reason: str | None = None,
+    advisory_reason: str | None = None,
+    failure_reason: str | None = None,
+    unavailable_reason: str | None = None,
+    malformed_reason: str | None = None,
+    inconsistent_reason: str | None = None,
+    empty_findings_reason: str | None = None,
     evidence: Mapping[str, Any] | None = None,
 ) -> NativeDiagnosticSummary:
     """Reduce native tool exit code, structured findings and limitations fail-closed.
 
-    Malformed structured output never produces ``clean``, and a finding exit
-    code with zero structured findings fails closed when
-    ``require_findings_on_finding_exit`` is enabled.
+    Domain adapters configure their native exit and rc0+advisory semantics
+    explicitly:
+
+    - Malformed structured output never produces ``clean``.
+    - Tools that report findings or advisories on exit code ``0`` opt in via
+      ``advisory_on_zero=True`` or ``findings_on_zero_outcome``.
+    - Tools that treat exit code ``0`` with findings as inconsistent keep
+      ``forbid_findings_on_zero=True`` (the fail-closed default).
+    - Structured tools keep ``require_findings_on_finding_exit=True`` so a
+      finding exit code with zero parsed findings fails closed; raw-output
+      CLI tools (such as ``tach`` / ``vulture`` / ``lychee``) set it to
+      ``False`` while preserving exact exit codes and advisory rules.
     """
     if exit_code is not None and (type(exit_code) is not int or exit_code < 0):
-        raise check_contract.CheckContractError("native_exit_code_invalid")
+        raise ValueError("native_exit_code_invalid")
     normalized_findings = tuple(dict(item) for item in findings)
     normalized_limitations = tuple(str(item) for item in limitations if item)
     advisory_codes = set(advisory_exit_codes)
     finding_codes = set(finding_exit_codes)
+    unavailable_codes = set(unavailable_exit_codes)
+    ev = dict(evidence) if evidence is not None else {}
 
     if exit_code is None:
         return NativeDiagnosticSummary(
@@ -141,7 +195,7 @@ def reduce_native_diagnostics(
             limitations=normalized_limitations,
             malformed=bool(malformed),
             advisory=False,
-            evidence=dict(evidence) if evidence is not None else {},
+            evidence=ev,
         )
 
     if malformed:
@@ -149,37 +203,70 @@ def reduce_native_diagnostics(
             check_name=check_name,
             outcome="failure",
             exit_code=exit_code,
-            reason=reason or f"{check_name}_report_unavailable",
+            reason=reason or malformed_reason or f"{check_name}_report_unavailable",
             findings=normalized_findings,
             limitations=normalized_limitations,
             malformed=True,
             advisory=False,
-            evidence=dict(evidence) if evidence is not None else {},
+            evidence=ev,
         )
 
     if exit_code == 0:
-        if forbid_findings_on_zero and normalized_findings:
-            return NativeDiagnosticSummary(
-                check_name=check_name,
-                outcome="failure",
-                exit_code=0,
-                reason=reason or f"{check_name}_report_inconsistent",
-                findings=normalized_findings,
-                limitations=normalized_limitations,
-                malformed=True,
-                advisory=False,
-                evidence=dict(evidence) if evidence is not None else {},
-            )
+        if normalized_findings:
+            zero_policy = findings_on_zero_outcome
+            if zero_policy is None:
+                if advisory_on_zero:
+                    zero_policy = "advisory"
+                elif forbid_findings_on_zero:
+                    zero_policy = "failure"
+            if zero_policy == "advisory":
+                return NativeDiagnosticSummary(
+                    check_name=check_name,
+                    outcome="advisory",
+                    exit_code=0,
+                    reason=reason or advisory_reason or f"{check_name}_advisory",
+                    findings=normalized_findings,
+                    limitations=normalized_limitations,
+                    malformed=False,
+                    advisory=True,
+                    evidence=ev,
+                )
+            if zero_policy == "findings":
+                return NativeDiagnosticSummary(
+                    check_name=check_name,
+                    outcome="findings",
+                    exit_code=0,
+                    reason=reason or finding_reason or f"{check_name}_findings",
+                    findings=normalized_findings,
+                    limitations=normalized_limitations,
+                    malformed=False,
+                    advisory=False,
+                    evidence=ev,
+                )
+            if zero_policy == "failure":
+                return NativeDiagnosticSummary(
+                    check_name=check_name,
+                    outcome="failure",
+                    exit_code=0,
+                    reason=reason
+                    or inconsistent_reason
+                    or f"{check_name}_report_inconsistent",
+                    findings=normalized_findings,
+                    limitations=normalized_limitations,
+                    malformed=True,
+                    advisory=False,
+                    evidence=ev,
+                )
         return NativeDiagnosticSummary(
             check_name=check_name,
             outcome="clean",
             exit_code=0,
-            reason=reason or f"{check_name}_clean",
+            reason=reason or clean_reason or f"{check_name}_clean",
             findings=normalized_findings,
             limitations=normalized_limitations,
             malformed=False,
             advisory=False,
-            evidence=dict(evidence) if evidence is not None else {},
+            evidence=ev,
         )
 
     if exit_code in advisory_codes:
@@ -187,12 +274,25 @@ def reduce_native_diagnostics(
             check_name=check_name,
             outcome="advisory",
             exit_code=exit_code,
-            reason=reason or f"{check_name}_advisory",
+            reason=reason or advisory_reason or f"{check_name}_advisory",
             findings=normalized_findings,
             limitations=normalized_limitations,
             malformed=False,
             advisory=True,
-            evidence=dict(evidence) if evidence is not None else {},
+            evidence=ev,
+        )
+
+    if exit_code in unavailable_codes:
+        return NativeDiagnosticSummary(
+            check_name=check_name,
+            outcome="failure",
+            exit_code=exit_code,
+            reason=reason or unavailable_reason or "tool_unavailable",
+            findings=normalized_findings,
+            limitations=normalized_limitations,
+            malformed=False,
+            advisory=False,
+            evidence=ev,
         )
 
     if exit_code in finding_codes:
@@ -201,33 +301,35 @@ def reduce_native_diagnostics(
                 check_name=check_name,
                 outcome="failure",
                 exit_code=exit_code,
-                reason=reason or f"{check_name}_report_unavailable",
+                reason=reason
+                or empty_findings_reason
+                or f"{check_name}_report_unavailable",
                 findings=normalized_findings,
                 limitations=normalized_limitations,
                 malformed=True,
                 advisory=False,
-                evidence=dict(evidence) if evidence is not None else {},
+                evidence=ev,
             )
         return NativeDiagnosticSummary(
             check_name=check_name,
             outcome="findings",
             exit_code=exit_code,
-            reason=reason or f"{check_name}_findings",
+            reason=reason or finding_reason or f"{check_name}_findings",
             findings=normalized_findings,
             limitations=normalized_limitations,
             malformed=False,
             advisory=False,
-            evidence=dict(evidence) if evidence is not None else {},
+            evidence=ev,
         )
 
     return NativeDiagnosticSummary(
         check_name=check_name,
         outcome="failure",
         exit_code=exit_code,
-        reason=reason or f"{check_name}_execution_error",
+        reason=reason or failure_reason or f"{check_name}_execution_error",
         findings=normalized_findings,
         limitations=normalized_limitations,
         malformed=False,
         advisory=False,
-        evidence=dict(evidence) if evidence is not None else {},
+        evidence=ev,
     )

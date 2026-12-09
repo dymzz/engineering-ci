@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -4264,22 +4265,20 @@ def _scope_plan_for_pre_execution(
 
 
 def _pre_execution_check_item(scoped_plan, check_name):
-    selected = _selected_checks(scoped_plan)
-    matches = [item for item in selected if item.get("name") == check_name]
+    view = planning_view.read_plan_view(scoped_plan, error_type=ExecutionError)
+    matches = [item for item in view.eligible_checks if item.get("name") == check_name]
     if len(matches) == 1:
-        return matches[0], None
+        return dict(matches[0]), None
     if len(matches) > 1:
         raise ExecutionError("pre_execution_check_scope_ambiguous_or_missing")
-    sel = scoped_plan.get("selection") or {}
-    all_scope = sel.get("check_scope") or scoped_plan.get("check_scope") or ()
     non_sel = [
         item
-        for item in all_scope
-        if isinstance(item, dict) and item.get("name") == check_name
+        for item in view.check_scope
+        if isinstance(item, Mapping) and item.get("name") == check_name
     ]
     if len(non_sel) == 1:
         status = str(non_sel[0].get("status") or "unknown")
-        return non_sel[0], f"pre_execution_check_{status}"
+        return dict(non_sel[0]), f"pre_execution_check_{status}"
     raise ExecutionError("pre_execution_check_scope_ambiguous_or_missing")
 
 
@@ -5718,48 +5717,6 @@ def _check_evidence(item, name):
     return evidence or None
 
 
-def _tool_observation(
-    definition,
-    access_id,
-    *,
-    executable=None,
-    tool_id=None,
-    tool_id_source=None,
-    version=None,
-    artifact_sha256=None,
-):
-    """Observed evidence for a declared entry; unknown identity stays unknown."""
-    for requirement in definition.tool_requirements:
-        for alternative in requirement.alternatives:
-            if alternative.access_id == access_id:
-                # The namespace comes from the declaration; a verified
-                # ToolAsset identity and its source must be supplied by the
-                # executor, never copied from the declaration.
-                return check_contract.tool_ref(
-                    access_id,
-                    tool_id=tool_id,
-                    tool_id_source=tool_id_source,
-                    version=version,
-                    artifact_sha256=artifact_sha256,
-                    authority=alternative.authority,
-                    executable=executable,
-                )
-    raise check_contract.CheckContractError("result_tool_undeclared")
-
-
-def _observed_tool(definition, access_id, item):
-    # No executable and no native exit means the entry did not run; do not
-    # claim a tool observation for a not-executed or pre-execution result.
-    if item.get("executable") is None and item.get("exit_code") is None:
-        return None
-    return _tool_observation(
-        definition,
-        access_id,
-        executable=item.get("executable"),
-        version=item.get("tool_version"),
-    )
-
-
 def _result_origin_and_runner(execution_context):
     if execution_context == "dagger_export":
         return "host", "execution:dagger_export", "dagger"
@@ -5796,12 +5753,31 @@ def _inventory_result(
     )
     if requirement is None:
         raise check_contract.CheckContractError("result_tool_undeclared")
-    access_id = requirement.alternatives[0].access_id
+    inv_observed = {
+        "executable": inventory.get("tool"),
+        "exit_code": inventory.get("exit_code"),
+        "tool_id": inventory.get("tool_id"),
+        "tool_id_source": inventory.get("tool_id_source"),
+        "tool_version": inventory.get("tool_version"),
+        "artifact_sha256": inventory.get("artifact_sha256"),
+    }
+    if "access_id" in inventory:
+        inv_observed["access_id"] = inventory.get("access_id")
+    resolved_inv = check_contract.resolve_observed_tool(
+        definition,
+        inv_observed,
+        requirement=requirement,
+        fallback_access="inventory",
+    )
+    access_id = resolved_inv.access_id or "unknown:inventory"
     status = "passed" if inventory.get("exit_code") == 0 else "failed"
     evidence = {
         "stdout": inventory.get("stdout", ""),
         "stderr": inventory.get("stderr", ""),
     }
+    if resolved_inv.reason is not None:
+        evidence["tool_resolution_error"] = resolved_inv.reason
+        evidence["observed_access_id"] = inventory.get("access_id")
     observation = inventory.get("observation")
     if isinstance(observation, dict):
         evidence["observation"] = observation
@@ -5810,6 +5786,7 @@ def _inventory_result(
     if parent_execution_context is not None:
         evidence["execution_context"] = execution_context
         evidence["parent_execution_context"] = parent_execution_context
+    reason = resolved_inv.reason if status == "passed" else "git_inventory_failed"
     return check_contract.native_result(
         definition,
         source=source,
@@ -5821,10 +5798,10 @@ def _inventory_result(
         input_refs=[],
         rule_ref=rule,
         profile_ref=profile_ref,
-        tool=_tool_observation(definition, access_id, executable=inventory.get("tool")),
+        tool=resolved_inv.tool,
         evidence=evidence,
         baseline_ref=baseline,
-        reason=None if status == "passed" else "git_inventory_failed",
+        reason=reason,
     )
 
 
@@ -5867,8 +5844,6 @@ def _native_results(
         links_requirement = requirements.get("links")
         if inventory_requirement is None or links_requirement is None:
             raise check_contract.CheckContractError("result_tool_undeclared")
-        inventory_access = inventory_requirement.alternatives[0].access_id
-        links_access = links_requirement.alternatives[0].access_id
         inventory_result = _inventory_result(
             definition,
             item,
@@ -5884,6 +5859,28 @@ def _native_results(
             execution_context=execution_context,
             parent_execution_context=parent_execution_context,
         )
+        inv_tool = inventory_result.get("tool")
+        inv_ev = inventory_result.get("evidence") or {}
+        inventory_access = (
+            inv_tool.get("access_id")
+            if isinstance(inv_tool, Mapping) and inv_tool.get("access_id")
+            else (
+                inv_ev.get("observed_access_id")
+                if isinstance(inv_ev.get("observed_access_id"), str)
+                and inv_ev.get("observed_access_id")
+                else "unknown:inventory"
+            )
+        )
+        links_observed = dict(item)
+        if "links_access_id" in item:
+            links_observed["access_id"] = item.get("links_access_id")
+        resolved_links = check_contract.resolve_observed_tool(
+            definition,
+            links_observed,
+            requirement=links_requirement,
+            fallback_access="links",
+        )
+        links_access = resolved_links.access_id or "unknown:links"
         links_inputs = [
             {
                 "kind": "check_result",
@@ -5900,6 +5897,13 @@ def _native_results(
             and observation.get("execution_location") == "dagger_container"
         ):
             links_origin, links_runner = "dagger", "execution:dagger"
+        links_evidence = with_context(_check_evidence(item, name))
+        if resolved_links.reason is not None:
+            links_evidence = {
+                **(links_evidence or {}),
+                "tool_resolution_error": resolved_links.reason,
+                "observed_access_id": links_observed.get("access_id"),
+            }
         links_result = check_contract.native_result(
             definition,
             source=source,
@@ -5911,10 +5915,10 @@ def _native_results(
             input_refs=links_inputs,
             rule_ref=rule,
             profile_ref=profile_ref,
-            tool=_observed_tool(definition, links_access, item),
-            evidence=with_context(_check_evidence(item, name)),
+            tool=resolved_links.tool,
+            evidence=links_evidence,
             baseline_ref=baseline,
-            reason=item.get("reason"),
+            reason=item.get("reason") or resolved_links.reason,
         )
         return [inventory_result, links_result]
     requirement = (

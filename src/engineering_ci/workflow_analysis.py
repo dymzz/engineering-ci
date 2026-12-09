@@ -18,7 +18,7 @@ import tempfile
 import threading
 from pathlib import Path, PurePosixPath
 
-from . import source_inventory
+from . import native_checks, source_inventory
 from ._io import ReadContract, observe_bytes
 from ._paths import observe_member
 
@@ -30,6 +30,7 @@ def repository_scan_package_sources() -> dict[str, Path]:
         "engineering_ci/_io.py": pkg_dir / "_io.py",
         "engineering_ci/_paths.py": pkg_dir / "_paths.py",
         "engineering_ci/git_source.py": pkg_dir / "git_source.py",
+        "engineering_ci/native_checks.py": pkg_dir / "native_checks.py",
         "engineering_ci/source_inventory.py": pkg_dir / "source_inventory.py",
         "engineering_ci/workflow_analysis.py": pkg_dir / "workflow_analysis.py",
     }
@@ -868,35 +869,65 @@ FACTS = {
 
 
 def _classify_actionlint(exit_code, findings, envelope, limitations) -> tuple[str, str]:
-    if limitations:
-        return "failure", "actionlint_output_invalid"
-    if exit_code == 0 and findings:
-        return "failure", "actionlint_exit_status_inconsistent"
-    if exit_code == 0 and not findings:
-        return "clean", "no_workflow_problems"
-    if exit_code == 1 and findings:
-        return "findings", "workflow_problems_reported"
-    return "failure", "actionlint_execution_error"
+    summary = native_checks.reduce_native_diagnostics(
+        "actionlint",
+        exit_code=exit_code,
+        findings=findings,
+        limitations=limitations,
+        finding_exit_codes=(1,),
+        require_findings_on_finding_exit=True,
+        forbid_findings_on_zero=True,
+        malformed=bool(limitations),
+        clean_reason="no_workflow_problems",
+        finding_reason="workflow_problems_reported",
+        malformed_reason="actionlint_output_invalid",
+        inconsistent_reason="actionlint_exit_status_inconsistent",
+        empty_findings_reason="actionlint_execution_error",
+        failure_reason="actionlint_execution_error",
+    )
+    return summary.outcome, summary.reason
 
 
 def _classify_shellcheck(exit_code, findings, envelope, limitations) -> tuple[str, str]:
-    if limitations or not isinstance(envelope, dict):
-        return "failure", "shellcheck_execution_error"
-    if exit_code == 0 and not findings:
-        return "clean", "no_shell_problems"
-    if exit_code == 1 and findings:
-        return "findings", "shell_problems_reported"
-    return "failure", "shellcheck_execution_error"
+    summary = native_checks.reduce_native_diagnostics(
+        "shellcheck",
+        exit_code=exit_code,
+        findings=findings,
+        limitations=limitations,
+        finding_exit_codes=(1,),
+        require_findings_on_finding_exit=True,
+        forbid_findings_on_zero=True,
+        malformed=bool(limitations) or not isinstance(envelope, dict),
+        clean_reason="no_shell_problems",
+        finding_reason="shell_problems_reported",
+        malformed_reason="shellcheck_execution_error",
+        inconsistent_reason="shellcheck_execution_error",
+        empty_findings_reason="shellcheck_execution_error",
+        failure_reason="shellcheck_execution_error",
+    )
+    return summary.outcome, summary.reason
 
 
 def _classify_zizmor(exit_code, findings, envelope, limitations) -> tuple[str, str]:
-    if limitations or not isinstance(envelope, dict):
-        return "failure", "zizmor_execution_error"
-    if findings and exit_code != 127:
-        return "findings", "actions_security_findings_reported"
-    if exit_code == 0 and not findings:
-        return "clean", "no_security_findings"
-    return "failure", "zizmor_execution_error"
+    summary = native_checks.reduce_native_diagnostics(
+        "zizmor",
+        exit_code=exit_code,
+        findings=findings,
+        limitations=limitations,
+        finding_exit_codes=tuple(code for code in range(1, 256) if code != 127),
+        unavailable_exit_codes=(127,),
+        require_findings_on_finding_exit=True,
+        forbid_findings_on_zero=False,
+        findings_on_zero_outcome="findings",
+        malformed=bool(limitations) or not isinstance(envelope, dict),
+        clean_reason="no_security_findings",
+        finding_reason="actions_security_findings_reported",
+        malformed_reason="zizmor_execution_error",
+        unavailable_reason="zizmor_execution_error",
+        empty_findings_reason="zizmor_execution_error",
+        failure_reason="zizmor_execution_error",
+    )
+    return summary.outcome, summary.reason
 
 
 def _classify_powershell(exit_code, findings, envelope, limitations) -> tuple[str, str]:

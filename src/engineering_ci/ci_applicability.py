@@ -356,7 +356,7 @@ def _write_json(path, report):
     )
 
 
-def _write_github_output(path, report):
+def _write_github_output(path, report, *, extra_lines=()):
     lines = [
         f"{check['name'].replace('-', '_')}="
         f"{'true' if check['status'] == 'applicable' else 'false'}"
@@ -364,6 +364,7 @@ def _write_github_output(path, report):
     ]
     lines.append(f"candidate_status={report['layer_2_candidate']['status']}")
     lines.append("applicability=recorded")
+    lines.extend(extra_lines)
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -435,10 +436,11 @@ def _changes(root, args):
     )
 
 
-def main(argv=None):
+def build_parser(*, description=None):
     parser = argparse.ArgumentParser(
         prog="engineering-ci ci-applicability",
-        description=(
+        description=description
+        or (
             "Decide the planned native-check scope for a cumulative candidate; "
             "read-only and fail-closed"
         ),
@@ -457,6 +459,25 @@ def main(argv=None):
     parser.add_argument("--github-output")
     parser.add_argument("--summary")
     parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def _emit_outputs(args, report, *, extra_github_lines=()):
+    if args.output:
+        _write_json(args.output, report)
+    if args.github_output:
+        _write_github_output(args.github_output, report, extra_lines=extra_github_lines)
+    if args.summary:
+        with Path(args.summary).open("a", encoding="utf-8") as handle:
+            handle.write(_summary_markdown(report))
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+    else:
+        _print_summary(report)
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     root = Path(args.root)
     try:
@@ -474,15 +495,5 @@ def main(argv=None):
     except (ApplicabilityError, selection.SelectionError, OSError) as error:
         print(f"ci-applicability: {error}", file=sys.stderr)
         return 2
-    if args.output:
-        _write_json(args.output, report)
-    if args.github_output:
-        _write_github_output(args.github_output, report)
-    if args.summary:
-        with Path(args.summary).open("a", encoding="utf-8") as handle:
-            handle.write(_summary_markdown(report))
-    if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
-    else:
-        _print_summary(report)
+    _emit_outputs(args, report)
     return 0

@@ -401,6 +401,18 @@ def test_optional_legacy_snapshot_keeps_the_existing_binding_default(
         value["git"]["snapshot"] = None
     execution.validate_plan(value)
     monkeypatch.setattr(execution.selection, "_tree_of", lambda *a: "known-tree")
+    # Isolate from any enclosing Git checkout (e.g. pytest basetemp under a
+    # worktree when the host TEMP directory is not writable to Python).
+    monkeypatch.setattr(execution.selection, "_resolve_git_dir", lambda *a, **k: None)
+
+    def _no_enclosing_toplevel(root, *args, **kwargs):
+        from subprocess import CompletedProcess
+
+        if args[:2] == ("rev-parse", "--show-toplevel"):
+            return CompletedProcess(args=("git", *args), returncode=128, stdout="", stderr="")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(execution.selection, "_git", _no_enclosing_toplevel)
     assert execution._verify_execution_binding(value, tmp_path) == (True, None, tree)
 
 

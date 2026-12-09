@@ -30,9 +30,11 @@ from ..configuration.selection import (
     Config,
     SelectionError,
     fallback_hygiene_config,
+    normalize_config,
     parse_config_bytes,
 )
 from ..dependency import contract as dependency_contract
+from ..identity import time as identity_time
 from ..identity import wire as identity_wire
 
 AUTHORITATIVE_APPROVAL_SOURCES = frozenset(
@@ -590,17 +592,26 @@ def bind_test_targets(
 class ImpactGraphObservation:
     """Observed Tach module/file reverse-dependency graph with exact raw digest."""
 
-    status: Literal["native_tach", "declared_toml", "unavailable"]
+    status: Literal["native_tach", "declared_toml", "native_tach_failed", "unavailable"]
     modules: tuple[str, ...]
     reverse: dict[str, tuple[str, ...]]
     file_reverse: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    source_roots: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
     tach_path: str = "tach.toml"
     tach_sha256: str | None = None
+    module_graph_digest: str | None = None
+    file_graph_digest: str | None = None
     graph_digest: str | None = None
     tool_version: str | None = None
+    native_argv: tuple[str, ...] = ()
+    native_exit_code: int | None = None
+    native_stdout_sha256: str | None = None
+    native_stderr: str | None = None
     native_tach_status: str = "not_requested"
     reason: str | None = None
     tree: str | None = None
+    source_origin: str = "worktree"
 
     def as_pair(self) -> tuple[tuple[str, ...], dict[str, list[str]]]:
         return self.modules, {k: list(v) for k, v in self.reverse.items()}
@@ -623,7 +634,9 @@ class ImpactResolution:
     graph: ImpactGraphObservation | None
 
 
-def parse_tach_graph_text(text: str) -> tuple[tuple[str, ...], dict[str, list[str]]]:
+def parse_tach_config_text(
+    text: str,
+) -> tuple[tuple[str, ...], dict[str, list[str]], tuple[str, ...], tuple[str, ...]]:
     try:
         data = tomllib.loads(text)
     except ValueError:
@@ -631,6 +644,18 @@ def parse_tach_graph_text(text: str) -> tuple[tuple[str, ...], dict[str, list[st
     modules = data.get("modules", [])
     if not isinstance(modules, list):
         raise SelectionError("tach_config_invalid")
+    raw_roots = data.get("source_roots", [])
+    if not isinstance(raw_roots, list) or any(
+        not isinstance(item, str) or not item for item in raw_roots
+    ):
+        raise SelectionError("tach_config_invalid")
+    source_roots = tuple(_normalized(item).rstrip("/") or "." for item in raw_roots)
+    raw_exclude = data.get("exclude", [])
+    if not isinstance(raw_exclude, list) or any(
+        not isinstance(item, str) for item in raw_exclude
+    ):
+        raise SelectionError("tach_config_invalid")
+    exclude = tuple(raw_exclude)
     reverse: dict[str, list[str]] = {}
     for module in modules:
         if not isinstance(module, dict) or "path" not in module:
@@ -644,7 +669,17 @@ def parse_tach_graph_text(text: str) -> tuple[tuple[str, ...], dict[str, list[st
             reverse.setdefault(_text(dependency, "tach_module"), []).append(name)
     if not reverse:
         raise SelectionError("tach_config_empty")
-    return tuple(sorted(reverse)), {name: list(rev) for name, rev in reverse.items()}
+    return (
+        tuple(sorted(reverse)),
+        {name: list(rev) for name, rev in reverse.items()},
+        source_roots,
+        exclude,
+    )
+
+
+def parse_tach_graph_text(text: str) -> tuple[tuple[str, ...], dict[str, list[str]]]:
+    modules, reverse, _roots, _exclude = parse_tach_config_text(text)
+    return modules, reverse
 
 
 def tach_graph_digest(
@@ -658,22 +693,83 @@ def tach_graph_digest(
     )
 
 
-def module_for(path: str, modules: Sequence[str], src_root: str) -> str | None:
-    prefix = _normalized(src_root).rstrip("/") + "/"
-    if not path.startswith(prefix):
-        return None
-    candidate = path[len(prefix) :]
-    if "\\" in candidate:
-        return None
-    candidate = candidate.removesuffix(".py").replace("/", ".")
-    if candidate.endswith(".__init__"):
-        candidate = candidate.removesuffix(".__init__")
+def tach_file_graph_digest(file_reverse: Mapping[str, Sequence[str]]) -> str:
+    return _canon_digest({k: list(v) for k, v in sorted(file_reverse.items())})
+
+
+def effective_tach_graph_digest(
+    *,
+    status: str,
+    modules: Sequence[str],
+    reverse: Mapping[str, Sequence[str]],
+    file_reverse: Mapping[str, Sequence[str]] = (),  # type: ignore[assignment]
+    source_roots: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    tach_sha256: str | None = None,
+    tool_version: str | None = None,
+) -> str:
+    """Bind the effective graph identity including file-level reverse edges when observed."""
+    if status != "native_tach":
+        return tach_graph_digest(modules, reverse)
+    file_map = (
+        {k: list(v) for k, v in sorted(file_reverse.items())}
+        if isinstance(file_reverse, Mapping)
+        else {}
+    )
+    return _canon_digest(
+        {
+            "status": status,
+            "tach_sha256": tach_sha256,
+            "source_roots": list(source_roots),
+            "exclude": list(exclude),
+            "tool_version": tool_version,
+            "modules": list(modules),
+            "reverse": {k: list(v) for k, v in sorted(reverse.items())},
+            "file_reverse": file_map,
+        }
+    )
+
+
+def module_for(
+    path: str,
+    modules: Sequence[str],
+    src_root: str,
+    *,
+    source_roots: Sequence[str] = (),
+) -> str | None:
+    norm_path = _normalized(path)
+    roots = tuple(dict.fromkeys([*(source_roots or ()), src_root]))
     matched: str | None = None
-    for module in modules:
-        if (candidate == module or candidate.startswith(module + ".")) and (
-            matched is None or len(module) > len(matched)
-        ):
-            matched = module
+    in_any_root = False
+    for root in roots:
+        cleaned = _normalized(root).strip("/")
+        if cleaned in {"", "."}:
+            candidate_rel = norm_path
+        else:
+            prefix = cleaned + "/"
+            if not norm_path.startswith(prefix):
+                continue
+            candidate_rel = norm_path[len(prefix) :]
+        if "\\" in candidate_rel:
+            continue
+        in_any_root = True
+        candidate = candidate_rel.removesuffix(".py").replace("/", ".")
+        if candidate.endswith(".__init__"):
+            candidate = candidate.removesuffix(".__init__")
+        for module in modules:
+            if module == "<root>":
+                continue
+            if (candidate == module or candidate.startswith(module + ".")) and (
+                matched is None or len(module) > len(matched)
+            ):
+                matched = module
+    if (
+        matched is None
+        and in_any_root
+        and "<root>" in modules
+        and norm_path.endswith(".py")
+    ):
+        return "<root>"
     return matched
 
 
@@ -711,6 +807,40 @@ def _normalize_native_tach_map(
     return normalized
 
 
+_TACH_VERSION_RE = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[0-9A-Za-z._+-]*)?)")
+_NATIVE_TACH_SUPPORTED_FILENAMES = frozenset({"tach.toml", ".tach.toml"})
+
+
+def _probe_tach_version(
+    cmd_prefix: Sequence[str],
+    cwd: Path,
+    runner: Callable[..., Any] | None,
+) -> str | None:
+    version_argv = [*cmd_prefix, "--version"]
+    try:
+        if runner is not None:
+            res = runner(version_argv, cwd)
+        else:
+            res = subprocess.run(
+                version_argv,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+    except OSError:
+        return None
+    if getattr(res, "returncode", None) != 0:
+        return None
+    raw_out = (
+        (getattr(res, "stdout", "") or "") + " " + (getattr(res, "stderr", "") or "")
+    )
+    match = _TACH_VERSION_RE.search(raw_out)
+    return match.group(1) if match else None
+
+
 def observe_tach_impact_graph(
     root: Path | str,
     tach_rel_path: str = "tach.toml",
@@ -721,12 +851,18 @@ def observe_tach_impact_graph(
     tach_executable: str | Sequence[str] = "tach",
     runner: Callable[..., Any] | None = None,
 ) -> ImpactGraphObservation:
-    """Observe Tach declared TOML + optional native ``tach map --direction dependents``.
+    """Observe Tach declared TOML + optional source-bound native ``tach map``.
 
     Always hashes exact raw bytes (never ``cat.stdout.encode("utf-8")``).
-    When ``use_native_cli`` is enabled on a checked-out tree, merges native
-    Tach file/module reverse edges with declared TOML edges while preserving
-    explicit failure/unavailable reasons rather than claiming clean empty edges.
+    When ``use_native_cli`` is enabled:
+    - Refuses non-standard ``tach_rel_path`` filenames unsupported by locked
+      Tach 0.35.3 ``tach map`` (fail-closed rather than reading a wrong file).
+    - Materializes immutable Git Trees via :func:`git_source.materialized_tree`
+      when ``tree`` is supplied so native Tach observes the exact target Tree
+      instead of the live checkout.
+    - Probes actual Tach version, records raw stdout SHA-256 / exit / stderr,
+      and fails closed (``status="native_tach_failed"``) on execution or output
+      errors instead of silently downgrading to ``declared_toml``.
     """
     root_path = Path(root)
     rel = _normalized(tach_rel_path)
@@ -740,6 +876,8 @@ def observe_tach_impact_graph(
                 reverse={},
                 tach_path=tach_rel_path,
                 reason="tach_config_invalid",
+                tree=tree,
+                source_origin="git_odb_blob",
             )
         raw_bytes = blob.stdout
     else:
@@ -753,13 +891,17 @@ def observe_tach_impact_graph(
                 reverse={},
                 tach_path=tach_rel_path,
                 reason="tach_config_invalid",
+                tree=None,
+                source_origin=(
+                    "worktree" if (root_path / ".git").exists() else "materialized_dir"
+                ),
             )
         raw_bytes = observed.raw
 
     tach_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     try:
         text = raw_bytes.decode("utf-8")
-        modules, declared_reverse = parse_tach_graph_text(text)
+        modules, declared_reverse, source_roots, exclude = parse_tach_config_text(text)
     except (UnicodeError, SelectionError) as error:
         code = (
             error.code if isinstance(error, SelectionError) else "tach_config_invalid"
@@ -771,55 +913,114 @@ def observe_tach_impact_graph(
             tach_path=tach_rel_path,
             tach_sha256=tach_sha256,
             reason=code,
+            tree=tree,
+            source_origin="git_odb_blob" if tree is not None else "worktree",
         )
 
     merged_reverse: dict[str, list[str]] = {
         name: list(deps) for name, deps in declared_reverse.items()
     }
     file_reverse: dict[str, tuple[str, ...]] = {}
-    status: Literal["native_tach", "declared_toml", "unavailable"] = "declared_toml"
+    status: Literal[
+        "native_tach", "declared_toml", "native_tach_failed", "unavailable"
+    ] = "declared_toml"
     native_status = "not_requested"
     reason: str | None = None
     tool_version: str | None = None
+    native_argv: tuple[str, ...] = ()
+    native_exit_code: int | None = None
+    native_stdout_sha256: str | None = None
+    native_stderr: str | None = None
+    source_origin = (
+        "git_odb_blob"
+        if tree is not None
+        else ("worktree" if (root_path / ".git").exists() else "materialized_dir")
+    )
 
-    if use_native_cli and tree is None:
+    if use_native_cli:
+        if rel not in _NATIVE_TACH_SUPPORTED_FILENAMES:
+            frozen_decl = {
+                name: tuple(dict.fromkeys(deps))
+                for name, deps in sorted(merged_reverse.items())
+            }
+            return ImpactGraphObservation(
+                status="native_tach_failed",
+                modules=modules,
+                reverse=frozen_decl,
+                source_roots=source_roots,
+                exclude=exclude,
+                tach_path=tach_rel_path,
+                tach_sha256=tach_sha256,
+                module_graph_digest=tach_graph_digest(modules, frozen_decl),
+                graph_digest=None,
+                native_tach_status="config_path_unsupported",
+                reason="tach_native_config_path_unsupported",
+                tree=tree,
+                source_origin=source_origin,
+            )
+
         cmd_prefix = (
             [tach_executable]
             if isinstance(tach_executable, str)
             else list(tach_executable)
         )
         argv = [*cmd_prefix, "map", "--direction", "dependents", "-o", "-"]
-        try:
-            if runner is not None:
-                res = runner(argv, root_path)
-            else:
-                res = subprocess.run(
-                    argv,
-                    cwd=root_path,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-        except FileNotFoundError:
-            native_status = "unavailable"
-            reason = "tach_cli_unavailable"
-        except OSError:
-            native_status = "failed"
-            reason = "tach_cli_error"
-        else:
-            if res.returncode == 0:
-                parsed_map = _normalize_native_tach_map(res.stdout)
+        native_argv = tuple(str(part) for part in argv)
+
+        def _invoke_in(run_cwd: Path) -> None:
+            nonlocal file_reverse, status, native_status, reason, tool_version
+            nonlocal native_exit_code, native_stdout_sha256, native_stderr
+            tool_version = _probe_tach_version(cmd_prefix, run_cwd, runner)
+            try:
+                if runner is not None:
+                    res = runner(argv, run_cwd)
+                else:
+                    res = subprocess.run(
+                        argv,
+                        cwd=run_cwd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+            except FileNotFoundError:
+                status = "native_tach_failed"
+                native_status = "unavailable"
+                reason = "tach_cli_unavailable"
+                return
+            except OSError as error:
+                status = "native_tach_failed"
+                native_status = "failed"
+                reason = "tach_cli_error"
+                native_stderr = str(error)[:1024]
+                return
+            native_exit_code = getattr(res, "returncode", None)
+            raw_stdout = getattr(res, "stdout", "") or ""
+            native_stdout_sha256 = (
+                "sha256:" + hashlib.sha256(raw_stdout.encode("utf-8")).hexdigest()
+            )
+            raw_stderr = getattr(res, "stderr", "") or ""
+            native_stderr = raw_stderr[-1024:] if raw_stderr else None
+            if native_exit_code == 0:
+                parsed_map = _normalize_native_tach_map(raw_stdout)
                 if parsed_map is not None:
                     file_reverse = parsed_map
+                    effective_roots = source_roots or (src_root,)
                     for src_file, dep_files in parsed_map.items():
-                        src_mod = module_for(src_file, modules, src_root)
+                        src_mod = module_for(
+                            src_file, modules, src_root, source_roots=effective_roots
+                        )
                         if src_mod is None:
                             continue
                         bucket = merged_reverse.setdefault(src_mod, [])
                         for dep_file in dep_files:
-                            dep_mod = module_for(dep_file, modules, src_root)
+                            dep_mod = module_for(
+                                dep_file,
+                                modules,
+                                src_root,
+                                source_roots=effective_roots,
+                            )
                             if (
                                 dep_mod is not None
                                 and dep_mod != src_mod
@@ -829,28 +1030,70 @@ def observe_tach_impact_graph(
                     status = "native_tach"
                     native_status = "observed"
                 else:
+                    status = "native_tach_failed"
                     native_status = "invalid_output"
                     reason = "tach_map_output_invalid"
             else:
+                status = "native_tach_failed"
                 native_status = "failed"
-                reason = f"tach_map_exit_{res.returncode}"
+                reason = f"tach_map_exit_{native_exit_code}"
+
+        if tree is not None:
+            source_origin = "git_materialized_tree"
+            try:
+                with git_source.materialized_tree(root_path, tree) as (mat_dir, _env):
+                    _invoke_in(mat_dir)
+            except (git_source.GitSourceError, OSError) as error:
+                status = "native_tach_failed"
+                native_status = "materialization_failed"
+                reason = "tach_tree_materialization_failed"
+                native_stderr = str(error)[:1024]
+        else:
+            _invoke_in(root_path)
 
     frozen_reverse = {
         name: tuple(dict.fromkeys(deps))
         for name, deps in sorted(merged_reverse.items())
     }
+    mod_digest = tach_graph_digest(modules, frozen_reverse)
+    file_digest = (
+        tach_file_graph_digest(file_reverse) if status == "native_tach" else None
+    )
+    eff_digest = (
+        effective_tach_graph_digest(
+            status=status,
+            modules=modules,
+            reverse=frozen_reverse,
+            file_reverse=file_reverse,
+            source_roots=source_roots,
+            exclude=exclude,
+            tach_sha256=tach_sha256,
+            tool_version=tool_version,
+        )
+        if status in {"native_tach", "declared_toml"}
+        else None
+    )
     return ImpactGraphObservation(
         status=status,
         modules=modules,
         reverse=frozen_reverse,
         file_reverse=file_reverse,
+        source_roots=source_roots,
+        exclude=exclude,
         tach_path=tach_rel_path,
         tach_sha256=tach_sha256,
-        graph_digest=tach_graph_digest(modules, frozen_reverse),
+        module_graph_digest=mod_digest,
+        file_graph_digest=file_digest,
+        graph_digest=eff_digest,
         tool_version=tool_version,
+        native_argv=native_argv,
+        native_exit_code=native_exit_code,
+        native_stdout_sha256=native_stdout_sha256,
+        native_stderr=native_stderr,
         native_tach_status=native_status,
         reason=reason,
         tree=tree,
+        source_origin=source_origin,
     )
 
 
@@ -883,17 +1126,26 @@ def resolve_impact(
     tree_member_paths: Collection[str] | None = None,
     tree_in_odb: bool = False,
     use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
 ) -> ImpactResolution:
     """Resolve impacted modules, files and test targets using one Tach graph observation."""
     root_path = Path(root)
     obs_graph: ImpactGraphObservation | None
     exec_tree = getattr(changes, "execution_tree", None)
+
+    def _graph_matches(
+        candidate: ImpactGraphObservation, expected_tree: str | None
+    ) -> bool:
+        if candidate.tach_path != config.tach or candidate.tree != expected_tree:
+            return False
+        if use_native_tach:
+            return candidate.status == "native_tach"
+        return candidate.status in {"declared_toml", "native_tach"}
+
     if tree_in_odb and exec_tree:
-        if (
-            isinstance(graph, ImpactGraphObservation)
-            and graph.tree == exec_tree
-            and graph.tach_path == config.tach
+        if isinstance(graph, ImpactGraphObservation) and _graph_matches(
+            graph, exec_tree
         ):
             obs_graph = graph
         else:
@@ -902,19 +1154,23 @@ def resolve_impact(
                 config.tach,
                 src_root=config.src_root,
                 tree=exec_tree,
-                use_native_cli=False,
+                use_native_cli=use_native_tach,
+                tach_executable=tach_executable,
+                runner=tach_runner,
             )
-    elif isinstance(graph, ImpactGraphObservation):
+    elif isinstance(graph, ImpactGraphObservation) and _graph_matches(graph, None):
         obs_graph = graph
-    elif isinstance(graph, tuple) and len(graph) == 2:
+    elif isinstance(graph, tuple) and len(graph) == 2 and not use_native_tach:
         mods = tuple(graph[0])
         rev = {str(k): tuple(v) for k, v in graph[1].items()}
+        mod_digest = tach_graph_digest(mods, rev)
         obs_graph = ImpactGraphObservation(
             status="declared_toml",
             modules=mods,
             reverse=rev,
             tach_path=config.tach,
-            graph_digest=tach_graph_digest(mods, rev),
+            module_graph_digest=mod_digest,
+            graph_digest=mod_digest,
         )
     else:
         obs_graph = observe_tach_impact_graph(
@@ -923,10 +1179,11 @@ def resolve_impact(
             src_root=config.src_root,
             tree=None,
             use_native_cli=use_native_tach,
+            tach_executable=tach_executable,
             runner=tach_runner,
         )
 
-    if obs_graph.status == "unavailable":
+    if obs_graph.status in {"unavailable", "native_tach_failed"}:
         return ImpactResolution(
             changed_modules=(),
             impacted_modules=(),
@@ -937,19 +1194,35 @@ def resolve_impact(
             missing_module_tests=(),
             selected_tests=(),
             reasons={},
-            escalation_reason=f"Tach input unavailable: {obs_graph.reason or 'tach_config_invalid'}",
+            escalation_reason=(
+                f"Tach input unavailable: {obs_graph.reason or 'tach_config_invalid'}"
+                if obs_graph.status == "unavailable"
+                else f"Native Tach impact graph failed: {obs_graph.reason or 'tach_map_failed'}"
+            ),
             graph=obs_graph,
         )
 
     deleted_set = set(getattr(changes, "deleted_paths", ()))
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
+    effective_roots = obs_graph.source_roots or (config.src_root,)
+    tests_dir_norm = _normalized(config.tests_dir)
+    native_active = obs_graph.status == "native_tach"
     selected: set[str] = set()
     reasons: dict[str, list[str]] = {}
     changed_modules: set[str] = set()
     changed_files: set[str] = set()
+    native_helper_files: set[str] = set()
     unmapped: list[str] = []
     direct_tests: list[str] = []
     rule_targets: dict[str, list[str]] = {}
+
+    def _is_direct_test_path(rel_path: str) -> bool:
+        norm = _normalized(rel_path)
+        return (
+            PurePosixPath(norm).is_relative_to(tests_dir_norm)
+            and norm.endswith(".py")
+            and norm.split("/")[-1].startswith("test_")
+        )
 
     def add_configured(target: str, reason: str) -> None:
         resolved = (
@@ -963,17 +1236,14 @@ def resolve_impact(
     for path in changes.paths:
         if _is_ignored(path, config):
             continue
+        norm_path = _normalized(path)
         rules = _rules_for(path, config)
         if rules:
             for rule in rules:
                 for test in rule.tests:
                     add_configured(test, rule.reason)
                     rule_targets.setdefault(path, []).append(test)
-        if (
-            PurePosixPath(path).is_relative_to(_normalized(config.tests_dir))
-            and path.endswith(".py")
-            and path.split("/")[-1].startswith("test_")
-        ):
+        if _is_direct_test_path(path):
             if deleted_resolved:
                 is_deleted_test = path in deleted_set
             elif path in deleted_set:
@@ -1006,13 +1276,44 @@ def resolve_impact(
             reasons.setdefault(target, []).append(
                 f"Direct test file modification: {path}"
             )
+            # When native Tach map tracks imports of this test file, also
+            # traverse its reverse dependents rather than dropping them.
+            if native_active and norm_path in obs_graph.file_reverse:
+                changed_files.add(norm_path)
             continue
         if rules:
+            # Preserve exact/non-code/fixture rule targets, while still
+            # traversing real Python dependents when native Tach map observes
+            # dependents of a Python source file matching a rule.
+            if native_active and norm_path.endswith(".py"):
+                if norm_path in obs_graph.file_reverse:
+                    changed_files.add(norm_path)
+                rule_mod = module_for(
+                    path,
+                    obs_graph.modules,
+                    config.src_root,
+                    source_roots=effective_roots,
+                )
+                if rule_mod is not None:
+                    changed_modules.add(rule_mod)
             continue
-        mod = module_for(path, obs_graph.modules, config.src_root)
+        mod = module_for(
+            path,
+            obs_graph.modules,
+            config.src_root,
+            source_roots=effective_roots,
+        )
         if mod:
             changed_modules.add(mod)
-            changed_files.add(_normalized(path))
+            changed_files.add(norm_path)
+        elif (
+            native_active
+            and norm_path.endswith(".py")
+            and norm_path in obs_graph.file_reverse
+            and PurePosixPath(norm_path).is_relative_to(tests_dir_norm)
+        ):
+            changed_files.add(norm_path)
+            native_helper_files.add(norm_path)
         else:
             unmapped.append(path)
 
@@ -1041,11 +1342,67 @@ def resolve_impact(
         if changed_files and obs_graph.file_reverse
         else set(changed_files)
     )
+    uncovered_dependents: list[str] = []
     if obs_graph.file_reverse and impacted_files_set:
         for dep_file in sorted(impacted_files_set):
-            dep_mod = module_for(dep_file, obs_graph.modules, config.src_root)
+            if _is_ignored(dep_file, config):
+                continue
+            if _is_direct_test_path(dep_file):
+                dep_target = discovered_test_target(
+                    PurePosixPath(dep_file), source_lookup
+                )
+                if dep_target not in selected:
+                    selected.add(dep_target)
+                if dep_file not in changed_files:
+                    reasons.setdefault(dep_target, []).append(
+                        f"Impacted test via native Tach graph: {dep_file}"
+                    )
+                continue
+            dep_mod = module_for(
+                dep_file,
+                obs_graph.modules,
+                config.src_root,
+                source_roots=effective_roots,
+            )
             if dep_mod is not None:
                 impacted_modules_set.add(dep_mod)
+            elif dep_file in native_helper_files:
+                continue
+            elif dep_file not in changed_files and not _rules_for(dep_file, config):
+                uncovered_dependents.append(dep_file)
+
+    # Non-test helper under tests_dir must actually reach at least one covered
+    # dependent test/module via native Tach; otherwise escalate conservatively.
+    if native_helper_files:
+        for helper_path in sorted(native_helper_files):
+            helper_deps = reverse_closure({helper_path}, obs_graph.file_reverse) - {
+                helper_path
+            }
+            if not helper_deps:
+                uncovered_dependents.append(helper_path)
+
+    if uncovered_dependents:
+        return ImpactResolution(
+            changed_modules=tuple(sorted(changed_modules)),
+            impacted_modules=tuple(sorted(impacted_modules_set)),
+            impacted_files=tuple(sorted(impacted_files_set)),
+            unmapped_paths=tuple(uncovered_dependents),
+            direct_test_targets=tuple(sorted(direct_tests)),
+            rule_targets={k: tuple(v) for k, v in rule_targets.items()},
+            missing_module_tests=(),
+            selected_tests=(),
+            reasons={
+                "all": [
+                    f"Uncovered native Tach dependent: {p}"
+                    for p in uncovered_dependents
+                ]
+            },
+            escalation_reason=(
+                "Native Tach dependent lacks module/test coverage: "
+                f"{', '.join(uncovered_dependents)}"
+            ),
+            graph=obs_graph,
+        )
 
     missing_module_tests: list[str] = []
     if impacted_modules_set:
@@ -1118,6 +1475,127 @@ class Selection:
     )
     per_ref_selections: tuple[Selection, ...] = field(
         default=(), repr=False, compare=False
+    )
+    config_digest: str | None = field(default=None, repr=False, compare=False)
+
+
+def selection_config_digest(config: Config) -> str:
+    """Canonical digest of normalized Selection Config for reuse identity."""
+    return _canon_digest(normalize_config(config))
+
+
+def aggregate_selection_from_per_ref(
+    changes: git_source.ChangeSet,
+    config: Config,
+    per_ref_entries: Sequence[Mapping[str, Any]],
+    *,
+    per_ref_selections: Sequence[Selection] = (),
+    tree_observations: Sequence[git_source.GitMembers] = (),
+) -> Selection:
+    """Derive one aggregate Selection strictly from finalized per-ref decisions."""
+    merged_tests = tuple(
+        sorted(
+            {
+                str(t)
+                for entry in per_ref_entries
+                for t in (entry.get("tests") or ())
+                if isinstance(t, str)
+            }
+        )
+    )
+    merged_prereqs = frozenset(
+        str(p)
+        for entry in per_ref_entries
+        for p in (entry.get("prerequisites") or ())
+        if isinstance(p, str)
+    )
+    merged_base_prereqs = (
+        frozenset(
+            p
+            for r in per_ref_selections
+            for p in (
+                r.prerequisites
+                if r.base_prerequisites is None
+                else r.base_prerequisites
+            )
+        )
+        if per_ref_selections
+        else merged_prereqs
+    )
+    any_escalated = any(
+        bool(entry.get("escalated")) or entry.get("status") == "blocked"
+        for entry in per_ref_entries
+    )
+    non_delete = [e for e in per_ref_entries if e.get("ref_action") != "delete"]
+    all_full = bool(non_delete) and all(
+        bool(entry.get("full_tests")) for entry in non_delete
+    )
+    esc_reasons: list[str] = []
+    for entry in per_ref_entries:
+        reason = entry.get("escalation_reason")
+        if isinstance(reason, str) and reason and reason not in esc_reasons:
+            esc_reasons.append(reason)
+        if entry.get("status") == "blocked":
+            binding_status = (entry.get("config_source_binding") or {}).get("status")
+            block_msg = (
+                "per_ref_source_unverifiable"
+                if binding_status == "unverifiable"
+                else "config_source_mismatch"
+            )
+            if block_msg not in esc_reasons:
+                esc_reasons.append(block_msg)
+    esc_reason = "; ".join(esc_reasons) if esc_reasons else None
+    merged_reasons: dict[str, list[str]] = {}
+    for entry in per_ref_entries:
+        for k, items in (entry.get("reasons") or {}).items():
+            bucket = merged_reasons.setdefault(str(k), [])
+            for item in items or ():
+                if item not in bucket:
+                    bucket.append(item)
+    if any_escalated:
+        agg_status = "escalated"
+    elif merged_tests:
+        agg_status = "targeted"
+    elif per_ref_entries and all(
+        entry.get("status") == "not_applicable" for entry in per_ref_entries
+    ):
+        agg_status = "not_applicable"
+    elif any(entry.get("status") == "no_tests" for entry in per_ref_entries):
+        agg_status = "no_tests"
+    else:
+        agg_status = "no_changes"
+
+    non_delete_graphs = [
+        r.impact_graph
+        for r in per_ref_selections
+        if getattr(r.changeset, "ref_action", None) != "delete"
+        and r.impact_graph is not None
+    ]
+    shared_graph: ImpactGraphObservation | None = None
+    if non_delete_graphs and len(non_delete_graphs) == len(non_delete):
+        identities = {
+            (g.tree, g.tach_path, g.tach_sha256, g.status, g.graph_digest)
+            for g in non_delete_graphs
+        }
+        if len(identities) == 1:
+            shared_graph = non_delete_graphs[0]
+
+    return Selection(
+        changeset=changes,
+        tests=merged_tests,
+        checks=config.checks,
+        status=agg_status,
+        escalated=any_escalated,
+        escalation_reason=esc_reason,
+        reasons=merged_reasons,
+        prerequisites=merged_prereqs,
+        full_tests=all_full,
+        per_ref=tuple(dict(e) for e in per_ref_entries),
+        base_prerequisites=merged_base_prereqs,
+        tree_observations=tuple(tree_observations),
+        impact_graph=shared_graph,
+        per_ref_selections=tuple(per_ref_selections),
+        config_digest=selection_config_digest(config),
     )
 
 
@@ -1770,6 +2248,7 @@ def _escalated(
         tree_observations=tuple(tree_observations),
         impact_graph=impact_graph,
         resolved_all_tests=tests,
+        config_digest=selection_config_digest(config),
     )
 
 
@@ -1785,38 +2264,58 @@ def select(
     all_tests: Sequence[str] | None = None,
     tree_observation: git_source.GitMembers | None = None,
     use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
 ) -> Selection:
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
         raise SelectionError(str(changes.source_refusal))
     root_path = Path(root)
+    cfg_digest = selection_config_digest(config)
     if getattr(changes, "snapshot", None) == "multi" and getattr(
         changes, "references", ()
     ):
         ref_sels: list[Selection] = []
         per_ref_entries: list[dict[str, Any]] = []
         seen_obs: dict[str, git_source.GitMembers] = {}
-        shared_graph = tach_graph
+        seen_graphs: dict[str, ImpactGraphObservation] = {}
         for index, ref in enumerate(changes.references):
             if not isinstance(ref, dict):
                 continue
             ref_cs = git_source.ref_changeset(root_path, ref)
             ref_tree = ref.get("tree")
+            ref_graph: Any = None
+            if ref_tree and ref_tree in seen_graphs:
+                ref_graph = seen_graphs[ref_tree]
+            elif (
+                isinstance(tach_graph, ImpactGraphObservation)
+                and tach_graph.tree == ref_tree
+                and tach_graph.tach_path == config.tach
+                and (not use_native_tach or tach_graph.status == "native_tach")
+            ) or (isinstance(tach_graph, tuple) and not use_native_tach):
+                ref_graph = tach_graph
             ref_sel = select(
                 ref_cs,
                 config,
                 root=root_path,
                 full=full,
-                tach_graph=shared_graph,
+                tach_graph=ref_graph,
                 all_tests=all_tests,
                 tree_observation=seen_obs.get(ref_tree) if ref_tree else None,
                 use_native_tach=use_native_tach,
+                tach_executable=tach_executable,
                 tach_runner=tach_runner,
             )
             for obs in ref_sel.tree_observations:
                 if obs.status == "complete" and obs.locator.tree:
                     seen_obs.setdefault(obs.locator.tree, obs)
+            if (
+                ref_tree
+                and ref_sel.impact_graph is not None
+                and ref_sel.impact_graph.tree == ref_tree
+                and ref_sel.impact_graph.status in {"native_tach", "declared_toml"}
+            ):
+                seen_graphs.setdefault(ref_tree, ref_sel.impact_graph)
             ref_sels.append(ref_sel)
             source_label = (
                 ref.get("source_ref")
@@ -1845,58 +2344,12 @@ def select(
                     "reasons": {k: list(v) for k, v in sorted(ref_sel.reasons.items())},
                 }
             )
-        merged_tests = tuple(sorted({t for r in ref_sels for t in r.tests}))
-        merged_prereqs = frozenset(p for r in ref_sels for p in r.prerequisites)
-        merged_base_prereqs = frozenset(
-            p
-            for r in ref_sels
-            for p in (
-                r.prerequisites
-                if r.base_prerequisites is None
-                else r.base_prerequisites
-            )
-        )
-        any_escalated = any(r.escalated for r in ref_sels)
-        any_full = any(r.full_tests for r in ref_sels)
-        esc_reasons = list(
-            dict.fromkeys(r.escalation_reason for r in ref_sels if r.escalation_reason)
-        )
-        esc_reason = "; ".join(esc_reasons) if esc_reasons else None
-        merged_reasons: dict[str, list[str]] = {}
-        for r in ref_sels:
-            for k, items in r.reasons.items():
-                bucket = merged_reasons.setdefault(k, [])
-                for item in items:
-                    if item not in bucket:
-                        bucket.append(item)
-        if any_escalated:
-            agg_status = "escalated"
-        elif merged_tests:
-            agg_status = "targeted"
-        elif ref_sels and all(r.status == "not_applicable" for r in ref_sels):
-            agg_status = "not_applicable"
-        elif any(r.status == "no_tests" for r in ref_sels):
-            agg_status = "no_tests"
-        else:
-            agg_status = "no_changes"
-        first_graph = next(
-            (r.impact_graph for r in ref_sels if r.impact_graph is not None), None
-        )
-        return Selection(
-            changeset=changes,
-            tests=merged_tests,
-            checks=config.checks,
-            status=agg_status,
-            escalated=any_escalated,
-            escalation_reason=esc_reason,
-            reasons=merged_reasons,
-            prerequisites=merged_prereqs,
-            full_tests=any_full,
-            per_ref=tuple(per_ref_entries),
-            base_prerequisites=merged_base_prereqs,
+        return aggregate_selection_from_per_ref(
+            changes,
+            config,
+            per_ref_entries,
+            per_ref_selections=ref_sels,
             tree_observations=tuple(seen_obs.values()),
-            impact_graph=first_graph,
-            per_ref_selections=tuple(ref_sels),
         )
 
     if getattr(changes, "ref_action", None) == "delete":
@@ -1908,6 +2361,7 @@ def select(
             escalated=False,
             reasons={"skipped": ["remote_ref_deleted"]},
             base_prerequisites=frozenset(),
+            config_digest=cfg_digest,
         )
     if (
         changes.snapshot == "index"
@@ -1923,6 +2377,7 @@ def select(
             escalated=False,
             reasons={"skipped": ["Test selection is disabled by the commit policy"]},
             base_prerequisites=frozenset(),
+            config_digest=cfg_digest,
         )
     if (
         changes.snapshot == "push"
@@ -1938,6 +2393,7 @@ def select(
             escalated=False,
             reasons={"skipped": ["Test selection is disabled by the push policy"]},
             base_prerequisites=frozenset(),
+            config_digest=cfg_digest,
         )
 
     exec_tree = getattr(changes, "execution_tree", None)
@@ -2030,6 +2486,7 @@ def select(
             reasons={"skipped": ["No changed files detected"]},
             tree_observations=obs_bundle,
             resolved_all_tests=resolved_all_tests,
+            config_digest=cfg_digest,
         )
     for path in paths:
         if path in config.escalation_files or any(
@@ -2053,6 +2510,7 @@ def select(
         tree_member_paths=tree_member_paths,
         tree_in_odb=tree_in_odb,
         use_native_tach=use_native_tach,
+        tach_executable=tach_executable,
         tach_runner=tach_runner,
     )
     if impact.escalation_reason is not None:
@@ -2111,6 +2569,64 @@ def select(
         tree_observations=obs_bundle,
         impact_graph=impact.graph,
         resolved_all_tests=resolved_all_tests,
+        config_digest=cfg_digest,
+    )
+
+
+def _selection_matches_inputs(
+    candidate: Selection,
+    *,
+    changes: git_source.ChangeSet,
+    config: Config,
+    full: bool,
+    tach_graph: ImpactGraphObservation
+    | tuple[Sequence[str], Mapping[str, Sequence[str]]]
+    | None = None,
+    all_tests: Sequence[str] | None = None,
+    use_native_tach: bool = False,
+) -> bool:
+    """Return True only when ``candidate`` was produced from the exact same final inputs."""
+    expected_cfg_digest = selection_config_digest(config)
+    if candidate.config_digest is not None:
+        if candidate.config_digest != expected_cfg_digest:
+            return False
+    elif tuple(candidate.checks) != tuple(config.checks):
+        return False
+    if (
+        candidate.changeset.snapshot != changes.snapshot
+        or candidate.changeset.tree != changes.tree
+        or candidate.changeset.execution_tree != changes.execution_tree
+        or candidate.changeset.ref_action != changes.ref_action
+        or candidate.changeset.paths != changes.paths
+        or candidate.changeset.deleted_paths != changes.deleted_paths
+        or candidate.changeset.complete != changes.complete
+        or candidate.changeset.error != changes.error
+    ):
+        return False
+    if bool(candidate.full_tests) != bool(full):
+        return False
+    if (
+        use_native_tach
+        and candidate.impact_graph is not None
+        and candidate.impact_graph.status != "native_tach"
+    ):
+        return False
+    if (
+        isinstance(tach_graph, ImpactGraphObservation)
+        and candidate.impact_graph is not None
+        and (
+            candidate.impact_graph.tach_path != tach_graph.tach_path
+            or candidate.impact_graph.tach_sha256 != tach_graph.tach_sha256
+            or candidate.impact_graph.status != tach_graph.status
+            or candidate.impact_graph.graph_digest != tach_graph.graph_digest
+            or candidate.impact_graph.tree != tach_graph.tree
+        )
+    ):
+        return False
+    return not (
+        all_tests is not None
+        and candidate.resolved_all_tests is not None
+        and tuple(all_tests) != candidate.resolved_all_tests
     )
 
 
@@ -2120,7 +2636,7 @@ def evaluate_scope(
     root: Path | str,
     *,
     selection_result: Selection | None = None,
-    full: bool = False,
+    full: bool | None = None,
     hygiene_config=None,
     sources_config=None,
     sources_identity=None,
@@ -2132,22 +2648,47 @@ def evaluate_scope(
     all_tests: Sequence[str] | None = None,
     tree_observation: git_source.GitMembers | None = None,
     use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
 ) -> RefDecision:
-    """Evaluate one authoritative :class:`RefDecision` (selection, check scope & DAG)."""
-    sel = (
-        selection_result
-        if selection_result is not None
-        else select(
+    """Evaluate one authoritative :class:`RefDecision` (selection, check scope & DAG).
+
+    Reuses ``selection_result`` ONLY when its bound config, changeset, run mode,
+    graph observation and test inventory match the final effective inputs.
+    """
+    effective_full = (
+        bool(selection_result.full_tests)
+        if (full is None and selection_result is not None)
+        else bool(full)
+    )
+    can_reuse = (
+        selection_result is not None
+        and changes.snapshot != "multi"
+        and _selection_matches_inputs(
+            selection_result,
+            changes=changes,
+            config=config,
+            full=effective_full,
+            tach_graph=tach_graph,
+            all_tests=all_tests,
+            use_native_tach=use_native_tach,
+        )
+    )
+    if can_reuse and selection_result is not None:
+        sel = selection_result
+    else:
+        sel = select(
             changes,
             config,
             root=root,
-            full=full,
+            full=effective_full,
             tach_graph=tach_graph,
             all_tests=all_tests,
             tree_observation=tree_observation,
             use_native_tach=use_native_tach,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
         )
-    )
     scope = check_scope(
         sel,
         config,
@@ -2469,12 +3010,19 @@ def ref_source_snapshot(
     sources_identity=None,
     content_version: int = 1,
     tree_observation: git_source.GitMembers | None = None,
+    impact_graph: ImpactGraphObservation | None = None,
+    use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Build a tamper-evident per-Ref source snapshot using exact raw bytes."""
     tree = ref.get("tree")
     ref_action = ref.get("ref_action")
     tach_sha256: str | None = None
     tach_graph_digest_val: str | None = None
+    tach_graph_status_val: str | None = None
+    tach_file_graph_digest_val: str | None = None
+    tach_tool_version_val: str | None = None
     tests_modules: list[str] = []
     tests_digest: str | None = None
     source_tree_id: str | None = None
@@ -2499,16 +3047,32 @@ def ref_source_snapshot(
                 for member in obs.members
             )
             if has_tach:
-                blob = git_source.run_git_bytes(
-                    root, "cat-file", "blob", f"{tree}:{tach_rel}"
+                if (
+                    impact_graph is not None
+                    and impact_graph.tree == tree
+                    and impact_graph.tach_path == config.tach
+                    and (not use_native_tach or impact_graph.status == "native_tach")
+                ):
+                    tg_obs = impact_graph
+                else:
+                    tg_obs = observe_tach_impact_graph(
+                        root,
+                        config.tach,
+                        src_root=config.src_root,
+                        tree=tree,
+                        use_native_cli=use_native_tach,
+                        tach_executable=tach_executable,
+                        runner=tach_runner,
+                    )
+                tach_sha256 = tg_obs.tach_sha256
+                tach_graph_status_val = tg_obs.status
+                tach_graph_digest_val = (
+                    tg_obs.graph_digest
+                    if tg_obs.status in {"declared_toml", "native_tach"}
+                    else None
                 )
-                if blob.returncode == 0:
-                    tach_sha256 = hashlib.sha256(blob.stdout).hexdigest()
-                    try:
-                        tg = parse_tach_graph_text(blob.stdout.decode("utf-8"))
-                        tach_graph_digest_val = tach_graph_digest(tg[0], tg[1])
-                    except (UnicodeError, SelectionError):
-                        tach_graph_digest_val = None
+                tach_file_graph_digest_val = tg_obs.file_graph_digest
+                tach_tool_version_val = tg_obs.tool_version
             lookup = (
                 pytest_source_lookup_from_members(obs)
                 if config.framework == "pytest"
@@ -2548,6 +3112,22 @@ def ref_source_snapshot(
         "tach_path": config.tach,
         "tach_sha256": tach_sha256,
         "tach_graph_digest": tach_graph_digest_val,
+        **(
+            {
+                "tach_graph_status": tach_graph_status_val,
+                "tach_file_graph_digest": tach_file_graph_digest_val,
+                "tach_tool_version": tach_tool_version_val,
+            }
+            if tach_graph_status_val == "native_tach"
+            else (
+                {
+                    "tach_graph_status": tach_graph_status_val,
+                    "tach_tool_version": tach_tool_version_val,
+                }
+                if tach_graph_status_val == "native_tach_failed"
+                else {}
+            )
+        ),
         "tests_dir": config.tests_dir,
         "tests_modules": tests_modules,
         "tests_digest": tests_digest,
@@ -2718,6 +3298,8 @@ def verify_materialized_source_snapshot(
     plan_ref=None,
     proj_ref=None,
     inputs=None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Verify a non-ODB materialized Source directory against bound per-Ref snapshot."""
     verify_per_ref_source_snapshot(
@@ -2803,13 +3385,34 @@ def verify_materialized_source_snapshot(
                 raise SelectionError("expected_per_ref_source_unverifiable") from error
             if snap.get("tach_sha256") != lf_tach_sha:
                 raise SelectionError("expected_per_ref_source_unverifiable")
+        snap_tach_status = snap.get("tach_graph_status")
+        require_native = snap_tach_status in {"native_tach", "native_tach_failed"}
         tg_obs = observe_tach_impact_graph(
-            mat_path, sel_cfg.tach, src_root=sel_cfg.src_root
+            mat_path,
+            sel_cfg.tach,
+            src_root=sel_cfg.src_root,
+            use_native_cli=require_native,
+            tach_executable=tach_executable,
+            runner=tach_runner,
         )
+        if snap_tach_status == "native_tach" and tg_obs.status != "native_tach":
+            raise SelectionError("expected_per_ref_source_unverifiable")
+        if (
+            snap_tach_status == "native_tach_failed"
+            and tg_obs.status != "native_tach_failed"
+        ):
+            raise SelectionError("expected_per_ref_source_unverifiable")
         actual_tg_digest = (
-            tg_obs.graph_digest if tg_obs.status != "unavailable" else None
+            tg_obs.graph_digest
+            if tg_obs.status in {"declared_toml", "native_tach"}
+            else None
         )
         if snap.get("tach_graph_digest") != actual_tg_digest:
+            raise SelectionError("expected_per_ref_source_unverifiable")
+        if (
+            snap_tach_status == "native_tach"
+            and snap.get("tach_file_graph_digest") != tg_obs.file_graph_digest
+        ):
             raise SelectionError("expected_per_ref_source_unverifiable")
     elif (
         snap.get("tach_sha256") is not None or snap.get("tach_graph_digest") is not None
@@ -2821,15 +3424,22 @@ def verify_materialized_source_snapshot(
         raise SelectionError("expected_per_ref_source_unverifiable")
     if plan_ref is not None:
         ref_cs = git_source.ref_changeset(mat_path, plan_ref)
+        ref_use_native = snap.get("tach_graph_status") in {
+            "native_tach",
+            "native_tach_failed",
+        }
         ref_sel = select(
             ref_cs,
             sel_cfg,
             root=mat_path,
             full=full,
             tach_graph=tg_obs
-            if tg_obs is not None and tg_obs.status != "unavailable"
+            if tg_obs is not None and tg_obs.status in {"declared_toml", "native_tach"}
             else None,
             all_tests=tuple(mat_tests),
+            use_native_tach=ref_use_native,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
         )
         binding_ok = config_binding.get("status") in {
             "verified",
@@ -2903,6 +3513,11 @@ def per_ref_selections_and_scopes(
     content_version: int = 1,
     tree_observations: Sequence[git_source.GitMembers] = (),
     prior_per_ref_selections: Sequence[Selection | Mapping[str, Any]] = (),
+    use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    per_ref_full: Sequence[bool] | None = None,
+    collect_selections: list[Selection] | None = None,
 ):
     """Run independent per-ref Selection and CheckScope once per Ref in a multi-ref push."""
     root_path = Path(root) if root is not None else Path(".")
@@ -2914,11 +3529,17 @@ def per_ref_selections_and_scopes(
     per_ref_entries: list[dict[str, Any]] = []
     per_ref_scopes: list[list[dict[str, Any]]] = []
     observed_trees: dict[str, git_source.GitMembers] = {}
+    observed_graphs: dict[str, ImpactGraphObservation] = {}
     for index, ref in enumerate(references):
         if not isinstance(ref, dict):
             continue
         ref_cs = git_source.ref_changeset(root_path, ref)
         tree = ref.get("tree")
+        ref_full = (
+            bool(per_ref_full[index])
+            if (per_ref_full is not None and index < len(per_ref_full))
+            else bool(full)
+        )
         if ref.get("ref_action") != "delete" and tree:
             ref_tree_obs = observed_trees.get(tree)
             if ref_tree_obs is None:
@@ -2940,58 +3561,57 @@ def per_ref_selections_and_scopes(
                 status="blocked",
                 escalated=True,
                 reasons={},
+                config_digest=selection_config_digest(config),
             )
         else:
-            # Reuse already-evaluated per-ref selection from the same select()
-            # call when available and consistent with the target ref/tree,
-            # avoiding duplicate per-ref select() work on multi-ref Plans.
+            # Reuse an already-evaluated per-ref Selection ONLY when its bound
+            # config, changeset, run mode, graph and inventory match exactly.
             candidate = (
                 prior_per_ref_selections[index]
                 if index < len(prior_per_ref_selections)
                 else None
             )
-            if (
-                isinstance(candidate, Selection)
-                and candidate.changeset.tree == ref.get("tree")
-                and candidate.changeset.ref_action == ref.get("ref_action")
-                and bool(candidate.full_tests) == bool(full)
-                and candidate.changeset.paths == ref_cs.paths
-                and candidate.changeset.complete == ref_cs.complete
+            ref_graph_for_tree: Any = None
+            if tree and tree in observed_graphs:
+                ref_graph_for_tree = observed_graphs[tree]
+            elif (
+                isinstance(tach_graph, ImpactGraphObservation)
+                and tach_graph.tree == tree
+                and tach_graph.tach_path == config.tach
+                and (not use_native_tach or tach_graph.status == "native_tach")
+            ) or (isinstance(tach_graph, tuple) and not use_native_tach):
+                ref_graph_for_tree = tach_graph
+
+            if isinstance(candidate, Selection) and _selection_matches_inputs(
+                candidate,
+                changes=ref_cs,
+                config=config,
+                full=ref_full,
+                tach_graph=ref_graph_for_tree,
+                all_tests=None,
+                use_native_tach=use_native_tach,
             ):
                 ref_sel = candidate
-            elif (
-                isinstance(candidate, Mapping)
-                and candidate.get("tree") == ref.get("tree")
-                and candidate.get("ref_action") == ref.get("ref_action")
-                and bool(candidate.get("full_tests", False)) == bool(full)
-            ):
-                ref_sel = Selection(
-                    changeset=ref_cs,
-                    tests=tuple(candidate.get("tests") or ()),
-                    checks=tuple(candidate.get("checks") or config.checks),
-                    status=str(candidate.get("status") or "no_changes"),
-                    escalated=bool(candidate.get("escalated", False)),
-                    escalation_reason=candidate.get("escalation_reason"),
-                    reasons={
-                        k: list(v) for k, v in (candidate.get("reasons") or {}).items()
-                    },
-                    prerequisites=frozenset(candidate.get("prerequisites") or ()),
-                    full_tests=bool(candidate.get("full_tests", False)),
-                    base_prerequisites=frozenset(candidate.get("prerequisites") or ()),
-                    tree_observations=(ref_tree_obs,)
-                    if tree_ok and ref_tree_obs
-                    else (),
-                )
             else:
                 ref_sel = select(
                     ref_cs,
                     config,
                     root=root_path,
-                    full=full,
-                    tach_graph=tach_graph,
+                    full=ref_full,
+                    tach_graph=ref_graph_for_tree,
                     all_tests=all_tests,
                     tree_observation=ref_tree_obs,
+                    use_native_tach=use_native_tach,
+                    tach_executable=tach_executable,
+                    tach_runner=tach_runner,
                 )
+            if (
+                tree
+                and ref_sel.impact_graph is not None
+                and ref_sel.impact_graph.tree == tree
+                and ref_sel.impact_graph.status in {"declared_toml", "native_tach"}
+            ):
+                observed_graphs.setdefault(tree, ref_sel.impact_graph)
         config_binding = ref_config_binding(
             root_path,
             tree,
@@ -3105,9 +3725,15 @@ def per_ref_selections_and_scopes(
             sources_identity=sources_identity,
             content_version=content_version,
             tree_observation=ref_tree_obs,
+            impact_graph=ref_sel.impact_graph,
+            use_native_tach=use_native_tach,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
         )
         per_ref_entries.append(entry)
         per_ref_scopes.append(ref_scope)
+        if collect_selections is not None:
+            collect_selections.append(ref_sel)
     return per_ref_entries, per_ref_scopes
 
 
@@ -3147,14 +3773,10 @@ def _parse_iso_datetime(
 ) -> datetime:
     if not isinstance(value, str) or not value:
         raise error_type("effective_profile_time_invalid")
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
+        return identity_time.parse_instant(value).utc
+    except (TypeError, ValueError):
         raise error_type("effective_profile_time_invalid") from None
-    if parsed.tzinfo is None:
-        raise error_type("effective_profile_time_invalid")
-    return parsed
 
 
 def approval_digest(profile: Mapping[str, Any]) -> str:
@@ -3215,13 +3837,16 @@ def profile_digest(profile: Mapping[str, Any]) -> str:
     return _canon_digest(payload)
 
 
-def _target_matches(target_ref: str, allowed_targets: Collection[str]) -> bool:
+def target_matches(target_ref: str, allowed_targets: Collection[str]) -> bool:
     for pattern in allowed_targets:
         if pattern == target_ref:
             return True
         if pattern.endswith("/*") and target_ref.startswith(pattern[:-1]):
             return True
     return False
+
+
+_target_matches = target_matches
 
 
 def _scope_target(git: Mapping[str, Any]) -> Any:
@@ -3636,11 +4261,13 @@ __all__ = [
     "SelectionError",
     "TargetBinding",
     "TargetIntent",
+    "aggregate_selection_from_per_ref",
     "approval_digest",
     "bind_test_targets",
     "check_scope",
     "configured_pytest_target",
     "discovered_test_target",
+    "effective_tach_graph_digest",
     "evaluate_scope",
     "match_profile_event",
     "matching_tree_observation",
@@ -3649,6 +4276,7 @@ __all__ = [
     "observe_tach_impact_graph",
     "observe_tree_members",
     "parse_effective_profile",
+    "parse_tach_config_text",
     "parse_tach_graph_text",
     "per_ref_selections_and_scopes",
     "profile_digest",
@@ -3670,9 +4298,12 @@ __all__ = [
     "resolve_target_intents",
     "reverse_closure",
     "select",
+    "selection_config_digest",
     "selection_entry_digest",
     "source_check_applicability",
+    "tach_file_graph_digest",
     "tach_graph_digest",
+    "target_matches",
     "test_inventory_contains",
     "test_modules",
     "tree_content_id",

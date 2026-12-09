@@ -5,35 +5,43 @@ together into a digest-pinned Plan Bundle directory:
 
 - ``ci-applicability.json`` — planned-scope applicability report
 - ``plan.json`` — full immutable Selection Plan (never truncated to 256 paths)
-- ``plan-bundle-manifest.json`` — bundle manifest binding exact SHA-256 digests
-  for ``plan.json`` and ``ci-applicability.json`` plus candidate/run identity
+- ``plan-bundle-manifest.json`` — schema-validated bundle manifest binding exact
+  SHA-256 digests for ``plan.json`` and ``ci-applicability.json``, candidate/run
+  identity, effective config/graph binding, check flags and Job mappings
 
-Consumers verify exact SHA-256 digests and Plan validity via
+Consumers verify schema validity, exact SHA-256 digests, cross-document
+semantic coherence and optional independent expected context bindings via
 :func:`read_ci_plan_bundle` before using any Plan from an artifact handoff.
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from .. import ci_applicability, git_source, selection
 from .._io import ReadContract, commit_bytes, observe_bytes
 from ..identity import wire as identity_wire
+from ..identity.wire_types.ci_plan_bundle_manifest_v1_schema import (
+    Candidate,
+    CiPlanBundleManifestV1Wire,
+    JobMappingEntry,
+    SelectionSummary,
+)
 from ..planning import verification as planning_verification
 
-CI_PLAN_BUNDLE_KIND = "engineering-ci-plan-bundle-manifest"
-CI_PLAN_BUNDLE_VERSION = 1
+CI_PLAN_BUNDLE_KIND: Literal["engineering-ci-plan-bundle-manifest"] = (
+    "engineering-ci-plan-bundle-manifest"
+)
+CI_PLAN_BUNDLE_VERSION: Literal[1] = 1
 MAX_BUNDLE_FILE_BYTES = 16 * 1024 * 1024
 PLAN_FILENAME = "plan.json"
 APPLICABILITY_FILENAME = "ci-applicability.json"
 MANIFEST_FILENAME = "plan-bundle-manifest.json"
-
-_VALID_PLAN_MODES = frozenset({"full", "selected", "no_work"})
 
 
 class DispatchError(ValueError):
@@ -92,6 +100,129 @@ def _read_bounded_json(
     return decoded, raw, _sha256_ref(raw)
 
 
+def _validate_manifest_schema(manifest: dict[str, Any]) -> CiPlanBundleManifestV1Wire:
+    """Validate manifest via the single Draft 2020-12 schema and strict version rules."""
+    try:
+        validated = identity_wire.validate_document(
+            manifest,
+            CI_PLAN_BUNDLE_KIND,
+            CI_PLAN_BUNDLE_VERSION,
+            require_envelope_kind=True,
+            require_envelope_version=True,
+        )
+    except identity_wire.WireError as error:
+        if error.code in {"wire_version_invalid", "document_version_unsupported"}:
+            raise DispatchError("plan_bundle_schema_unsupported") from error
+        if error.path == ("plan_mode",):
+            raise DispatchError("plan_bundle_mode_invalid") from error
+        raise DispatchError("plan_bundle_manifest_invalid") from error
+    return cast(CiPlanBundleManifestV1Wire, validated.payload)
+
+
+def _extract_applicability_facts(
+    applicability: Mapping[str, Any],
+) -> tuple[str, bool, Candidate, dict[str, bool], list[JobMappingEntry]]:
+    if (
+        applicability.get("kind") != ci_applicability.KIND
+        or applicability.get("schema_version") != ci_applicability.SCHEMA_VERSION
+    ):
+        raise DispatchError("plan_bundle_applicability_invalid")
+    layer1 = applicability.get("layer_1_trigger")
+    layer2 = applicability.get("layer_2_candidate")
+    layer3 = applicability.get("layer_3_planned_scope")
+    if (
+        not isinstance(layer1, Mapping)
+        or not isinstance(layer2, Mapping)
+        or not isinstance(layer3, Mapping)
+    ):
+        raise DispatchError("plan_bundle_applicability_invalid")
+    event = layer1.get("event")
+    if not isinstance(event, str) or not event:
+        raise DispatchError("plan_bundle_applicability_invalid")
+    full_requested = bool(layer1.get("full_requested", False))
+    raw_checks = layer3.get("checks")
+    raw_invocations = layer3.get("invocations")
+    if not isinstance(raw_checks, list) or not isinstance(raw_invocations, list):
+        raise DispatchError("plan_bundle_applicability_invalid")
+    checks_map: dict[str, bool] = {}
+    for item in raw_checks:
+        if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
+            raise DispatchError("plan_bundle_applicability_invalid")
+        checks_map[item["name"]] = item.get("status") == "applicable"
+    job_mapping: list[JobMappingEntry] = []
+    for inv in raw_invocations:
+        if not isinstance(inv, Mapping):
+            raise DispatchError("plan_bundle_applicability_invalid")
+        entry: JobMappingEntry = {
+            "job": str(inv["job"]),
+            "checks": [str(c) for c in (inv.get("checks") or ())],
+            "planned": bool(inv.get("planned", False)),
+        }
+        if isinstance(inv.get("entry_point"), str):
+            entry["entry_point"] = inv["entry_point"]
+        if isinstance(inv.get("gate"), str):
+            entry["gate"] = inv["gate"]
+        job_mapping.append(entry)
+    candidate: Candidate = {
+        "snapshot": layer2.get("snapshot"),
+        "base_commit": layer2.get("base_commit"),
+        "head_commit": layer2.get("head_commit"),
+        "tree": layer2.get("tree"),
+        "identity_status": layer2.get("identity_status"),
+        "candidate_status": layer2.get("status"),
+        "candidate_reason": layer2.get("reason"),
+    }
+    return event, full_requested, candidate, checks_map, job_mapping
+
+
+def _derive_plan_mode_from_selection(
+    *,
+    full_requested: bool,
+    tests_applicable: bool,
+    plan_selection: Mapping[str, Any],
+) -> Literal["full", "selected", "no_work"]:
+    final_tests = plan_selection.get("tests") or ()
+    final_full = bool(plan_selection.get("full_tests", False))
+    final_escalated = bool(plan_selection.get("escalated", False))
+    final_status = str(plan_selection.get("status") or "")
+    if full_requested or final_full or final_escalated or final_status == "blocked":
+        return "full"
+    if tests_applicable and bool(final_tests):
+        return "selected"
+    if tests_applicable:
+        # Fail closed: if CI applicability marks tests applicable but selector
+        # produced no targeted tests, never drop verification.
+        return "full"
+    return "no_work"
+
+
+def _selection_summary_from_plan(composed: Mapping[str, Any]) -> SelectionSummary:
+    plan_sel = composed.get("selection") or {}
+    inputs_block = composed.get("inputs") or {}
+    tach_block = inputs_block.get("tach") if isinstance(inputs_block, Mapping) else {}
+    gen_block = composed.get("generator") or {}
+    summary: SelectionSummary = {
+        "status": str(plan_sel.get("status") or "unknown"),
+        "escalated": bool(plan_sel.get("escalated", False)),
+        "full_tests": bool(plan_sel.get("full_tests", False)),
+        "test_target_count": len(plan_sel.get("tests") or ()),
+        "config_sha256": gen_block.get("config_sha256"),
+        "tach_sha256": gen_block.get("tach_sha256"),
+        "tach_graph_status": (
+            tach_block.get("graph_status") if isinstance(tach_block, Mapping) else None
+        ),
+        "tach_graph_digest": (
+            tach_block.get("graph_digest") if isinstance(tach_block, Mapping) else None
+        ),
+    }
+    if isinstance(tach_block, Mapping):
+        if tach_block.get("file_graph_digest") is not None:
+            summary["tach_file_graph_digest"] = tach_block["file_graph_digest"]
+        if tach_block.get("tool_version") is not None:
+            summary["tach_tool_version"] = tach_block["tool_version"]
+    return summary
+
+
 def compose_ci_plan(
     root: Path | str,
     changes: git_source.ChangeSet | None,
@@ -107,13 +238,15 @@ def compose_ci_plan(
     run_id: str | None = None,
     run_attempt: str | None = None,
     use_native_tach: bool = False,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     applicability_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose ONE bound CI applicability report, Selection Plan and bundle manifest.
 
-    Computes exact SHA-256 digests over serialized ``plan.json`` and
-    ``ci-applicability.json`` bytes (never over truncated path summaries). When
-    ``bundle_dir`` is provided, writes all bundle members atomically.
+    Derives ``plan_mode`` and ``selection_summary`` strictly from the final
+    composed Selection Plan (never pre-plan preview state) and validates the
+    manifest against ``ci_plan_bundle_manifest.v1.schema.json``.
     """
     root_path = Path(root).resolve()
     applicability = (
@@ -130,17 +263,17 @@ def compose_ci_plan(
             root=root_path,
         )
     )
+    app_event, app_full_requested, candidate, jobs_map, job_mapping = (
+        _extract_applicability_facts(applicability)
+    )
+    if app_event != event:
+        raise DispatchError("plan_bundle_event_mismatch")
     applicability_bytes = _canonical_json_bytes(applicability)
     applicability_sha256 = _sha256_ref(applicability_bytes)
 
-    checks = applicability.get("layer_3_planned_scope", {}).get("checks") or ()
-    jobs_map = {
-        str(item["name"]): item.get("status") == "applicable"
-        for item in checks
-        if isinstance(item, dict) and isinstance(item.get("name"), str)
-    }
     tests_applicable = bool(jobs_map.get("tests", False))
     any_applicable = any(jobs_map.values())
+    effective_full = bool(full or app_full_requested)
 
     if config_path is not None:
         cfg_candidate = Path(config_path)
@@ -155,14 +288,18 @@ def compose_ci_plan(
     plan_payload: dict[str, Any] | None = None
     plan_bytes: bytes | None = None
     plan_sha256: str | None = None
-    selection_summary: dict[str, Any] | None = None
+    selection_summary: SelectionSummary | None = None
+    plan_status: Literal[
+        "composed", "unavailable_no_changeset", "unavailable_no_config"
+    ]
+    plan_mode: Literal["full", "selected", "no_work"]
 
     if changes is None:
         plan_status = "unavailable_no_changeset"
-        plan_mode = "full" if (full or any_applicable) else "no_work"
+        plan_mode = "full" if (effective_full or any_applicable) else "no_work"
     elif not cfg_path.is_file():
         plan_status = "unavailable_no_config"
-        plan_mode = "full" if (full or any_applicable) else "no_work"
+        plan_mode = "full" if (effective_full or any_applicable) else "no_work"
     else:
         try:
             cfg = selection.load_config(cfg_path)
@@ -172,6 +309,8 @@ def compose_ci_plan(
                 root=root_path,
                 full=bool(full),
                 use_native_tach=use_native_tach,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
             )
             composed = selection.plan(
                 sel,
@@ -179,49 +318,33 @@ def compose_ci_plan(
                 config_path=cfg_path,
                 root=root_path,
                 use_native_tach=use_native_tach,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
             )
             plan_payload = composed
         except selection.SelectionError as error:
             raise DispatchError(error.code) from error
 
         planning_verification.validate_plan(
-            composed, root=root_path, error_type=DispatchError
+            composed,
+            root=root_path,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            error_type=DispatchError,
         )
         plan_bytes = _canonical_json_bytes(composed)
         plan_sha256 = _sha256_ref(plan_bytes)
         plan_status = "composed"
 
-        if full or sel.full_tests or sel.escalated:
-            plan_mode = "full"
-        elif tests_applicable and sel.tests:
-            plan_mode = "selected"
-        elif tests_applicable:
-            # Fail closed: if CI applicability marks tests applicable but
-            # selector returned no targeted tests, never drop verification.
-            plan_mode = "full"
-        else:
-            plan_mode = "no_work"
+        final_selection_block = composed.get("selection") or {}
+        plan_mode = _derive_plan_mode_from_selection(
+            full_requested=effective_full,
+            tests_applicable=tests_applicable,
+            plan_selection=final_selection_block,
+        )
+        selection_summary = _selection_summary_from_plan(composed)
 
-        inputs_block = composed.get("inputs") or {}
-        tach_block = inputs_block.get("tach") if isinstance(inputs_block, dict) else {}
-        gen_block = composed.get("generator") or {}
-        selection_summary = {
-            "status": sel.status,
-            "escalated": bool(sel.escalated),
-            "full_tests": bool(sel.full_tests),
-            "test_target_count": len(sel.tests),
-            "config_sha256": gen_block.get("config_sha256"),
-            "tach_sha256": gen_block.get("tach_sha256"),
-            "tach_graph_status": (
-                tach_block.get("graph_status") if isinstance(tach_block, dict) else None
-            ),
-            "tach_graph_digest": (
-                tach_block.get("graph_digest") if isinstance(tach_block, dict) else None
-            ),
-        }
-
-    candidate = applicability.get("layer_2_candidate") or {}
-    manifest: dict[str, Any] = {
+    manifest_dict: CiPlanBundleManifestV1Wire = {
         "kind": CI_PLAN_BUNDLE_KIND,
         "schema_version": CI_PLAN_BUNDLE_VERSION,
         "event": event,
@@ -233,19 +356,16 @@ def compose_ci_plan(
         "applicability_sha256": applicability_sha256,
         "plan_file": PLAN_FILENAME if plan_payload is not None else None,
         "plan_sha256": plan_sha256,
-        "candidate": {
-            "snapshot": candidate.get("snapshot"),
-            "base_commit": candidate.get("base_commit"),
-            "head_commit": candidate.get("head_commit"),
-            "tree": candidate.get("tree"),
-            "identity_status": candidate.get("identity_status"),
-            "candidate_status": candidate.get("status"),
-            "candidate_reason": candidate.get("reason"),
-        },
+        "candidate": candidate,
         "checks": jobs_map,
+        "job_mapping": job_mapping,
     }
     if selection_summary is not None:
-        manifest["selection_summary"] = selection_summary
+        manifest_dict["selection_summary"] = selection_summary
+
+    validated_manifest = _validate_manifest_schema(cast(dict[str, Any], manifest_dict))
+    manifest_bytes = _canonical_json_bytes(validated_manifest)
+    manifest_sha256 = _sha256_ref(manifest_bytes)
 
     written_dir: str | None = None
     if bundle_dir is not None:
@@ -254,11 +374,12 @@ def compose_ci_plan(
         commit_bytes(out_dir / APPLICABILITY_FILENAME, applicability_bytes)
         if plan_bytes is not None:
             commit_bytes(out_dir / PLAN_FILENAME, plan_bytes)
-        commit_bytes(out_dir / MANIFEST_FILENAME, _canonical_json_bytes(manifest))
+        commit_bytes(out_dir / MANIFEST_FILENAME, manifest_bytes)
         written_dir = str(out_dir)
 
     return {
-        "manifest": manifest,
+        "manifest": dict(validated_manifest),
+        "manifest_sha256": manifest_sha256,
         "applicability": applicability,
         "plan": plan_payload,
         "plan_sha256": plan_sha256,
@@ -273,10 +394,28 @@ def read_ci_plan_bundle(
     *,
     expected_plan_sha256: str | None = None,
     expected_applicability_sha256: str | None = None,
+    expected_manifest_sha256: str | None = None,
+    expected_plan_mode: str | None = None,
+    expected_event: str | None = None,
+    expected_head_sha: str | None = None,
+    expected_base_sha: str | None = None,
+    expected_tree: str | None = None,
+    expected_run_id: str | None = None,
+    expected_run_attempt: str | None = None,
     verify_plan: bool = True,
     root: Path | str | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Read and cryptographically verify a CI Plan Bundle directory (fail-closed)."""
+    """Read and cryptographically verify a CI Plan Bundle directory (fail-closed).
+
+    Validates the manifest against ``ci_plan_bundle_manifest.v1.schema.json``,
+    verifies exact member digests, cross-checks manifest fields against both
+    ``ci-applicability.json`` and ``plan.json`` (including ``plan_mode``,
+    ``candidate``, ``checks``, ``job_mapping`` and ``selection_summary``),
+    refuses ``selected`` without a valid Plan, and enforces all caller-supplied
+    independent expected context bindings.
+    """
     base_dir = Path(bundle_dir)
     if not base_dir.is_dir():
         raise DispatchError("plan_bundle_dir_missing")
@@ -284,35 +423,32 @@ def read_ci_plan_bundle(
     manifest_path = _safe_bundle_member(
         base_dir, MANIFEST_FILENAME, code="plan_bundle_manifest_invalid"
     )
-    manifest, _manifest_raw, manifest_sha256 = _read_bounded_json(
+    raw_manifest, _manifest_raw, manifest_sha256 = _read_bounded_json(
         manifest_path,
         missing_code="plan_bundle_manifest_missing",
         invalid_code="plan_bundle_manifest_invalid",
     )
-    if manifest.get("kind") != CI_PLAN_BUNDLE_KIND:
-        raise DispatchError("plan_bundle_manifest_invalid")
-    try:
-        version = identity_wire.parse_version(manifest.get("schema_version"), "schema")
-    except identity_wire.WireError as error:
-        raise DispatchError("plan_bundle_schema_unsupported") from error
-    if version != CI_PLAN_BUNDLE_VERSION:
-        raise DispatchError("plan_bundle_schema_unsupported")
+    if (
+        expected_manifest_sha256 is not None
+        and manifest_sha256 != expected_manifest_sha256
+    ):
+        raise DispatchError("plan_bundle_manifest_digest_mismatch")
 
-    plan_mode = manifest.get("plan_mode")
-    if plan_mode not in _VALID_PLAN_MODES:
-        raise DispatchError("plan_bundle_mode_invalid")
+    manifest = _validate_manifest_schema(raw_manifest)
+    plan_mode = manifest["plan_mode"]
+    plan_status = manifest["plan_status"]
 
-    app_file = manifest.get("applicability_file")
     app_path = _safe_bundle_member(
-        base_dir, app_file, code="plan_bundle_applicability_invalid"
+        base_dir,
+        manifest["applicability_file"],
+        code="plan_bundle_applicability_invalid",
     )
     applicability, _app_raw, actual_app_sha = _read_bounded_json(
         app_path,
         missing_code="plan_bundle_applicability_missing",
         invalid_code="plan_bundle_applicability_invalid",
     )
-    declared_app_sha = manifest.get("applicability_sha256")
-    if not isinstance(declared_app_sha, str) or actual_app_sha != declared_app_sha:
+    if actual_app_sha != manifest["applicability_sha256"]:
         raise DispatchError("plan_bundle_applicability_digest_mismatch")
     if (
         expected_applicability_sha256 is not None
@@ -320,14 +456,34 @@ def read_ci_plan_bundle(
     ):
         raise DispatchError("plan_bundle_applicability_digest_mismatch")
 
-    plan_file = manifest.get("plan_file")
-    declared_plan_sha = manifest.get("plan_sha256")
+    app_event, app_full_requested, app_candidate, app_checks, app_job_mapping = (
+        _extract_applicability_facts(applicability)
+    )
+    if manifest["event"] != app_event:
+        raise DispatchError("plan_bundle_event_mismatch")
+    if manifest["candidate"] != app_candidate:
+        raise DispatchError("plan_bundle_candidate_mismatch")
+    if manifest["checks"] != app_checks:
+        raise DispatchError("plan_bundle_checks_mismatch")
+    if manifest["job_mapping"] != app_job_mapping:
+        raise DispatchError("plan_bundle_job_mapping_mismatch")
+
+    plan_file = manifest["plan_file"]
+    declared_plan_sha = manifest["plan_sha256"]
     plan_payload: dict[str, Any] | None = None
     actual_plan_sha: str | None = None
 
-    if plan_file is not None or declared_plan_sha is not None:
-        if not isinstance(plan_file, str) or not isinstance(declared_plan_sha, str):
-            raise DispatchError("plan_bundle_manifest_invalid")
+    if plan_status == "composed":
+        if (
+            plan_file is None
+            or declared_plan_sha is None
+            or "selection_summary" not in manifest
+        ):
+            raise DispatchError(
+                "plan_bundle_selected_requires_plan"
+                if plan_mode == "selected"
+                else "plan_bundle_plan_missing"
+            )
         plan_path = _safe_bundle_member(
             base_dir, plan_file, code="plan_bundle_plan_invalid"
         )
@@ -342,13 +498,82 @@ def read_ci_plan_bundle(
             raise DispatchError("plan_bundle_digest_mismatch")
         if verify_plan:
             planning_verification.validate_plan(
-                plan_payload, root=root, error_type=DispatchError
+                plan_payload,
+                root=root,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
+                error_type=DispatchError,
             )
-    elif expected_plan_sha256 is not None:
-        raise DispatchError("plan_bundle_plan_missing")
+        plan_git = plan_payload.get("git")
+        plan_sel = plan_payload.get("selection")
+        if not isinstance(plan_git, Mapping) or not isinstance(plan_sel, Mapping):
+            raise DispatchError("plan_bundle_plan_invalid")
+        if (
+            plan_git.get("snapshot") != app_candidate["snapshot"]
+            or plan_git.get("base_commit") != app_candidate["base_commit"]
+            or plan_git.get("head_commit") != app_candidate["head_commit"]
+            or plan_git.get("execution_tree") != app_candidate["tree"]
+        ):
+            raise DispatchError("plan_bundle_candidate_mismatch")
+        expected_summary = _selection_summary_from_plan(plan_payload)
+        if manifest["selection_summary"] != expected_summary:
+            raise DispatchError("plan_bundle_selection_mismatch")
+        expected_mode = _derive_plan_mode_from_selection(
+            full_requested=app_full_requested,
+            tests_applicable=bool(app_checks.get("tests", False)),
+            plan_selection=plan_sel,
+        )
+        if plan_mode != expected_mode:
+            raise DispatchError("plan_bundle_mode_mismatch")
+    else:
+        if plan_mode == "selected":
+            raise DispatchError("plan_bundle_selected_requires_plan")
+        if (
+            plan_file is not None
+            or declared_plan_sha is not None
+            or "selection_summary" in manifest
+        ):
+            raise DispatchError("plan_bundle_manifest_invalid")
+        if expected_plan_sha256 is not None:
+            raise DispatchError("plan_bundle_plan_missing")
+        if (
+            plan_status == "unavailable_no_changeset"
+            and app_candidate["snapshot"] is not None
+        ):
+            raise DispatchError("plan_bundle_candidate_mismatch")
+        any_applicable = any(app_checks.values())
+        expected_no_plan_mode = (
+            "full" if (app_full_requested or any_applicable) else "no_work"
+        )
+        if plan_mode != expected_no_plan_mode:
+            raise DispatchError("plan_bundle_mode_mismatch")
+
+    if expected_plan_mode is not None and plan_mode != expected_plan_mode:
+        raise DispatchError("plan_bundle_mode_mismatch")
+    if expected_event is not None and manifest["event"] != expected_event:
+        raise DispatchError("plan_bundle_event_mismatch")
+    if (
+        expected_head_sha is not None
+        and manifest["candidate"]["head_commit"] != expected_head_sha
+    ):
+        raise DispatchError("plan_bundle_candidate_mismatch")
+    if (
+        expected_base_sha is not None
+        and manifest["candidate"]["base_commit"] != expected_base_sha
+    ):
+        raise DispatchError("plan_bundle_candidate_mismatch")
+    if expected_tree is not None and manifest["candidate"]["tree"] != expected_tree:
+        raise DispatchError("plan_bundle_candidate_mismatch")
+    if expected_run_id is not None and manifest["run_id"] != expected_run_id:
+        raise DispatchError("plan_bundle_run_mismatch")
+    if (
+        expected_run_attempt is not None
+        and manifest["run_attempt"] != expected_run_attempt
+    ):
+        raise DispatchError("plan_bundle_run_mismatch")
 
     return {
-        "manifest": manifest,
+        "manifest": dict(manifest),
         "manifest_sha256": manifest_sha256,
         "applicability": applicability,
         "applicability_sha256": actual_app_sha,
@@ -356,25 +581,6 @@ def read_ci_plan_bundle(
         "plan_sha256": actual_plan_sha,
         "plan_mode": plan_mode,
     }
-
-
-def _write_github_output_with_plan(
-    path: str | Path,
-    report: dict[str, Any],
-    *,
-    plan_sha256: str | None,
-    plan_mode: str,
-) -> None:
-    lines = [
-        f"{check['name'].replace('-', '_')}="
-        f"{'true' if check['status'] == 'applicable' else 'false'}"
-        for check in report["layer_3_planned_scope"]["checks"]
-    ]
-    lines.append(f"candidate_status={report['layer_2_candidate']['status']}")
-    lines.append("applicability=recorded")
-    lines.append(f"plan_sha256={plan_sha256 or ''}")
-    lines.append(f"plan_mode={plan_mode}")
-    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def ci_applicability_main(argv: list[str] | None = None) -> int:
@@ -394,27 +600,12 @@ def ci_applicability_main(argv: list[str] | None = None) -> int:
     if not has_bundle_flag:
         return ci_applicability.main(raw_argv)
 
-    parser = argparse.ArgumentParser(
-        prog="engineering-ci ci-applicability",
+    parser = ci_applicability.build_parser(
         description=(
             "Decide the planned native-check scope and compose a digest-pinned "
             "CI Plan Bundle for a cumulative candidate; read-only and fail-closed"
-        ),
+        )
     )
-    parser.add_argument("--root", default=".")
-    parser.add_argument("--event", default="local")
-    parser.add_argument("--snapshot", choices=("commit", "push"), default="commit")
-    parser.add_argument("--base")
-    parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--before")
-    parser.add_argument("--after")
-    parser.add_argument("--previous-commit")
-    parser.add_argument("--full", action="store_true")
-    parser.add_argument("--full-reason")
-    parser.add_argument("--output")
-    parser.add_argument("--github-output")
-    parser.add_argument("--summary")
-    parser.add_argument("--json", action="store_true")
     parser.add_argument("--plan-bundle-dir", required=True)
     parser.add_argument("--run-id")
     parser.add_argument("--run-attempt")
@@ -447,21 +638,12 @@ def ci_applicability_main(argv: list[str] | None = None) -> int:
         print(f"ci-applicability: {error}", file=sys.stderr)
         return 2
 
-    report = bundle["applicability"]
-    if args.output:
-        ci_applicability._write_json(args.output, report)
-    if args.github_output:
-        _write_github_output_with_plan(
-            args.github_output,
-            report,
-            plan_sha256=bundle["plan_sha256"],
-            plan_mode=bundle["plan_mode"],
-        )
-    if args.summary:
-        with Path(args.summary).open("a", encoding="utf-8") as handle:
-            handle.write(ci_applicability._summary_markdown(report))
-    if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
-    else:
-        ci_applicability._print_summary(report)
+    ci_applicability._emit_outputs(
+        args,
+        bundle["applicability"],
+        extra_github_lines=(
+            f"plan_sha256={bundle['plan_sha256'] or ''}",
+            f"plan_mode={bundle['plan_mode']}",
+        ),
+    )
     return 0

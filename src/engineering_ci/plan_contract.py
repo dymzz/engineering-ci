@@ -94,11 +94,20 @@ def _validate_expected(expected, git, plan, *, root=None, materialized_sources=N
     )
 
 
-def validate(value, *, root=None, materialized_sources=None):
+def validate(
+    value,
+    *,
+    root=None,
+    materialized_sources=None,
+    tach_executable="tach",
+    tach_runner=None,
+):
     """Common fail-closed rules for CLI, direct Python and Dagger entry points."""
     return planning_verification.validate_plan(
         value,
         root=root,
         materialized_sources=materialized_sources,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
         error_type=PlanError,
     )

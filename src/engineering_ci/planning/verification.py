@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,136 @@ def _string_list(value: object) -> bool:
     return isinstance(value, list) and all(
         isinstance(s, str) and bool(s) for s in value
     )
+
+
+def _string_list_mapping(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(k, str)
+        and isinstance(v, list)
+        and all(isinstance(item, str) for item in v)
+        for k, v in value.items()
+    )
+
+
+def _plan_uses_native_tach(
+    plan: Any,
+    sel_per_ref: Any = None,
+) -> bool:
+    if isinstance(plan, Mapping):
+        inputs = plan.get("inputs")
+        if isinstance(inputs, Mapping):
+            tach_in = inputs.get("tach")
+            if isinstance(tach_in, Mapping) and tach_in.get("graph_status") in {
+                "native_tach",
+                "native_tach_failed",
+            }:
+                return True
+    if isinstance(sel_per_ref, list):
+        for entry in sel_per_ref:
+            if not isinstance(entry, Mapping):
+                continue
+            snap = entry.get("source_snapshot_ref")
+            if isinstance(snap, Mapping) and snap.get("tach_graph_status") in {
+                "native_tach",
+                "native_tach_failed",
+            }:
+                return True
+    return False
+
+
+def _per_ref_full_flags(sel_per_ref: Any) -> list[bool] | None:
+    if not isinstance(sel_per_ref, list):
+        return None
+    return [
+        bool(entry.get("full_tests", False)) if isinstance(entry, Mapping) else False
+        for entry in sel_per_ref
+    ]
+
+
+def _validate_tach_input(
+    tach: Any,
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    if not isinstance(tach, dict):
+        raise error_type("inputs_invalid")
+    if "path" in tach and not isinstance(tach["path"], str):
+        raise error_type("inputs_invalid")
+    if tach.get("sha256") is not None and not _SHA256_HEX_RE.fullmatch(
+        str(tach["sha256"])
+    ):
+        raise error_type("inputs_invalid")
+    graph_status = tach.get("graph_status")
+    if graph_status is not None and graph_status not in {
+        "declared_toml",
+        "native_tach",
+        "unavailable",
+        "native_tach_failed",
+    }:
+        raise error_type("inputs_invalid")
+    if graph_status == "native_tach":
+        modules = tach.get("modules")
+        reverse = tach.get("reverse")
+        file_reverse = tach.get("file_reverse")
+        tool_version = tach.get("tool_version")
+        if (
+            not isinstance(modules, list)
+            or any(not isinstance(m, str) for m in modules)
+            or not _string_list_mapping(reverse)
+            or not _string_list_mapping(file_reverse)
+            or not isinstance(tool_version, str)
+            or not tool_version.strip()
+        ):
+            raise error_type("inputs_invalid")
+        assert isinstance(reverse, dict)
+        assert isinstance(file_reverse, dict)
+        raw_roots = tach.get("source_roots") or ()
+        raw_exclude = tach.get("exclude") or ()
+        if not isinstance(raw_roots, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_roots
+        ):
+            raise error_type("inputs_invalid")
+        if not isinstance(raw_exclude, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_exclude
+        ):
+            raise error_type("inputs_invalid")
+        expected_mod_digest = planning_scope.tach_graph_digest(modules, reverse)
+        expected_file_digest = planning_scope.tach_file_graph_digest(file_reverse)
+        expected_eff_digest = planning_scope.effective_tach_graph_digest(
+            status="native_tach",
+            modules=modules,
+            reverse=reverse,
+            file_reverse=file_reverse,
+            source_roots=raw_roots,
+            exclude=raw_exclude,
+            tach_sha256=tach.get("sha256"),
+            tool_version=tool_version,
+        )
+        if (
+            tach.get("module_graph_digest") is not None
+            and tach.get("module_graph_digest") != expected_mod_digest
+        ):
+            raise error_type("inputs_invalid")
+        if tach.get("file_graph_digest") != expected_file_digest:
+            raise error_type("inputs_invalid")
+        if tach.get("graph_digest") != expected_eff_digest:
+            raise error_type("inputs_invalid")
+    elif (
+        graph_status == "declared_toml"
+        and tach.get("graph_digest") is not None
+        and isinstance(tach.get("modules"), list)
+        and isinstance(tach.get("reverse"), dict)
+    ):
+        modules = tach["modules"]
+        reverse = tach["reverse"]
+        if any(not isinstance(m, str) for m in modules) or not _string_list_mapping(
+            reverse
+        ):
+            raise error_type("inputs_invalid")
+        if tach.get("graph_digest") != planning_scope.tach_graph_digest(
+            modules, reverse
+        ):
+            raise error_type("inputs_invalid")
 
 
 def _selection_for_validation(
@@ -195,6 +325,8 @@ def verify_per_ref_source_handoff(
     *,
     root: Path | str | None = None,
     materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
     _cached_selection: tuple[Any, Any, Any] | None = None,
 ) -> dict[str, Any]:
@@ -223,7 +355,7 @@ def verify_per_ref_source_handoff(
     ):
         raise error_type("expected_per_ref_source_unverifiable")
     inputs_block = plan.get("inputs") or {}
-    sel_cfg, tach_graph, all_tests = (
+    sel_cfg, _tach_graph, _all_tests = (
         _cached_selection
         if _cached_selection is not None
         else _selection_for_validation(plan, root=root, error_type=error_type)
@@ -301,14 +433,18 @@ def verify_per_ref_source_handoff(
                     hygiene_config=hygiene_config,
                     sources_config=sources_config,
                     sources_identity=sources_identity,
-                    tach_graph=tach_graph,
-                    all_tests=all_tests,
+                    tach_graph=None,
+                    all_tests=None,
                     config_path=(inputs_block.get("config") or {}).get("path") or None,
                     hygiene_config_path=(inputs_block.get("hygiene") or {}).get("path")
                     or None,
                     sources_config_path=(inputs_block.get("sources") or {}).get("path")
                     or None,
                     content_version=source_inventory.content_version(plan["git"]),
+                    use_native_tach=_plan_uses_native_tach(plan, sel_per_ref),
+                    tach_executable=tach_executable,
+                    tach_runner=tach_runner,
+                    per_ref_full=_per_ref_full_flags(sel_per_ref),
                 )
             )
             if sel_per_ref != recomputed_sel_entries:
@@ -366,9 +502,12 @@ def verify_per_ref_source_handoff(
                 mat_dir,
                 sel_cfg=sel_cfg,
                 full=bool(
-                    selection_block.get("full_tests", False)
-                    if isinstance(selection_block, dict)
-                    else False
+                    sel_entry.get(
+                        "full_tests",
+                        selection_block.get("full_tests", False)
+                        if isinstance(selection_block, dict)
+                        else False,
+                    )
                 ),
                 hygiene_config=hygiene_config,
                 sources_config=sources_config,
@@ -376,6 +515,8 @@ def verify_per_ref_source_handoff(
                 plan_ref=plan_ref,
                 proj_ref=proj_ref,
                 inputs=inputs_block,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
             )
         except planning_scope.SelectionError:
             raise error_type("expected_per_ref_source_unverifiable") from None
@@ -501,7 +642,10 @@ def _validate_per_ref(
     sources_config: Any = None,
     sources_identity: Any = None,
     authority_proven: bool = True,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
 ) -> None:
     refs = git.get("references") or []
     per_ref = expected.get("per_ref")
@@ -564,7 +708,17 @@ def _validate_per_ref(
     ref_selections_by_idx: dict[int, Any] = {}
     recomputed_sel_entries = None
     verified_mats: list[Path | None] = []
+    authority_axis = (
+        expected.get("authority_status", "not_applicable")
+        if isinstance(expected, Mapping)
+        else "not_applicable"
+    )
     if sel_cfg is not None and refs:
+        sel_per_ref_existing = (
+            selection_block.get("per_ref")
+            if isinstance(selection_block, Mapping)
+            else None
+        )
         if odb_root is not None:
             recomputed_sel_entries, recomputed_scopes = (
                 planning_scope.per_ref_selections_and_scopes(
@@ -579,12 +733,16 @@ def _validate_per_ref(
                     hygiene_config=hygiene_config,
                     sources_config=sources_config,
                     sources_identity=sources_identity,
-                    tach_graph=tach_graph,
-                    all_tests=all_tests,
+                    tach_graph=None,
+                    all_tests=None,
                     config_path=cfg_path_str,
                     hygiene_config_path=hyg_path_str,
                     sources_config_path=src_path_str,
                     content_version=source_inventory.content_version(plan["git"]),
+                    use_native_tach=_plan_uses_native_tach(plan, sel_per_ref_existing),
+                    tach_executable=tach_executable,
+                    tach_runner=tach_runner,
+                    per_ref_full=_per_ref_full_flags(sel_per_ref_existing),
                 )
             )
             if (
@@ -608,18 +766,31 @@ def _validate_per_ref(
                         raise error_type(
                             "expected_per_ref_source_unverifiable"
                         ) from None
+                if _handoff_sink is not None and git.get("snapshot") == "multi":
+                    _handoff_sink["result"] = {
+                        "status": "verified",
+                        "origin": "git_odb",
+                        "internal_snapshot_status": "consistent",
+                        "verified_refs": list(range(len(refs))),
+                        "missing_refs": [],
+                        "axes": {
+                            "tree_membership": "verified",
+                            "content_binding": "verified",
+                            "config_binding": "verified",
+                            "inventory_status": "verified",
+                            "projection_replay": "verified",
+                            "authority_status": authority_axis,
+                        },
+                    }
             ref_selections_by_idx = {
                 idx: entry for idx, entry in enumerate(recomputed_sel_entries)
             }
         else:
-            sel_per_ref = (
-                selection_block.get("per_ref")
-                if isinstance(selection_block, Mapping)
-                else None
-            )
+            sel_per_ref = sel_per_ref_existing
             if not isinstance(sel_per_ref, list) or len(sel_per_ref) != len(refs):
                 raise error_type("expected_per_ref_source_unverifiable")
             recomputed_scopes = []
+            non_delete_count = 0
             for idx, (plan_ref, sel_entry, proj_ref) in enumerate(
                 zip(refs, sel_per_ref, per_ref, strict=True)
             ):
@@ -637,14 +808,18 @@ def _validate_per_ref(
                         )
                         verified_mats.append(None)
                     elif mat_dir is not None:
+                        non_delete_count += 1
                         planning_scope.verify_materialized_source_snapshot(
                             sel_entry,
                             mat_dir,
                             sel_cfg=sel_cfg,
                             full=bool(
-                                selection_block.get("full_tests", False)
-                                if isinstance(selection_block, Mapping)
-                                else False
+                                sel_entry.get(
+                                    "full_tests",
+                                    selection_block.get("full_tests", False)
+                                    if isinstance(selection_block, Mapping)
+                                    else False,
+                                )
                             ),
                             hygiene_config=hygiene_config,
                             sources_config=sources_config,
@@ -652,6 +827,8 @@ def _validate_per_ref(
                             plan_ref=plan_ref,
                             proj_ref=proj_ref,
                             inputs=inputs_block,
+                            tach_executable=tach_executable,
+                            tach_runner=tach_runner,
                         )
                         verified_mats.append(Path(mat_dir))
                     else:
@@ -669,6 +846,34 @@ def _validate_per_ref(
                     raise error_type("expected_per_ref_source_unverifiable")
                 recomputed_scopes.append(scope_list)
                 ref_selections_by_idx[idx] = sel_entry
+            if _handoff_sink is not None and git.get("snapshot") == "multi":
+                _handoff_sink["result"] = {
+                    "status": "verified",
+                    "origin": (
+                        "ref_deleted_only"
+                        if non_delete_count == 0
+                        else "materialized_source_tree"
+                    ),
+                    "internal_snapshot_status": "consistent",
+                    "verified_refs": list(range(len(refs))),
+                    "missing_refs": [],
+                    "axes": {
+                        "tree_membership": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "content_binding": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "config_binding": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "inventory_status": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "projection_replay": "verified",
+                        "authority_status": authority_axis,
+                    },
+                }
 
     for idx, (plan_ref, proj_ref) in enumerate(zip(refs, per_ref, strict=True)):
         if not isinstance(proj_ref, dict):
@@ -893,7 +1098,10 @@ def validate_projection(
     plan: Any = None,
     root: Path | str | None = None,
     materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Recompute identities and independently verify an Expected projection."""
     if not isinstance(expected, dict):
@@ -1182,7 +1390,10 @@ def validate_projection(
         sources_config=sources_config,
         sources_identity=sources_identity,
         authority_proven=authority_proven,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
         error_type=error_type,
+        _handoff_sink=_handoff_sink,
     )
     if snapshot != "multi":
         expected_baseline = planning_view.baseline_ref_for_changes(git)
@@ -1258,7 +1469,10 @@ def _validate_expected_block(
     *,
     root: Path | str | None = None,
     materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(expected, dict):
         raise error_type("expected_checks_invalid")
@@ -1337,7 +1551,10 @@ def _validate_expected_block(
         plan=plan,
         root=root,
         materialized_sources=materialized_sources,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
         error_type=error_type,
+        _handoff_sink=_handoff_sink,
     )
     seen: set[str] = set()
     for item in checks:
@@ -1568,6 +1785,8 @@ def _validate_consumer_fields(
                 or not isinstance(eff.get("sha256"), str)
             ):
                 raise error_type("inputs_invalid")
+    if isinstance(inputs, dict) and "tach" in inputs and inputs["tach"] is not None:
+        _validate_tach_input(inputs["tach"], error_type=error_type)
     binding_obj = value.get("post_completion")
     if binding_obj is not None:
         if not isinstance(binding_obj, dict):
@@ -1853,7 +2072,10 @@ def validate_plan(
     *,
     root: Path | str | None = None,
     materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Strong fail-closed Plan validation shared by CLI, Python and Dagger entries."""
     if not isinstance(value, dict) or value.get("kind") != PLAN_KIND:
@@ -1882,7 +2104,10 @@ def validate_plan(
             value,
             root=root,
             materialized_sources=materialized_sources,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
             error_type=error_type,
+            _handoff_sink=_handoff_sink,
         )
     contract = value.get("dependency_contract")
     if version == 1:
@@ -1926,21 +2151,33 @@ def verify_plan_projection(
     *,
     root: Path | str | None = None,
     materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
 ) -> dict[str, Any]:
     """Run independent strong Plan, Expected and per-Ref handoff verification."""
+    handoff_sink: dict[str, Any] = {}
     validated = validate_plan(
         plan,
         root=root,
         materialized_sources=materialized_sources,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
         error_type=error_type,
+        _handoff_sink=handoff_sink,
     )
     view = planning_view.read_plan_view(validated, error_type=error_type)
-    handoff = verify_per_ref_source_handoff(
-        validated,
-        root=root,
-        materialized_sources=materialized_sources,
-        error_type=error_type,
+    handoff = (
+        handoff_sink["result"]
+        if "result" in handoff_sink
+        else verify_per_ref_source_handoff(
+            validated,
+            root=root,
+            materialized_sources=materialized_sources,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            error_type=error_type,
+        )
     )
     return {
         "status": (

@@ -631,6 +631,23 @@ def file_digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _resolve_registered_version(
+    check_id: object,
+    version: object,
+    *,
+    version_error_code: str = "check_version_invalid",
+) -> CheckDefinition:
+    """Single strict version and registered CheckDefinition authority."""
+    if not isinstance(check_id, str) or check_id not in _CURRENT_BY_ID:
+        raise CheckContractError("result_check_unknown")
+    try:
+        parsed_version = wire.parse_version(version, "definition")
+    except wire.WireError as error:
+        raise CheckContractError(version_error_code) from error
+    assert isinstance(parsed_version, int)
+    return _registered_definition(check_id, parsed_version)
+
+
 def parse_check_definition(
     raw_or_name: object,
     *,
@@ -651,7 +668,7 @@ def parse_check_definition(
         if version is None:
             definition = _CURRENT_BY_ID[check_id]
         else:
-            definition = _registered_definition(check_id, version)
+            definition = _resolve_registered_version(check_id, version)
         return validate_definition(definition)
     if isinstance(raw_or_name, Mapping):
         allowed = {
@@ -764,17 +781,16 @@ def resolve_observed_tool(
 
 
 def validate_definition(definition):
-    if isinstance(definition, dict):
-        definition = CheckDefinition(**definition)
+    if isinstance(definition, Mapping):
+        return parse_check_definition(definition)
     if not isinstance(definition, CheckDefinition):
         raise CheckContractError("check_definition_invalid")
     if not CHECK_ID_PATTERN.fullmatch(definition.check_id):
         raise CheckContractError("check_id_invalid")
-    if (
-        type(definition.definition_version) is not int
-        or definition.definition_version < 1
-    ):
-        raise CheckContractError("check_version_invalid")
+    try:
+        wire.parse_version(definition.definition_version, "definition")
+    except wire.WireError as error:
+        raise CheckContractError("check_version_invalid") from error
     if type(definition.requires_baseline) is not bool:
         raise CheckContractError("check_baseline_requirement_invalid")
     if type(definition.requires_post_completion) is not bool:
@@ -785,7 +801,7 @@ def validate_definition(definition):
     # Use the same reference validation as validate_result(), including digest.
     _validate_reference(definition.rule_ref, "rule_ref")
     _validate_reference(definition.profile_ref, "profile_ref")
-    registered = _registered_definition(
+    registered = _resolve_registered_version(
         definition.check_id, definition.definition_version
     )
     # A definition is accepted only when its Check declares one execution
@@ -1245,18 +1261,21 @@ def validate_result(result):
     if not isinstance(result, dict) or result.get("kind") != RESULT_KIND:
         raise CheckContractError("result_invalid")
     schema_version = result.get("schema_version")
-    if schema_version not in SUPPORTED_RESULT_VERSIONS:
+    try:
+        parsed_schema = wire.parse_version(schema_version, "schema")
+    except wire.WireError as error:
+        raise CheckContractError("result_schema_unsupported") from error
+    if parsed_schema not in SUPPORTED_RESULT_VERSIONS:
         raise CheckContractError("result_schema_unsupported")
     check = result.get("check")
     if not isinstance(check, dict):
         raise CheckContractError("result_check_invalid")
     check_id = check.get("check_id")
-    if check_id not in set(CHECK_IDS.values()):
-        raise CheckContractError("result_check_unknown")
-    version = check.get("definition_version")
-    if type(version) is not int or version < 1:
-        raise CheckContractError("result_check_version_invalid")
-    builtin = _registered_definition(check_id, version)
+    builtin = _resolve_registered_version(
+        check_id,
+        check.get("definition_version"),
+        version_error_code="result_check_version_invalid",
+    )
     _validate_reference(check.get("rule_ref"), "rule_ref")
     _validate_reference(check.get("profile_ref"), "profile_ref")
     status = result.get("status")

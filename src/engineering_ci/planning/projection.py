@@ -150,13 +150,7 @@ def git_from_changeset(changeset: Any) -> dict[str, Any]:
     }
 
 
-def _target_matches(target_ref: str, allowed_targets: set[str]) -> bool:
-    for pattern in allowed_targets:
-        if pattern == target_ref:
-            return True
-        if pattern.endswith("/*") and target_ref.startswith(pattern[:-1]):
-            return True
-    return False
+_target_matches = planning_scope.target_matches
 
 
 def obligation_matches_scope(
@@ -1085,13 +1079,17 @@ def _derive_v2_from_profile(
     selection_check_rule: Any = None,
     workflow_rule_by_check: Mapping[str, Any] | None = None,
     authority_proven: bool | None = None,
+    parsed_profile: planning_scope.ParsedEffectiveProfile | None = None,
+    git_map: Mapping[str, Any] | None = None,
     error_type: type[ValueError] = ProjectionError,
 ) -> dict[str, Any]:
-    planning_scope.parse_effective_profile(
-        effective_profile, git=git_from_changeset(changeset), error_type=error_type
-    )
-    profile_ref = effective_profile["profile_ref"]
-    profile_source = effective_profile.get("approval_source")
+    effective_git = git_map if git_map is not None else git_from_changeset(changeset)
+    if parsed_profile is None:
+        parsed_profile = planning_scope.parse_effective_profile(
+            effective_profile, git=effective_git, error_type=error_type
+        )
+    profile_ref = parsed_profile.profile_ref
+    profile_source = parsed_profile.approval_source
     event_ref = event_ref_for_changeset(changeset)
     source_ref = source_ref_for_changeset(changeset, content_binding)
     hygiene_rule = (hygiene_identity or {}).get("effective_check_config_ref")
@@ -1113,7 +1111,7 @@ def _derive_v2_from_profile(
         if hygiene_config is not None
         else frozenset(scope_by_name)
     )
-    target_ref = planning_scope._scope_target(git_from_changeset(changeset))
+    target_ref = planning_scope._scope_target(effective_git)
     ref_action = getattr(changeset, "ref_action", None)
     is_multi = changeset.snapshot == "multi"
     ref_scopes = multi_ref_scopes(changeset.references) if is_multi else None
@@ -1382,9 +1380,14 @@ def derive_expected_checks(
         if isinstance((name := item.get("name")), str) and name
     }
     authority_proven = True
+    parsed_profile: planning_scope.ParsedEffectiveProfile | None = None
+    changeset_git = (
+        git_from_changeset(changeset) if effective_profile is not None else None
+    )
     if effective_profile is not None:
-        planning_scope.parse_effective_profile(
-            effective_profile, git=git_from_changeset(changeset), error_type=error_type
+        assert changeset_git is not None
+        parsed_profile = planning_scope.parse_effective_profile(
+            effective_profile, git=changeset_git, error_type=error_type
         )
         authority_proven = planning_scope.verify_profile_authority(
             effective_profile,
@@ -1463,6 +1466,8 @@ def derive_expected_checks(
             selection_check_rule=selection_check_rule,
             workflow_rule_by_check=workflow_rule_by_check,
             authority_proven=authority_proven,
+            parsed_profile=parsed_profile,
+            git_map=changeset_git,
             error_type=error_type,
         )
 
