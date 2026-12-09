@@ -22,6 +22,7 @@ import sys
 import tomllib
 from collections.abc import Sequence
 from contextlib import ExitStack
+from dataclasses import replace as dc_replace
 from importlib import metadata
 from pathlib import Path
 from uuid import uuid4
@@ -590,11 +591,21 @@ def plan(
         )
     else:
         assert tach_obs is not None
+        # Caller-provided Selection is the authoritative final decision for this
+        # Plan. Stamp the bound config digest so evaluate_scope can reuse it
+        # without soft-matching on checks alone when digest was omitted by tests
+        # or older constructors; per-ref reuse still requires an existing digest.
+        selection_for_scope = selection
+        if selection.config_digest is None:
+            selection_for_scope = dc_replace(
+                selection,
+                config_digest=planning_scope.selection_config_digest(config),
+            )
         decision = planning_scope.evaluate_scope(
             selection.changeset,
             config,
             root,
-            selection_result=selection,
+            selection_result=selection_for_scope,
             full=selection.full_tests,
             hygiene_config=loaded_hygiene,
             sources_config=loaded_sources,

@@ -3495,7 +3495,7 @@ def test_tach_external_unauthorized_failure_is_preserved_with_attribution(
         check_scope=[{"name": "tach", "status": "selected"}],
     )
 
-    def fake_hygiene_run(changes, cfg, *, root, runner):
+    def fake_hygiene_run(changes, cfg, *, root, runner, **_kwargs):
         return {
             "status": "failed",
             "checks": [
