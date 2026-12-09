@@ -1134,10 +1134,10 @@ class _Reporter:
         self.lines: list[str] = []
         self.separators: list[str] = []
 
-    def write_line(self, message: str, **markup) -> None:
+    def write_line(self, message: str, **markup) -> None:  # noqa: V107
         self.lines.append(message)
 
-    def write_sep(self, sep: str, title: str = "", **markup) -> None:
+    def write_sep(self, sep: str, title: str = "", **markup) -> None:  # noqa: V107
         self.separators.append(title)
 
 

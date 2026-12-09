@@ -11,13 +11,15 @@ uses those reports for its own scoped type check and test duplication audit.
 
 | Function | Required | Optional, with default | Return |
 | --- | --- | --- | --- |
-| `python_vulture` | source, python-version | scan-path=`.`, min-confidence=`0`, exclude=``, whitelist-path=``, git-token | JSON report |
+| `python_vulture` | source, python-version | scan-path=`.`, min-confidence=`0`, exclude=``, whitelist-path=``, extra-paths=``, git-token | JSON report |
 | `python_pyright` | source, python-version | scan-path=`.`, config=``, level=``, target-python-version=``, use-project-environment=`true`, git-token | JSON report |
 | `python_deptry` | source, python-version | scan-path=`src`, config=``, extend-exclude=``, per-rule-ignores=``, git-token | JSON report |
 | `python_pylint` | source, python-version | scan-paths=`["src"]`, min-similarity-lines=`4`, rcfile=``, ignore-paths=``, git-token | JSON report |
 
-None of these functions gate CI. A caller declares its own native Check and
-raises on `outcome`:
+The public functions return reports and do not gate CI by themselves. This
+repository's Verify and applicable `python-ci` Checks `vulture`, `deptry`,
+`tach` and `local-links` raise unless that same run is clean. A caller still
+declares its own Check and raises on `outcome`:
 
 ```python
 @function
@@ -67,8 +69,90 @@ Native Result and configuration boundaries.
 
 ```sh
 dagger check --engineering-ci --check=pyright-contracts --progress=logs
+dagger check --engineering-ci --check=vulture --progress=logs
+dagger check --engineering-ci --check=deptry --progress=logs
+dagger check --engineering-ci --check=tach --progress=logs
+dagger check --engineering-ci --check=local-links --progress=logs
 dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
 ```
+
+`vulture` scans `src`, `.dagger/src` and `tests` once, excludes `tests/fixtures`,
+and passes `config/vulture_whitelist.py`. The enforced confidence is 80.
+A confidence-60 survey of those same roots is stored at
+`docs/verification/vulture-2.16/confidence-60.txt`. It names the Dagger
+`@function` methods, pytest hooks, and HTTP handler methods. Those are
+framework entry points, so they stay, and confidence 60 is not the gate.
+Private functions and test callbacks with no caller were removed. Wire schema
+names, compatibility wrappers, and public functions stay: no in-repository
+reader is not enough to retire a published name. The whitelist keeps the
+single parameter `weaver_rule`,
+which current callers and the #184 plan still pass while Expected consumption
+stays with #184.
+
+`deptry` runs once for `src` with the root `[tool.deptry]` config and once for
+`.dagger/src` with the module config. `package_module_name_map` records import
+names that differ from distribution names (`grpcio`/`grpc`, `protobuf`/`google`,
+`opentelemetry-proto`/`opentelemetry`, `dagger-io`/`dagger`). `pytest` and
+`_pytest` stay dev-group or optional bindings and are ignored only for those
+rules. `weaver_runtime.py` is excluded from the module scan: its container pins
+in `weaver-requirements.txt` conflict with `engineering-ci`'s
+`opentelemetry-proto` range, and deptry ignores a requirements file when the
+working directory's `[project]` table is present. The same Check builds a
+directory that contains only the entrypoint, its sibling module and that
+requirements file, then runs deptry there. A same-named path in the candidate
+is not part of that directory. A comment that names a package is not a declaration.
+
+`tach` runs the existing pinned `tach check` once. `tach map` at that same
+0.35.3 pin, with `source_roots = ["src"]`, is stored at
+`docs/verification/tach-0.35.3/dependency-map.json`: 62 `src` files, no
+`tests/` or `.dagger/` key. Closures for `tests/_git_repo.py`,
+`tests/test_reconciliation.py` and `.dagger/src/engineering_ci_module/main.py`
+return `File not found in dependent map`. The `selection.py` dependent closure
+stays inside `src/engineering_ci`. That map is the production module graph. `engineering-ci select` and the
+hook plan call locked `tach map` and walk the file reverse index.
+`tach.toml` `depends_on` stays the architecture check; it is not the impact
+graph once native observation is on. A test file absent from the map
+escalates (`Native Tach graph does not cover test imports`). A test helper
+absent from the map stays an unmapped path and escalates. Recorded direct
+imports stay only for paths the map does not contain. If `tach map` fails,
+selection escalates instead of using the declared module edges as a file graph.
+Root `ci-hygiene.toml` selects whitespace and forwarding for commit hooks.
+The selection-app fixture also selects docs, vulture, and tach so the host
+functions can be tested. Verify and `python-ci` run the pinned Dagger
+checks. Commit does not require a host Lychee; the host deletion test skips
+when `lychee` 0.24.2 is absent, and the tests job recorded that skip.
+`docs/verification/lychee-0.24.2/deleted-nondocument.txt` is host Lychee
+0.24.2 on an unchanged document whose `.png` target is missing: exit 2,
+`File not found`. The absolute temporary directory was removed from that file.
+`local-links` runs the
+existing offline Lychee once. Directory names from `entries` keep a trailing
+slash; that slash is removed before they are matched. `exists` still
+distinguishes a file from a directory. A document root that is absent is not
+selected, and the check fails only when that selection is empty. The same
+print includes `directory_entries` plus `targets`. Run 48278167331's argv
+contained only `README.md` and `AGENTS.md` because `docs/` did not match
+`docs`.
+The printed payload keeps that run's `observation` (`input_mode`,
+`freshness_policy`, digest, argv and execution times). The container uses
+`LINK_SOURCE_EXCLUDES`, so documentation that Python checks cannot read is
+still visible to Lychee. Remote URLs are not fetched; an offline pass is not
+an online-link acceptance. Captured `docs/verification/**/*.txt` transcripts
+are excluded; their `file://` lines are command output. A resolved deletion
+selects this check even when the deleted path is not itself a document.
+
+Import Linter and Grimp are not installed. The in-package graph is Tach's.
+`engineering_ci.release.publishing` reads the recorded pytest exit and JUnit
+counts from `engineering_ci.pytest_contracts` instead of inserting the Dagger
+module path. deptry reports an undeclared `engineering_ci_module` or Vesryn
+import; that is not a second import-graph implementation.
+
+P1's direct automatic constraints stay on the tools that already express them.
+`strict_markers` rejects an unregistered marker decorator. Ruff's default
+pyflakes rules reject a same-scope redefinition. Vulture at confidence 80,
+deptry, Tach with `exact = true`, and `local-links` are the Verify and
+`python-ci` gates. The stored Pylint R0801 report remains the duplicate-code
+inventory. No added checker parses `-m`, and no similarity, length, sleep, or
+indirect I/O threshold was added.
 
 `--progress=logs` (or `plain`) keeps the Check `print()` same-run evidence visible;
 the non-interactive report frontend hides it. The independent `python-pyright`
@@ -124,9 +208,10 @@ scanner cases. The repository review archive covers the Pyright completeness cas
 | pyright | `2` | fatal error | `failure` |
 | pyright | `3` | configuration could not be parsed | `failure` |
 | pyright | `4` | path does not exist | `failure` |
-| deptry | `0` | no dependency issues | `clean` |
-| deptry | `1` with a structured report | dependency issues reported | `findings` |
-| deptry | `1` without a structured report | uncaught exception | `failure` |
+| deptry | `0` with a valid empty JSON array `[]` | no dependency issues | `clean` |
+| deptry | `0` without that empty array, or with a non-empty report | structured output does not match the exit | `failure` |
+| deptry | `1` with a valid non-empty structured report | dependency issues reported | `findings` |
+| deptry | `1` with a missing, empty or invalid report | uncaught exception or unusable report | `failure` |
 | deptry | `2` | invalid input or usage | `failure` |
 | pylint | `0` with valid empty JSON array `[]` | no duplicate code | `clean` |
 | pylint | `0` without valid empty JSON array `[]` (empty/invalid/truncated JSON or unexpected payload) | structured output unavailable | `failure` |
@@ -148,8 +233,11 @@ Three consequences are load-bearing:
   pass as a complete scan. Nested non-package and dash-named directories are
   analysed. A directory with no Python file exits `0` with `[]`, and a
   `# pylint: skip-file` file is skipped by Pylint's own semantics. The JSON
-  format carries no analysed-file count, so the adapter cannot tell an empty
-  scope from a clean one.
+  format carries no analysed-file count, so the public adapter cannot tell an
+  empty scope from a clean one. A file inventory taken before the scan is not
+  an analysed-file count, and a source string `pylint: skip-file` is not a
+  native skip. The public function still returns a JSON array. Empty scope and
+  skip-file remain the native limitation recorded with the #192 report.
 - Pyright's default exclude contains `**/.*`, so a scope under a dot-directory
   is analysed as zero files and exits `0`. That is reported as `not_executed`,
   not `clean`.

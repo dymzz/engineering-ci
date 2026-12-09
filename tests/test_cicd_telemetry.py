@@ -15,6 +15,11 @@ JOB_START = 1_700_000_010_000_000_000
 JOB_END = 1_700_000_090_000_000_000
 
 
+def _channel_ignoring_transport(endpoint, insecure=False):  # noqa: V107
+    """Accept the exporter keyword; this fake channel does not connect."""
+    return object()
+
+
 def _external_githubreceiver_spans(run_id, attempt, job_ids, *, job_urls=None):
     run_int = int(run_id)
     attempt_int = int(attempt)
@@ -1104,13 +1109,13 @@ def test_witness_is_saved_before_a_rejected_export(tmp_path, monkeypatch):
         def Export(self, request, timeout=None):
             return _Response()
 
-    def rejecting(report, endpoint, *, insecure=False, **kwargs):
+    def rejecting(report, endpoint, *, insecure=False, **kwargs):  # noqa: V107
         assert witness.is_file()
         return export(
             report,
             endpoint,
             insecure=True,
-            channel_factory=lambda endpoint, insecure=False: object(),
+            channel_factory=_channel_ignoring_transport,
             logs_stub_factory=_Stub,
         )
 
@@ -1674,7 +1679,7 @@ def test_export_otlp_grpc_sets_rpc_accepted_without_delivered():
         report,
         "localhost:4317",
         insecure=True,
-        channel_factory=lambda endpoint, insecure=False: object(),
+        channel_factory=_channel_ignoring_transport,
         stub_factory=_Stub,
     )
     assert report["claims"]["rpc_accepted"] is True
@@ -1707,7 +1712,7 @@ def test_export_otlp_grpc_partial_reject_fails():
             report,
             "localhost:4317",
             insecure=True,
-            channel_factory=lambda endpoint, insecure=False: object(),
+            channel_factory=_channel_ignoring_transport,
             stub_factory=_Stub,
         )
         raise AssertionError("expected otlp_grpc_partial_reject")

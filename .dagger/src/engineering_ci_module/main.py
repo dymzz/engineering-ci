@@ -12,6 +12,11 @@ import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
 from engineering_ci import pytest_tool
+from engineering_ci.ci_check_inputs import (
+    LOCAL_LINK_DIRECTORIES,
+    LOCAL_LINK_ROOT_FILES,
+    local_link_scan_targets,
+)
 from engineering_ci.selection import (
     SelectionError,
     pytest_native_target,
@@ -658,6 +663,191 @@ class EngineeringCi:
         if report["outcome"] != "clean":
             raise RuntimeError(static.findings_summary(report))
 
+    @function
+    @check
+    async def vulture(
+        self,
+        source: Annotated[
+            dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
+        ],
+    ) -> None:
+        """Fail on dead code at confidence 80 across the repository Python roots.
+
+        Confidence 60 also names Dagger ``@function`` methods and public
+        functions called from outside the scanned graph. Those are entry
+        points, so the adopted gate stays at 80 and uses one whitelist name.
+        """
+        report = json.loads(
+            await self.python_vulture(
+                source,
+                "3.14",
+                scan_path="src",
+                min_confidence=80,
+                exclude="tests/fixtures",
+                whitelist_path="config/vulture_whitelist.py",
+                extra_paths=[".dagger/src", "tests"],
+            )
+        )
+        print(
+            json.dumps(
+                static.same_run_evidence(report),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        static.require_clean(report)
+
+    @function
+    @check
+    async def deptry(
+        self,
+        source: Annotated[
+            dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
+        ],
+    ) -> None:
+        """Fail unless both package roots and the weaver requirements scan are clean.
+
+        Each call is one deptry execution. The printed list is those reports,
+        not a later rescan.
+        """
+        reports = []
+        for scan_path, config, extend_exclude in (
+            ("src", "pyproject.toml", ""),
+            (".dagger/src", ".dagger/pyproject.toml", ".*weaver_runtime\\.py"),
+        ):
+            reports.append(
+                json.loads(
+                    await self.python_deptry(
+                        source,
+                        "3.14",
+                        scan_path=scan_path,
+                        config=config,
+                        extend_exclude=extend_exclude,
+                    )
+                )
+            )
+        reports.append(await self._deptry_weaver_requirements(source))
+        print(
+            json.dumps(
+                [static.same_run_evidence(report) for report in reports],
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        for report in reports:
+            static.require_clean(report)
+
+    async def _deptry_weaver_requirements(self, source: dagger.Directory) -> dict:
+        """Run deptry on the entrypoint with its requirements file as the only spec.
+
+        Copying into a directory without ``[project]`` is what makes deptry read
+        ``weaver-requirements.txt``. The module project cannot declare those
+        pins beside ``engineering-ci``'s newer ``opentelemetry-proto`` range.
+        """
+        policy = static.weaver_requirements_deptry_policy()
+        module = ".dagger/src/engineering_ci_module"
+        # A new directory of only these three candidate files. Nothing from a
+        # same-named path in the candidate, and no project table, is visible.
+        isolated = (
+            dag.directory()
+            .with_file("weaver_runtime.py", source.file(f"{module}/weaver_runtime.py"))
+            .with_file("weaver.py", source.file(f"{module}/weaver.py"))
+            .with_file(
+                "requirements.txt",
+                source.file(f"{module}/weaver-requirements.txt"),
+            )
+        )
+        container = (
+            dag.container()
+            .from_("ghcr.io/astral-sh/uv:python3.14-trixie-slim")
+            .with_env_variable("UV_NO_MANAGED_PYTHON", "1")
+            .with_env_variable("UV_PYTHON_DOWNLOADS", "0")
+            .with_mounted_cache(
+                "/root/.cache/uv",
+                dag.cache_volume("engineering-ci-uv-python3.14"),
+            )
+            .with_directory("/scan", isolated)
+            .with_workdir("/scan")
+        )
+        return await self._report_static_exec(
+            container,
+            policy,
+            static.runner_prefix("deptry", policy["pinned_version"])
+            + static.deptry_arguments(policy, _DEPTRY_JSON),
+            _DEPTRY_JSON,
+        )
+
+    @function
+    @check
+    async def tach(
+        self,
+        source: Annotated[
+            dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
+        ],
+    ) -> None:
+        """Fail unless the pinned Tach graph matches the current modules."""
+        payload = json.loads(await self.tach_check(source))
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        if payload["exit_code"] != 0:
+            raise RuntimeError(payload["stdout"] or payload["stderr"] or "tach failed")
+
+    @function
+    @check
+    async def local_links(
+        self,
+        source: Annotated[
+            dagger.Directory, DefaultPath("/"), Ignore(repository.LINK_SOURCE_EXCLUDES)
+        ],
+    ) -> None:
+        """Fail on broken local links. Offline mode does not fetch remote URLs."""
+        # entries() is recorded because the previous run listed files and the
+        # scan then omitted every document directory. Existence is asked per
+        # path, with file and directory types kept distinct.
+        directory_entries = sorted(await source.entries(path="."))
+        existing = []
+        for path in LOCAL_LINK_ROOT_FILES:
+            if await source.exists(path, expected_type=dagger.ExistsType.REGULAR_TYPE):
+                existing.append(path)
+        for path in LOCAL_LINK_DIRECTORIES:
+            if await source.exists(
+                path, expected_type=dagger.ExistsType.DIRECTORY_TYPE
+            ):
+                existing.append(path)
+        targets = list(local_link_scan_targets([*directory_entries, *existing]))
+        if not targets:
+            raise RuntimeError(
+                "local-links found no document inputs; "
+                f"directory entries were {directory_entries}"
+            )
+        # Captured command transcripts are evidence, not documents. Their
+        # file:// lines are not links this repository maintains.
+        result = await self._run_lychee(
+            source,
+            [
+                "--offline",
+                "--no-progress",
+                "--exclude-path",
+                r"docs[/\\]verification[/\\].*\.txt",
+                *targets,
+            ],
+        )
+        payload = {
+            "tool": "lychee",
+            "version": tooling.LYCHEE_VERSION,
+            "status": "passed" if result["exit_code"] == 0 else "failed",
+            "exit_code": result["exit_code"],
+            "stdout": result["stdout"],
+            "stderr": result["stderr"],
+            "observation": result.get("observation"),
+            "directory_entries": directory_entries,
+            "targets": targets,
+        }
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        if result["exit_code"] != 0:
+            raise RuntimeError(
+                result["stderr"] or result["stdout"] or "local links failed"
+            )
+
     async def _repository_tests(self, source):
         return await self._run_pytest(
             source,
@@ -1179,11 +1369,17 @@ class EngineeringCi:
             dependency_packages=dependency_packages,
             system_packages=_PYRIGHT_SYSTEM_PACKAGES if tool == "pyright" else (),
         )
-        result = container.with_exec(
+        return await self._report_static_exec(
+            container,
+            policy,
             static.runner_prefix(tool, policy["pinned_version"])
             + static.ARGUMENTS[tool](policy, native_output),
-            expect=dagger.ReturnType.ANY,
+            native_output,
         )
+
+    async def _report_static_exec(self, container, policy, command, native_output=""):
+        """Classify one finished scanner exec. This does not start another scan."""
+        result = container.with_exec(command, expect=dagger.ReturnType.ANY)
         stdout = await result.stdout()
         stderr = await result.stderr()
         native_raw = ""
@@ -1192,7 +1388,7 @@ class EngineeringCi:
                 ["python", "-c", _READ_OPTIONAL, native_output],
                 expect=dagger.ReturnType.ANY,
             ).stdout()
-        elif tool in static.STDOUT_JSON_TOOLS:
+        elif policy["tool"] in static.STDOUT_JSON_TOOLS:
             # Pyright (--outputjson) and Pylint (--output-format=json) emit their
             # structured report directly to stdout from the same execution.
             native_raw = stdout
@@ -1213,6 +1409,7 @@ class EngineeringCi:
         min_confidence: int = 0,
         exclude: str = "",
         whitelist_path: str = "",
+        extra_paths: list[str] | None = None,
         git_token: dagger.Secret | None = None,
     ) -> str:
         """Report Vulture dead-code findings as JSON without gating CI.
@@ -1223,7 +1420,9 @@ class EngineeringCi:
         report = await self._run_static(
             source,
             python_version,
-            static.vulture_policy(scan_path, min_confidence, exclude, whitelist_path),
+            static.vulture_policy(
+                scan_path, min_confidence, exclude, whitelist_path, extra_paths
+            ),
             git_token=git_token,
         )
         return json.dumps(report, ensure_ascii=False, sort_keys=True)

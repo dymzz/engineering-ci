@@ -93,10 +93,6 @@ def accept_issuer(_package):
     return True
 
 
-def reject_issuer(_package):
-    return False
-
-
 def accept_execution(package, *, executed_at=None):
     return {
         "accepted": True,
@@ -114,10 +110,6 @@ def reject_execution(_package):
 
 def accept_authorization(_context):
     return True
-
-
-def reject_authorization(_context):
-    return False
 
 
 def build_package(**changes):

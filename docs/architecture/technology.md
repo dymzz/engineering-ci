@@ -31,10 +31,11 @@ relationships only. Maintenance rules: [documentation conventions](../convention
 | Reusable Python CI Workflow | adopted | CI orchestrator | [github-actions](integrations/github-actions.md#reusable-python-ci-workflow) |
 | Ruff | adopted | development, CI | [tools](integrations/tools.md#ruff) |
 | Lefthook | adopted | development, local Git hooks | [tools](integrations/tools.md#lefthook) |
-| Tach | adopted | explicit root import-graph validation and Selection input | [project adoption](selection.md#engineering-ci-project-adoption) |
-| Vulture | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
+| Tach | adopted | repository Verify and applicable `python-ci` graph check, and Selection input | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
+| Vulture | adopted | repository Verify and applicable `python-ci` at confidence 80 | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | Pyright | adopted | native repository contract Check in Verify and applicable `python-ci` | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
-| deptry | adopted | opt-in static analysis function | [static analysis](testing/python-static-analysis.md) |
+| deptry | adopted | repository Verify and applicable `python-ci` for both package roots | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
+| Lychee | adopted | offline local documentation links in Verify and applicable `python-ci` | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | Pylint | adopted | advisory R0801 audit across repository tests | [project adoption](testing/python-static-analysis.md#engineering-ci-project-adoption) |
 | Git CLI | adopted | development, CI, release | [tools](integrations/tools.md#git-cli) |
 | GitHub CLI (gh) | adopted | download, release, API | [tools](integrations/tools.md#github-cli-gh) |
@@ -47,5 +48,17 @@ Ruff and Lefthook 2.2.2 are locked in root dev dependencies; Ruff settings are
 configured in standard `pyproject.toml`, and Git hook orchestration lives in
 `lefthook.yml`. Vulture, Pyright, deptry and Pylint are pinned in the Dagger module and run through
 `uvx` in their own environment, so they are not root dev dependencies and never
-enter a consumer's lockfile. The removed host Runner, input receipt cache and YAML
+enter a consumer's lockfile. Lychee 0.24.2 is pinned beside Tach in the Dagger
+module and runs offline for `local-links`. Tach 0.35.3 `tach check` enforces
+module dependencies; `exact = true` rejects an unused declared dependency.
+`tach check --interfaces` exists, and this repository declares no interfaces.
+That check command has no visibility flag. The file map's source root is
+`src`, so `.dagger` and `tests` stay outside the architecture graph (Tach's
+cross-package limit, upstream issue 942). `src` does not import
+`engineering_ci_module` or `vesryn`. An undeclared import of either is deptry
+`DEP001` on the library scan and on the Dagger module scan. That is the
+cross-package and direct-import isolation in this repository. Import Linter
+and Grimp are not adopted and are not installed. A repository-wide import
+regex is not that rule.
+The removed host Runner, input receipt cache and YAML
 mirror validator are not integration layers.

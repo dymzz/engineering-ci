@@ -2357,7 +2357,7 @@ def _make_plan(operation, payload, root):
             raise hooks.HookEventError("hook_effective_profile_required")
         profile = profiles[0]
         changes = selection.changeset(root, base="HEAD", mode="index")
-    chosen = selection.select(changes, config, root=root)
+    chosen = selection.select(changes, config, root=root, use_native_tach=True)
     tach_validation = (
         selection._tach_check(root, config, chosen.changeset)
         if chosen.tests and not chosen.full_tests
@@ -2370,6 +2370,7 @@ def _make_plan(operation, payload, root):
         root=root,
         tach_validation=tach_validation,
         effective_profile_path=profile,
+        use_native_tach=True,
     )
 
 

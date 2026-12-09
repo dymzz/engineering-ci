@@ -712,9 +712,14 @@ class DeptrySemanticsTests(unittest.TestCase):
         self.assertEqual(report["reason"], "deptry_execution_error")
         self.assertEqual(report["finding_count"], 0)
 
-    def test_two_is_an_input_error_and_zero_is_clean(self):
+    def test_two_is_an_input_error_and_zero_requires_an_empty_report(self):
         self.assertEqual(self.report(2)["reason"], "invalid_input")
         self.assertEqual(self.report(0, "[]")["outcome"], "clean")
+        self.assertEqual(self.report(0, "")["reason"], "deptry_report_unavailable")
+        self.assertEqual(
+            self.report(0, deptry_payload())["reason"], "deptry_report_unavailable"
+        )
+        self.assertEqual(self.report(1, "[]")["reason"], "deptry_report_unavailable")
 
 
 class PylintSemanticsTests(unittest.TestCase):
@@ -1383,6 +1388,46 @@ class SourceBoundaryTests(unittest.TestCase):
         self.assertIn("pre_execution_proof", native_results_text)
         self.assertIn("metadata_errors", native_results_text)
         self.assertNotIn("_WORKSPACE_CLOSURE_PROBE", native_results_text)
+
+
+class AdoptionGateTests(unittest.TestCase):
+    def test_extra_paths_join_the_same_vulture_command(self):
+        policy = static.vulture_policy(
+            "src",
+            80,
+            "tests/fixtures",
+            "config/vulture_whitelist.py",
+            [".dagger/src", "tests"],
+        )
+        self.assertEqual(
+            static.vulture_arguments(policy),
+            [
+                "--min-confidence",
+                "80",
+                "--exclude",
+                "tests/fixtures",
+                "config/vulture_whitelist.py",
+                "src",
+                ".dagger/src",
+                "tests",
+            ],
+        )
+        self.assertEqual(
+            set(static.static_report(static.vulture_policy("src", 80), 0)["policy"]),
+            {"scan_path", "min_confidence", "exclude", "whitelist_path"},
+        )
+
+    def test_require_clean_rejects_an_injected_finding(self):
+        clean = static.static_report(static.vulture_policy("src", 80), 0, "")
+        static.require_clean(clean)
+        report = static.static_report(
+            static.vulture_policy("src", 80),
+            3,
+            "src/a.py:1: unused function 'f' (90% confidence)\n",
+        )
+        with self.assertRaises(RuntimeError) as caught:
+            static.require_clean(report)
+        self.assertIn("findings", str(caught.exception))
 
 
 if __name__ == "__main__":

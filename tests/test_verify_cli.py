@@ -355,15 +355,20 @@ def test_repository_verify_declares_the_pyright_check(tmp_path):
             [verify._lefthook_binary(), "dump", "--format", "json"], cwd=tmp_path
         )
     )
-    (job,) = [
-        entry
-        for entry in config["verify"]["jobs"]
-        if entry["name"] == "pyright-contracts"
-    ]
-    assert (
-        job["run"]
-        == "dagger check --engineering-ci --check=pyright-contracts --progress=logs"
-    )
+    jobs = {entry["name"]: entry["run"] for entry in config["verify"]["jobs"]}
+    expected = {
+        "pyright-contracts": (
+            "dagger check --engineering-ci --check=pyright-contracts --progress=logs"
+        ),
+        "vulture": "dagger check --engineering-ci --check=vulture --progress=logs",
+        "deptry": "dagger check --engineering-ci --check=deptry --progress=logs",
+        "tach": "dagger check --engineering-ci --check=tach --progress=logs",
+        "local-links": (
+            "dagger check --engineering-ci --check=local-links --progress=logs"
+        ),
+    }
+    for name, run in expected.items():
+        assert jobs[name] == run
 
 
 @pytest.mark.parametrize("job_exit", [0, 2])
@@ -997,7 +1002,7 @@ def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
         (export / "report.json").write_bytes(original_report)
         return 2
 
-    def interrupt_report_preparation(stdout_path, stderr_path, **kwargs):
+    def interrupt_report_preparation(stdout_path, stderr_path, **kwargs):  # noqa: V107
         (stdout_path.parent / "core-tests" / "report.json").write_bytes(
             rewritten_report
         )

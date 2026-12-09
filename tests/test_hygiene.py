@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _git_repo import FakeRunner, init_selection_app
+from _git_repo import git_stdout as run
 
 from engineering_ci import hygiene, selection
 
@@ -16,45 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
 
 
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
-
-
 @pytest.fixture
 def repo(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "hygiene@example.invalid")
-    run(target, "config", "user.name", "Hygiene Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    return target, run(target, "rev-parse", "HEAD").strip()
-
-
-class FakeRunner:
-    def __init__(self, code=0, stdout="", stderr="", missing=()):
-        self.code = code
-        self.stdout = stdout
-        self.stderr = stderr
-        self.missing = set(missing)
-        self.calls = []
-
-    def __call__(self, argv, root, data=None):
-        self.calls.append((tuple(argv), data))
-        if argv[0] == "git":
-            return hygiene._run(argv, root, data)
-        name = Path(argv[0]).stem
-        if name in self.missing:
-            return subprocess.CompletedProcess(argv, 127, "", f"missing {name}")
-        return subprocess.CompletedProcess(argv, self.code, self.stdout, self.stderr)
+    return init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="hygiene@example.invalid",
+        name="Hygiene Test",
+    )
 
 
 def config(repo, checks=()):
@@ -150,6 +121,89 @@ def test_broken_links_fail(repo):
     result = report(path, base, checks=("docs",), runner=FakeRunner(code=2))
     assert result["status"] == "failed"
     assert by_name(result)["docs"]["reason"] == "lychee_findings"
+
+
+def _require_pinned_lychee():
+    """Skip when the pinned binary is absent. A different version is not a pass."""
+    if shutil.which("lychee") is None:
+        pytest.skip("lychee is not installed in this process")
+    version = subprocess.run(
+        ["lychee", "--version"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    reported = f"{version.stdout}{version.stderr}"
+    if "0.24.2" not in reported:
+        pytest.fail(f"expected lychee 0.24.2, got {reported.strip()}")
+
+
+def _deleted_link_target(repo, relative, content, link):
+    _require_pinned_lychee()
+    path, base = repo
+    target = path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+    guide = path / "docs" / "guide.md"
+    guide.write_bytes(guide.read_bytes() + b"\n" + link + b"\n")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "link the topic")
+    linked = run(path, "rev-parse", "HEAD").strip()
+    present = hygiene.run(
+        selection.changeset(path, base=base, head=linked, mode="commit"),
+        config(path, checks=("docs",)),
+        root=path,
+        runner=hygiene._run,
+    )
+    assert by_name(present)["docs"]["status"] == "passed"
+    assert by_name(present)["docs"]["exit_code"] == 0
+    target.unlink()
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "remove the topic")
+    removed = hygiene.run(
+        selection.changeset(path, base=linked, head="HEAD", mode="commit"),
+        config(path, checks=("docs",)),
+        root=path,
+        runner=hygiene._run,
+    )
+    citing_before = run(path, "rev-parse", f"{linked}:docs/guide.md").strip()
+    citing_after = run(path, "rev-parse", "HEAD:docs/guide.md").strip()
+    assert citing_before == citing_after
+    assert removed["git"]["changed_paths"] == [relative.replace("\\", "/")]
+    return by_name(removed)["docs"]
+
+
+def test_deleted_link_target_is_rejected_by_native_lychee(repo):
+    """An unchanged citing document fails when its document target is deleted.
+
+    The fake exit above only classifies a supplied code. This runs the host
+    docs entry and Lychee 0.24.2 on the deletion commit.
+    """
+    docs = _deleted_link_target(
+        repo,
+        "docs/assets/topic.md",
+        b"# topic\n",
+        b"[topic](assets/topic.md)",
+    )
+    assert docs["status"] == "failed"
+    assert docs["reason"] == "lychee_findings"
+    assert docs["exit_code"] not in (0, None)
+    assert "assets/topic.md" in docs["stdout"] or "assets/topic.md" in docs["stderr"]
+
+
+def test_deleted_nondocument_link_target_is_rejected_by_native_lychee(repo):
+    """Deleting a non-document resource still rechecks the unchanged citation."""
+    docs = _deleted_link_target(
+        repo,
+        "docs/assets/topic.png",
+        b"png\n",
+        b"[asset](assets/topic.png)",
+    )
+    assert docs["status"] == "failed"
+    assert docs["reason"] == "lychee_findings"
+    assert docs["exit_code"] not in (0, None)
+    assert "assets/topic.png" in docs["stdout"] or "assets/topic.png" in docs["stderr"]
 
 
 @pytest.mark.parametrize(

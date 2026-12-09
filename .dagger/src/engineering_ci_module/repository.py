@@ -6,6 +6,7 @@ from dagger import dag
 from engineering_ci.ci_check_inputs import (
     HOST_LOCAL_EXCLUDES,
     HOST_SECRET_EXCLUDES,
+    LINK_SOURCE_EXCLUDES,
     SOURCE_EXCLUDES,
     WEAVER_DEFAULT_EXCLUDES,
     WORKSPACE_SCRATCH,
@@ -14,6 +15,7 @@ from engineering_ci.ci_check_inputs import (
 __all__ = [
     "HOST_LOCAL_EXCLUDES",
     "HOST_SECRET_EXCLUDES",
+    "LINK_SOURCE_EXCLUDES",
     "SOURCE_EXCLUDES",
     "WEAVER_DEFAULT_EXCLUDES",
     "WORKSPACE_SCRATCH",

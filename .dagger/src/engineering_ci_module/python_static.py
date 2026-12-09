@@ -17,8 +17,9 @@ these tables was observed directly rather than taken from documentation:
 - vulture: 0 clean, 3 dead code, 1 unparsable file or missing path.
 - pyright: 0 clean, 1 type errors, 3 unparsable config, 4 missing path, and a
   `filesAnalyzed` of 0 under the tool's own exclude rules.
-- deptry: 0 clean, 1 with a structured report, 2 invalid input. deptry also
-  exits 1 from an uncaught exception, which is why the report is required.
+- deptry: 0 clean only with a valid empty JSON list, 1 with a valid non-empty
+  report, 2 invalid input. Exit 0 or 1 without that report is a failure.
+  deptry also exits 1 from an uncaught exception.
 - pylint: 0 clean, 8 for the R0801 refactor message, with 1/2/32 reserved for
   fatal, error and usage failures. A duplicate group yields exactly one R0801
   that names both members inside its message.
@@ -158,9 +159,14 @@ def vulture_policy(
     min_confidence: int = 0,
     exclude: str = "",
     whitelist_path: str = "",
+    extra_paths: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
-    """Vulture reports suspected dead code; an extra path acts as its whitelist."""
-    return _policy(
+    """Vulture reports suspected dead code; an extra path acts as its whitelist.
+
+    ``extra_paths`` adds further positional roots to that same command. The key
+    is omitted when empty so an existing one-path policy keeps its shape.
+    """
+    policy = _policy(
         "vulture",
         scan_path=_relative_path("scan_path", scan_path),
         min_confidence=_integer("min_confidence", min_confidence, 0, 100),
@@ -169,6 +175,11 @@ def vulture_policy(
             _relative_path("whitelist_path", whitelist_path) if whitelist_path else ""
         ),
     )
+    if extra_paths:
+        policy["extra_paths"] = [
+            _relative_path("extra_paths", item) for item in extra_paths
+        ]
+    return policy
 
 
 def pyright_policy(
@@ -265,7 +276,7 @@ def vulture_arguments(policy: dict, native_output: str = "") -> list[str]:
         args += ["--exclude", policy["exclude"]]
     if policy["whitelist_path"]:
         args.append(policy["whitelist_path"])
-    return args + [policy["scan_path"]]
+    return args + [policy["scan_path"], *policy.get("extra_paths", ())]
 
 
 def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
@@ -289,17 +300,46 @@ def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
 
 def deptry_arguments(policy: dict, native_output: str = "") -> list[str]:
     args = ["--no-ansi"]
-    if policy["config"]:
+    if policy.get("config"):
         args += ["--config", policy["config"]]
-    if policy["extend_exclude"]:
+    if policy.get("extend_exclude"):
         args += ["--extend-exclude", policy["extend_exclude"]]
-    if policy["per_rule_ignores"]:
+    if policy.get("per_rule_ignores"):
         args += ["--per-rule-ignores", policy["per_rule_ignores"]]
+    if policy.get("requirements_files"):
+        args += ["--requirements-files", policy["requirements_files"]]
+    if policy.get("known_first_party"):
+        args += ["--known-first-party", policy["known_first_party"]]
+    if policy.get("package_module_name_map"):
+        args += ["--package-module-name-map", policy["package_module_name_map"]]
     if native_output:
         # deptry only writes its structured report to a file; the same run
         # still produced the text diagnostics on stderr.
         args += ["--json-output", native_output]
     return args + [policy["scan_path"]]
+
+
+def weaver_requirements_deptry_policy() -> dict:
+    """deptry policy for the container entrypoint's own requirements file.
+
+    The module ``[project]`` table makes deptry ignore ``--requirements-files``.
+    This policy points ``--config`` at a file the check does not create, so the
+    requirements file is the dependency source, and the scan root contains only
+    the entrypoint. The pins stay in ``weaver-requirements.txt``.
+    """
+    return _policy(
+        "deptry",
+        scan_path=_relative_path("scan_path", "."),
+        config=_relative_path("config", "absent.toml"),
+        extend_exclude="",
+        per_rule_ignores="",
+        requirements_files=_relative_path("requirements_files", "requirements.txt"),
+        known_first_party=_text("known_first_party", "weaver"),
+        package_module_name_map=_text(
+            "package_module_name_map",
+            "PyYAML=yaml,grpcio=grpc,protobuf=google,opentelemetry-proto=opentelemetry",
+        ),
+    )
 
 
 def pylint_arguments(policy: dict, native_output: str = "") -> list[str]:
@@ -510,24 +550,76 @@ def _pyright_facts(payload: object) -> tuple[list[dict], list[str], str | None]:
     return findings, limitations, version if isinstance(version, str) else None
 
 
+def _valid_deptry_diagnostic(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    module = item.get("module")
+    if not isinstance(module, str) or not module.strip():
+        return False
+    error = item.get("error")
+    if not isinstance(error, dict):
+        return False
+    code = error.get("code")
+    message = error.get("message")
+    if (
+        not isinstance(code, str)
+        or not code.strip()
+        or not isinstance(message, str)
+        or not message
+    ):
+        return False
+    location = item.get("location")
+    if not isinstance(location, dict):
+        return False
+    file_path = location.get("file")
+    if not isinstance(file_path, str) or not file_path:
+        return False
+    for coord in ("line", "column"):
+        val = location.get(coord)
+        if val is not None and not _nonneg_int(val):
+            return False
+    return True
+
+
+def _deptry_report_valid(payload: object) -> bool:
+    return isinstance(payload, list) and all(
+        _valid_deptry_diagnostic(item) for item in payload
+    )
+
+
 def _deptry_facts(payload: object) -> tuple[list[dict], list[str], None]:
-    if not isinstance(payload, list):
+    if payload is None:
         return [], [], None
+    if not isinstance(payload, list):
+        return [], ["deptry native structured report must be a JSON list"], None
     findings = []
+    malformed = 0
     for item in payload:
-        if not isinstance(item, dict):
+        if not _valid_deptry_diagnostic(item):
+            malformed += 1
             continue
-        error, location = item.get("error") or {}, item.get("location") or {}
+        error = item["error"]
+        location = item["location"]
         findings.append(
             {
-                "rule": error.get("code") or "",
-                "path": location.get("file") or "",
+                "rule": error["code"],
+                "path": location["file"],
                 "line": location.get("line"),
-                "message": error.get("message") or "",
-                "module": item.get("module") or "",
+                "message": error["message"],
+                "module": item["module"],
             }
         )
-    return findings, [], None
+    limitations = (
+        [
+            (
+                f"deptry native structured report contained {malformed} malformed "
+                "or incomplete violation entry(ies)"
+            )
+        ]
+        if malformed
+        else []
+    )
+    return findings, limitations, None
 
 
 def _pylint_facts(payload: object) -> tuple[list[dict], list[str], None]:
@@ -593,11 +685,17 @@ def _classify_pyright(exit_code, findings, native, limitations) -> tuple[str, st
 
 def _classify_deptry(exit_code, findings, native, limitations) -> tuple[str, str]:
     if exit_code == 0:
+        if not _deptry_report_valid(native) or native:
+            return "failure", "deptry_report_unavailable"
         return "clean", "no_dependency_issues"
-    if exit_code == 1 and isinstance(native, list):
-        # deptry also exits 1 from an uncaught exception; only its structured
-        # report proves the run reached the point where issues are collected.
-        return "findings", "dependency_issues_found"
+    if exit_code == 1:
+        # deptry exits 1 both for violations and uncaught errors; only a valid
+        # non-empty structured report proves dependency findings were emitted.
+        if _deptry_report_valid(native) and findings:
+            return "findings", "dependency_issues_found"
+        if isinstance(native, list):
+            return "failure", "deptry_report_unavailable"
+        return "failure", "deptry_execution_error"
     if exit_code == 2:
         return "failure", "invalid_input"
     return "failure", "deptry_execution_error"
@@ -726,6 +824,12 @@ def same_run_evidence(report: dict) -> dict:
         "native_summary": summary if isinstance(summary, dict) else None,
         "stderr": report.get("stderr"),
     }
+
+
+def require_clean(report: dict) -> None:
+    """Raise when one finished scan is not clean. This does not start a scan."""
+    if report.get("outcome") != "clean":
+        raise RuntimeError(findings_summary(report))
 
 
 def findings_summary(report: dict) -> str:

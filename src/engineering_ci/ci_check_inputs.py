@@ -110,6 +110,38 @@ SOURCE_EXCLUDES = [
     "scripts/*.md",
 ]
 
+# Offline link checks must still read the documents the repository checks
+# exclude from Python source containers. Every other source exclude stays.
+_LOCAL_LINK_RESTORED = frozenset(
+    {
+        "guides",
+        "design",
+        "docs/**/*.md",
+        "AGENTS.md",
+        ".dagger/AGENTS.md",
+        ".agent",
+        "scripts/*.md",
+    }
+)
+LINK_SOURCE_EXCLUDES = [
+    item for item in SOURCE_EXCLUDES if item not in _LOCAL_LINK_RESTORED
+]
+# These are the inputs offline Lychee actually reads. A Markdown file outside
+# them does not select the check, and captured verification transcripts are
+# not documents.
+LOCAL_LINK_ROOT_FILES = ("README.md", "AGENTS.md", ".dagger/AGENTS.md")
+LOCAL_LINK_DIRECTORIES = ("docs", "guides", "design", "scripts", ".agent")
+LOCAL_LINK_ROOTS = tuple(f"{name}/" for name in LOCAL_LINK_DIRECTORIES)
+LOCAL_LINK_SUFFIXES = (
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".css",
+    ".txt",
+    ".xml",
+)
+
 # Paths that may not be read from the Dagger repository source. The predicate
 # stays a deliberate subset of SOURCE_EXCLUDES: every entry is asserted against
 # that list by the contract tests, while an excluded-but-unlisted path (for
@@ -174,6 +206,7 @@ class CheckInputs:
     files: tuple[str, ...] = ()
     prefixes: tuple[str, ...] = ()
     source_scope: bool = False
+    documentation_scope: bool = False
 
     @property
     def github_output(self):
@@ -201,6 +234,39 @@ CI_CHECKS = (
         job="python-ci",
         dagger_check="pyright-contracts",
         source_scope=True,
+    ),
+    CheckInputs(
+        name="vulture",
+        job="python-ci",
+        dagger_check="vulture",
+        suffixes=(".py", ".pyi"),
+        files=("config/vulture_whitelist.py",),
+    ),
+    CheckInputs(
+        name="deptry",
+        job="python-ci",
+        dagger_check="deptry",
+        suffixes=(".py", ".pyi"),
+        files=(
+            "pyproject.toml",
+            "uv.lock",
+            ".dagger/pyproject.toml",
+            ".dagger/uv.lock",
+            ".dagger/src/engineering_ci_module/weaver-requirements.txt",
+        ),
+    ),
+    CheckInputs(
+        name="tach",
+        job="python-ci",
+        dagger_check="tach",
+        suffixes=(".py", ".pyi"),
+        files=("tach.toml",),
+    ),
+    CheckInputs(
+        name="local-links",
+        job="python-ci",
+        dagger_check="local-links",
+        documentation_scope=True,
     ),
     CheckInputs(
         name="tests",
@@ -250,6 +316,37 @@ def is_source_excluded_path(path):
         or _is_under(path, DOCUMENTATION_PREFIXES)
         or (path.endswith(".md") and _is_under(path, DOCUMENTATION_MARKDOWN_PREFIXES))
     )
+
+
+def local_link_scan_targets(existing):
+    """Lychee inputs named by a directory listing or an existence check.
+
+    ``entries`` returns directory names with a trailing slash. Stripping that
+    slash is what keeps ``docs/`` in the scan. A name that is absent is not
+    invented, so removing one document root does not fail before Lychee runs.
+    """
+    present = {str(item).rstrip("/") for item in existing}
+    return tuple(
+        path
+        for path in (*LOCAL_LINK_ROOT_FILES, *LOCAL_LINK_DIRECTORIES)
+        if path in present
+    )
+
+
+def is_local_link_input(path):
+    """Whether the offline Lychee check reads this path.
+
+    The suffixes are Lychee's default inputs under the directories that check
+    passes. ``docs/verification/**/*.txt`` stays out: those files are captured
+    command transcripts. Deletion of some other path is handled by
+    applicability from ``deleted_paths``, not by treating every file as a
+    document.
+    """
+    if path.startswith("docs/verification/") and path.endswith(".txt"):
+        return False
+    if path in LOCAL_LINK_ROOT_FILES:
+        return True
+    return path.startswith(LOCAL_LINK_ROOTS) and path.endswith(LOCAL_LINK_SUFFIXES)
 
 
 def is_toolchain_path(path):
