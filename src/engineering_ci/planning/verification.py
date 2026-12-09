@@ -130,6 +130,7 @@ def _validate_tach_input(
         reverse = tach.get("reverse")
         file_reverse = tach.get("file_reverse")
         tool_version = tach.get("tool_version")
+        native_exit_code = tach.get("native_exit_code")
         if (
             not isinstance(modules, list)
             or any(not isinstance(m, str) for m in modules)
@@ -137,6 +138,8 @@ def _validate_tach_input(
             or not _string_list_mapping(file_reverse)
             or not isinstance(tool_version, str)
             or not tool_version.strip()
+            or type(native_exit_code) is not int
+            or native_exit_code != 0
         ):
             raise error_type("inputs_invalid")
         assert isinstance(reverse, dict)

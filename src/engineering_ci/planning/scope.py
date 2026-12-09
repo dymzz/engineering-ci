@@ -790,20 +790,36 @@ def reverse_closure(
 
 
 def _normalize_native_tach_map(
-    raw_json: str,
+    raw_json: str | bytes,
 ) -> dict[str, tuple[str, ...]] | None:
+    """Decode a native Tach map while refusing silent identity collisions.
+
+    Windows may emit ``\\`` separators; those remain legally convertible to
+    ``/`` when only one identity is present. If both ``a/b`` and ``a\\b`` appear
+    as distinct native keys, the map is rejected instead of overwritten.
+    """
     try:
         parsed = json.loads(raw_json)
     except ValueError:
         return None
     if not isinstance(parsed, dict):
         return None
-    normalized: dict[str, tuple[str, ...]] = {}
+    raw_entries: list[tuple[str, tuple[str, ...]]] = []
     for key, dependents in parsed.items():
         if not isinstance(key, str) or not isinstance(dependents, list):
             return None
         if any(not isinstance(item, str) for item in dependents):
             return None
+        raw_entries.append((key, tuple(dependents)))
+    owners: dict[str, str] = {}
+    for key, _deps in raw_entries:
+        norm_key = _normalized(key)
+        prior = owners.get(norm_key)
+        if prior is not None and prior != key:
+            return None
+        owners[norm_key] = key
+    normalized: dict[str, tuple[str, ...]] = {}
+    for key, dependents in raw_entries:
         norm_key = _normalized(key)
         normalized[norm_key] = tuple(sorted({_normalized(item) for item in dependents}))
     return normalized
@@ -811,6 +827,8 @@ def _normalize_native_tach_map(
 
 _TACH_VERSION_RE = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[0-9A-Za-z._+-]*)?)")
 _NATIVE_TACH_SUPPORTED_FILENAMES = frozenset({"tach.toml", ".tach.toml"})
+LOCKED_TACH_VERSION = "0.35.3"
+LOCKED_TACH_ARGV = ("uvx", "--from", f"tach=={LOCKED_TACH_VERSION}", "tach")
 
 
 def _probe_tach_version(
@@ -961,11 +979,14 @@ def observe_tach_impact_graph(
                 source_origin=source_origin,
             )
 
-        cmd_prefix = (
-            [tach_executable]
-            if isinstance(tach_executable, str)
-            else list(tach_executable)
-        )
+        if isinstance(tach_executable, str):
+            cmd_prefix = (
+                list(LOCKED_TACH_ARGV)
+                if tach_executable == "tach"
+                else [tach_executable]
+            )
+        else:
+            cmd_prefix = list(tach_executable)
         argv = [*cmd_prefix, "map", "--direction", "dependents", "-o", "-"]
         native_argv = tuple(str(part) for part in argv)
 
@@ -973,6 +994,11 @@ def observe_tach_impact_graph(
             nonlocal file_reverse, status, native_status, reason, tool_version
             nonlocal native_exit_code, native_stdout_sha256, native_stderr
             tool_version = _probe_tach_version(cmd_prefix, run_cwd, runner)
+            if tool_version != LOCKED_TACH_VERSION:
+                status = "native_tach_failed"
+                native_status = "version_mismatch"
+                reason = "tach_version_mismatch"
+                return
             try:
                 if runner is not None:
                     res = runner(argv, run_cwd)
@@ -981,9 +1007,6 @@ def observe_tach_impact_graph(
                         argv,
                         cwd=run_cwd,
                         capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
                         check=False,
                     )
             except FileNotFoundError:
@@ -998,14 +1021,30 @@ def observe_tach_impact_graph(
                 native_stderr = str(error)[:1024]
                 return
             native_exit_code = getattr(res, "returncode", None)
-            raw_stdout = getattr(res, "stdout", "") or ""
+            raw_stdout = getattr(res, "stdout", b"") or b""
+            if isinstance(raw_stdout, str):
+                raw_stdout_bytes = raw_stdout.encode("utf-8", errors="surrogatepass")
+            else:
+                raw_stdout_bytes = bytes(raw_stdout)
             native_stdout_sha256 = (
-                "sha256:" + hashlib.sha256(raw_stdout.encode("utf-8")).hexdigest()
+                "sha256:" + hashlib.sha256(raw_stdout_bytes).hexdigest()
             )
-            raw_stderr = getattr(res, "stderr", "") or ""
-            native_stderr = raw_stderr[-1024:] if raw_stderr else None
+            raw_stderr = getattr(res, "stderr", b"") or b""
+            if isinstance(raw_stderr, bytes):
+                native_stderr = (
+                    raw_stderr[-1024:].decode("utf-8", errors="replace") or None
+                )
+            else:
+                native_stderr = str(raw_stderr)[-1024:] or None
             if native_exit_code == 0:
-                parsed_map = _normalize_native_tach_map(raw_stdout)
+                try:
+                    raw_stdout_text = raw_stdout_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    status = "native_tach_failed"
+                    native_status = "invalid_output"
+                    reason = "tach_map_output_not_utf8"
+                    return
+                parsed_map = _normalize_native_tach_map(raw_stdout_text)
                 if parsed_map is not None:
                     file_reverse = parsed_map
                     effective_roots = source_roots or (src_root,)

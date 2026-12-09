@@ -176,7 +176,10 @@ def reduce_native_diagnostics(
       CLI tools (such as ``tach`` / ``vulture`` / ``lychee``) set it to
       ``False`` while preserving exact exit codes and advisory rules.
     """
-    if exit_code is not None and (type(exit_code) is not int or exit_code < 0):
+    # Preserve POSIX native return codes (including signal terminations such as
+    # -15). Wire/normalized 0–255 shell exits are a separate contract and must
+    # not be conflated with the observed subprocess returncode here.
+    if exit_code is not None and type(exit_code) is not int:
         raise ValueError("native_exit_code_invalid")
     normalized_findings = tuple(dict(item) for item in findings)
     normalized_limitations = tuple(str(item) for item in limitations if item)

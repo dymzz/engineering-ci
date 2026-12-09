@@ -122,9 +122,14 @@ def _validate_manifest_schema(manifest: dict[str, Any]) -> CiPlanBundleManifestV
 def _extract_applicability_facts(
     applicability: Mapping[str, Any],
 ) -> tuple[str, bool, Candidate, dict[str, bool], list[JobMappingEntry]]:
+    # Applicability is an authoritative typed report, not a loose JSON bag:
+    # reject bool/string coercions that would otherwise change mode or scope.
+    if applicability.get("kind") != ci_applicability.KIND:
+        raise DispatchError("plan_bundle_applicability_invalid")
+    schema_version = applicability.get("schema_version")
     if (
-        applicability.get("kind") != ci_applicability.KIND
-        or applicability.get("schema_version") != ci_applicability.SCHEMA_VERSION
+        type(schema_version) is not int
+        or schema_version != ci_applicability.SCHEMA_VERSION
     ):
         raise DispatchError("plan_bundle_applicability_invalid")
     layer1 = applicability.get("layer_1_trigger")
@@ -139,24 +144,53 @@ def _extract_applicability_facts(
     event = layer1.get("event")
     if not isinstance(event, str) or not event:
         raise DispatchError("plan_bundle_applicability_invalid")
-    full_requested = bool(layer1.get("full_requested", False))
+    if "full_requested" not in layer1:
+        full_requested = False
+    else:
+        full_requested = layer1["full_requested"]
+        if type(full_requested) is not bool:
+            raise DispatchError("plan_bundle_applicability_invalid")
     raw_checks = layer3.get("checks")
     raw_invocations = layer3.get("invocations")
     if not isinstance(raw_checks, list) or not isinstance(raw_invocations, list):
         raise DispatchError("plan_bundle_applicability_invalid")
     checks_map: dict[str, bool] = {}
     for item in raw_checks:
-        if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(item.get("name"), str)
+            or not item["name"]
+        ):
             raise DispatchError("plan_bundle_applicability_invalid")
-        checks_map[item["name"]] = item.get("status") == "applicable"
+        name = item["name"]
+        if name in checks_map:
+            raise DispatchError("plan_bundle_applicability_invalid")
+        status = item.get("status")
+        if status not in {"applicable", "not_applicable"}:
+            raise DispatchError("plan_bundle_applicability_invalid")
+        checks_map[name] = status == "applicable"
     job_mapping: list[JobMappingEntry] = []
     for inv in raw_invocations:
         if not isinstance(inv, Mapping):
             raise DispatchError("plan_bundle_applicability_invalid")
+        job = inv.get("job")
+        if not isinstance(job, str) or not job:
+            raise DispatchError("plan_bundle_applicability_invalid")
+        raw_job_checks = inv.get("checks", [])
+        if not isinstance(raw_job_checks, list) or any(
+            not isinstance(check, str) or not check for check in raw_job_checks
+        ):
+            raise DispatchError("plan_bundle_applicability_invalid")
+        if "planned" not in inv:
+            planned = False
+        else:
+            planned = inv["planned"]
+            if type(planned) is not bool:
+                raise DispatchError("plan_bundle_applicability_invalid")
         entry: JobMappingEntry = {
-            "job": str(inv["job"]),
-            "checks": [str(c) for c in (inv.get("checks") or ())],
-            "planned": bool(inv.get("planned", False)),
+            "job": job,
+            "checks": list(raw_job_checks),
+            "planned": planned,
         }
         if isinstance(inv.get("entry_point"), str):
             entry["entry_point"] = inv["entry_point"]
@@ -237,7 +271,7 @@ def compose_ci_plan(
     bundle_dir: Path | str | None = None,
     run_id: str | None = None,
     run_attempt: str | None = None,
-    use_native_tach: bool = False,
+    use_native_tach: bool = True,
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
     applicability_report: dict[str, Any] | None = None,
@@ -247,6 +281,9 @@ def compose_ci_plan(
     Derives ``plan_mode`` and ``selection_summary`` strictly from the final
     composed Selection Plan (never pre-plan preview state) and validates the
     manifest against ``ci_plan_bundle_manifest.v1.schema.json``.
+
+    Default ``use_native_tach=True`` so CI/local bundle composition consumes the
+    locked Tach map observation when available; callers may opt out explicitly.
     """
     root_path = Path(root).resolve()
     applicability = (

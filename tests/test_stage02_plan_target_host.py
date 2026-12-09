@@ -656,9 +656,12 @@ def test_m4_v06_tach_native_map_closure_and_shared_graph_identity(
     (repo / "src" / "pkg" / "core.py").write_text("VALUE = 99\n", encoding="utf-8")
 
     def fake_tach_runner(argv, cwd):
-        if argv[1:] == ["--version"]:
-            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
-        assert argv[1:] == ["map", "--direction", "dependents", "-o", "-"]
+        tail = _tach_argv_tail(argv)
+        if tail == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
+        assert tail == ["map", "--direction", "dependents", "-o", "-"]
         # Simulate Windows-style backslash output from real tach==0.35.3
         payload = {
             r"src\pkg\core.py": [r"src\pkg\app.py", r"src\pkg\extra.py"],
@@ -847,6 +850,18 @@ def test_m5_v02_check_definition_tool_resolution_and_native_adapters(tmp_path):
     assert reduced_malformed.outcome == "failure"
     assert reduced_malformed.malformed is True
     assert reduced_malformed.reason == "docs_report_malformed"
+    # N1: POSIX signal termination return codes remain first-class native facts.
+    reduced_signal = native_checks.reduce_native_diagnostics(
+        "docs",
+        exit_code=-15,
+        findings=[],
+        failure_reason="docs_terminated",
+    )
+    assert reduced_signal.outcome == "failure"
+    assert reduced_signal.exit_code == -15
+    assert reduced_signal.reason == "docs_terminated"
+    with pytest.raises(ValueError, match="native_exit_code_invalid"):
+        native_checks.reduce_native_diagnostics("docs", exit_code=True)  # type: ignore[arg-type]
 
 
 def test_ip12_c1_execution_native_results_preserves_facts_on_unknown_access_id():
@@ -1007,13 +1022,29 @@ def test_r1_r2_multi_ref_select_then_plan_does_not_reselect_refs(tmp_path, monke
 # ---------------------------------------------------------------------------
 
 
+def _tach_argv_tail(argv: list[str] | tuple[str, ...]) -> list[str]:
+    """Accept either bare ``tach`` or locked ``uvx --from tach==0.35.3 tach`` argv."""
+    items = [str(part) for part in argv]
+    if items and Path(items[0]).name in {"uvx", "uvx.exe"}:
+        assert items[1:4] == [
+            "--from",
+            f"tach=={planning_scope.LOCKED_TACH_VERSION}",
+            "tach",
+        ]
+        return items[4:]
+    return items[1:]
+
+
 def _make_tach_runner(file_map_by_marker: dict[str, dict[str, list[str]]]):
     """Fake tach runner reading the materialized cwd to prove Tree vs live checkout."""
 
     def runner(argv, cwd):
-        if argv[1:] == ["--version"]:
-            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
-        assert argv[1:] == ["map", "--direction", "dependents", "-o", "-"]
+        tail = _tach_argv_tail(argv)
+        if tail == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
+        assert tail == ["map", "--direction", "dependents", "-o", "-"]
         marker = (Path(cwd) / "marker.txt").read_text(encoding="utf-8").strip()
         payload = file_map_by_marker[marker]
         return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
@@ -1188,8 +1219,10 @@ def test_group_a_native_tach_fail_closed_config_path_and_exact_direct_test_depen
 
     # 1. Native failure / invalid JSON must fail closed (NEVER downgrade to declared_toml)
     def failing_runner(argv, cwd):
-        if argv[1:] == ["--version"]:
-            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
+        if _tach_argv_tail(argv) == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
         return subprocess.CompletedProcess(argv, 1, "not-json", "tach map error")
 
     cfg = selection.load_config(repo / "ci-selection.toml")
@@ -1215,8 +1248,10 @@ def test_group_a_native_tach_fail_closed_config_path_and_exact_direct_test_depen
 
     # 3. Exact rule on Python file STILL traverses native file_reverse dependents!
     def exact_dep_runner(argv, cwd):
-        if argv[1:] == ["--version"]:
-            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
+        if _tach_argv_tail(argv) == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
         return subprocess.CompletedProcess(
             argv,
             0,
@@ -1276,8 +1311,10 @@ def test_group_a_native_tach_fail_closed_config_path_and_exact_direct_test_depen
 
     # 5. Uncovered native dependent must conservatively escalate!
     def uncovered_runner(argv, cwd):
-        if argv[1:] == ["--version"]:
-            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
+        if _tach_argv_tail(argv) == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
         return subprocess.CompletedProcess(
             argv,
             0,
@@ -1864,6 +1901,43 @@ def test_group_e_plan_bundle_schema_first_and_strict_reader_cross_validation(tmp
     ):
         assert required_path in ci_check_inputs.SELF_VERIFICATION_FILES
         assert required_path in workflow
+
+    # 6. Applicability reader rejects bool/string coercions and ambiguous checks
+    good_app = json.loads(
+        (bundle_dir / cli_dispatch.APPLICABILITY_FILENAME).read_text()
+    )
+    event, full_requested, _candidate, checks_map, _jobs = (
+        cli_dispatch._extract_applicability_facts(good_app)
+    )
+    assert isinstance(event, str) and event
+    assert full_requested is False
+    assert all(isinstance(value, bool) for value in checks_map.values())
+
+    for mutate, _label in (
+        (lambda doc: doc.__setitem__("schema_version", True), "schema_bool"),
+        (
+            lambda doc: doc["layer_1_trigger"].__setitem__("full_requested", "false"),
+            "full_string",
+        ),
+        (
+            lambda doc: doc["layer_3_planned_scope"]["checks"].append(
+                dict(doc["layer_3_planned_scope"]["checks"][0])
+            ),
+            "duplicate_check",
+        ),
+        (
+            lambda doc: doc["layer_3_planned_scope"]["checks"].__setitem__(
+                0, {**doc["layer_3_planned_scope"]["checks"][0], "status": "maybe"}
+            ),
+            "unknown_status",
+        ),
+    ):
+        bad = json.loads(json.dumps(good_app))
+        mutate(bad)
+        with pytest.raises(
+            cli_dispatch.DispatchError, match="plan_bundle_applicability_invalid"
+        ):
+            cli_dispatch._extract_applicability_facts(bad)
 
 
 def test_group_f_docs_multi_requirement_unknown_access_preserves_sibling_facts():
