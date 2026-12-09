@@ -737,6 +737,10 @@ def module_for(
     *,
     source_roots: Sequence[str] = (),
 ) -> str | None:
+    # Literal backslashes are distinct Git path identities; never rewrite them
+    # into dotted modules (including after separator normalization).
+    if "\\" in path:
+        return None
     norm_path = _normalized(path)
     roots = tuple(dict.fromkeys([*(source_roots or ()), src_root]))
     matched: str | None = None
@@ -750,8 +754,6 @@ def module_for(
             if not norm_path.startswith(prefix):
                 continue
             candidate_rel = norm_path[len(prefix) :]
-        if "\\" in candidate_rel:
-            continue
         in_any_root = True
         candidate = candidate_rel.removesuffix(".py").replace("/", ".")
         if candidate.endswith(".__init__"):

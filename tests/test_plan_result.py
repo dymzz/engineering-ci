@@ -897,7 +897,12 @@ def _v2_dagger_plan(
         "kind": plan_contract.PLAN_KIND,
         "schema_version": 2,
         "generator": {"config_sha256": "a" * 64},
-        "git": {"snapshot": "worktree"},
+        "git": {
+            "snapshot": "worktree",
+            "comparison_status": "complete",
+            "base_commit": "0" * 40,
+            "changed_paths": [],
+        },
         "selection": {
             "tests": list(tests),
             "checks": list(checks),
@@ -1626,6 +1631,7 @@ def test_docs_check_bridges_lychee_and_git_containers_honestly(
     )
     plan["git"] = {
         "snapshot": "worktree",
+        "comparison_status": "complete",
         "base_commit": "0" * 40,
         "changed_paths": [],
     }
@@ -1754,6 +1760,7 @@ def test_docs_check_bridges_lychee_and_git_containers_honestly(
         )
         no_target_plan["git"] = {
             "snapshot": "worktree",
+            "comparison_status": "complete",
             "base_commit": "0" * 40,
             "changed_paths": ["docs/deleted.md"],
         }
@@ -4007,6 +4014,7 @@ def test_verified_tree_isolates_root_git_context_from_ordinary_consumers_only(
         "snapshot": "index",
         "execution_tree": "c" * 40,
         "index_tree": "c" * 40,
+        "comparison_status": "complete",
         "changed_paths": ["README.md"],
         "source_tree_id": real_selection.directory_content_id(src, version=2),
         "source_tree_id_version": 2,
