@@ -53,7 +53,8 @@ module and runs offline for `local-links`. Import Linter and Grimp are not
 adopted: Tach 0.35.3 `tach check` already validates the in-package graph with
 `exact = true`, and Tach cannot express a unique cross-package or transitive
 rule. After `engineering_ci.release.publishing` stopped inserting
-`.dagger/src/engineering_ci_module` onto `sys.path`, no Import Linter rule
-remained that Tach plus `library_boundary_violations` does not already cover.
+`.dagger/src/engineering_ci_module` onto `sys.path`, an undeclared import of
+that module or of Vesryn is a deptry `DEP001`. No separate Import Linter rule
+remained. A repository-wide import regex is not that rule.
 The removed host Runner, input receipt cache and YAML
 mirror validator are not integration layers.

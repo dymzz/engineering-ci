@@ -91,22 +91,26 @@ names that differ from distribution names (`grpcio`/`grpc`, `protobuf`/`google`,
 `_pytest` stay dev-group or optional bindings and are ignored only for those
 rules. `weaver_runtime.py` is excluded from the module scan: its container pins
 in `weaver-requirements.txt` conflict with `engineering-ci`'s
-`opentelemetry-proto` range, and deptry ignores a requirements file when a
-`[project]` table is present. `test_weaver_runtime_imports_are_pinned_in_its_requirements_file`
-checks that entrypoint's third-party imports against the requirements file.
+`opentelemetry-proto` range, and deptry ignores a requirements file when the
+working directory's `[project]` table is present. The same Check copies the
+entrypoint into a directory with no project table and runs deptry against that
+requirements file. A comment that names a package is not a declaration.
 
 `tach` runs the existing pinned `tach check` once. `local-links` runs the
-existing offline Lychee once over the repository documents. Its container uses
+existing offline Lychee once. `Directory.entries` takes `path` as a keyword.
+The printed payload keeps that run's `observation` (`input_mode`,
+`freshness_policy`, digest, argv and execution times). The container uses
 `LINK_SOURCE_EXCLUDES`, so documentation that Python checks cannot read is
-still visible to Lychee. Remote URLs are not fetched. Captured
-`docs/verification/**/*.txt` transcripts are excluded; their `file://` lines
-are command output, not maintained links.
+still visible to Lychee. Remote URLs are not fetched; an offline pass is not
+an online-link acceptance. Captured `docs/verification/**/*.txt` transcripts
+are excluded; their `file://` lines are command output. A resolved deletion
+selects this check even when the deleted path is not itself a document.
 
 Import Linter and Grimp are not installed. The in-package graph is Tach's.
 `engineering_ci.release.publishing` reads the recorded pytest exit and JUnit
 counts from `engineering_ci.pytest_contracts` instead of inserting the Dagger
-module path. `library_boundary_violations` rejects a `src` import of
-`engineering_ci_module`, `vesryn` or `vesryn_workflow`.
+module path. deptry reports an undeclared `engineering_ci_module` or Vesryn
+import; that is not a second import-graph implementation.
 
 `--progress=logs` (or `plain`) keeps the Check `print()` same-run evidence visible;
 the non-interactive report frontend hides it. The independent `python-pyright`
@@ -162,9 +166,10 @@ scanner cases. The repository review archive covers the Pyright completeness cas
 | pyright | `2` | fatal error | `failure` |
 | pyright | `3` | configuration could not be parsed | `failure` |
 | pyright | `4` | path does not exist | `failure` |
-| deptry | `0` | no dependency issues | `clean` |
-| deptry | `1` with a structured report | dependency issues reported | `findings` |
-| deptry | `1` without a structured report | uncaught exception | `failure` |
+| deptry | `0` with a valid empty JSON array `[]` | no dependency issues | `clean` |
+| deptry | `0` without that empty array, or with a non-empty report | structured output does not match the exit | `failure` |
+| deptry | `1` with a valid non-empty structured report | dependency issues reported | `findings` |
+| deptry | `1` with a missing, empty or invalid report | uncaught exception or unusable report | `failure` |
 | deptry | `2` | invalid input or usage | `failure` |
 | pylint | `0` with valid empty JSON array `[]` | no duplicate code | `clean` |
 | pylint | `0` without valid empty JSON array `[]` (empty/invalid/truncated JSON or unexpected payload) | structured output unavailable | `failure` |
@@ -187,10 +192,10 @@ Three consequences are load-bearing:
   analysed. A directory with no Python file exits `0` with `[]`, and a
   `# pylint: skip-file` file is skipped by Pylint's own semantics. The JSON
   format carries no analysed-file count, so the public adapter cannot tell an
-  empty scope from a clean one. The repository proof is
-  `require_analyzable_test_modules`: fixtures stay outside the set, and an
-  empty set or a `pylint: skip-file` module fails instead of counting as a
-  completed test scan. The public function still returns a JSON array.
+  empty scope from a clean one. A file inventory taken before the scan is not
+  an analysed-file count, and a source string `pylint: skip-file` is not a
+  native skip. The public function still returns a JSON array. Empty scope and
+  skip-file remain the native limitation recorded with the #192 report.
 - Pyright's default exclude contains `**/.*`, so a scope under a dot-directory
   is analysed as zero files and exits `0`. That is reported as `not_executed`,
   not `clean`.

@@ -700,10 +700,10 @@ class EngineeringCi:
             dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
         ],
     ) -> None:
-        """Fail unless both package roots match their declared dependencies.
+        """Fail unless both package roots and the weaver requirements scan are clean.
 
-        Each root is one deptry execution. The printed list is those two
-        same-run reports, not a later rescan.
+        Each call is one deptry execution. The printed list is those reports,
+        not a later rescan.
         """
         reports = []
         for scan_path, config, extend_exclude in (
@@ -721,6 +721,7 @@ class EngineeringCi:
                     )
                 )
             )
+        reports.append(await self._deptry_weaver_requirements(source))
         print(
             json.dumps(
                 [static.same_run_evidence(report) for report in reports],
@@ -730,6 +731,47 @@ class EngineeringCi:
         )
         for report in reports:
             static.require_clean(report)
+
+    async def _deptry_weaver_requirements(self, source: dagger.Directory) -> dict:
+        """Run deptry on the entrypoint with its requirements file as the only spec.
+
+        Copying into a directory without ``[project]`` is what makes deptry read
+        ``weaver-requirements.txt``. The module project cannot declare those
+        pins beside ``engineering-ci``'s newer ``opentelemetry-proto`` range.
+        """
+        policy = static.weaver_requirements_deptry_policy()
+        container = self._uv_container(source, "3.14", sync_dependencies=False)
+        container = container.with_exec(
+            [
+                "sh",
+                "-c",
+                (
+                    "mkdir -p .deptry-weaver && "
+                    "cp .dagger/src/engineering_ci_module/weaver_runtime.py "
+                    ".deptry-weaver/weaver_runtime.py && "
+                    "cp .dagger/src/engineering_ci_module/weaver.py "
+                    ".deptry-weaver/weaver.py && "
+                    "cp .dagger/src/engineering_ci_module/weaver-requirements.txt "
+                    ".deptry-weaver/requirements.txt"
+                ),
+            ]
+        )
+        result = container.with_exec(
+            static.runner_prefix("deptry", policy["pinned_version"])
+            + static.deptry_arguments(policy, _DEPTRY_JSON),
+            expect=dagger.ReturnType.ANY,
+        )
+        native_raw = await result.with_exec(
+            ["python", "-c", _READ_OPTIONAL, _DEPTRY_JSON],
+            expect=dagger.ReturnType.ANY,
+        ).stdout()
+        return static.static_report(
+            policy,
+            await result.exit_code(),
+            await result.stdout(),
+            await result.stderr(),
+            native_raw,
+        )
 
     @function
     @check
@@ -754,7 +796,7 @@ class EngineeringCi:
         ],
     ) -> None:
         """Fail on broken local links. Offline mode does not fetch remote URLs."""
-        root_entries = set(await source.entries("."))
+        root_entries = set(await source.entries(path="."))
         targets = [
             name
             for name in (
@@ -769,7 +811,7 @@ class EngineeringCi:
             if name in root_entries
         ]
         if ".dagger" in root_entries and "AGENTS.md" in set(
-            await source.entries(".dagger")
+            await source.entries(path=".dagger")
         ):
             targets.append(".dagger/AGENTS.md")
         if not targets:
@@ -793,6 +835,7 @@ class EngineeringCi:
             "exit_code": result["exit_code"],
             "stdout": result["stdout"],
             "stderr": result["stderr"],
+            "observation": result.get("observation"),
         }
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         if result["exit_code"] != 0:

@@ -1133,16 +1133,12 @@ class _Reporter:
     def __init__(self) -> None:
         self.lines: list[str] = []
         self.separators: list[str] = []
-        self.line_markup: list[dict] = []
-        self.separator_details: list[tuple] = []
 
-    def write_line(self, message: str, **markup) -> None:
+    def write_line(self, message: str, **markup) -> None:  # noqa: V107
         self.lines.append(message)
-        self.line_markup.append(markup)
 
-    def write_sep(self, sep: str, title: str = "", **markup) -> None:
+    def write_sep(self, sep: str, title: str = "", **markup) -> None:  # noqa: V107
         self.separators.append(title)
-        self.separator_details.append((sep, markup))
 
 
 def test_xdist_worker_inventories_are_not_summed():

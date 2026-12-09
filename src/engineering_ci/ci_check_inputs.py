@@ -14,9 +14,7 @@ Markdown. ``ruff format --check .`` additionally formats Markdown code blocks.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
-from pathlib import Path
 
 CONTRACT_VERSION = 1
 KIND = "engineering-ci-ci-check-inputs"
@@ -128,7 +126,20 @@ _LOCAL_LINK_RESTORED = frozenset(
 LINK_SOURCE_EXCLUDES = [
     item for item in SOURCE_EXCLUDES if item not in _LOCAL_LINK_RESTORED
 ]
-LOCAL_LINK_SUFFIXES = (".md", ".html", ".htm")
+# These are the inputs offline Lychee actually reads. A Markdown file outside
+# them does not select the check, and captured verification transcripts are
+# not documents.
+LOCAL_LINK_ROOT_FILES = ("README.md", "AGENTS.md", ".dagger/AGENTS.md")
+LOCAL_LINK_ROOTS = ("docs/", "guides/", "design/", "scripts/", ".agent/")
+LOCAL_LINK_SUFFIXES = (
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".css",
+    ".txt",
+    ".xml",
+)
 
 # Paths that may not be read from the Dagger repository source. The predicate
 # stays a deliberate subset of SOURCE_EXCLUDES: every entry is asserted against
@@ -307,12 +318,19 @@ def is_source_excluded_path(path):
 
 
 def is_local_link_input(path):
-    """Whether an offline link check reads this path.
+    """Whether the offline Lychee check reads this path.
 
-    Source-excluded documents are inputs here. The Python source exclusion
-    stays in force for every other check.
+    The suffixes are Lychee's default inputs under the directories that check
+    passes. ``docs/verification/**/*.txt`` stays out: those files are captured
+    command transcripts. Deletion of some other path is handled by
+    applicability from ``deleted_paths``, not by treating every file as a
+    document.
     """
-    return is_source_excluded_path(path) or path.endswith(LOCAL_LINK_SUFFIXES)
+    if path.startswith("docs/verification/") and path.endswith(".txt"):
+        return False
+    if path in LOCAL_LINK_ROOT_FILES:
+        return True
+    return path.startswith(LOCAL_LINK_ROOTS) and path.endswith(LOCAL_LINK_SUFFIXES)
 
 
 def is_toolchain_path(path):
@@ -336,52 +354,3 @@ def matches_check(path, check):
         or path in check.files
         or (check.prefixes and path.startswith(check.prefixes))
     )
-
-
-_IMPORT_ROOT = re.compile(r"(?m)^(?:from|import)\s+([A-Za-z_][\w.]*)")
-_FORBIDDEN_LIBRARY_ROOTS = frozenset(
-    {"engineering_ci_module", "vesryn", "vesryn_workflow"}
-)
-_PYLINT_SKIP_FILE = "pylint: skip-file"
-
-
-def require_analyzable_test_modules(root: Path) -> tuple[str, ...]:
-    """Fail closed when a test scan cannot prove which modules were analyzed.
-
-    Pylint's JSON array is `[]` both for a clean tree and for an empty directory
-    or a `# pylint: skip-file` module. This inventory is the repository proof:
-    fixtures are outside the governed set, and an empty set or a skip-file is
-    not a completed test scan.
-    """
-    tests = Path(root) / "tests"
-    modules = [
-        path
-        for path in sorted(tests.rglob("*.py"))
-        if "fixtures" not in path.relative_to(tests).parts
-    ]
-    if not modules:
-        raise ValueError("test scan scope is empty")
-    skipped = [
-        path
-        for path in modules
-        if _PYLINT_SKIP_FILE in path.read_text(encoding="utf-8")
-    ]
-    if skipped:
-        listed = ", ".join(path.relative_to(root).as_posix() for path in skipped)
-        raise ValueError("pylint skip-file is not a complete test scan: " + listed)
-    return tuple(path.relative_to(root).as_posix() for path in modules)
-
-
-def library_boundary_violations(root: Path) -> list[str]:
-    """Return library imports that cross into the Dagger module or Vesryn."""
-    violations = []
-    for path in sorted((Path(root) / "src").rglob("*.py")):
-        text = path.read_text(encoding="utf-8")
-        relative = path.relative_to(root).as_posix()
-        if re.search(r"sys\.path\.insert\([^)\n]*engineering_ci_module", text):
-            violations.append(f"{relative}: inserts the Dagger module path")
-        for match in _IMPORT_ROOT.finditer(text):
-            imported = match.group(1)
-            if imported.split(".", 1)[0] in _FORBIDDEN_LIBRARY_ROOTS:
-                violations.append(f"{relative}: imports {imported}")
-    return violations

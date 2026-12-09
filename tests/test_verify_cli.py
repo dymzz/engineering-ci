@@ -1002,8 +1002,7 @@ def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
         (export / "report.json").write_bytes(original_report)
         return 2
 
-    def interrupt_report_preparation(stdout_path, stderr_path, **kwargs):
-        assert stderr_path is None or isinstance(stderr_path, Path)
+    def interrupt_report_preparation(stdout_path, stderr_path, **kwargs):  # noqa: V107
         (stdout_path.parent / "core-tests" / "report.json").write_bytes(
             rewritten_report
         )

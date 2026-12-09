@@ -2,20 +2,51 @@
 
 from __future__ import annotations
 
-import re
+import importlib.util
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
 import pytest
 
-from engineering_ci import ci_check_inputs, pytest_contracts
+from engineering_ci import pytest_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_library_does_not_import_the_dagger_module_or_vesryn():
-    assert ci_check_inputs.library_boundary_violations(ROOT) == []
+def _static():
+    spec = importlib.util.spec_from_file_location(
+        "python_static_adoption",
+        ROOT / ".dagger/src/engineering_ci_module/python_static.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_release_publishing_does_not_import_the_dagger_module():
+    text = (ROOT / "src/engineering_ci/release/publishing.py").read_text(
+        encoding="utf-8"
+    )
+    assert "sys.path.insert" not in text
+    assert "engineering_ci_module" not in text
+    assert "from pytest_ci import" not in text
+    assert "from pytest_report import" not in text
+
+
+def test_local_links_uses_the_keyword_only_directory_entries():
+    sdk = (ROOT / ".dagger/sdk/src/dagger/client/gen.py").read_text(encoding="utf-8")
+    main = (ROOT / ".dagger/src/engineering_ci_module/main.py").read_text(
+        encoding="utf-8"
+    )
+    assert "async def entries(self, *, path:" in sdk
+    assert 'source.entries(path=".")' in main
+    assert 'source.entries(path=".dagger")' in main
+    assert 'entries(".")' not in main
+    assert 'entries(".dagger")' not in main
 
 
 def test_recorded_exit_reader_matches_the_exported_gate(tmp_path):
@@ -38,58 +69,111 @@ def test_recorded_exit_reader_matches_the_exported_gate(tmp_path):
         execution_exit_code(directory)
 
 
-def test_repository_test_modules_are_analyzable():
-    modules = ci_check_inputs.require_analyzable_test_modules(ROOT)
-    assert "tests/test_static_adoption.py" in modules
-    assert all("fixtures" not in Path(module).parts for module in modules)
-
-
-def test_empty_test_scope_is_not_a_clean_scan(tmp_path):
-    (tmp_path / "tests").mkdir()
-    with pytest.raises(ValueError, match="empty"):
-        ci_check_inputs.require_analyzable_test_modules(tmp_path)
-
-
-def test_pylint_skip_file_is_not_a_complete_scan(tmp_path):
-    tests = tmp_path / "tests"
-    tests.mkdir()
-    marker = "pylint: " + "skip-file"
-    (tests / "test_one.py").write_text("# " + marker + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="skip-file"):
-        ci_check_inputs.require_analyzable_test_modules(tmp_path)
-
-
-def test_weaver_runtime_imports_are_pinned_in_its_requirements_file():
-    """The entrypoint is outside the module deptry root because its pins conflict.
-
-    deptry ignores ``--requirements-files`` when a ``[project]`` table exists, and
-    ``opentelemetry-proto==1.39.1`` cannot be solved next to engineering-ci's
-    ``>=1.45.0`` range. This test is the declaration check for that one file.
-    """
-    source = (ROOT / ".dagger/src/engineering_ci_module/weaver_runtime.py").read_text(
-        encoding="utf-8"
+def _deptry(*args):
+    return subprocess.run(
+        ["uvx", "--from", "deptry==0.25.1", "deptry", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
     )
-    imported = {
-        match.group(1).split(".", 1)[0]
-        for match in re.finditer(
-            r"(?m)^[ \t]*(?:import|from)\s+([A-Za-z_][\w.]*)", source
-        )
-    }
-    stdlib = set(sys.stdlib_module_names)
-    first_party = {"weaver"}
-    third_party = imported - stdlib - first_party
+
+
+def _prepare_weaver_scan(tmp_path, requirements):
+    module = ROOT / ".dagger/src/engineering_ci_module"
+    scan = tmp_path / "weaver"
+    scan.mkdir(parents=True)
+    shutil.copy(module / "weaver_runtime.py", scan / "weaver_runtime.py")
+    shutil.copy(module / "weaver.py", scan / "weaver.py")
+    (scan / "requirements.txt").write_text(requirements, encoding="utf-8")
+    return scan
+
+
+def test_weaver_requirements_deptry_accepts_the_pinned_file_and_rejects_a_gap(tmp_path):
+    static = _static()
+    policy = static.weaver_requirements_deptry_policy()
     requirements = (
         ROOT / ".dagger/src/engineering_ci_module/weaver-requirements.txt"
     ).read_text(encoding="utf-8")
-    module_to_package = {
-        "yaml": "PyYAML",
-        "grpc": "grpcio",
-        "google": "protobuf",
-        "opentelemetry": "opentelemetry-proto",
-    }
-    assert third_party == set(module_to_package)
-    for package_name in module_to_package.values():
-        assert package_name in requirements
+    scan = _prepare_weaver_scan(tmp_path, requirements)
+    clean = _deptry(
+        str(scan),
+        "--no-ansi",
+        "--config",
+        str(scan / "absent.toml"),
+        "--requirements-files",
+        str(scan / "requirements.txt"),
+        "--known-first-party",
+        policy["known_first_party"],
+        "--package-module-name-map",
+        policy["package_module_name_map"],
+    )
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    broken = _prepare_weaver_scan(tmp_path / "gap", "grpcio==1.76.0\n")
+    failed = _deptry(
+        str(broken),
+        "--no-ansi",
+        "--config",
+        str(broken / "absent.toml"),
+        "--requirements-files",
+        str(broken / "requirements.txt"),
+        "--known-first-party",
+        policy["known_first_party"],
+        "--package-module-name-map",
+        policy["package_module_name_map"],
+    )
+    assert failed.returncode == 1
+    assert "yaml" in failed.stdout + failed.stderr
+
+
+def test_vulture_native_exit_distinguishes_unused_code():
+    # Vulture skips paths whose components start with "test", including pytest's
+    # tmp_path. Use a directory that is not a test path.
+    with tempfile.TemporaryDirectory(prefix="eci-vulture-") as directory:
+        root = Path(directory)
+        unused = root / "sample.py"
+        unused.write_text(
+            "def called(unused_name):\n    return 1\n\ncalled(1)\n",
+            encoding="utf-8",
+        )
+        used = root / "clean.py"
+        used.write_text(
+            "def called(used_name):\n    return used_name\n\ncalled(1)\n",
+            encoding="utf-8",
+        )
+        unused_run = subprocess.run(
+            [
+                "uvx",
+                "--from",
+                "vulture==2.16",
+                "vulture",
+                "--min-confidence",
+                "80",
+                str(unused),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        used_run = subprocess.run(
+            [
+                "uvx",
+                "--from",
+                "vulture==2.16",
+                "vulture",
+                "--min-confidence",
+                "80",
+                str(used),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    assert unused_run.returncode == 3, unused_run.stdout + unused_run.stderr
+    assert "unused_name" in unused_run.stdout
+    assert used_run.returncode == 0
 
 
 def test_deptry_maps_the_import_names_that_differ_from_package_names():

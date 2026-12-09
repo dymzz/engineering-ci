@@ -15,9 +15,8 @@ JOB_START = 1_700_000_010_000_000_000
 JOB_END = 1_700_000_090_000_000_000
 
 
-def _channel_ignoring_transport(endpoint, insecure=False):
+def _channel_ignoring_transport(endpoint, insecure=False):  # noqa: V107
     """Accept the exporter keyword; this fake channel does not connect."""
-    assert insecure in (True, False)
     return object()
 
 
@@ -1110,8 +1109,7 @@ def test_witness_is_saved_before_a_rejected_export(tmp_path, monkeypatch):
         def Export(self, request, timeout=None):
             return _Response()
 
-    def rejecting(report, endpoint, *, insecure=False, **kwargs):
-        assert insecure in (True, False)
+    def rejecting(report, endpoint, *, insecure=False, **kwargs):  # noqa: V107
         assert witness.is_file()
         return export(
             report,

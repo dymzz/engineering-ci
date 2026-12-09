@@ -369,6 +369,37 @@ def test_git_path_identity_is_preserved(tmp_path):
     assert by_name["format-check"]["status"] == "not_applicable"
 
 
+def test_local_link_inputs_are_the_paths_lychee_reads():
+    assert ci_check_inputs.is_local_link_input("guides/common-tasks.md")
+    assert ci_check_inputs.is_local_link_input("README.md")
+    assert ci_check_inputs.is_local_link_input(
+        "docs/verification/python-static-adoption/README.md"
+    )
+    assert not ci_check_inputs.is_local_link_input("guides-other/probe.md")
+    assert not ci_check_inputs.is_local_link_input("src/engineering_ci/selection.py")
+    assert not ci_check_inputs.is_local_link_input(
+        "docs/verification/python-static-adoption/repair-192-followup/dagger/positive-plain.txt"
+    )
+
+
+def test_editing_a_shell_script_does_not_select_local_links(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "scripts/check.sh", "echo ok\n")
+    report = _report(root)
+    assert _check(report, "local-links")["status"] == "not_applicable"
+
+
+def test_deleting_a_non_document_rechecks_local_links(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "scripts/check.sh", "echo ok\n")
+    _git(root, "rm", "scripts/check.sh")
+    _git(root, "commit", "-q", "-m", "delete scripts/check.sh")
+    report = _report(root)
+    assert _check(report, "local-links")["status"] == "applicable"
+    assert _check(report, "local-links")["reason"] == "deleted_paths"
+    assert _check(report, "lint")["status"] == "not_applicable"
+
+
 def test_directory_prefix_does_not_match_a_sibling_name(tmp_path):
     root = _repo(tmp_path / "repo")
     changes = _changes(root)
@@ -388,7 +419,6 @@ def test_directory_prefix_does_not_match_a_sibling_name(tmp_path):
     assert status == "applicable"
     assert {check["name"] for check in checks if check["status"] == "applicable"} == {
         "format-check",
-        "local-links",
         "pyright-contracts",
         "tests",
     }

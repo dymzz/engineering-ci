@@ -712,9 +712,14 @@ class DeptrySemanticsTests(unittest.TestCase):
         self.assertEqual(report["reason"], "deptry_execution_error")
         self.assertEqual(report["finding_count"], 0)
 
-    def test_two_is_an_input_error_and_zero_is_clean(self):
+    def test_two_is_an_input_error_and_zero_requires_an_empty_report(self):
         self.assertEqual(self.report(2)["reason"], "invalid_input")
         self.assertEqual(self.report(0, "[]")["outcome"], "clean")
+        self.assertEqual(self.report(0, "")["reason"], "deptry_report_unavailable")
+        self.assertEqual(
+            self.report(0, deptry_payload())["reason"], "deptry_report_unavailable"
+        )
+        self.assertEqual(self.report(1, "[]")["reason"], "deptry_report_unavailable")
 
 
 class PylintSemanticsTests(unittest.TestCase):

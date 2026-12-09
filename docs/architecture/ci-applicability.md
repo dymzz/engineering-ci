@@ -46,7 +46,7 @@ PR 与 push 的累积差分确定候选完整义务；相对既有有效证据�
 | `vulture` | `.py`/`.pyi`，以及 `config/vulture_whitelist.py` |
 | `deptry` | `.py`/`.pyi`，根与 `.dagger/` 的 `pyproject.toml`/`uv.lock`，以及 `weaver-requirements.txt` |
 | `tach` | `.py`/`.pyi` 与 `tach.toml` |
-| `local-links` | Source 排除文档，以及任意 `.md`/`.html`/`.htm`。该 Check 使用 `LINK_SOURCE_EXCLUDES`，因此能读取被 Python Check 排除的文档 |
+| `local-links` | Lychee 实际读取的 `README.md`、`AGENTS.md`、`.dagger/AGENTS.md`，以及 `docs/`、`guides/`、`design/`、`scripts/`、`.agent/` 下的 `.md`/`.markdown`/`.html`/`.htm`/`.css`/`.txt`/`.xml`。`docs/verification/**/*.txt` 是捕获记录，不作为输入。已解析的 `deleted_paths` 非空时，即使被删文件本身不是文档，也适用，以便回查未修改的引用者 |
 | `tests` | Dagger Repository Source 内任一非排除路径（完整 pytest 义务） |
 | `version` | 两个项目的 `pyproject.toml`/`uv.lock`、`src/engineering_ci/release/`、`_paths.py`、包 `__init__.py` |
 | `lock` | 任意 `pyproject.toml`（含 workspace 成员），根与 `.dagger/` 的 `uv.lock`、`uv.toml` |
@@ -76,6 +76,7 @@ manifests、根与 `.dagger/` 的 `uv.toml`、Workflow、`ci_check_inputs.py`/`c
 | 含自验证输入 | 全部 `applicable`，原因 `self_verification_inputs` |
 | 仅 Source 排除文档 | `local-links` 适用；其余 `not_applicable`。仓库 Source 检查原因为 `source_excluded_changes` |
 | Python 变更 | lint、format、pyright-contracts、vulture、deptry、tach、tests 适用。`local-links`、version 和 lock 各按其输入判断 |
+| 删除或改名（`--no-renames` 下为删除加新增） | `local-links` 适用，原因 `deleted_paths`。普通内容修改不因此扩大 |
 | 混合变更 | 各 Check 义务取并集，不因存在文档变更而缩小 |
 
 Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符，也不做无条件归一化。
@@ -105,10 +106,10 @@ Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符�
 Dagger Source，不能借 Source 排除减少；其 live/offline 选择仍由既有 telemetry 范围与
 显式 `[reverify-a1]` 决定。
 
-`python-ci` 的 checkout、CLI 安装和本 Job 的 Check 共用 30 分钟预算，容纳已接入的
-Pyright 以及同一 Job 中的 Vulture、deptry、Tach 和离线 Lychee。既有一次完成
-Node 准备的 Pyright 报告调用用时约 411 秒，正常 Check 的 20–40 秒按其各自运行范围记录。
-预算为工具准备和同一 Job 的其他步骤预留时间。[原生准备与 Check 原件](../verification/python-static-adoption/README.md)
+`python-ci` 的 checkout、CLI 安装和本 Job 的 Check 共用既有 15 分钟预算。完成 Node
+准备的 Pyright 报告调用用时约 411 秒。Run 48261309384 上 Vulture、deptry、Tach 的
+step 墙钟分别约 5.68 秒、3.77 秒、3.94 秒，这是 step 观察而不是原生耗时，也不构成把
+预算提到 30 分钟的依据。[原生准备与 Check 原件](../verification/python-static-adoption/README.md)
 
 Release 的 `core-tests` 通过 `workflow_call.full_verification: true` 显式请求全量。
 Pyright step 的非零退出沿 `python-ci` 和复用 Workflow 的 Job 结果进入发布的验证决策。
