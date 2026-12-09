@@ -114,18 +114,7 @@ def select(repo, base, *, full=False, include_worktree=True):
             {"tests.test_release_manifest", "tests.test_manual_release"},
             None,
         ),
-        (
-            "tests/_git_repo.py",
-            {
-                "tests.test_execution",
-                "tests.test_expected_checks",
-                "tests.test_hygiene",
-                "tests.test_plan_result",
-                "tests.test_reconciliation",
-                "tests.test_selection",
-            },
-            None,
-        ),
+        ("tests/_git_repo.py", set(), "Unknown or unmapped path"),
         (
             "tests/test_reconciliation.py",
             {

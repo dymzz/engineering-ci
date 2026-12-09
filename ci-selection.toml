@@ -90,17 +90,9 @@ exact = "tests/test_release_manifest.py"
 tests = ["tests.test_manual_release"]
 reason = "Manual release tests import the manifest build and publication helpers from this file"
 
-[[non_code_rules]]
-exact = "tests/_git_repo.py"
-tests = [
-    "tests.test_execution",
-    "tests.test_expected_checks",
-    "tests.test_hygiene",
-    "tests.test_plan_result",
-    "tests.test_reconciliation",
-    "tests.test_selection",
-]
-reason = "Selection-app fixtures share the Git command wrapper and fake runner from this file"
+# tests/_git_repo.py is intentionally unmapped. A fixed list of direct
+# importers is not the file reverse closure. Selection escalates that path
+# until the native graph owned by #184 covers test helpers.
 
 [[non_code_rules]]
 exact = "tests/test_reconciliation.py"
