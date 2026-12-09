@@ -7207,11 +7207,17 @@ def target_test_gate(plan):
     if not tests:
         return None
     graph = chosen.get("tach_graph_validation") or {}
-    # A claimed Check PASS needs the native exit, not a bare status string.
+    # A claimed Check PASS is not proven by status alone when a native exit is
+    # present. Historical validations that only recorded status=passed stay
+    # admissible; exit 127 (or any non-zero) is not a PASS.
+    exit_code = graph.get("exit_code")
     if (
         chosen.get("requires_tach_check")
         and not chosen.get("full_tests")
-        and (graph.get("status") != "passed" or graph.get("exit_code") != 0)
+        and (
+            graph.get("status") != "passed"
+            or (exit_code is not None and exit_code != 0)
+        )
     ):
         return "tach_graph_unvalidated", None
     if chosen.get("coverage_required"):
