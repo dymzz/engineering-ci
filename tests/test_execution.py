@@ -3562,6 +3562,20 @@ def test_target_test_gate_blocks_before_container_startup():
     gated_tach["selection"]["requires_tach_check"] = True
     gated_tach["selection"]["tach_graph_validation"] = {"status": "not_executed"}
     assert execution.target_test_gate(gated_tach) == ("tach_graph_unvalidated", None)
+    contradicted = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
+    contradicted["selection"]["requires_tach_check"] = True
+    contradicted["selection"]["tach_graph_validation"] = {
+        "status": "passed",
+        "exit_code": 127,
+    }
+    assert execution.target_test_gate(contradicted) == ("tach_graph_unvalidated", None)
+    admitted = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
+    admitted["selection"]["requires_tach_check"] = True
+    admitted["selection"]["tach_graph_validation"] = {
+        "status": "passed",
+        "exit_code": 0,
+    }
+    assert execution.target_test_gate(admitted) is None
 
     gated_cov = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
     gated_cov["selection"]["coverage_required"] = True

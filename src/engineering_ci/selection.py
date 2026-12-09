@@ -352,13 +352,15 @@ def _tach_check(root, config, changes):
     )
     if summary.outcome == "clean":
         status = "passed"
-    elif summary.outcome == "unavailable":
+    elif summary.reason == "tool_unavailable" or result.returncode == 127:
+        # Reducer reports unavailable tools as outcome=failure + tool_unavailable.
         status = "unavailable"
     else:
         status = "failed"
     return {
         "status": status,
         "exit_code": result.returncode,
+        "reason": None if status == "passed" else summary.reason,
         "stdout": stdout_text[-4000:],
         "stderr": stderr_text[-4000:],
         "stdout_sha256": "sha256:" + hashlib.sha256(raw_stdout).hexdigest(),
@@ -395,6 +397,14 @@ def _graph_validation(selection, config, root, value):
     }
     if value.get("reason") is not None:
         report["reason"] = value.get("reason")
+    for key in (
+        "stdout_sha256",
+        "stderr_sha256",
+        "locked_tach_version",
+        "native_check_input",
+    ):
+        if value.get(key) is not None:
+            report[key] = value.get(key)
     return report
 
 
@@ -591,22 +601,22 @@ def plan(
         )
     else:
         assert tach_obs is not None
-        # Caller-provided Selection is the authoritative final decision for this
-        # Plan. Stamp the bound config digest so evaluate_scope can reuse it
-        # without soft-matching on checks alone when digest was omitted by tests
-        # or older constructors; per-ref reuse still requires an existing digest.
-        selection_for_scope = selection
+        # Missing config_digest is an explicit caller target list. Do not stamp
+        # the current config digest onto it; that would impersonate an automatic
+        # decision produced under this config.
+        explicit_selection = None
+        recorded_selection = selection
         if selection.config_digest is None:
-            selection_for_scope = dc_replace(
-                selection,
-                config_digest=planning_scope.selection_config_digest(config),
-            )
+            explicit_selection = dc_replace(selection, checks=tuple(config.checks))
+            recorded_selection = None
         decision = planning_scope.evaluate_scope(
             selection.changeset,
             config,
             root,
-            selection_result=selection_for_scope,
+            selection_result=recorded_selection,
+            explicit_selection=explicit_selection,
             full=selection.full_tests,
+            all_tests=getattr(selection, "resolved_all_tests", None),
             hygiene_config=loaded_hygiene,
             sources_config=loaded_sources,
             sources_identity=sources_identity,
@@ -812,7 +822,14 @@ def plan(
         "weaver_prefixes": weaver_prefixes_map,
         "coverage_required": config.coverage_required,
         "tach_graph_validation": graph,
-        "requires_tach_check": True,
+        # Only a bound Check result is a prerequisite the test gate can consume.
+        # not_executed is not a PASS and is not claimed as one; later proof uses
+        # the existing check/evidence path instead of forging this field.
+        "requires_tach_check": bool(
+            graph.get("status") not in {None, "not_executed"}
+            and final_selection.tests
+            and not final_selection.full_tests
+        ),
         "reasons": {
             name: list(items) for name, items in sorted(final_selection.reasons.items())
         },

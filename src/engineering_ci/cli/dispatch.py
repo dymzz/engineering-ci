@@ -197,6 +197,29 @@ def _extract_applicability_facts(
         if isinstance(inv.get("gate"), str):
             entry["gate"] = inv["gate"]
         job_mapping.append(entry)
+    if all(
+        isinstance(item, Mapping)
+        and isinstance(item.get("job"), str)
+        and isinstance(item.get("dagger_check"), str)
+        and isinstance(item.get("name"), str)
+        and item.get("status") in {"applicable", "not_applicable"}
+        for item in raw_checks
+    ):
+        expected_invocations = ci_applicability._planned_invocations(
+            [dict(item) for item in raw_checks]
+        )
+
+        def _planned_signature(item: Mapping[str, Any]) -> tuple[Any, ...]:
+            return (
+                item.get("job"),
+                tuple(item.get("checks") or ()),
+                bool(item.get("planned")),
+            )
+
+        if [_planned_signature(item) for item in expected_invocations] != [
+            _planned_signature(item) for item in job_mapping
+        ]:
+            raise DispatchError("plan_bundle_applicability_invalid")
     candidate: Candidate = {
         "snapshot": layer2.get("snapshot"),
         "base_commit": layer2.get("base_commit"),

@@ -214,11 +214,10 @@ def discovered_test_target(
     return dotted
 
 
-def pytest_native_target(
-    target: str, lookup: Callable[[str], str | None]
+def _native_argument_from_identity(
+    target: str, kind: str, path: str
 ) -> tuple[str, bool]:
-    """Resolve verified Source paths before asking pytest to import a module."""
-    kind, path, _ = pytest_target_identity(target, lookup)
+    """Build the pytest argument from one already-resolved identity."""
     if kind == "module":
         return target, True
     literal, _, _ = pytest_target_candidates(target)
@@ -227,6 +226,14 @@ def pytest_native_target(
     if kind == "directory" or path == literal:
         path = "./" + path
     return _with_pytest_node(path, target), False
+
+
+def pytest_native_target(
+    target: str, lookup: Callable[[str], str | None]
+) -> tuple[str, bool]:
+    """Resolve verified Source paths before asking pytest to import a module."""
+    kind, path, _ = pytest_target_identity(target, lookup)
+    return _native_argument_from_identity(target, kind, path)
 
 
 def pytest_target_arguments(resolved: Sequence[tuple[str, bool]]) -> list[str]:
@@ -550,8 +557,8 @@ def bind_test_targets(
                 and actual_lookup(literal) is not None
             ):
                 lookup_for_target = base_lookup
-        argument, is_module = pytest_native_target(raw, lookup_for_target)
         kind, resolved_path, _ = pytest_target_identity(raw, lookup_for_target)
+        argument, is_module = _native_argument_from_identity(raw, kind, resolved_path)
         gen_origin = intent.generated_origin or _generated_match_for_path(
             pytest_target_source_path(argument) if not is_module else None,
             delivered_outputs,
@@ -1319,8 +1326,31 @@ def resolve_impact(
             )
             # When native Tach map tracks imports of this test file, also
             # traverse its reverse dependents rather than dropping them.
+            # A native graph that never observed this test file cannot prove
+            # its import closure; escalate instead of treating the file alone
+            # as a complete impact decision.
             if native_active and norm_path in obs_graph.file_reverse:
                 changed_files.add(norm_path)
+            elif native_active:
+                return ImpactResolution(
+                    changed_modules=tuple(sorted(changed_modules)),
+                    impacted_modules=(),
+                    impacted_files=(),
+                    unmapped_paths=(path,),
+                    direct_test_targets=tuple(sorted(direct_tests)),
+                    rule_targets={k: tuple(v) for k, v in rule_targets.items()},
+                    missing_module_tests=(),
+                    selected_tests=(),
+                    reasons={
+                        "all": [
+                            f"Native Tach graph does not cover test imports: {path}"
+                        ]
+                    },
+                    escalation_reason=(
+                        f"Native Tach graph does not cover test imports: {path}"
+                    ),
+                    graph=obs_graph,
+                )
             continue
         if rules:
             # Preserve exact/non-code/fixture rule targets, while still
@@ -2648,29 +2678,38 @@ def _selection_matches_inputs(
         return False
     if bool(candidate.full_tests) != bool(full):
         return False
+    targeted_auto = (
+        not full and candidate.status == "targeted" and bool(candidate.tests)
+    )
     if (
         use_native_tach
-        and candidate.impact_graph is not None
-        and candidate.impact_graph.status != "native_tach"
-    ):
-        return False
-    if (
-        isinstance(tach_graph, ImpactGraphObservation)
-        and candidate.impact_graph is not None
+        and targeted_auto
         and (
-            candidate.impact_graph.tach_path != tach_graph.tach_path
-            or candidate.impact_graph.tach_sha256 != tach_graph.tach_sha256
-            or candidate.impact_graph.status != tach_graph.status
-            or candidate.impact_graph.graph_digest != tach_graph.graph_digest
-            or candidate.impact_graph.tree != tach_graph.tree
+            candidate.impact_graph is None
+            or candidate.impact_graph.status != "native_tach"
         )
     ):
         return False
-    return not (
-        all_tests is not None
-        and candidate.resolved_all_tests is not None
-        and tuple(all_tests) != candidate.resolved_all_tests
-    )
+    if isinstance(tach_graph, ImpactGraphObservation):
+        graph = candidate.impact_graph
+        if graph is None:
+            if targeted_auto:
+                return False
+        elif (
+            graph.tach_path != tach_graph.tach_path
+            or graph.tach_sha256 != tach_graph.tach_sha256
+            or graph.status != tach_graph.status
+            or graph.graph_digest != tach_graph.graph_digest
+            or graph.tree != tach_graph.tree
+        ):
+            return False
+    if all_tests is not None:
+        if candidate.resolved_all_tests is None:
+            if targeted_auto:
+                return False
+        elif tuple(all_tests) != candidate.resolved_all_tests:
+            return False
+    return True
 
 
 def evaluate_scope(
@@ -2679,6 +2718,7 @@ def evaluate_scope(
     root: Path | str,
     *,
     selection_result: Selection | None = None,
+    explicit_selection: Selection | None = None,
     full: bool | None = None,
     hygiene_config=None,
     sources_config=None,
@@ -2696,16 +2736,18 @@ def evaluate_scope(
 ) -> RefDecision:
     """Evaluate one authoritative :class:`RefDecision` (selection, check scope & DAG).
 
-    Reuses ``selection_result`` ONLY when its bound config, changeset, run mode,
-    graph observation and test inventory match the final effective inputs.
+    Reuses ``selection_result`` ONLY when its producer-recorded config digest,
+    changeset, run mode, graph and test inventory match. A Selection without
+    ``config_digest`` is an explicit caller target list (``explicit_selection``),
+    not an automatic decision whose identity can be filled in afterwards.
     """
+    basis = explicit_selection or selection_result
     effective_full = (
-        bool(selection_result.full_tests)
-        if (full is None and selection_result is not None)
-        else bool(full)
+        bool(basis.full_tests) if (full is None and basis is not None) else bool(full)
     )
     can_reuse = (
-        selection_result is not None
+        explicit_selection is None
+        and selection_result is not None
         and changes.snapshot != "multi"
         and _selection_matches_inputs(
             selection_result,
@@ -2717,7 +2759,9 @@ def evaluate_scope(
             use_native_tach=use_native_tach,
         )
     )
-    if can_reuse and selection_result is not None:
+    if explicit_selection is not None:
+        sel = explicit_selection
+    elif can_reuse and selection_result is not None:
         sel = selection_result
     else:
         sel = select(

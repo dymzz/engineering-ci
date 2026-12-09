@@ -70,10 +70,10 @@ def load_plan(path):
     return validate_plan(value)
 
 
-def validate_plan(value):
+def validate_plan(value, *, root=None):
     """One public validation path, including direct API and Dagger callers."""
     try:
-        return plan_contract.validate(value)
+        return plan_contract.validate(value, root=root)
     except plan_contract.PlanError as error:
         raise ExecutionError(error.code) from None
 
@@ -5697,6 +5697,8 @@ def _check_evidence(item, name):
         for key in ("stdout", "stderr", "findings", "counts", "failures", "observation")
         if item.get(key) is not None
     }
+    if isinstance(item.get("native_check_input"), dict):
+        evidence["native_check_input"] = item["native_check_input"]
     if name in _WORKFLOW_SCRIPT_CHECKS:
         for key in (
             "coverage",
@@ -7205,10 +7207,11 @@ def target_test_gate(plan):
     if not tests:
         return None
     graph = chosen.get("tach_graph_validation") or {}
+    # A claimed Check PASS needs the native exit, not a bare status string.
     if (
         chosen.get("requires_tach_check")
         and not chosen.get("full_tests")
-        and graph.get("status") != "passed"
+        and (graph.get("status") != "passed" or graph.get("exit_code") != 0)
     ):
         return "tach_graph_unvalidated", None
     if chosen.get("coverage_required"):
@@ -7273,7 +7276,7 @@ def execute(
     try:
         if bool(run_ref) != bool(attempt_ref):
             raise ExecutionError("execution_run_attempt_pair_required")
-        validate_plan(plan)
+        validate_plan(plan, root=root)
         if (
             plan["schema_version"] == plan_contract.PLAN_VERSION
             and prerequisite_actions is not None

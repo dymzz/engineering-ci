@@ -2108,6 +2108,14 @@ def _validate_workflow_config_snapshot(
         raise error_type("workflow_config_snapshot_invalid")
 
 
+def _record_tach_verification(
+    sink: dict[str, Any] | None, status: str, reason: str | None = None
+) -> str:
+    if sink is not None:
+        sink["tach_graph_verification"] = {"status": status, "reason": reason}
+    return status
+
+
 def _independently_verify_single_source_tach(
     plan: Mapping[str, Any],
     *,
@@ -2115,41 +2123,53 @@ def _independently_verify_single_source_tach(
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
     error_type: type[ValueError] = PlanVerificationError,
-) -> None:
-    """Re-observe native Tach for a single-Source Plan; refuse producer self-report.
+    _handoff_sink: dict[str, Any] | None = None,
+) -> str:
+    """Re-observe native Tach and, when that succeeds, replay targeted tests.
 
-    Multi-ref Plans already replay graphs via per-ref ODB verification. Single
-    Source Plans with ``graph_status=native_tach`` need the same independent
-    observation when a root (and optionally runner) is available.
+    Returns ``verified``, ``unverifiable`` or ``not_applicable``. A missing tool
+    or root is unverifiable, not a forged-graph failure and not a verified pass.
+    Multi-ref Plans keep their existing ODB replay. Full and non-impact plans
+    are not_applicable.
     """
-    if root is None:
-        return
-    git = plan.get("git")
+    git = plan.get("git") if isinstance(plan.get("git"), Mapping) else {}
+    chosen = plan.get("selection") if isinstance(plan.get("selection"), Mapping) else {}
     if not isinstance(git, Mapping) or git.get("snapshot") == "multi":
-        return
-    inputs = plan.get("inputs")
+        return _record_tach_verification(_handoff_sink, "not_applicable", "multi_ref")
+    targeted = (
+        chosen.get("status") == "targeted"
+        and bool(chosen.get("tests"))
+        and not chosen.get("full_tests")
+    )
+    inputs = plan.get("inputs") if isinstance(plan.get("inputs"), Mapping) else {}
     tach = inputs.get("tach") if isinstance(inputs, Mapping) else None
-    if not isinstance(tach, Mapping) or tach.get("graph_status") != "native_tach":
-        return
+    claims_native = (
+        isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
+    )
+    if not targeted and not claims_native:
+        return _record_tach_verification(
+            _handoff_sink, "not_applicable", "no_native_impact_decision"
+        )
+    if root is None:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "root_unavailable"
+        )
+    if not isinstance(tach, Mapping) or not claims_native:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "native_graph_not_bound"
+        )
     tach_path = tach.get("path") if isinstance(tach.get("path"), str) else "tach.toml"
-    # Re-observe the same Source the Plan bound: live worktree stays unbound to a
-    # Tree OID, while commit/index/push Plans re-materialize execution_tree/tree.
-    source_origin = tach.get("source_origin")
-    if source_origin in {"worktree", "materialized_dir"} or git.get("snapshot") in {
-        "worktree",
-        None,
-    }:
+    # Tree vs worktree follows the Plan git snapshot, not the self-reported
+    # source_origin string.
+    if git.get("snapshot") in {"worktree", None}:
         tree = None
     else:
         tree = git.get("execution_tree") or git.get("tree")
         if not isinstance(tree, str):
             tree = None
-    src_root = "src"
-    selection_block = plan.get("selection")
-    if isinstance(selection_block, Mapping) and isinstance(
-        selection_block.get("src_root"), str
-    ):
-        src_root = selection_block["src_root"]
+    src_root = (
+        chosen.get("src_root") if isinstance(chosen.get("src_root"), str) else "src"
+    )
     observed = planning_scope.observe_tach_impact_graph(
         root,
         tach_path,
@@ -2159,19 +2179,18 @@ def _independently_verify_single_source_tach(
         tach_executable=tach_executable,
         runner=tach_runner,
     )
-    # Without an injected runner, tool/env gaps are not independent proof of a
-    # forged graph; structural digest checks above still apply. When observation
-    # succeeds (or a runner is bound), digests and exit must match exactly.
-    if observed.status != "native_tach":
-        if tach_runner is None and observed.native_tach_status in {
+    if observed.status != "native_tach" or observed.native_exit_code != 0:
+        if observed.native_tach_status in {
             "unavailable",
             "version_mismatch",
             "config_path_unsupported",
             "materialization_failed",
         }:
-            return
-        raise error_type("tach_graph_observation_mismatch")
-    if observed.native_exit_code != 0:
+            return _record_tach_verification(
+                _handoff_sink,
+                "unverifiable",
+                observed.reason or observed.native_tach_status,
+            )
         raise error_type("tach_graph_observation_mismatch")
     if observed.graph_digest != tach.get("graph_digest"):
         raise error_type("tach_graph_digest_mismatch")
@@ -2179,9 +2198,65 @@ def _independently_verify_single_source_tach(
         "file_graph_digest"
     ) is not None and observed.file_graph_digest != tach.get("file_graph_digest"):
         raise error_type("tach_graph_digest_mismatch")
-    # native_stdout_sha256 is retained on the Plan for artifact identity; re-runs
-    # against the same Source must match graph digests above. Raw stdout bytes can
-    # differ across materialization temp paths.
+    if not targeted:
+        return _record_tach_verification(_handoff_sink, "verified", "graph_only")
+    sel_cfg, _, _ = _selection_for_validation(plan, root=root, error_type=error_type)
+    if sel_cfg is None:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "selection_config_unavailable"
+        )
+    paths = tuple(
+        path
+        for path in (git.get("changed_paths") or git.get("paths") or ())
+        if isinstance(path, str)
+    )
+    deleted = tuple(
+        path for path in (git.get("deleted_paths") or ()) if isinstance(path, str)
+    )
+    changeset = git_source.ChangeSet(
+        root=Path(root),
+        base_ref=str(git.get("base_ref") or ""),
+        head_ref=str(git.get("head_ref") or "HEAD"),
+        base_commit=git.get("base_commit")
+        if isinstance(git.get("base_commit"), str)
+        else None,
+        head_commit=git.get("head_commit")
+        if isinstance(git.get("head_commit"), str)
+        else None,
+        tree=git.get("tree") if isinstance(git.get("tree"), str) else None,
+        paths=paths,
+        worktree_dirty=bool(git.get("worktree_dirty")),
+        complete=True,
+        snapshot=str(git.get("snapshot") or "worktree"),
+        index_tree=git.get("index_tree")
+        if isinstance(git.get("index_tree"), str)
+        else None,
+        deleted_paths=deleted,
+    )
+    all_tests = (
+        tuple(tach.get("all_tests"))
+        if isinstance(tach.get("all_tests"), list)
+        else None
+    )
+    try:
+        replayed = planning_scope.select(
+            changeset,
+            sel_cfg,
+            root=root,
+            full=False,
+            tach_graph=observed,
+            all_tests=all_tests,
+            use_native_tach=True,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+        )
+    except planning_scope.SelectionError:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "selection_replay_failed"
+        )
+    if tuple(replayed.tests) != tuple(chosen.get("tests") or ()):
+        raise error_type("tach_selection_mismatch")
+    return _record_tach_verification(_handoff_sink, "verified", None)
 
 
 def validate_plan(
@@ -2216,6 +2291,7 @@ def validate_plan(
         tach_executable=tach_executable,
         tach_runner=tach_runner,
         error_type=error_type,
+        _handoff_sink=_handoff_sink,
     )
     if version == PLAN_VERSION:
         _validate_workflow_config_snapshot(value, chosen, error_type=error_type)

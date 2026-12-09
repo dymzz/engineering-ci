@@ -1362,6 +1362,17 @@ def test_group_a_native_tach_fail_closed_config_path_and_exact_direct_test_depen
     assert sel_uncovered.escalated is True
     assert "unmapped.py" in (sel_uncovered.escalation_reason or "")
 
+    # A test file absent from the native map is not a complete import closure.
+    sel_uncovered_test = selection.select(
+        cs_direct,
+        cfg,
+        root=repo,
+        use_native_tach=True,
+        tach_runner=uncovered_runner,
+    )
+    assert sel_uncovered_test.escalated is True
+    assert "test imports" in (sel_uncovered_test.escalation_reason or "")
+
 
 def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_replay(
     tmp_path,
@@ -1964,6 +1975,18 @@ def test_group_e_plan_bundle_schema_first_and_strict_reader_cross_validation(tmp
                 0, {**doc["layer_3_planned_scope"]["checks"][0], "status": "maybe"}
             ),
             "unknown_status",
+        ),
+        (
+            lambda doc: doc["layer_3_planned_scope"]["invocations"].__setitem__(
+                0,
+                {
+                    **doc["layer_3_planned_scope"]["invocations"][0],
+                    "planned": not doc["layer_3_planned_scope"]["invocations"][0][
+                        "planned"
+                    ],
+                },
+            ),
+            "planned_disagrees_with_check_status",
         ),
     ):
         bad = json.loads(json.dumps(good_app))

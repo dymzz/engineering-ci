@@ -1248,14 +1248,9 @@ def run(
 ):
     """Run the configured checks once and return native evidence."""
     root = Path(root)
-    bound_config_ref = (
-        dict(config_ref)
-        if isinstance(config_ref, Mapping)
-        else {
-            "schema_version": config.schema_version,
-            "tach_path": config.tach.path,
-        }
-    )
+    # Only a formally bound config identity is evidence. A local schema/path
+    # fallback is not that identity and must not be recorded as one.
+    bound_config_ref = dict(config_ref) if isinstance(config_ref, Mapping) else None
     paths = [str(path) for path in changes.paths]
     generated = sorted(
         {
