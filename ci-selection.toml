@@ -91,9 +91,29 @@ tests = ["tests.test_manual_release"]
 reason = "Manual release tests import the manifest build and publication helpers from this file"
 
 [[non_code_rules]]
+exact = "tests/_git_repo.py"
+tests = [
+    "tests.test_execution",
+    "tests.test_expected_checks",
+    "tests.test_hygiene",
+    "tests.test_plan_result",
+    "tests.test_reconciliation",
+    "tests.test_selection",
+]
+reason = "Selection-app fixtures share the Git command wrapper and fake runner from this file"
+
+[[non_code_rules]]
 exact = "tests/test_reconciliation.py"
-tests = ["tests.test_execution", "tests.test_workflow_security_checks"]
-reason = "Execution and workflow security tests import observation and routing helpers from this file"
+tests = [
+    "tests.test_admission",
+    "tests.test_execution",
+    "tests.test_generated_producer_resolution",
+    "tests.test_native_hooks",
+    "tests.test_plan_result",
+    "tests.test_workflow_security_checks",
+    "tests.test_workflow_target_sources",
+]
+reason = "These tests import observation, routing, or profile helpers from this file"
 
 [[non_code_rules]]
 exact = "tests/test_security_policy.py"

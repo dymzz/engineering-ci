@@ -98,11 +98,13 @@ requirements file, then runs deptry there. A same-named path in the candidate
 is not part of that directory. A comment that names a package is not a declaration.
 
 `tach` runs the existing pinned `tach check` once. `local-links` runs the
-existing offline Lychee once. Each root file and document directory is asked
-for with `exists` and its file or directory type; a missing one fails the
-check and the same print includes `directory_entries` plus `targets`. Run
-48278167331's argv contained only `README.md` and `AGENTS.md`, so a file
-listing is not treated as proof those directories were scanned.
+existing offline Lychee once. Directory names from `entries` keep a trailing
+slash; that slash is removed before they are matched. `exists` still
+distinguishes a file from a directory. A document root that is absent is not
+selected, and the check fails only when that selection is empty. The same
+print includes `directory_entries` plus `targets`. Run 48278167331's argv
+contained only `README.md` and `AGENTS.md` because `docs/` did not match
+`docs`.
 The printed payload keeps that run's `observation` (`input_mode`,
 `freshness_policy`, digest, argv and execution times). The container uses
 `LINK_SOURCE_EXCLUDES`, so documentation that Python checks cannot read is
