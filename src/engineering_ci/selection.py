@@ -1715,17 +1715,6 @@ def _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup):
     return tuple(sorted(modules))
 
 
-def _tree_test_modules(
-    root, tree, tests_dir_rel, source_lookup, *, tree_observation=None
-):
-    observation = (
-        tree_observation
-        if tree_observation is not None and tree_observation.locator.tree == tree
-        else _observe_tree_members(root, tree)
-    )
-    return _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup)
-
-
 def _configured_pytest_target(target, lookup):
     """Keep configured aliases bound to their Source files or package scopes."""
     literal, mapped, _ = pytest_target_candidates(target)

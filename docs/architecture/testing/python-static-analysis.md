@@ -78,9 +78,14 @@ dagger api call python-pyright --source=. --python-version=3.14 --config=pyproje
 
 `vulture` scans `src`, `.dagger/src` and `tests` once, excludes `tests/fixtures`,
 and passes `config/vulture_whitelist.py`. The enforced confidence is 80.
-Confidence 60 also names Dagger `@function` methods and public functions that
-are called from outside the scanned graph; those names are entry points, so
-they are not the gate. The whitelist keeps the single parameter `weaver_rule`,
+A confidence-60 survey of those same roots names the Dagger `@function`
+methods, pytest hooks, and HTTP handler methods. Those are framework entry
+points, so they stay, and confidence 60 is not the gate. Five private
+functions with no caller were removed: `_tree_test_modules`,
+`_event_path`, `_launcher_identity`, `_jobs_path_page`, and
+`_terminal_applicability_is_sole_unknown`. Public names that this survey
+does not reference inside the repository stay until a consumer shows they
+are unused. The whitelist keeps the single parameter `weaver_rule`,
 which current callers and the #184 plan still pass while Expected consumption
 stays with #184.
 

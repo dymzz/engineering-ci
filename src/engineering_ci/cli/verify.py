@@ -34,11 +34,6 @@ _TIMING_BOUNDARIES = {
 }
 
 
-def _launcher_identity(path: str) -> tuple[Path, str]:
-    """Identify a Python launcher by its resolved bin directory and filename."""
-    return tool_environment.launcher_identity(path)
-
-
 def _lefthook_binary(*, allow_external=True):
     return tool_environment.resolve_tool_binary(
         "lefthook",
