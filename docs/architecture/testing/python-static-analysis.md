@@ -78,14 +78,14 @@ dagger api call python-pyright --source=. --python-version=3.14 --config=pyproje
 
 `vulture` scans `src`, `.dagger/src` and `tests` once, excludes `tests/fixtures`,
 and passes `config/vulture_whitelist.py`. The enforced confidence is 80.
-A confidence-60 survey of those same roots names the Dagger `@function`
-methods, pytest hooks, and HTTP handler methods. Those are framework entry
-points, so they stay, and confidence 60 is not the gate. Five private
-functions with no caller were removed: `_tree_test_modules`,
-`_event_path`, `_launcher_identity`, `_jobs_path_page`, and
-`_terminal_applicability_is_sole_unknown`. Public names that this survey
-does not reference inside the repository stay until a consumer shows they
-are unused. The whitelist keeps the single parameter `weaver_rule`,
+A confidence-60 survey of those same roots is stored at
+`docs/verification/vulture-2.16/confidence-60.txt`. It names the Dagger
+`@function` methods, pytest hooks, and HTTP handler methods. Those are
+framework entry points, so they stay, and confidence 60 is not the gate.
+Private functions and test callbacks with no caller were removed. Wire schema
+names, compatibility wrappers, and public functions stay: no in-repository
+reader is not enough to retire a published name. The whitelist keeps the
+single parameter `weaver_rule`,
 which current callers and the #184 plan still pass while Expected consumption
 stays with #184.
 
@@ -103,14 +103,25 @@ requirements file, then runs deptry there. A same-named path in the candidate
 is not part of that directory. A comment that names a package is not a declaration.
 
 `tach` runs the existing pinned `tach check` once. `tach map` at that same
-0.35.3 pin, with `source_roots = ["src"]`, writes 62 source files and nothing
-under `tests/` or `.dagger/`. Closures for `tests/_git_repo.py`,
+0.35.3 pin, with `source_roots = ["src"]`, is stored at
+`docs/verification/tach-0.35.3/dependency-map.json`: 62 `src` files, no
+`tests/` or `.dagger/` key. Closures for `tests/_git_repo.py`,
 `tests/test_reconciliation.py` and `.dagger/src/engineering_ci_module/main.py`
-are absent (`File not found in dependent map`). The `selection.py` dependent
-closure stays inside `src/engineering_ci`. That map is the production module
-graph. It is not a reverse closure for test helpers or the Dagger module.
-This repository does not build a second import graph for that gap; an unmapped
-test helper keeps the existing full escalation until #184/#193 covers it.
+return `File not found in dependent map`. The `selection.py` dependent closure
+stays inside `src/engineering_ci`. That map is the production module graph.
+#193's planner (`planning.scope` at `53bdb73`) owns file reverse closure and
+is not on this branch, so selection does not grow a second reader of the map.
+An unmapped test helper keeps the existing full escalation. Recorded direct
+imports, such as the Reconciliation rule, stay only where the map cannot see
+the file.
+Root `ci-hygiene.toml` selects whitespace and forwarding for commit hooks.
+The selection-app fixture also selects docs, vulture, and tach so the host
+functions can be tested. Verify and `python-ci` run the pinned Dagger
+checks. Commit does not require a host Lychee; the host deletion test skips
+when `lychee` 0.24.2 is absent, and the tests job recorded that skip.
+`docs/verification/lychee-0.24.2/deleted-nondocument.txt` is host Lychee
+0.24.2 on an unchanged document whose `.png` target is missing: exit 2,
+`File not found`. The absolute temporary directory was removed from that file.
 `local-links` runs the
 existing offline Lychee once. Directory names from `entries` keep a trailing
 slash; that slash is removed before they are matched. `exists` still
@@ -132,6 +143,14 @@ Import Linter and Grimp are not installed. The in-package graph is Tach's.
 counts from `engineering_ci.pytest_contracts` instead of inserting the Dagger
 module path. deptry reports an undeclared `engineering_ci_module` or Vesryn
 import; that is not a second import-graph implementation.
+
+P1's direct automatic constraints stay on the tools that already express them.
+`strict_markers` rejects an unregistered marker decorator. Ruff's default
+pyflakes rules reject a same-scope redefinition. Vulture at confidence 80,
+deptry, Tach with `exact = true`, and `local-links` are the Verify and
+`python-ci` gates. The stored Pylint R0801 report remains the duplicate-code
+inventory. No added checker parses `-m`, and no similarity, length, sleep, or
+indirect I/O threshold was added.
 
 `--progress=logs` (or `plain`) keeps the Check `print()` same-run evidence visible;
 the non-interactive report frontend hides it. The independent `python-pyright`

@@ -123,20 +123,30 @@ def test_broken_links_fail(repo):
     assert by_name(result)["docs"]["reason"] == "lychee_findings"
 
 
-def test_deleted_link_target_is_rejected_by_native_lychee(repo):
-    """An unchanged citing document fails when its target is deleted.
-
-    The fake exit above only classifies a supplied code. This runs the host
-    docs entry and the installed Lychee on the deletion commit.
-    """
+def _require_pinned_lychee():
+    """Skip when the pinned binary is absent. A different version is not a pass."""
     if shutil.which("lychee") is None:
         pytest.skip("lychee is not installed in this process")
+    version = subprocess.run(
+        ["lychee", "--version"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    reported = f"{version.stdout}{version.stderr}"
+    if "0.24.2" not in reported:
+        pytest.fail(f"expected lychee 0.24.2, got {reported.strip()}")
+
+
+def _deleted_link_target(repo, relative, content, link):
+    _require_pinned_lychee()
     path, base = repo
-    target = path / "docs" / "assets" / "topic.md"
-    target.parent.mkdir()
-    target.write_text("# topic\n", encoding="utf-8", newline="\n")
+    target = path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
     guide = path / "docs" / "guide.md"
-    guide.write_bytes(guide.read_bytes() + b"\n[topic](assets/topic.md)\n")
+    guide.write_bytes(guide.read_bytes() + b"\n" + link + b"\n")
     run(path, "add", "-A")
     run(path, "commit", "-q", "-m", "link the topic")
     linked = run(path, "rev-parse", "HEAD").strip()
@@ -148,7 +158,6 @@ def test_deleted_link_target_is_rejected_by_native_lychee(repo):
     )
     assert by_name(present)["docs"]["status"] == "passed"
     assert by_name(present)["docs"]["exit_code"] == 0
-
     target.unlink()
     run(path, "add", "-A")
     run(path, "commit", "-q", "-m", "remove the topic")
@@ -158,15 +167,43 @@ def test_deleted_link_target_is_rejected_by_native_lychee(repo):
         root=path,
         runner=hygiene._run,
     )
-    docs = by_name(removed)["docs"]
     citing_before = run(path, "rev-parse", f"{linked}:docs/guide.md").strip()
     citing_after = run(path, "rev-parse", "HEAD:docs/guide.md").strip()
     assert citing_before == citing_after
-    assert removed["git"]["changed_paths"] == ["docs/assets/topic.md"]
+    assert removed["git"]["changed_paths"] == [relative.replace("\\", "/")]
+    return by_name(removed)["docs"]
+
+
+def test_deleted_link_target_is_rejected_by_native_lychee(repo):
+    """An unchanged citing document fails when its document target is deleted.
+
+    The fake exit above only classifies a supplied code. This runs the host
+    docs entry and Lychee 0.24.2 on the deletion commit.
+    """
+    docs = _deleted_link_target(
+        repo,
+        "docs/assets/topic.md",
+        b"# topic\n",
+        b"[topic](assets/topic.md)",
+    )
     assert docs["status"] == "failed"
     assert docs["reason"] == "lychee_findings"
     assert docs["exit_code"] not in (0, None)
     assert "assets/topic.md" in docs["stdout"] or "assets/topic.md" in docs["stderr"]
+
+
+def test_deleted_nondocument_link_target_is_rejected_by_native_lychee(repo):
+    """Deleting a non-document resource still rechecks the unchanged citation."""
+    docs = _deleted_link_target(
+        repo,
+        "docs/assets/topic.png",
+        b"png\n",
+        b"[asset](assets/topic.png)",
+    )
+    assert docs["status"] == "failed"
+    assert docs["reason"] == "lychee_findings"
+    assert docs["exit_code"] not in (0, None)
+    assert "assets/topic.png" in docs["stdout"] or "assets/topic.png" in docs["stderr"]
 
 
 @pytest.mark.parametrize(

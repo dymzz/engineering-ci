@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +25,33 @@ def _static():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_tach_map_original_stays_inside_src():
+    """The pinned Tach 0.35.3 map is the production file graph, not test closure."""
+    raw = json.loads(
+        (ROOT / "docs/verification/tach-0.35.3/dependency-map.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    def norm(path):
+        return path.replace("\\", "/")
+
+    keys = [norm(key) for key in raw]
+    assert len(keys) == 62
+    assert all(key.startswith("src/") for key in keys)
+    assert {
+        "tests/_git_repo.py",
+        "tests/test_reconciliation.py",
+        ".dagger/src/engineering_ci_module/main.py",
+    }.isdisjoint(keys)
+    selection_key = next(
+        key for key in raw if norm(key) == "src/engineering_ci/selection.py"
+    )
+    dependents = [norm(item) for item in raw[selection_key]]
+    assert dependents
+    assert all(item.startswith("src/engineering_ci/") for item in dependents)
 
 
 def test_release_publishing_does_not_import_the_dagger_module():

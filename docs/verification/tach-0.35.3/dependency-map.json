@@ -1,0 +1,362 @@
+{
+  "src\\engineering_ci\\dependency_security.py": [
+    "src\\engineering_ci\\_io.py"
+  ],
+  "src\\engineering_ci\\release\\manifest.py": [
+    "src\\engineering_ci\\providers\\github\\attempts.py",
+    "src\\engineering_ci\\release\\publishing.py",
+    "src\\engineering_ci\\release\\registry.py",
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\release\\__init__.py"
+  ],
+  "src\\engineering_ci\\sources.py": [
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\identity\\digest.py",
+    "src\\engineering_ci\\identity\\wire_types\\config_sources_v1_schema.py",
+    "src\\engineering_ci\\configuration\\wire.py",
+    "src\\engineering_ci\\identity\\wire_types\\declared_config_sources_v1_schema.py",
+    "src\\engineering_ci\\configuration\\binding.py"
+  ],
+  "src\\engineering_ci\\workflow_analysis.py": [
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\check_contract.py"
+  ],
+  "src\\engineering_ci\\dagger_telemetry.py": [
+    "src\\engineering_ci\\cicd_telemetry.py"
+  ],
+  "src\\engineering_ci\\tools\\consumer.py": [
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\tool_environment.py"
+  ],
+  "src\\engineering_ci\\cli\\__init__.py": [
+    "src\\engineering_ci\\selection.py",
+    "src\\engineering_ci\\sources.py",
+    "src\\engineering_ci\\cli\\verify.py",
+    "src\\engineering_ci\\ci_applicability.py",
+    "src\\engineering_ci\\cli\\download.py",
+    "src\\engineering_ci\\security_policy.py",
+    "src\\engineering_ci\\git_source.py",
+    "src\\engineering_ci\\release\\version.py",
+    "src\\engineering_ci\\hygiene.py",
+    "src\\engineering_ci\\cli\\release.py",
+    "src\\engineering_ci\\hooks.py",
+    "src\\engineering_ci\\cicd_telemetry.py",
+    "src\\engineering_ci\\dagger_telemetry.py",
+    "src\\engineering_ci\\execution.py"
+  ],
+  "src\\engineering_ci\\release\\request.py": [
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\release\\__init__.py"
+  ],
+  "src\\engineering_ci\\plan_contract.py": [
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\expected_checks.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\declared_config_sources_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\config_sources_v1_schema.py",
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py"
+  ],
+  "src\\engineering_ci\\cli\\__main__.py": [
+    "src\\engineering_ci\\cli\\__init__.py"
+  ],
+  "src\\engineering_ci\\local_actions_handoff.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\authority\\records.py"
+  ],
+  "src\\engineering_ci\\dagger_plan.py": [
+    "src\\engineering_ci\\execution.py",
+    "src\\engineering_ci\\hooks.py",
+    "src\\engineering_ci\\git_source.py",
+    "src\\engineering_ci\\selection.py"
+  ],
+  "src\\engineering_ci\\cli\\release.py": [
+    "src\\engineering_ci\\release\\__init__.py",
+    "src\\engineering_ci\\release\\publishing.py",
+    "src\\engineering_ci\\release\\version.py",
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\release\\request.py",
+    "src\\engineering_ci\\release\\verification.py"
+  ],
+  "src\\engineering_ci\\tools\\performance.py": [
+    "src\\engineering_ci\\providers\\github\\attempts.py"
+  ],
+  "src\\engineering_ci\\configuration\\binding.py": [
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\_paths.py"
+  ],
+  "src\\engineering_ci\\__init__.py": [
+    "src\\engineering_ci\\cli\\__init__.py"
+  ],
+  "src\\engineering_ci\\verify_report.py": [
+    "src\\engineering_ci\\plan_contract.py",
+    "src\\engineering_ci\\dagger_telemetry.py",
+    "src\\engineering_ci\\reconciliation.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\pytest_contracts.py",
+    "src\\engineering_ci\\execution.py",
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\hooks.py",
+    "src\\engineering_ci\\hook_checks.py",
+    "src\\engineering_ci\\cicd_telemetry.py"
+  ],
+  "src\\engineering_ci\\native_producer.py": [
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\tool_assets.py",
+    "src\\engineering_ci\\weaver_tool.py"
+  ],
+  "src\\engineering_ci\\execution.py": [
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\hygiene.py",
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\selection.py",
+    "src\\engineering_ci\\configuration\\binding.py",
+    "src\\engineering_ci\\expected_checks.py",
+    "src\\engineering_ci\\workflow_analysis.py",
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\security_policy.py",
+    "src\\engineering_ci\\native_producer.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\pytest_tool.py",
+    "src\\engineering_ci\\plan_contract.py",
+    "src\\engineering_ci\\sources.py",
+    "src\\engineering_ci\\git_source.py"
+  ],
+  "src\\engineering_ci\\workflow_actions.py": [
+    "src\\engineering_ci\\release\\manifest.py",
+    "src\\engineering_ci\\tools\\security.py",
+    "src\\engineering_ci\\powershell_analysis.py",
+    "src\\engineering_ci\\release\\publishing.py"
+  ],
+  "src\\engineering_ci\\required_assessment_publish.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\required_assessment_check.py",
+    "src\\engineering_ci\\authority\\records.py"
+  ],
+  "src\\engineering_ci\\security_policy.py": [
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\release\\verification.py",
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\identity\\time.py",
+    "src\\engineering_ci\\release\\manifest.py"
+  ],
+  "src\\engineering_ci\\source_inventory.py": [
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\git_source.py"
+  ],
+  "src\\engineering_ci\\tool_assets.py": [
+    "src\\engineering_ci\\check_contract.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\config_hygiene_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\config_sources_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py"
+  ],
+  "src\\engineering_ci\\required_assessment_post.py": [
+    "src\\engineering_ci\\required_assessment.py",
+    "src\\engineering_ci\\identity\\time.py"
+  ],
+  "src\\engineering_ci\\tool_environment.py": [
+    "src\\engineering_ci\\git_source.py"
+  ],
+  "src\\engineering_ci\\semconv_registry.py": [
+    "src\\engineering_ci\\identity\\digest.py"
+  ],
+  "src\\engineering_ci\\release\\publishing.py": [
+    "src\\engineering_ci\\release\\manifest.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\release\\registry.py",
+    "src\\engineering_ci\\release\\version.py",
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\release\\__init__.py",
+    "src\\engineering_ci\\pytest_contracts.py"
+  ],
+  "src\\engineering_ci\\selection.py": [
+    "src\\engineering_ci\\git_source.py",
+    "src\\engineering_ci\\sources.py",
+    "src\\engineering_ci\\expected_checks.py",
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py",
+    "src\\engineering_ci\\hygiene.py",
+    "src\\engineering_ci\\plan_contract.py",
+    "src\\engineering_ci\\identity\\wire_types\\config_selection_v1_schema.py",
+    "src\\engineering_ci\\identity\\wire_types\\declared_config_selection_v1_schema.py",
+    "src\\engineering_ci\\weaver_tool.py",
+    "src\\engineering_ci\\authority\\records.py",
+    "src\\engineering_ci\\configuration\\binding.py",
+    "src\\engineering_ci\\configuration\\wire.py",
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\workflow_analysis.py",
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\semconv_registry.py",
+    "src\\engineering_ci\\identity\\digest.py",
+    "src\\engineering_ci\\pytest_tool.py",
+    "src\\engineering_ci\\check_contract.py"
+  ],
+  "src\\engineering_ci\\hygiene.py": [
+    "src\\engineering_ci\\_paths.py",
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\identity\\digest.py",
+    "src\\engineering_ci\\configuration\\wire.py",
+    "src\\engineering_ci\\identity\\wire_types\\declared_config_hygiene_v1_schema.py",
+    "src\\engineering_ci\\configuration\\binding.py",
+    "src\\engineering_ci\\selection.py",
+    "src\\engineering_ci\\git_source.py",
+    "src\\engineering_ci\\identity\\wire_types\\config_hygiene_v1_schema.py"
+  ],
+  "src\\engineering_ci\\configuration\\wire.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\configuration\\binding.py"
+  ],
+  "src\\engineering_ci\\ci_applicability.py": [
+    "src\\engineering_ci\\ci_check_inputs.py",
+    "src\\engineering_ci\\selection.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\declared_config_hygiene_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\config_hygiene_v1_schema.py",
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py"
+  ],
+  "src\\engineering_ci\\required_assessment_release.py": [
+    "src\\engineering_ci\\release\\verification.py",
+    "src\\engineering_ci\\release\\manifest.py",
+    "src\\engineering_ci\\release\\publishing.py",
+    "src\\engineering_ci\\providers\\github\\attempts.py",
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\release\\registry.py",
+    "src\\engineering_ci\\required_assessment.py",
+    "src\\engineering_ci\\identity\\time.py"
+  ],
+  "src\\engineering_ci\\git_source.py": [
+    "src\\engineering_ci\\_paths.py"
+  ],
+  "src\\engineering_ci\\required_assessment.py": [
+    "src\\engineering_ci\\admission.py",
+    "src\\engineering_ci\\identity\\time.py",
+    "src\\engineering_ci\\reconciliation.py",
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\authority\\records.py",
+    "src\\engineering_ci\\expected_checks.py"
+  ],
+  "src\\engineering_ci\\terminal_expected.py": [
+    "src\\engineering_ci\\providers\\github\\attempts.py",
+    "src\\engineering_ci\\selection.py",
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\expected_checks.py"
+  ],
+  "src\\engineering_ci\\identity\\wire.py": [
+    "src\\engineering_ci\\identity\\digest.py"
+  ],
+  "src\\engineering_ci\\github_receiver.py": [
+    "src\\engineering_ci\\identity\\time.py"
+  ],
+  "src\\engineering_ci\\expected_checks.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\hygiene.py",
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\workflow_analysis.py",
+    "src\\engineering_ci\\sources.py",
+    "src\\engineering_ci\\selection.py",
+    "src\\engineering_ci\\authority\\records.py",
+    "src\\engineering_ci\\source_inventory.py"
+  ],
+  "src\\engineering_ci\\required_assessment_check.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\required_assessment.py",
+    "src\\engineering_ci\\github_cli.py"
+  ],
+  "src\\engineering_ci\\hook_checks.py": [
+    "src\\engineering_ci\\execution.py",
+    "src\\engineering_ci\\expected_checks.py",
+    "src\\engineering_ci\\dagger_plan.py",
+    "src\\engineering_ci\\reconciliation.py",
+    "src\\engineering_ci\\plan_contract.py",
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\git_source.py",
+    "src\\engineering_ci\\hooks.py",
+    "src\\engineering_ci\\selection.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\declared_config_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py"
+  ],
+  "src\\engineering_ci\\release\\version.py": [
+    "src\\engineering_ci\\_paths.py"
+  ],
+  "src\\engineering_ci\\_paths.py": [
+    "src\\engineering_ci\\_io.py"
+  ],
+  "src\\engineering_ci\\authority\\records.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\identity\\time.py"
+  ],
+  "src\\engineering_ci\\check_contract.py": [
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\weaver_tool.py"
+  ],
+  "src\\engineering_ci\\cli\\download.py": [
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\providers\\github\\attempts.py"
+  ],
+  "src\\engineering_ci\\reconciliation.py": [
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\terminal_expected.py",
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\expected_checks.py"
+  ],
+  "src\\engineering_ci\\admission.py": [
+    "src\\engineering_ci\\execution.py",
+    "src\\engineering_ci\\source_inventory.py",
+    "src\\engineering_ci\\check_contract.py",
+    "src\\engineering_ci\\authority\\records.py",
+    "src\\engineering_ci\\reconciliation.py",
+    "src\\engineering_ci\\identity\\wire.py"
+  ],
+  "src\\engineering_ci\\cicd_telemetry.py": [
+    "src\\engineering_ci\\providers\\github\\attempts.py",
+    "src\\engineering_ci\\github_receiver.py",
+    "src\\engineering_ci\\identity\\time.py"
+  ],
+  "src\\engineering_ci\\cli\\verify.py": [
+    "src\\engineering_ci\\tool_environment.py",
+    "src\\engineering_ci\\verify_report.py"
+  ],
+  "src\\engineering_ci\\pytest_tool.py": [
+    "src\\engineering_ci\\tool_environment.py"
+  ],
+  "src\\engineering_ci\\tools\\security.py": [
+    "src\\engineering_ci\\dependency_security.py"
+  ],
+  "src\\engineering_ci\\hooks.py": [
+    "src\\engineering_ci\\hygiene.py",
+    "src\\engineering_ci\\identity\\wire.py",
+    "src\\engineering_ci\\_io.py",
+    "src\\engineering_ci\\hook_checks.py",
+    "src\\engineering_ci\\selection.py"
+  ],
+  "src\\engineering_ci\\release\\verification.py": [
+    "src\\engineering_ci\\release\\version.py",
+    "src\\engineering_ci\\release\\publishing.py",
+    "src\\engineering_ci\\providers\\github\\attempts.py",
+    "src\\engineering_ci\\release\\manifest.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\declared_config_selection_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py",
+    "src\\engineering_ci\\identity\\wire_types\\config_selection_v1_schema.py"
+  ],
+  "src\\engineering_ci\\identity\\wire_types\\config_selection_v1_schema.py": [
+    "src\\engineering_ci\\identity\\wire_types\\common_v1_schema.py"
+  ],
+  "src\\engineering_ci\\required_assessment_protection.py": [
+    "src\\engineering_ci\\github_cli.py",
+    "src\\engineering_ci\\providers\\github\\attempts.py",
+    "src\\engineering_ci\\required_assessment_check.py"
+  ]
+}

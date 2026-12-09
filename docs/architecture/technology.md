@@ -49,12 +49,16 @@ configured in standard `pyproject.toml`, and Git hook orchestration lives in
 `lefthook.yml`. Vulture, Pyright, deptry and Pylint are pinned in the Dagger module and run through
 `uvx` in their own environment, so they are not root dev dependencies and never
 enter a consumer's lockfile. Lychee 0.24.2 is pinned beside Tach in the Dagger
-module and runs offline for `local-links`. Import Linter and Grimp are not
-adopted: Tach 0.35.3 `tach check` already validates the in-package graph with
-`exact = true`, and Tach cannot express a unique cross-package or transitive
-rule. After `engineering_ci.release.publishing` stopped inserting
-`.dagger/src/engineering_ci_module` onto `sys.path`, an undeclared import of
-that module or of Vesryn is a deptry `DEP001`. No separate Import Linter rule
-remained. A repository-wide import regex is not that rule.
+module and runs offline for `local-links`. Tach 0.35.3 `tach check` enforces
+module dependencies; `exact = true` rejects an unused declared dependency.
+`tach check --interfaces` exists, and this repository declares no interfaces.
+That check command has no visibility flag. The file map's source root is
+`src`, so `.dagger` and `tests` stay outside the architecture graph (Tach's
+cross-package limit, upstream issue 942). `src` does not import
+`engineering_ci_module` or `vesryn`. An undeclared import of either is deptry
+`DEP001` on the library scan and on the Dagger module scan. That is the
+cross-package and direct-import isolation in this repository. Import Linter
+and Grimp are not adopted and are not installed. A repository-wide import
+regex is not that rule.
 The removed host Runner, input receipt cache and YAML
 mirror validator are not integration layers.
