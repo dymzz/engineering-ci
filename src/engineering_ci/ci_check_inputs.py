@@ -130,7 +130,8 @@ LINK_SOURCE_EXCLUDES = [
 # them does not select the check, and captured verification transcripts are
 # not documents.
 LOCAL_LINK_ROOT_FILES = ("README.md", "AGENTS.md", ".dagger/AGENTS.md")
-LOCAL_LINK_ROOTS = ("docs/", "guides/", "design/", "scripts/", ".agent/")
+LOCAL_LINK_DIRECTORIES = ("docs", "guides", "design", "scripts", ".agent")
+LOCAL_LINK_ROOTS = tuple(f"{name}/" for name in LOCAL_LINK_DIRECTORIES)
 LOCAL_LINK_SUFFIXES = (
     ".md",
     ".markdown",
@@ -314,6 +315,21 @@ def is_source_excluded_path(path):
         path in DOCUMENTATION_FILES
         or _is_under(path, DOCUMENTATION_PREFIXES)
         or (path.endswith(".md") and _is_under(path, DOCUMENTATION_MARKDOWN_PREFIXES))
+    )
+
+
+def local_link_scan_targets(existing):
+    """Lychee inputs for paths that exist in the candidate source root.
+
+    Callers decide existence. Directory names and root files stay in this
+    order so a listing that only contains files cannot drop ``docs`` by
+    failing an exact string match against ``entries``.
+    """
+    present = set(existing)
+    return tuple(
+        path
+        for path in (*LOCAL_LINK_ROOT_FILES, *LOCAL_LINK_DIRECTORIES)
+        if path in present
     )
 
 

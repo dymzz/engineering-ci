@@ -329,13 +329,11 @@ def weaver_requirements_deptry_policy() -> dict:
     """
     return _policy(
         "deptry",
-        scan_path=_relative_path("scan_path", ".deptry-weaver"),
-        config=_relative_path("config", ".deptry-weaver/absent.toml"),
+        scan_path=_relative_path("scan_path", "."),
+        config=_relative_path("config", "absent.toml"),
         extend_exclude="",
         per_rule_ignores="",
-        requirements_files=_relative_path(
-            "requirements_files", ".deptry-weaver/requirements.txt"
-        ),
+        requirements_files=_relative_path("requirements_files", "requirements.txt"),
         known_first_party=_text("known_first_party", "weaver"),
         package_module_name_map=_text(
             "package_module_name_map",

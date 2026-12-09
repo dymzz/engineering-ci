@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from engineering_ci import pytest_contracts
+from engineering_ci import ci_check_inputs, pytest_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,16 +37,25 @@ def test_release_publishing_does_not_import_the_dagger_module():
     assert "from pytest_report import" not in text
 
 
-def test_local_links_uses_the_keyword_only_directory_entries():
-    sdk = (ROOT / ".dagger/sdk/src/dagger/client/gen.py").read_text(encoding="utf-8")
-    main = (ROOT / ".dagger/src/engineering_ci_module/main.py").read_text(
-        encoding="utf-8"
+def test_local_link_scan_targets_keep_document_directories():
+    existing = {
+        "README.md",
+        "AGENTS.md",
+        ".dagger/AGENTS.md",
+        "docs",
+        "guides",
+        "design",
+        "scripts",
+        ".agent",
+    }
+    assert ci_check_inputs.local_link_scan_targets(existing) == (
+        *ci_check_inputs.LOCAL_LINK_ROOT_FILES,
+        *ci_check_inputs.LOCAL_LINK_DIRECTORIES,
     )
-    assert "async def entries(self, *, path:" in sdk
-    assert 'source.entries(path=".")' in main
-    assert 'source.entries(path=".dagger")' in main
-    assert 'entries(".")' not in main
-    assert 'entries(".dagger")' not in main
+    assert ci_check_inputs.local_link_scan_targets({"README.md", "AGENTS.md"}) == (
+        "README.md",
+        "AGENTS.md",
+    )
 
 
 def test_recorded_exit_reader_matches_the_exported_gate(tmp_path):

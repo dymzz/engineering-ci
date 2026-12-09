@@ -12,6 +12,11 @@ import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
 from engineering_ci import pytest_tool
+from engineering_ci.ci_check_inputs import (
+    LOCAL_LINK_DIRECTORIES,
+    LOCAL_LINK_ROOT_FILES,
+    local_link_scan_targets,
+)
 from engineering_ci.selection import (
     SelectionError,
     pytest_native_target,
@@ -740,37 +745,36 @@ class EngineeringCi:
         pins beside ``engineering-ci``'s newer ``opentelemetry-proto`` range.
         """
         policy = static.weaver_requirements_deptry_policy()
-        container = self._uv_container(source, "3.14", sync_dependencies=False)
-        container = container.with_exec(
-            [
-                "sh",
-                "-c",
-                (
-                    "mkdir -p .deptry-weaver && "
-                    "cp .dagger/src/engineering_ci_module/weaver_runtime.py "
-                    ".deptry-weaver/weaver_runtime.py && "
-                    "cp .dagger/src/engineering_ci_module/weaver.py "
-                    ".deptry-weaver/weaver.py && "
-                    "cp .dagger/src/engineering_ci_module/weaver-requirements.txt "
-                    ".deptry-weaver/requirements.txt"
-                ),
-            ]
+        module = ".dagger/src/engineering_ci_module"
+        # A new directory of only these three candidate files. Nothing from a
+        # same-named path in the candidate, and no project table, is visible.
+        isolated = (
+            dag.directory()
+            .with_file("weaver_runtime.py", source.file(f"{module}/weaver_runtime.py"))
+            .with_file("weaver.py", source.file(f"{module}/weaver.py"))
+            .with_file(
+                "requirements.txt",
+                source.file(f"{module}/weaver-requirements.txt"),
+            )
         )
-        result = container.with_exec(
+        container = (
+            dag.container()
+            .from_("ghcr.io/astral-sh/uv:python3.14-trixie-slim")
+            .with_env_variable("UV_NO_MANAGED_PYTHON", "1")
+            .with_env_variable("UV_PYTHON_DOWNLOADS", "0")
+            .with_mounted_cache(
+                "/root/.cache/uv",
+                dag.cache_volume("engineering-ci-uv-python3.14"),
+            )
+            .with_directory("/scan", isolated)
+            .with_workdir("/scan")
+        )
+        return await self._report_static_exec(
+            container,
+            policy,
             static.runner_prefix("deptry", policy["pinned_version"])
             + static.deptry_arguments(policy, _DEPTRY_JSON),
-            expect=dagger.ReturnType.ANY,
-        )
-        native_raw = await result.with_exec(
-            ["python", "-c", _READ_OPTIONAL, _DEPTRY_JSON],
-            expect=dagger.ReturnType.ANY,
-        ).stdout()
-        return static.static_report(
-            policy,
-            await result.exit_code(),
-            await result.stdout(),
-            await result.stderr(),
-            native_raw,
+            _DEPTRY_JSON,
         )
 
     @function
@@ -796,26 +800,27 @@ class EngineeringCi:
         ],
     ) -> None:
         """Fail on broken local links. Offline mode does not fetch remote URLs."""
-        root_entries = set(await source.entries(path="."))
-        targets = [
-            name
-            for name in (
-                "README.md",
-                "AGENTS.md",
-                "docs",
-                "guides",
-                "design",
-                "scripts",
-                ".agent",
+        # entries() is recorded because the previous run listed files and the
+        # scan then omitted every document directory. Existence is asked per
+        # path, with file and directory types kept distinct.
+        directory_entries = sorted(await source.entries(path="."))
+        existing = []
+        for path in LOCAL_LINK_ROOT_FILES:
+            if await source.exists(path, expected_type=dagger.ExistsType.REGULAR_TYPE):
+                existing.append(path)
+        for path in LOCAL_LINK_DIRECTORIES:
+            if await source.exists(
+                path, expected_type=dagger.ExistsType.DIRECTORY_TYPE
+            ):
+                existing.append(path)
+        targets = list(local_link_scan_targets(existing))
+        required = (*LOCAL_LINK_ROOT_FILES, *LOCAL_LINK_DIRECTORIES)
+        missing = [path for path in required if path not in targets]
+        if missing:
+            raise RuntimeError(
+                "local-links did not find document inputs "
+                f"{missing}; directory entries were {directory_entries}"
             )
-            if name in root_entries
-        ]
-        if ".dagger" in root_entries and "AGENTS.md" in set(
-            await source.entries(path=".dagger")
-        ):
-            targets.append(".dagger/AGENTS.md")
-        if not targets:
-            raise RuntimeError("local-links found no documentation inputs")
         # Captured command transcripts are evidence, not documents. Their
         # file:// lines are not links this repository maintains.
         result = await self._run_lychee(
@@ -836,6 +841,8 @@ class EngineeringCi:
             "stdout": result["stdout"],
             "stderr": result["stderr"],
             "observation": result.get("observation"),
+            "directory_entries": directory_entries,
+            "targets": targets,
         }
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         if result["exit_code"] != 0:
@@ -1364,11 +1371,17 @@ class EngineeringCi:
             dependency_packages=dependency_packages,
             system_packages=_PYRIGHT_SYSTEM_PACKAGES if tool == "pyright" else (),
         )
-        result = container.with_exec(
+        return await self._report_static_exec(
+            container,
+            policy,
             static.runner_prefix(tool, policy["pinned_version"])
             + static.ARGUMENTS[tool](policy, native_output),
-            expect=dagger.ReturnType.ANY,
+            native_output,
         )
+
+    async def _report_static_exec(self, container, policy, command, native_output=""):
+        """Classify one finished scanner exec. This does not start another scan."""
+        result = container.with_exec(command, expect=dagger.ReturnType.ANY)
         stdout = await result.stdout()
         stderr = await result.stderr()
         native_raw = ""
@@ -1377,7 +1390,7 @@ class EngineeringCi:
                 ["python", "-c", _READ_OPTIONAL, native_output],
                 expect=dagger.ReturnType.ANY,
             ).stdout()
-        elif tool in static.STDOUT_JSON_TOOLS:
+        elif policy["tool"] in static.STDOUT_JSON_TOOLS:
             # Pyright (--outputjson) and Pylint (--output-format=json) emit their
             # structured report directly to stdout from the same execution.
             native_raw = stdout
