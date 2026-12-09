@@ -188,7 +188,7 @@ depends_on = ["engineering_ci.github_cli", "engineering_ci.release", "engineerin
 
 [[modules]]
 path = "engineering_ci.release.publishing"
-depends_on = ["engineering_ci.release.version", "engineering_ci.release.registry", "engineering_ci.release", "engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci._io"]
+depends_on = ["engineering_ci.release.version", "engineering_ci.release.registry", "engineering_ci.release", "engineering_ci.github_cli", "engineering_ci.release.manifest", "engineering_ci._io", "engineering_ci.pytest_contracts"]
 
 [[modules]]
 path = "engineering_ci.release.registry"

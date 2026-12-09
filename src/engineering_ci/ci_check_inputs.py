@@ -14,7 +14,9 @@ Markdown. ``ruff format --check .`` additionally formats Markdown code blocks.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from pathlib import Path
 
 CONTRACT_VERSION = 1
 KIND = "engineering-ci-ci-check-inputs"
@@ -110,6 +112,24 @@ SOURCE_EXCLUDES = [
     "scripts/*.md",
 ]
 
+# Offline link checks must still read the documents the repository checks
+# exclude from Python source containers. Every other source exclude stays.
+_LOCAL_LINK_RESTORED = frozenset(
+    {
+        "guides",
+        "design",
+        "docs/**/*.md",
+        "AGENTS.md",
+        ".dagger/AGENTS.md",
+        ".agent",
+        "scripts/*.md",
+    }
+)
+LINK_SOURCE_EXCLUDES = [
+    item for item in SOURCE_EXCLUDES if item not in _LOCAL_LINK_RESTORED
+]
+LOCAL_LINK_SUFFIXES = (".md", ".html", ".htm")
+
 # Paths that may not be read from the Dagger repository source. The predicate
 # stays a deliberate subset of SOURCE_EXCLUDES: every entry is asserted against
 # that list by the contract tests, while an excluded-but-unlisted path (for
@@ -174,6 +194,7 @@ class CheckInputs:
     files: tuple[str, ...] = ()
     prefixes: tuple[str, ...] = ()
     source_scope: bool = False
+    documentation_scope: bool = False
 
     @property
     def github_output(self):
@@ -201,6 +222,39 @@ CI_CHECKS = (
         job="python-ci",
         dagger_check="pyright-contracts",
         source_scope=True,
+    ),
+    CheckInputs(
+        name="vulture",
+        job="python-ci",
+        dagger_check="vulture",
+        suffixes=(".py", ".pyi"),
+        files=("config/vulture_whitelist.py",),
+    ),
+    CheckInputs(
+        name="deptry",
+        job="python-ci",
+        dagger_check="deptry",
+        suffixes=(".py", ".pyi"),
+        files=(
+            "pyproject.toml",
+            "uv.lock",
+            ".dagger/pyproject.toml",
+            ".dagger/uv.lock",
+            ".dagger/src/engineering_ci_module/weaver-requirements.txt",
+        ),
+    ),
+    CheckInputs(
+        name="tach",
+        job="python-ci",
+        dagger_check="tach",
+        suffixes=(".py", ".pyi"),
+        files=("tach.toml",),
+    ),
+    CheckInputs(
+        name="local-links",
+        job="python-ci",
+        dagger_check="local-links",
+        documentation_scope=True,
     ),
     CheckInputs(
         name="tests",
@@ -252,6 +306,15 @@ def is_source_excluded_path(path):
     )
 
 
+def is_local_link_input(path):
+    """Whether an offline link check reads this path.
+
+    Source-excluded documents are inputs here. The Python source exclusion
+    stays in force for every other check.
+    """
+    return is_source_excluded_path(path) or path.endswith(LOCAL_LINK_SUFFIXES)
+
+
 def is_toolchain_path(path):
     return path in TOOLCHAIN_FILES or _is_under(path, TOOLCHAIN_PREFIXES)
 
@@ -273,3 +336,52 @@ def matches_check(path, check):
         or path in check.files
         or (check.prefixes and path.startswith(check.prefixes))
     )
+
+
+_IMPORT_ROOT = re.compile(r"(?m)^(?:from|import)\s+([A-Za-z_][\w.]*)")
+_FORBIDDEN_LIBRARY_ROOTS = frozenset(
+    {"engineering_ci_module", "vesryn", "vesryn_workflow"}
+)
+_PYLINT_SKIP_FILE = "pylint: skip-file"
+
+
+def require_analyzable_test_modules(root: Path) -> tuple[str, ...]:
+    """Fail closed when a test scan cannot prove which modules were analyzed.
+
+    Pylint's JSON array is `[]` both for a clean tree and for an empty directory
+    or a `# pylint: skip-file` module. This inventory is the repository proof:
+    fixtures are outside the governed set, and an empty set or a skip-file is
+    not a completed test scan.
+    """
+    tests = Path(root) / "tests"
+    modules = [
+        path
+        for path in sorted(tests.rglob("*.py"))
+        if "fixtures" not in path.relative_to(tests).parts
+    ]
+    if not modules:
+        raise ValueError("test scan scope is empty")
+    skipped = [
+        path
+        for path in modules
+        if _PYLINT_SKIP_FILE in path.read_text(encoding="utf-8")
+    ]
+    if skipped:
+        listed = ", ".join(path.relative_to(root).as_posix() for path in skipped)
+        raise ValueError("pylint skip-file is not a complete test scan: " + listed)
+    return tuple(path.relative_to(root).as_posix() for path in modules)
+
+
+def library_boundary_violations(root: Path) -> list[str]:
+    """Return library imports that cross into the Dagger module or Vesryn."""
+    violations = []
+    for path in sorted((Path(root) / "src").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        relative = path.relative_to(root).as_posix()
+        if re.search(r"sys\.path\.insert\([^)\n]*engineering_ci_module", text):
+            violations.append(f"{relative}: inserts the Dagger module path")
+        for match in _IMPORT_ROOT.finditer(text):
+            imported = match.group(1)
+            if imported.split(".", 1)[0] in _FORBIDDEN_LIBRARY_ROOTS:
+                violations.append(f"{relative}: imports {imported}")
+    return violations

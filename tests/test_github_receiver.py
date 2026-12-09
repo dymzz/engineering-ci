@@ -15,6 +15,7 @@ import urllib.request
 from concurrent import futures
 from pathlib import Path
 
+import _live_collector
 import grpc
 import pytest
 from google.protobuf import json_format
@@ -415,6 +416,8 @@ def test_reconcile_positive_conclusions_and_child_spans_ignored(
     assert verdict["expected_matchers"] == ["gh.pipeline", "gh.task"]
     assert verdict["trusted"] is False
     assert verdict["required_satisfied"] is False
+    assert gr.map_github_conclusion(conclusion) == (expected_result, expected_error)
+    assert verdict["result_inventory"][0]["conclusion"] == conclusion
 
 
 def test_reconcile_zero_job_and_partial_rerun_scenarios():
@@ -1280,22 +1283,13 @@ def test_live_collector_to_otlp_to_weaver_v1_45_0_e2e():
         # For host loopback OTLP gRPC inside Docker test only, verify base config first:
         (cfg_dir / "prod.yaml").write_text(val_yaml, encoding="utf-8")
         val_proc = subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "-e",
-                f"GITHUB_WEBHOOK_SECRET={SECRET}",
-                "-e",
-                "GITHUB_SCRAPER_ORG=dymzz",
-                "-e",
-                "ECI_OTLP_GRPC_ENDPOINT=127.0.0.1:4317",
-                "-v",
-                f"{cfg_dir}:/cfg:ro",
-                gr.COLLECTOR_CONTRIB_REF,
-                "validate",
-                "--config=/cfg/prod.yaml",
-            ],
+            _live_collector.docker_run_args(
+                image=gr.COLLECTOR_CONTRIB_REF,
+                cfg_dir=cfg_dir,
+                grpc_endpoint="127.0.0.1:4317",
+                secret=SECRET,
+                command=("validate", "--config=/cfg/prod.yaml"),
+            ),
             capture_output=True,
             text=True,
             check=False,
@@ -1320,48 +1314,23 @@ def test_live_collector_to_otlp_to_weaver_v1_45_0_e2e():
             ["docker", "rm", "-f", container_name], capture_output=True, check=False
         )
         proc = subprocess.Popen(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--name",
-                container_name,
-                "-p",
-                "19428:19418",
-                "-e",
-                f"GITHUB_WEBHOOK_SECRET={SECRET}",
-                "-e",
-                "GITHUB_SCRAPER_ORG=dymzz",
-                "-e",
-                f"ECI_OTLP_GRPC_ENDPOINT=host.docker.internal:{grpc_port}",
-                "-v",
-                f"{cfg_dir}:/cfg:ro",
-                gr.COLLECTOR_CONTRIB_REF,
-                "--config=/cfg/live.yaml",
-            ],
+            _live_collector.docker_run_args(
+                image=gr.COLLECTOR_CONTRIB_REF,
+                cfg_dir=cfg_dir,
+                grpc_endpoint=f"host.docker.internal:{grpc_port}",
+                secret=SECRET,
+                command=("--config=/cfg/live.yaml",),
+                name=container_name,
+                publish="19428:19418",
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         try:
-            deadline = time.monotonic() + 30
-            healthy = False
-            while time.monotonic() < deadline:
-                try:
-                    with urllib.request.urlopen(
-                        "http://127.0.0.1:19428/health", timeout=2
-                    ) as r:
-                        if r.status == 200:
-                            healthy = True
-                            break
-                except (
-                    http.client.HTTPException,
-                    urllib.error.URLError,
-                    TimeoutError,
-                    OSError,
-                ):
-                    time.sleep(0.25)
-            assert healthy, "Collector health endpoint timed out"
+            assert _live_collector.wait_http_ok("http://127.0.0.1:19428/health"), (
+                "Collector health endpoint timed out"
+            )
 
             # Rejected / ignored webhooks
             bad_req = urllib.request.Request(

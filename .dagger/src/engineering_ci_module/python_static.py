@@ -158,9 +158,14 @@ def vulture_policy(
     min_confidence: int = 0,
     exclude: str = "",
     whitelist_path: str = "",
+    extra_paths: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
-    """Vulture reports suspected dead code; an extra path acts as its whitelist."""
-    return _policy(
+    """Vulture reports suspected dead code; an extra path acts as its whitelist.
+
+    ``extra_paths`` adds further positional roots to that same command. The key
+    is omitted when empty so an existing one-path policy keeps its shape.
+    """
+    policy = _policy(
         "vulture",
         scan_path=_relative_path("scan_path", scan_path),
         min_confidence=_integer("min_confidence", min_confidence, 0, 100),
@@ -169,6 +174,11 @@ def vulture_policy(
             _relative_path("whitelist_path", whitelist_path) if whitelist_path else ""
         ),
     )
+    if extra_paths:
+        policy["extra_paths"] = [
+            _relative_path("extra_paths", item) for item in extra_paths
+        ]
+    return policy
 
 
 def pyright_policy(
@@ -265,7 +275,7 @@ def vulture_arguments(policy: dict, native_output: str = "") -> list[str]:
         args += ["--exclude", policy["exclude"]]
     if policy["whitelist_path"]:
         args.append(policy["whitelist_path"])
-    return args + [policy["scan_path"]]
+    return args + [policy["scan_path"], *policy.get("extra_paths", ())]
 
 
 def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
@@ -726,6 +736,12 @@ def same_run_evidence(report: dict) -> dict:
         "native_summary": summary if isinstance(summary, dict) else None,
         "stderr": report.get("stderr"),
     }
+
+
+def require_clean(report: dict) -> None:
+    """Raise when one finished scan is not clean. This does not start a scan."""
+    if report.get("outcome") != "clean":
+        raise RuntimeError(findings_summary(report))
 
 
 def findings_summary(report: dict) -> str:

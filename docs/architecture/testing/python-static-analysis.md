@@ -11,13 +11,15 @@ uses those reports for its own scoped type check and test duplication audit.
 
 | Function | Required | Optional, with default | Return |
 | --- | --- | --- | --- |
-| `python_vulture` | source, python-version | scan-path=`.`, min-confidence=`0`, exclude=``, whitelist-path=``, git-token | JSON report |
+| `python_vulture` | source, python-version | scan-path=`.`, min-confidence=`0`, exclude=``, whitelist-path=``, extra-paths=``, git-token | JSON report |
 | `python_pyright` | source, python-version | scan-path=`.`, config=``, level=``, target-python-version=``, use-project-environment=`true`, git-token | JSON report |
 | `python_deptry` | source, python-version | scan-path=`src`, config=``, extend-exclude=``, per-rule-ignores=``, git-token | JSON report |
 | `python_pylint` | source, python-version | scan-paths=`["src"]`, min-similarity-lines=`4`, rcfile=``, ignore-paths=``, git-token | JSON report |
 
-None of these functions gate CI. A caller declares its own native Check and
-raises on `outcome`:
+The public functions return reports and do not gate CI by themselves. This
+repository's Verify and applicable `python-ci` Checks `vulture`, `deptry`,
+`tach` and `local-links` raise unless that same run is clean. A caller still
+declares its own Check and raises on `outcome`:
 
 ```python
 @function
@@ -67,8 +69,44 @@ Native Result and configuration boundaries.
 
 ```sh
 dagger check --engineering-ci --check=pyright-contracts --progress=logs
+dagger check --engineering-ci --check=vulture --progress=logs
+dagger check --engineering-ci --check=deptry --progress=logs
+dagger check --engineering-ci --check=tach --progress=logs
+dagger check --engineering-ci --check=local-links --progress=logs
 dagger api call python-pyright --source=. --python-version=3.14 --config=pyproject.toml --scan-path=
 ```
+
+`vulture` scans `src`, `.dagger/src` and `tests` once, excludes `tests/fixtures`,
+and passes `config/vulture_whitelist.py`. The enforced confidence is 80.
+Confidence 60 also names Dagger `@function` methods and public functions that
+are called from outside the scanned graph; those names are entry points, so
+they are not the gate. The whitelist keeps the single parameter `weaver_rule`,
+which current callers and the #184 plan still pass while Expected consumption
+stays with #184.
+
+`deptry` runs once for `src` with the root `[tool.deptry]` config and once for
+`.dagger/src` with the module config. `package_module_name_map` records import
+names that differ from distribution names (`grpcio`/`grpc`, `protobuf`/`google`,
+`opentelemetry-proto`/`opentelemetry`, `dagger-io`/`dagger`). `pytest` and
+`_pytest` stay dev-group or optional bindings and are ignored only for those
+rules. `weaver_runtime.py` is excluded from the module scan: its container pins
+in `weaver-requirements.txt` conflict with `engineering-ci`'s
+`opentelemetry-proto` range, and deptry ignores a requirements file when a
+`[project]` table is present. `test_weaver_runtime_imports_are_pinned_in_its_requirements_file`
+checks that entrypoint's third-party imports against the requirements file.
+
+`tach` runs the existing pinned `tach check` once. `local-links` runs the
+existing offline Lychee once over the repository documents. Its container uses
+`LINK_SOURCE_EXCLUDES`, so documentation that Python checks cannot read is
+still visible to Lychee. Remote URLs are not fetched. Captured
+`docs/verification/**/*.txt` transcripts are excluded; their `file://` lines
+are command output, not maintained links.
+
+Import Linter and Grimp are not installed. The in-package graph is Tach's.
+`engineering_ci.release.publishing` reads the recorded pytest exit and JUnit
+counts from `engineering_ci.pytest_contracts` instead of inserting the Dagger
+module path. `library_boundary_violations` rejects a `src` import of
+`engineering_ci_module`, `vesryn` or `vesryn_workflow`.
 
 `--progress=logs` (or `plain`) keeps the Check `print()` same-run evidence visible;
 the non-interactive report frontend hides it. The independent `python-pyright`
@@ -148,8 +186,11 @@ Three consequences are load-bearing:
   pass as a complete scan. Nested non-package and dash-named directories are
   analysed. A directory with no Python file exits `0` with `[]`, and a
   `# pylint: skip-file` file is skipped by Pylint's own semantics. The JSON
-  format carries no analysed-file count, so the adapter cannot tell an empty
-  scope from a clean one.
+  format carries no analysed-file count, so the public adapter cannot tell an
+  empty scope from a clean one. The repository proof is
+  `require_analyzable_test_modules`: fixtures stay outside the set, and an
+  empty set or a `pylint: skip-file` module fails instead of counting as a
+  completed test scan. The public function still returns a JSON array.
 - Pyright's default exclude contains `**/.*`, so a scope under a dot-directory
   is analysed as zero files and exits `0`. That is reported as `not_executed`,
   not `clean`.

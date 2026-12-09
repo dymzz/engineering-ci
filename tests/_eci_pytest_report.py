@@ -624,7 +624,7 @@ class _InvocationReportPlugin:
     def pytest_keyboard_interrupt(self, excinfo) -> None:
         self.keyboard_interrupt = True
 
-    def pytest_internalerror(self, excrepr, excinfo) -> None:
+    def pytest_internalerror(self) -> None:
         self.internal_error = True
 
     def pytest_collection_finish(self, session) -> None:

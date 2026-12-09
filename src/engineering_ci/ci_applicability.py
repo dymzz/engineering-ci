@@ -100,6 +100,8 @@ def _paths_of(changes):
 
 
 def _matches(check, path):
+    if check.documentation_scope:
+        return check_inputs.is_local_link_input(path)
     if check_inputs.is_source_excluded_path(path):
         return False
     return check_inputs.matches_check(path, check)

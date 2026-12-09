@@ -84,9 +84,31 @@ def _check(report, name):
     )
 
 
+_SOURCE_PYTHON = (
+    "lint",
+    "format-check",
+    "pyright-contracts",
+    "vulture",
+    "deptry",
+    "tach",
+    "tests",
+)
+
+
 def _only(*names):
     result = dict.fromkeys(
-        ["lint", "format-check", "pyright-contracts", "tests", "version", "lock"],
+        [
+            "lint",
+            "format-check",
+            "pyright-contracts",
+            "vulture",
+            "deptry",
+            "tach",
+            "local-links",
+            "tests",
+            "version",
+            "lock",
+        ],
         "not_applicable",
     )
     for name in names:
@@ -105,12 +127,13 @@ def _only(*names):
         ("scripts/README.md", "# scripts\n"),
     ],
 )
-def test_source_excluded_documentation_skips_every_check(tmp_path, relative, text):
+def test_source_excluded_documentation_runs_local_links_only(tmp_path, relative, text):
     root = _repo(tmp_path / "repo")
     _commit(root, relative, text)
     report = _report(root)
-    assert _statuses(report) == _only()
-    assert report["layer_2_candidate"]["status"] == "not_applicable"
+    assert _statuses(report) == _only("local-links")
+    assert report["layer_2_candidate"]["status"] == "applicable"
+    assert report["layer_2_candidate"]["reason"] == "applicable_checks_present"
     assert report["increment"]["status"] == "unavailable"
 
 
@@ -127,7 +150,9 @@ def test_root_markdown_is_formatted_but_not_linted(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "README.md", "# readme\n")
     report = _report(root)
-    assert _statuses(report) == _only("format-check", "pyright-contracts", "tests")
+    assert _statuses(report) == _only(
+        "format-check", "pyright-contracts", "tests", "local-links"
+    )
     assert _check(report, "lint")["reason"] == "no_check_inputs"
 
 
@@ -160,9 +185,7 @@ def test_python_contract_change_runs_the_repository_source_checks(tmp_path, path
     root = _repo(tmp_path / "repo")
     _commit(root, path, "VALUE = 1\n")
     report = _report(root)
-    assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests"
-    )
+    assert _statuses(report) == _only(*_SOURCE_PYTHON)
     assert _check(report, "pyright-contracts")["reason"] == "repository_source_inputs"
     assert {
         "job": "python-ci",
@@ -175,9 +198,21 @@ def test_version_check_implementation_is_a_version_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "src/engineering_ci/release/version.py", "VALUE = 1\n")
     report = _report(root)
-    assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests", "version"
-    )
+    assert _statuses(report) == _only(*_SOURCE_PYTHON, "version")
+
+
+def test_tach_config_selects_the_graph_check(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "tach.toml", "exact = true\n")
+    report = _report(root)
+    assert _statuses(report) == _only("tach", "pyright-contracts", "tests")
+
+
+def test_vulture_whitelist_is_a_vulture_input(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "config/vulture_whitelist.py", "def _keep(name):\n    return name\n")
+    report = _report(root)
+    assert _statuses(report) == _only(*_SOURCE_PYTHON)
 
 
 def test_workspace_member_pyproject_is_a_lock_input(tmp_path):
@@ -236,9 +271,7 @@ def test_mixed_change_takes_the_union_of_applicable_checks(tmp_path):
     _commit(root, "src/engineering_ci/hygiene.py", "VALUE = 1\n")
     _commit(root, "docs/architecture/release/manifest.schema.json", "{}\n")
     report = _report(root, base="HEAD~3")
-    assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests"
-    )
+    assert _statuses(report) == _only(*_SOURCE_PYTHON, "local-links")
 
 
 def test_incomplete_change_set_escalates_and_never_skips(tmp_path):
@@ -355,6 +388,7 @@ def test_directory_prefix_does_not_match_a_sibling_name(tmp_path):
     assert status == "applicable"
     assert {check["name"] for check in checks if check["status"] == "applicable"} == {
         "format-check",
+        "local-links",
         "pyright-contracts",
         "tests",
     }
@@ -486,7 +520,7 @@ def test_native_workflow_guard_and_classifier_outputs_are_independent(
     }
     outputs = {**classifier_outputs, **guard_outputs}
     for job, number_of_gates in (
-        ("python-ci", 5),
+        ("python-ci", 9),
         ("sync-tool-tests", 3),
         ("version-metadata", 3),
     ):
@@ -559,6 +593,10 @@ def test_job_fallback_truth_table():
     [
         ("lint", "lint", False),
         ("pyright-contracts", "pyright_contracts", True),
+        ("vulture", "vulture", True),
+        ("deptry", "deptry", True),
+        ("tach", "tach", True),
+        ("local-links", "local_links", True),
     ],
 )
 def test_step_fallback_truth_table(check, output_name, progress_logs):
@@ -576,7 +614,16 @@ def test_step_fallback_truth_table(check, output_name, progress_logs):
     assert match is not None
     checkout, install = _step_conditions(block)[:2]
     other_outputs = dict.fromkeys(
-        ("lint", "format_check", "pyright_contracts"), "false"
+        (
+            "lint",
+            "format_check",
+            "pyright_contracts",
+            "vulture",
+            "deptry",
+            "tach",
+            "local_links",
+        ),
+        "false",
     )
     del other_outputs[output_name]
     scenarios = (
@@ -727,6 +774,18 @@ def test_dagger_module_consumes_the_shared_source_contract():
     tooling = DAGGER_TOOLING.read_text(encoding="utf-8")
     assert "from engineering_ci.ci_check_inputs import" in repository
     assert "from engineering_ci.ci_check_inputs import SOURCE_NOISE" in tooling
+    assert "LINK_SOURCE_EXCLUDES" in repository
+    restored = {
+        "guides",
+        "design",
+        "docs/**/*.md",
+        "AGENTS.md",
+        ".dagger/AGENTS.md",
+        ".agent",
+        "scripts/*.md",
+    }
+    assert restored.isdisjoint(ci_check_inputs.LINK_SOURCE_EXCLUDES)
+    assert restored <= set(ci_check_inputs.SOURCE_EXCLUDES)
     assert "WORKSPACE_SCRATCH = [" not in repository
     assert "SOURCE_NOISE = [" not in tooling
 
@@ -792,12 +851,16 @@ def test_cli_writes_planned_scope_report_and_outputs(tmp_path, capsys):
         "lint",
         "format_check",
         "pyright_contracts",
+        "vulture",
+        "deptry",
+        "tach",
         "tests",
         "version",
         "lock",
     ):
         assert f"{name}=false" in lines
-    assert "candidate_status=not_applicable" in lines
+    assert "local_links=true" in lines
+    assert "candidate_status=applicable" in lines
     assert "applicability=recorded" in lines
     assert summary.read_text(encoding="utf-8").startswith("existing\n")
     assert "### CI applicability" in summary.read_text(encoding="utf-8")

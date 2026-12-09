@@ -43,6 +43,10 @@ PR 与 push 的累积差分确定候选完整义务；相对既有有效证据�
 | `lint` | 非 Source 排除路径中的 `.py`/`.pyi`/`.ipynb`；任意层级的 `pyproject.toml`、`ruff.toml`、`.ruff.toml`、`.gitignore` |
 | `format-check` | 同上，另加 `.md`（含 Markdown 代码块；Dagger Source 内的 Markdown 才可被容器读取） |
 | `pyright-contracts` | Dagger Repository Source 内的非排除路径，用于锁定项目的准备及配置范围内的导入解析 |
+| `vulture` | `.py`/`.pyi`，以及 `config/vulture_whitelist.py` |
+| `deptry` | `.py`/`.pyi`，根与 `.dagger/` 的 `pyproject.toml`/`uv.lock`，以及 `weaver-requirements.txt` |
+| `tach` | `.py`/`.pyi` 与 `tach.toml` |
+| `local-links` | Source 排除文档，以及任意 `.md`/`.html`/`.htm`。该 Check 使用 `LINK_SOURCE_EXCLUDES`，因此能读取被 Python Check 排除的文档 |
 | `tests` | Dagger Repository Source 内任一非排除路径（完整 pytest 义务） |
 | `version` | 两个项目的 `pyproject.toml`/`uv.lock`、`src/engineering_ci/release/`、`_paths.py`、包 `__init__.py` |
 | `lock` | 任意 `pyproject.toml`（含 workspace 成员），根与 `.dagger/` 的 `uv.lock`、`uv.toml` |
@@ -53,8 +57,9 @@ Markdown 代码块。故 `format-check` 与 `lint` 的 Markdown 输入不同，�
 
 文档/元数据语义由 `ci_check_inputs` 的 Source 排除子集表达：`guides/`、`design/`、
 `docs/**/*.md`、`AGENTS.md`、`.agent/`、`scripts/*.md` 等。只有全部变更都属于该子集时，
-`tests` 和 `pyright-contracts` 才不适用。 `docs/` 下 Schema、脚本等非 Markdown 文件仍触发这两项。子集与
-`SOURCE_EXCLUDES` 的一致性由 `tests/test_ci_applicability.py` 校验。
+`tests` 和 `pyright-contracts` 才不适用；`local-links` 仍然适用。 `docs/` 下 Schema、脚本等非 Markdown 文件仍触发这两项。子集与
+`SOURCE_EXCLUDES` 的一致性由 `tests/test_ci_applicability.py` 校验。离线链接 Check 使用
+`LINK_SOURCE_EXCLUDES`，不把这些文档从 Lychee 的目录输入中去掉。
 
 共享执行基础设施（`.dagger/src/engineering_ci_module/`、`.dagger/sdk/`、Dagger/根
 manifests、根与 `.dagger/` 的 `uv.toml`、Workflow、`ci_check_inputs.py`/`ci_applicability.py`）变化时升级为全部 Check；
@@ -69,8 +74,8 @@ manifests、根与 `.dagger/` 的 `uv.toml`、Workflow、`ci_check_inputs.py`/`c
 | 空变更集 | 全部 `not_applicable`，原因 `no_changed_paths` |
 | 含 toolchain 输入 | 全部 `applicable`，原因 `toolchain_inputs` |
 | 含自验证输入 | 全部 `applicable`，原因 `self_verification_inputs` |
-| 仅 Source 排除文档 | 全部 `not_applicable`，仓库 Source 检查原因为 `source_excluded_changes` |
-| Python 变更 | lint、format、pyright-contracts、tests 适用。version 和 lock 各按其输入判断 |
+| 仅 Source 排除文档 | `local-links` 适用；其余 `not_applicable`。仓库 Source 检查原因为 `source_excluded_changes` |
+| Python 变更 | lint、format、pyright-contracts、vulture、deptry、tach、tests 适用。`local-links`、version 和 lock 各按其输入判断 |
 | 混合变更 | 各 Check 义务取并集，不因存在文档变更而缩小 |
 
 Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符，也不做无条件归一化。
@@ -100,7 +105,8 @@ Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符�
 Dagger Source，不能借 Source 排除减少；其 live/offline 选择仍由既有 telemetry 范围与
 显式 `[reverify-a1]` 决定。
 
-`python-ci` 的 checkout、CLI 安装、Ruff 和 Pyright 共用 15 分钟预算。既有一次完成
+`python-ci` 的 checkout、CLI 安装和本 Job 的 Check 共用 30 分钟预算，容纳已接入的
+Pyright 以及同一 Job 中的 Vulture、deptry、Tach 和离线 Lychee。既有一次完成
 Node 准备的 Pyright 报告调用用时约 411 秒，正常 Check 的 20–40 秒按其各自运行范围记录。
 预算为工具准备和同一 Job 的其他步骤预留时间。[原生准备与 Check 原件](../verification/python-static-adoption/README.md)
 
@@ -141,7 +147,7 @@ Check 所用的同次 Dagger computation，普通报告交付随后进行。
 - GitHub API 实查（2026-11-27）：`branches/main` 返回 `protected=false`、protection
   `enabled=false` 且 required checks 为空；`/rulesets` 为 `[]`。Required/接纳配置因此为
   **未知/缺失**，交维护者与 #61，本切片不新建聚合器。
-- 文档链接检查（Lychee）当前未在本仓 CI 采用，纯指南候选如实显示全部 `not_applicable`。
+- 离线 Lychee 由 `local-links` 在适用的文档变更和全量验证中执行。纯指南候选因此适用 `local-links`，不再把全部 Check 记为 `not_applicable`。在线链接检查仍不在本切片。
 
 ## 验证
 

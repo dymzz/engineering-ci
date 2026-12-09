@@ -918,6 +918,7 @@ def test_forwarding_records_the_inner_link_error_in_native_result(
         return original_stat(root, selected)
 
     def interrupted_chain(root, selected, *, validate_link, validate_target):
+        assert callable(validate_target)
         validate_link(selected, b"alias.py")
         validate_link("src/pkg/alias.py", b"nested.py")
         raise SourcePathError(kind, Path(failed_at))
