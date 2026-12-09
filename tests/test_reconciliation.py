@@ -3,10 +3,10 @@
 import copy
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from _git_repo import git_stdout as run
 
 from engineering_ci import (
     check_contract,
@@ -17,17 +17,6 @@ from engineering_ci import (
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
-
-
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
 
 
 def _attach_effective_profile_policy(path, profile):

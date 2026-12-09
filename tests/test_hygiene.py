@@ -3,12 +3,13 @@
 import dataclasses
 import json
 import os
-import shutil
 import stat
 import subprocess
 from pathlib import Path
 
 import pytest
+from _git_repo import FakeRunner, init_selection_app
+from _git_repo import git_stdout as run
 
 from engineering_ci import hygiene, selection
 
@@ -16,45 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
 
 
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
-
-
 @pytest.fixture
 def repo(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "hygiene@example.invalid")
-    run(target, "config", "user.name", "Hygiene Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    return target, run(target, "rev-parse", "HEAD").strip()
-
-
-class FakeRunner:
-    def __init__(self, code=0, stdout="", stderr="", missing=()):
-        self.code = code
-        self.stdout = stdout
-        self.stderr = stderr
-        self.missing = set(missing)
-        self.calls = []
-
-    def __call__(self, argv, root, data=None):
-        self.calls.append((tuple(argv), data))
-        if argv[0] == "git":
-            return hygiene._run(argv, root, data)
-        name = Path(argv[0]).stem
-        if name in self.missing:
-            return subprocess.CompletedProcess(argv, 127, "", f"missing {name}")
-        return subprocess.CompletedProcess(argv, self.code, self.stdout, self.stderr)
+    return init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="hygiene@example.invalid",
+        name="Hygiene Test",
+    )
 
 
 def config(repo, checks=()):

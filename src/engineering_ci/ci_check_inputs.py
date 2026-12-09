@@ -319,13 +319,13 @@ def is_source_excluded_path(path):
 
 
 def local_link_scan_targets(existing):
-    """Lychee inputs for paths that exist in the candidate source root.
+    """Lychee inputs named by a directory listing or an existence check.
 
-    Callers decide existence. Directory names and root files stay in this
-    order so a listing that only contains files cannot drop ``docs`` by
-    failing an exact string match against ``entries``.
+    ``entries`` returns directory names with a trailing slash. Stripping that
+    slash is what keeps ``docs/`` in the scan. A name that is absent is not
+    invented, so removing one document root does not fail before Lychee runs.
     """
-    present = set(existing)
+    present = {str(item).rstrip("/") for item in existing}
     return tuple(
         path
         for path in (*LOCAL_LINK_ROOT_FILES, *LOCAL_LINK_DIRECTORIES)

@@ -92,8 +92,8 @@ reason = "Manual release tests import the manifest build and publication helpers
 
 [[non_code_rules]]
 exact = "tests/test_reconciliation.py"
-tests = ["tests.test_workflow_security_checks"]
-reason = "Workflow security tests import observation and routing helpers from this file"
+tests = ["tests.test_execution", "tests.test_workflow_security_checks"]
+reason = "Execution and workflow security tests import observation and routing helpers from this file"
 
 [[non_code_rules]]
 exact = "tests/test_security_policy.py"

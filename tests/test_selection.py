@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from _git_repo import git_stdout as run
+from _git_repo import init_selection_app
 from test_engineering_entry import _clean_entry_env, _entry, _fixture
 from test_native_hooks import _create_test_venv
 
@@ -29,27 +31,14 @@ SELECTION_APP_CONSUMERS = {
 }
 
 
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
-
-
 @pytest.fixture
 def repo(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "selection@example.invalid")
-    run(target, "config", "user.name", "Selection Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    return target, run(target, "rev-parse", "HEAD").strip()
+    return init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="selection@example.invalid",
+        name="Selection Test",
+    )
 
 
 def config(repo):
@@ -127,7 +116,11 @@ def select(repo, base, *, full=False, include_worktree=True):
         ),
         (
             "tests/test_reconciliation.py",
-            {"tests.test_reconciliation", "tests.test_workflow_security_checks"},
+            {
+                "tests.test_execution",
+                "tests.test_reconciliation",
+                "tests.test_workflow_security_checks",
+            },
             None,
         ),
         (

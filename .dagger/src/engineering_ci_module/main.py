@@ -813,13 +813,11 @@ class EngineeringCi:
                 path, expected_type=dagger.ExistsType.DIRECTORY_TYPE
             ):
                 existing.append(path)
-        targets = list(local_link_scan_targets(existing))
-        required = (*LOCAL_LINK_ROOT_FILES, *LOCAL_LINK_DIRECTORIES)
-        missing = [path for path in required if path not in targets]
-        if missing:
+        targets = list(local_link_scan_targets([*directory_entries, *existing]))
+        if not targets:
             raise RuntimeError(
-                "local-links did not find document inputs "
-                f"{missing}; directory entries were {directory_entries}"
+                "local-links found no document inputs; "
+                f"directory entries were {directory_entries}"
             )
         # Captured command transcripts are evidence, not documents. Their
         # file:// lines are not links this repository maintains.

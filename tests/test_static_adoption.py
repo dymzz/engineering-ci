@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import shutil
 import subprocess
-import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -37,32 +36,26 @@ def test_release_publishing_does_not_import_the_dagger_module():
     assert "from pytest_report import" not in text
 
 
-def test_local_link_scan_targets_keep_document_directories():
-    existing = {
-        "README.md",
-        "AGENTS.md",
-        ".dagger/AGENTS.md",
-        "docs",
-        "guides",
-        "design",
-        "scripts",
-        ".agent",
-    }
-    assert ci_check_inputs.local_link_scan_targets(existing) == (
-        *ci_check_inputs.LOCAL_LINK_ROOT_FILES,
-        *ci_check_inputs.LOCAL_LINK_DIRECTORIES,
+def test_local_link_scan_targets_keep_slashed_directories_and_skip_absent_ones():
+    listed = ci_check_inputs.local_link_scan_targets(
+        ["README.md", "AGENTS.md", "docs/", "guides/"]
     )
-    assert ci_check_inputs.local_link_scan_targets({"README.md", "AGENTS.md"}) == (
-        "README.md",
-        "AGENTS.md",
+    assert listed == ("README.md", "AGENTS.md", "docs", "guides")
+    assert "design" not in ci_check_inputs.local_link_scan_targets(["README.md"])
+
+
+def _load_pytest_ci():
+    spec = importlib.util.spec_from_file_location(
+        "pytest_ci_exit_gate",
+        ROOT / ".dagger/src/engineering_ci_module/pytest_ci.py",
     )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_recorded_exit_reader_matches_the_exported_gate(tmp_path):
-    module_root = ROOT / ".dagger/src/engineering_ci_module"
-    sys.path.insert(0, str(module_root))
-    from pytest_ci import execution_exit_code
-
+    execution_exit_code = _load_pytest_ci().execution_exit_code
     directory = tmp_path / "pytest"
     directory.mkdir()
     (directory / "exit-code.txt").write_text("0\n", encoding="ascii")
