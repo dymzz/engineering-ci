@@ -1821,6 +1821,82 @@ def _reverse_closure(changed, reverse):
     return impacted
 
 
+_LOCKED_TACH_MAP_ARGV = ("uvx", "--from", "tach==0.35.3", "tach", "map")
+
+
+def _normalize_native_tach_map(raw):
+    """Decode ``tach map`` dependencies. Reject slash-identity collisions."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeError:
+            raise SelectionError("tach_map_invalid") from None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise SelectionError("tach_map_invalid") from None
+    if not isinstance(parsed, dict):
+        raise SelectionError("tach_map_invalid")
+    owners = {}
+
+    def claim(raw_path):
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise SelectionError("tach_map_invalid")
+        norm = _normalized(raw_path)
+        prior = owners.get(norm)
+        if prior is not None and prior != raw_path:
+            raise SelectionError("tach_map_invalid")
+        owners[norm] = raw_path
+        return norm
+
+    entries = []
+    for key, deps in parsed.items():
+        if not isinstance(deps, list) or any(not isinstance(item, str) for item in deps):
+            raise SelectionError("tach_map_invalid")
+        entries.append((claim(key), tuple(claim(item) for item in deps)))
+    return {key: tuple(sorted(set(deps))) for key, deps in entries}
+
+
+def _file_reverse_from_dependencies(dependencies):
+    """Invert a dependency map so each file lists the files that import it."""
+    reverse = {}
+    for path, deps in dependencies.items():
+        reverse.setdefault(path, [])
+        for dep in deps:
+            reverse.setdefault(dep, []).append(path)
+    return {name: tuple(sorted(set(items))) for name, items in reverse.items()}
+
+
+def observe_native_tach_map(root, runner=None):
+    """Run locked Tach 0.35.3 ``tach map`` and return the file reverse index.
+
+    The default map direction is dependencies. Declared ``tach.toml`` edges are
+    not a substitute when this observation fails.
+    """
+    argv = list(_LOCKED_TACH_MAP_ARGV)
+    root = Path(root)
+    try:
+        if runner is not None:
+            result = runner(argv, root)
+        else:
+            result = subprocess.run(
+                argv,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+    except OSError:
+        raise SelectionError("tach_map_unavailable") from None
+    if getattr(result, "returncode", 1) != 0:
+        raise SelectionError("tach_map_failed")
+    return _file_reverse_from_dependencies(
+        _normalize_native_tach_map(getattr(result, "stdout", "") or "")
+    )
+
+
 def _module_for(path, modules, src_root):
     prefix = _normalized(src_root).rstrip("/") + "/"
     if not path.startswith(prefix):
@@ -1963,6 +2039,9 @@ def select(
     tach_graph=None,
     all_tests=None,
     tree_observation=None,
+    use_native_tach=False,
+    native_file_reverse=None,
+    tach_runner=None,
 ):
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
@@ -1987,6 +2066,9 @@ def select(
                 tach_graph=tach_graph,
                 all_tests=all_tests,
                 tree_observation=seen_obs.get(ref_tree) if ref_tree else None,
+                use_native_tach=use_native_tach,
+                native_file_reverse=native_file_reverse,
+                tach_runner=tach_runner,
             )
             for obs in ref_sel.tree_observations:
                 if obs.status == "complete" and obs.locator.tree:
@@ -2182,6 +2264,19 @@ def select(
             tree_observations=obs_bundle,
         )
     paths = list(changes.paths)
+    file_reverse = native_file_reverse
+    if use_native_tach and file_reverse is None and paths:
+        try:
+            file_reverse = observe_native_tach_map(root, runner=tach_runner)
+        except SelectionError as error:
+            return _escalated(
+                changes,
+                config,
+                resolved_all_tests,
+                f"Native Tach impact graph failed: {error.code}",
+                root=root,
+                tree_observations=obs_bundle,
+            )
     if not paths:
         return Selection(
             changeset=changes,
@@ -2223,6 +2318,7 @@ def select(
     deleted_set = set(getattr(changes, "deleted_paths", ()))
     deleted_resolved = bool(getattr(changes, "deleted_paths_resolved", False))
     selected, reasons, changed_modules, unmapped = set(), {}, set(), []
+    changed_files = set()
 
     def add_configured_target(target, reason):
         if source_lookup is not None:
@@ -2270,12 +2366,40 @@ def select(
             reasons.setdefault(target, []).append(
                 f"Direct test file modification: {path}"
             )
+            norm_path = _normalized(path)
+            if file_reverse is not None and norm_path not in file_reverse:
+                return _escalated(
+                    changes,
+                    config,
+                    resolved_all_tests,
+                    f"Native Tach graph does not cover test imports: {path}",
+                    root=root,
+                    tree_observations=obs_bundle,
+                )
+            if file_reverse is not None:
+                changed_files.add(norm_path)
             continue
+        norm_path = _normalized(path)
         if rules:
+            if (
+                file_reverse is not None
+                and norm_path.endswith(".py")
+                and norm_path in file_reverse
+            ):
+                changed_files.add(norm_path)
             continue
         module = _module_for(path, modules, config.src_root)
         if module:
             changed_modules.add(module)
+            if file_reverse is not None:
+                changed_files.add(norm_path)
+        elif (
+            file_reverse is not None
+            and norm_path.endswith(".py")
+            and norm_path in file_reverse
+            and PurePosixPath(norm_path).is_relative_to(_normalized(config.tests_dir))
+        ):
+            changed_files.add(norm_path)
         else:
             unmapped.append(path)
     if unmapped:
@@ -2288,6 +2412,52 @@ def select(
             root=root,
             tree_observations=obs_bundle,
         )
+    if file_reverse and changed_files:
+        uncovered = []
+        tests_dir = _normalized(config.tests_dir)
+
+        def _is_direct_test(rel_path):
+            return (
+                PurePosixPath(rel_path).is_relative_to(tests_dir)
+                and rel_path.endswith(".py")
+                and rel_path.split("/")[-1].startswith("test_")
+            )
+
+        for dep_file in sorted(_reverse_closure(changed_files, file_reverse)):
+            if _is_ignored(dep_file, config):
+                continue
+            if _is_direct_test(dep_file):
+                target = _discovered_test_target(
+                    PurePosixPath(dep_file), source_lookup
+                )
+                selected.add(target)
+                if dep_file not in changed_files:
+                    reasons.setdefault(target, []).append(
+                        f"Impacted test via native Tach graph: {dep_file}"
+                    )
+                continue
+            dep_module = _module_for(dep_file, modules, config.src_root)
+            if dep_module:
+                changed_modules.add(dep_module)
+            elif dep_file not in changed_files and not _rules_for(dep_file, config):
+                uncovered.append(dep_file)
+        for helper in sorted(changed_files):
+            if _module_for(helper, modules, config.src_root) or _is_direct_test(helper):
+                continue
+            if not PurePosixPath(helper).is_relative_to(tests_dir):
+                continue
+            if not (_reverse_closure({helper}, file_reverse) - {helper}):
+                uncovered.append(helper)
+        if uncovered:
+            return _escalated(
+                changes,
+                config,
+                resolved_all_tests,
+                "Native Tach dependent lacks module/test coverage: "
+                + ", ".join(uncovered),
+                root=root,
+                tree_observations=obs_bundle,
+            )
     if changed_modules:
         impacted = _reverse_closure(changed_modules, reverse)
         if config.strict_modules:
@@ -3600,6 +3770,9 @@ def per_ref_selections_and_scopes(
     sources_identity=None,
     tach_graph=None,
     all_tests=None,
+    use_native_tach=False,
+    native_file_reverse=None,
+    tach_runner=None,
     config_path=None,
     hygiene_config_path=None,
     sources_config_path=None,
@@ -3651,6 +3824,9 @@ def per_ref_selections_and_scopes(
                 tach_graph=tach_graph,
                 all_tests=all_tests,
                 tree_observation=ref_tree_obs,
+                use_native_tach=use_native_tach,
+                native_file_reverse=native_file_reverse,
+                tach_runner=tach_runner,
             )
         config_binding = _ref_config_binding(
             root,
@@ -3914,6 +4090,9 @@ def plan(
     sources_config_path=None,
     effective_profile=None,
     effective_profile_path=None,
+    use_native_tach=False,
+    native_file_reverse=None,
+    tach_runner=None,
 ):
     """Machine-readable handoff shared by local CLI, Dagger and Actions."""
     root, config_path = Path(root), Path(config_path)
@@ -4024,6 +4203,9 @@ def plan(
             sources_identity=sources_identity,
             tach_graph=tach_graph,
             all_tests=all_tests,
+            use_native_tach=use_native_tach,
+            native_file_reverse=native_file_reverse,
+            tach_runner=tach_runner,
             config_path=config_path,
             hygiene_config_path=hygiene_config_path,
             sources_config_path=sources_config_path,
@@ -4995,6 +5177,7 @@ def main(argv=None):
         config,
         root=root,
         full=args.full,
+        use_native_tach=True,
     )
     if args.json:
         try:
@@ -5007,6 +5190,7 @@ def main(argv=None):
                 if args.validate_tach
                 else None,
                 effective_profile_path=args.effective_profile,
+                use_native_tach=True,
             )
         except expected_checks.ExpectedError as error:
             parser.exit(1, f"effective profile rejected: {error.code}\n")

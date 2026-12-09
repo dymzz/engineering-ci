@@ -108,12 +108,14 @@ is not part of that directory. A comment that names a package is not a declarati
 `tests/` or `.dagger/` key. Closures for `tests/_git_repo.py`,
 `tests/test_reconciliation.py` and `.dagger/src/engineering_ci_module/main.py`
 return `File not found in dependent map`. The `selection.py` dependent closure
-stays inside `src/engineering_ci`. That map is the production module graph.
-#193's planner (`planning.scope` at `53bdb73`) owns file reverse closure and
-is not on this branch, so selection does not grow a second reader of the map.
-An unmapped test helper keeps the existing full escalation. Recorded direct
-imports, such as the Reconciliation rule, stay only where the map cannot see
-the file.
+stays inside `src/engineering_ci`. That map is the production module graph. `engineering-ci select` and the
+hook plan call locked `tach map` and walk the file reverse index.
+`tach.toml` `depends_on` stays the architecture check; it is not the impact
+graph once native observation is on. A test file absent from the map
+escalates (`Native Tach graph does not cover test imports`). A test helper
+absent from the map stays an unmapped path and escalates. Recorded direct
+imports stay only for paths the map does not contain. If `tach map` fails,
+selection escalates instead of using the declared module edges as a file graph.
 Root `ci-hygiene.toml` selects whitespace and forwarding for commit hooks.
 The selection-app fixture also selects docs, vulture, and tach so the host
 functions can be tested. Verify and `python-ci` run the pinned Dagger

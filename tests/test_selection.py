@@ -64,6 +64,55 @@ def select(repo, base, *, full=False, include_worktree=True):
     )
 
 
+def test_native_tach_file_graph_adds_the_importing_module(repo):
+    path, base = repo
+    (path / "src/pkg/other.py").write_text("VALUE = 40\n", encoding="utf-8")
+    declared = select(path, base)
+    assert "tests.test_sub" not in declared.tests
+    native = selection.select(
+        changes(path, base),
+        config(path),
+        root=path,
+        use_native_tach=True,
+        native_file_reverse={"src/pkg/other.py": ("src/pkg/sub.py",)},
+    )
+    assert native.status == "targeted"
+    assert "tests.test_other" in native.tests
+    assert "tests.test_sub" in native.tests
+
+
+def test_native_tach_escalates_a_test_file_the_map_does_not_contain(repo):
+    path, base = repo
+    (path / "tests/test_pkg.py").write_text("# changed\n", encoding="utf-8")
+    result = selection.select(
+        changes(path, base),
+        config(path),
+        root=path,
+        use_native_tach=True,
+        native_file_reverse={},
+    )
+    assert result.status == "escalated"
+    assert "Native Tach graph does not cover test imports" in result.escalation_reason
+
+
+def test_native_tach_map_failure_escalates(repo):
+    path, base = repo
+    (path / "src/pkg/sub.py").write_text("VALUE = 41\n", encoding="utf-8")
+
+    def runner(argv, root):
+        return subprocess.CompletedProcess(argv, 1, "", "tach map failed")
+
+    result = selection.select(
+        changes(path, base),
+        config(path),
+        root=path,
+        use_native_tach=True,
+        tach_runner=runner,
+    )
+    assert result.status == "escalated"
+    assert "tach_map_failed" in result.escalation_reason
+
+
 @pytest.mark.parametrize(
     ("path", "expected", "escalation"),
     [
