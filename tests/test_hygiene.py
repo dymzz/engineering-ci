@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -120,6 +121,52 @@ def test_broken_links_fail(repo):
     result = report(path, base, checks=("docs",), runner=FakeRunner(code=2))
     assert result["status"] == "failed"
     assert by_name(result)["docs"]["reason"] == "lychee_findings"
+
+
+def test_deleted_link_target_is_rejected_by_native_lychee(repo):
+    """An unchanged citing document fails when its target is deleted.
+
+    The fake exit above only classifies a supplied code. This runs the host
+    docs entry and the installed Lychee on the deletion commit.
+    """
+    if shutil.which("lychee") is None:
+        pytest.skip("lychee is not installed in this process")
+    path, base = repo
+    target = path / "docs" / "assets" / "topic.md"
+    target.parent.mkdir()
+    target.write_text("# topic\n", encoding="utf-8", newline="\n")
+    guide = path / "docs" / "guide.md"
+    guide.write_bytes(guide.read_bytes() + b"\n[topic](assets/topic.md)\n")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "link the topic")
+    linked = run(path, "rev-parse", "HEAD").strip()
+    present = hygiene.run(
+        selection.changeset(path, base=base, head=linked, mode="commit"),
+        config(path, checks=("docs",)),
+        root=path,
+        runner=hygiene._run,
+    )
+    assert by_name(present)["docs"]["status"] == "passed"
+    assert by_name(present)["docs"]["exit_code"] == 0
+
+    target.unlink()
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "remove the topic")
+    removed = hygiene.run(
+        selection.changeset(path, base=linked, head="HEAD", mode="commit"),
+        config(path, checks=("docs",)),
+        root=path,
+        runner=hygiene._run,
+    )
+    docs = by_name(removed)["docs"]
+    citing_before = run(path, "rev-parse", f"{linked}:docs/guide.md").strip()
+    citing_after = run(path, "rev-parse", "HEAD:docs/guide.md").strip()
+    assert citing_before == citing_after
+    assert removed["git"]["changed_paths"] == ["docs/assets/topic.md"]
+    assert docs["status"] == "failed"
+    assert docs["reason"] == "lychee_findings"
+    assert docs["exit_code"] not in (0, None)
+    assert "assets/topic.md" in docs["stdout"] or "assets/topic.md" in docs["stderr"]
 
 
 @pytest.mark.parametrize(

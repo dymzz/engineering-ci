@@ -97,7 +97,16 @@ directory that contains only the entrypoint, its sibling module and that
 requirements file, then runs deptry there. A same-named path in the candidate
 is not part of that directory. A comment that names a package is not a declaration.
 
-`tach` runs the existing pinned `tach check` once. `local-links` runs the
+`tach` runs the existing pinned `tach check` once. `tach map` at that same
+0.35.3 pin, with `source_roots = ["src"]`, writes 62 source files and nothing
+under `tests/` or `.dagger/`. Closures for `tests/_git_repo.py`,
+`tests/test_reconciliation.py` and `.dagger/src/engineering_ci_module/main.py`
+are absent (`File not found in dependent map`). The `selection.py` dependent
+closure stays inside `src/engineering_ci`. That map is the production module
+graph. It is not a reverse closure for test helpers or the Dagger module.
+This repository does not build a second import graph for that gap; an unmapped
+test helper keeps the existing full escalation until #184/#193 covers it.
+`local-links` runs the
 existing offline Lychee once. Directory names from `entries` keep a trailing
 slash; that slash is removed before they are matched. `exists` still
 distinguishes a file from a directory. A document root that is absent is not
