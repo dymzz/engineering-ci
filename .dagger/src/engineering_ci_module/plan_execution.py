@@ -884,13 +884,9 @@ def _record_delivery_failure(report, consumer_ref, failures):
 
 
 def _consumer_ref_from_key(consumer_key):
-    if consumer_key == "tests":
-        return {"kind": "tests"}
-    if isinstance(consumer_key, tuple) and len(consumer_key) == 2:
-        return {"kind": consumer_key[0], "name": consumer_key[1]}
-    if isinstance(consumer_key, dict):
-        return dict(consumer_key)
-    return {"kind": str(consumer_key)}
+    from engineering_ci.dependency import contract as dependency_contract
+
+    return dependency_contract.consumer_ref_from_key(consumer_key)
 
 
 def _make_hygiene_runner(
@@ -1106,6 +1102,7 @@ async def _execute_dag(
     python_version,
     weaver_config,
     exported_content_id,
+    edge_index=None,
 ):
     """Map v2 pre_execution_pass and data edges directly onto async Dagger work."""
     import tempfile
@@ -1116,12 +1113,15 @@ async def _execute_dag(
     from pathlib import Path
 
     from engineering_ci import execution, selection
+    from engineering_ci.dependency import contract as dependency_contract
 
     chosen = value.get("selection") or {}
     targets = chosen.get("tests") or []
     framework = chosen.get("framework", "unittest")
     actions = execution._prerequisite_actions(value, None)
-    incoming = execution.pre_execution_edges(value)
+    if edge_index is None:
+        edge_index = execution.pre_execution_edge_index(value)
+    incoming = edge_index.incoming_lists()
     weaver_checks = {"weaver_registry", "weaver_live", "weaver_terminal"}
     host_checks = [
         item for item in selected_checks if item.get("name") not in weaver_checks
@@ -1232,15 +1232,16 @@ async def _execute_dag(
             seen_consumer_objects = set()
 
             def record_data_failure(producer_ref, edge_item, reason_code, extra=None):
+                blocked, failure, _closure = dependency_contract.project_blocked_edge(
+                    producer_ref=producer_ref,
+                    consumer_ref=edge_item.get("consumer_ref"),
+                    output_ref=edge_item.get("output_ref"),
+                    reason=reason_code,
+                    data=True,
+                    extra=extra,
+                )
                 block_reasons.append(reason_code)
-                blocked_by.append({"producer_ref": producer_ref, "reason": reason_code})
-                failure = {
-                    "producer_ref": producer_ref,
-                    "output_ref": edge_item.get("output_ref"),
-                    "reason": reason_code,
-                }
-                if extra:
-                    failure.update(extra)
+                blocked_by.append(blocked)
                 data_failures.append(failure)
 
             for edge, producer_out in zip(edges, upstream, strict=True):
@@ -1273,18 +1274,19 @@ async def _execute_dag(
                     and p_ref["kind"] != "prerequisite_action"
                 ):
                     reason = "data_check_producer_unsupported"
-                    record_data_failure(p_ref, edge, reason)
-                    closure_records.append(
-                        {
-                            "producer_ref": p_ref,
-                            "consumer_ref": edge["consumer_ref"],
-                            "output_ref": edge.get("output_ref"),
-                            "verified": False,
-                            "reason": reason,
-                            "sha256": None,
-                            "materialized_files": [],
-                        }
+                    blocked, failure, closure = (
+                        dependency_contract.project_blocked_edge(
+                            producer_ref=p_ref,
+                            consumer_ref=edge["consumer_ref"],
+                            output_ref=edge.get("output_ref"),
+                            reason=reason,
+                            data=True,
+                        )
                     )
+                    block_reasons.append(reason)
+                    blocked_by.append(blocked)
+                    data_failures.append(failure)
+                    closure_records.append(closure)
                     continue
                 producer_root = (
                     execution.producer_artifact_root(artifact_root, p_ref)
@@ -1303,21 +1305,16 @@ async def _execute_dag(
                         for obj in closure.get("materialized_objects") or ():
                             rel = obj["path"]
                             kind = obj["kind"]
-                            if rel in seen_paths and seen_paths[rel] != str(
-                                producer_root
-                            ):
-                                record_data_failure(
-                                    p_ref, edge, "data_artifact_conflict"
-                                )
-                                continue
-                            if any(
-                                execution._artifact_paths_overlap(rel, existing)
-                                and owner != str(producer_root)
-                                for existing, owner in seen_paths.items()
-                            ):
-                                record_data_failure(
-                                    p_ref, edge, "data_artifact_conflict"
-                                )
+                            conflict = dependency_contract.admit_artifact_path(
+                                seen_paths,
+                                rel,
+                                str(producer_root)
+                                if producer_root is not None
+                                else None,
+                                paths_overlap=execution._artifact_paths_overlap,
+                            )
+                            if conflict is not None:
+                                record_data_failure(p_ref, edge, conflict)
                                 continue
                             (outcome,) = await asyncio.gather(
                                 ensure_materialized(producer_root, rel, kind),
@@ -1547,7 +1544,7 @@ async def _execute_dag(
                         temporary.cleanup()
                 return entry, None, {}
             if kind == "tests":
-                block_reason, blocked_by, delivered = await resolve_incoming("tests")
+                block_reason, blocked_by, delivered = await resolve_incoming(("tests",))
                 gate = execution.target_test_gate(value)
                 if gate is not None:
                     requirement, coverage_scope = gate
@@ -1864,6 +1861,7 @@ async def execute(
     import tempfile
 
     from engineering_ci import execution, native_producer, plan_contract, selection
+    from engineering_ci.planning import view as planning_view
 
     identity = native_producer.execution_identity(
         run_ref=run_ref, attempt_ref=attempt_ref
@@ -1885,26 +1883,16 @@ async def execute(
     declaration_consistent = (
         True if value["schema_version"] == plan_contract.PLAN_VERSION else None
     )
-    chosen = value.get("selection") or {}
-    targets = chosen.get("tests") or []
-    framework = chosen.get("framework", "unittest")
-    selected_checks = [
-        item
-        for item in value.get("check_scope", chosen.get("check_scope", []))
-        if item.get("status") in {"selected", "unknown"}
-    ]
-    if ("check_scope" not in value and "check_scope" not in chosen) and chosen.get(
-        "checks"
-    ):
-        selected_checks = [
-            {"name": name, "status": "unknown"} for name in chosen["checks"]
-        ]
+    plan_view = planning_view.read_plan_view(value, error_type=execution.ExecutionError)
+    targets = list(plan_view.test_targets)
+    framework = plan_view.framework
+    selected_checks = list(plan_view.eligible_checks)
     if targets:
         # A framework Check observes the existing tests producer.
         selected_checks = [
             item for item in selected_checks if item.get("name") != framework
         ]
-    prerequisites = list(chosen.get("prerequisites") or [])
+    prerequisites = list(plan_view.prerequisites)
     if value.get("git", {}).get("snapshot") == "multi":
         return make_result(
             {
@@ -2030,7 +2018,8 @@ async def execute(
                 "directory": exported_directory,
             },
         }
-        if execution.pre_execution_edges(value):
+        edge_index = execution.pre_execution_edge_index(value)
+        if edge_index:
             report, artifacts, mutated = await _execute_dag(
                 module,
                 source,
@@ -2043,6 +2032,7 @@ async def execute(
                 python_version,
                 weaver_config,
                 exported_content_id,
+                edge_index=edge_index,
             )
             if mutated:
                 return make_result(report, artifacts)

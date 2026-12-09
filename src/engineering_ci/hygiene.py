@@ -17,11 +17,12 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
-from . import check_contract, git_source
+from . import check_contract, git_source, native_checks
 from ._paths import (
     SourcePathError,
     read_internal_linked_source,
@@ -315,51 +316,96 @@ def _tool(
     advisory=frozenset(),
     failure_reason,
     finding_reason=None,
+    changes=None,
+    full=False,
+    generated_input_paths=(),
+    config_ref=None,
 ):
-    result = runner(argv, root, data)
-    executable = str(argv[0])
+    bound_input = None
+    if changes is not None:
+        bound_input = native_checks.resolve_native_check_input(
+            name,
+            changes,
+            root=root,
+            full=full,
+            executable=str(argv[0]),
+            argv=argv,
+            generated_input_paths=generated_input_paths,
+            config_ref=config_ref,
+        )
+        run_argv = list(bound_input.argv)
+        executable = bound_input.executable or str(argv[0])
+    else:
+        run_argv = list(argv)
+        executable = str(argv[0])
+    result = runner(run_argv, root, data)
     observation = getattr(result, "observation", None)
-    if result.returncode == 0:
-        return _result(
-            name,
-            "passed",
-            exit_code=0,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            executable=executable,
-            observation=observation,
+    summary = native_checks.reduce_native_diagnostics(
+        name,
+        exit_code=result.returncode,
+        finding_exit_codes=(),
+        advisory_exit_codes=advisory,
+        unavailable_exit_codes=(127,),
+        require_findings_on_finding_exit=False,
+        forbid_findings_on_zero=False,
+        advisory_reason=finding_reason or failure_reason,
+        unavailable_reason="tool_unavailable",
+        failure_reason=failure_reason,
+    )
+
+    def _with_binding(payload):
+        if bound_input is None:
+            return payload
+        payload["native_check_input"] = {
+            "check_name": bound_input.check_name,
+            "source_tree": bound_input.source_tree,
+            "config_ref": bound_input.config_ref,
+            "executable": bound_input.executable,
+            "argv": list(bound_input.argv),
+            "changed_paths": list(bound_input.changed_paths),
+            "deleted_paths": list(bound_input.deleted_paths),
+            "generated_input_paths": list(bound_input.generated_input_paths),
+            "complete": bound_input.complete,
+            "full": bound_input.full,
+        }
+        return payload
+
+    if summary.outcome == "clean":
+        return _with_binding(
+            _result(
+                name,
+                "passed",
+                exit_code=0,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                executable=executable,
+                observation=observation,
+            )
         )
-    if result.returncode in advisory:
-        return _result(
-            name,
-            "advisory",
-            exit_code=result.returncode,
-            reason=finding_reason or failure_reason,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            executable=executable,
-            observation=observation,
+    if summary.outcome == "advisory":
+        return _with_binding(
+            _result(
+                name,
+                "advisory",
+                exit_code=summary.exit_code,
+                reason=summary.reason,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                executable=executable,
+                observation=observation,
+            )
         )
-    if result.returncode == 127:
-        return _result(
+    return _with_binding(
+        _result(
             name,
             "failed",
-            exit_code=127,
-            reason="tool_unavailable",
+            exit_code=summary.exit_code,
+            reason=summary.reason,
             stdout=result.stdout,
             stderr=result.stderr,
             executable=executable,
             observation=observation,
         )
-    return _result(
-        name,
-        "failed",
-        exit_code=result.returncode,
-        reason=failure_reason,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        executable=executable,
-        observation=observation,
     )
 
 
@@ -1065,7 +1111,18 @@ def _forwarding(candidates, changes, root, runner):
     return result("passed")
 
 
-def _docs(paths, tracked, changes, root, runner, config, full, *, inventory_ok=True):
+def _docs(
+    paths,
+    tracked,
+    changes,
+    root,
+    runner,
+    config,
+    full,
+    *,
+    inventory_ok=True,
+    config_ref=None,
+):
     changed_docs = _changed_documents(set(paths), config)
     removed = any(not (root / path).exists() for path in paths)
     if not (full or changed_docs or removed):
@@ -1091,10 +1148,16 @@ def _docs(paths, tracked, changes, root, runner, config, full, *, inventory_ok=T
         root,
         runner,
         failure_reason="lychee_findings",
+        changes=changes,
+        full=full,
+        generated_input_paths=getattr(changes, "generated_paths", ()),
+        config_ref=config_ref,
     )
 
 
-def _vulture(root, runner, config, code_changed):
+def _vulture(
+    root, runner, config, code_changed, *, changes=None, full=False, config_ref=None
+):
     if not code_changed:
         return _result("vulture", "not_applicable", reason="no_code_changes")
     argv = [
@@ -1111,10 +1174,23 @@ def _vulture(root, runner, config, code_changed):
         advisory=config.vulture.advisory_exit_codes,
         failure_reason="vulture_failed",
         finding_reason="vulture_findings",
+        changes=changes,
+        full=full,
+        config_ref=config_ref,
     )
 
 
-def _tach(paths, root, runner, config, code_changed):
+def _tach(
+    paths,
+    root,
+    runner,
+    config,
+    code_changed,
+    *,
+    changes=None,
+    full=False,
+    config_ref=None,
+):
     if not code_changed:
         return _result("tach", "not_applicable", reason="no_code_changes")
     if not (root / config.tach.path).is_file():
@@ -1131,10 +1207,15 @@ def _tach(paths, root, runner, config, code_changed):
         root,
         runner,
         failure_reason="tach_check_failed",
+        changes=changes,
+        full=full,
+        config_ref=config_ref,
     )
 
 
-def _tach_external(root, runner, config, applicable):
+def _tach_external(
+    root, runner, config, applicable, *, changes=None, full=False, config_ref=None
+):
     if not applicable:
         return _result("tach_external", "not_applicable", reason="no_code_changes")
     if not (root / config.tach.path).is_file():
@@ -1149,12 +1230,27 @@ def _tach_external(root, runner, config, applicable):
         root,
         runner,
         failure_reason="tach_external_failed",
+        changes=changes,
+        full=full,
+        config_ref=config_ref,
     )
 
 
-def run(changes, config, *, root, runner=_run, full=False, code_prefixes=None):
+def run(
+    changes,
+    config,
+    *,
+    root,
+    runner=_run,
+    full=False,
+    code_prefixes=None,
+    config_ref=None,
+):
     """Run the configured checks once and return native evidence."""
     root = Path(root)
+    # Only a formally bound config identity is evidence. A local schema/path
+    # fallback is not that identity and must not be recorded as one.
+    bound_config_ref = dict(config_ref) if isinstance(config_ref, Mapping) else None
     paths = [str(path) for path in changes.paths]
     generated = sorted(
         {
@@ -1236,14 +1332,46 @@ def run(changes, config, *, root, runner=_run, full=False, code_prefixes=None):
                     config,
                     full,
                     inventory_ok=inventory_ok,
+                    config_ref=bound_config_ref,
                 )
             )
         elif name == "vulture":
-            results.append(_vulture(root, runner, config, applicable))
+            results.append(
+                _vulture(
+                    root,
+                    runner,
+                    config,
+                    applicable,
+                    changes=changes,
+                    full=full,
+                    config_ref=bound_config_ref,
+                )
+            )
         elif name == "tach":
-            results.append(_tach(paths, root, runner, config, applicable))
+            results.append(
+                _tach(
+                    paths,
+                    root,
+                    runner,
+                    config,
+                    applicable,
+                    changes=changes,
+                    full=full,
+                    config_ref=bound_config_ref,
+                )
+            )
         elif name == "tach_external":
-            results.append(_tach_external(root, runner, config, applicable))
+            results.append(
+                _tach_external(
+                    root,
+                    runner,
+                    config,
+                    applicable,
+                    changes=changes,
+                    full=full,
+                    config_ref=bound_config_ref,
+                )
+            )
     report["checks"] = results
     statuses = {item["status"] for item in results}
     if "failed" in statuses:
@@ -1262,8 +1390,6 @@ def _print(value):
 
 
 def main(argv=None):
-    from . import selection
-
     parser = argparse.ArgumentParser(
         prog="engineering-ci hygiene",
         description="Run configured repository hygiene checks and print native evidence.",
@@ -1286,7 +1412,7 @@ def main(argv=None):
     except HygieneError as error:
         parser.exit(1, f"hygiene rejected: {error.code}\n")
     report = run(
-        selection.changeset(root, base=args.base, head=args.head),
+        git_source.changeset(root, base=args.base, head=args.head),
         config,
         root=root,
         full=args.full,

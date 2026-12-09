@@ -2357,11 +2357,14 @@ def _make_plan(operation, payload, root):
             raise hooks.HookEventError("hook_effective_profile_required")
         profile = profiles[0]
         changes = selection.changeset(root, base="HEAD", mode="index")
-    chosen = selection.select(changes, config, root=root)
+    policy = config.push if operation == "plan-push" else config.commit
+    observe_native = bool(getattr(policy, "select_tests", True))
+    chosen = selection.select(
+        changes, config, root=root, use_native_tach=observe_native
+    )
+    needs_graph = observe_native and bool(chosen.tests) and not chosen.full_tests
     tach_validation = (
-        selection._tach_check(root, config, chosen.changeset)
-        if chosen.tests and not chosen.full_tests
-        else None
+        selection._tach_check(root, config, chosen.changeset) if needs_graph else None
     )
     return selection.plan(
         chosen,
@@ -2370,6 +2373,7 @@ def _make_plan(operation, payload, root):
         root=root,
         tach_validation=tach_validation,
         effective_profile_path=profile,
+        use_native_tach=needs_graph,
     )
 
 

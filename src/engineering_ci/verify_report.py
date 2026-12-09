@@ -26,6 +26,7 @@ from engineering_ci import (
 )
 from engineering_ci._io import ReadContract, commit_bytes, observe_bytes
 from engineering_ci.identity import wire
+from engineering_ci.planning import view as planning_view
 
 MAX_OUTPUT_PARSE_BYTES = 8 * 1024 * 1024
 MAX_JSON_REPORT_BYTES = 16 * 1024 * 1024
@@ -2337,8 +2338,41 @@ def _verify_plan_report_correspondence(
                 }
             )
 
-    sel_checks = [c for c in (plan_sel.get("checks") or ()) if isinstance(c, str)]
-    scope_items = plan_payload.get("check_scope") or plan_sel.get("check_scope") or []
+    expected_obj = (
+        plan_payload.get("expected_checks")
+        if isinstance(plan_payload.get("expected_checks"), dict)
+        else None
+    )
+    try:
+        plan_view = planning_view.read_plan_view(plan_payload)
+    except planning_view.PlanViewError as error:
+        if error.code == "check_scope_conflict":
+            internal_conflicts.append({"reason": "plan_check_scope_conflict"})
+        sel_checks = [c for c in (plan_sel.get("checks") or ()) if isinstance(c, str)]
+        if "check_scope" in plan_payload and isinstance(
+            plan_payload.get("check_scope"), list
+        ):
+            scope_items = plan_payload["check_scope"]
+        elif "check_scope" in plan_sel and isinstance(
+            plan_sel.get("check_scope"), list
+        ):
+            scope_items = plan_sel["check_scope"]
+        else:
+            scope_items = []
+        plan_declares_checks = bool(
+            "checks" in plan_sel
+            or "check_scope" in plan_payload
+            or "check_scope" in plan_sel
+            or expected_obj is not None
+        )
+    else:
+        sel_checks = list(plan_view.declared_checks)
+        scope_items = list(plan_view.check_scope)
+        plan_declares_checks = bool(
+            "checks" in plan_sel
+            or plan_view.has_explicit_scope
+            or expected_obj is not None
+        )
     selected_scope_names = [
         item.get("name")
         for item in scope_items
@@ -2353,11 +2387,6 @@ def _verify_plan_report_correspondence(
         and item.get("status") in {"selected", "unknown"}
         and isinstance(item.get("name"), str)
     }
-    expected_obj = (
-        plan_payload.get("expected_checks")
-        if isinstance(plan_payload.get("expected_checks"), dict)
-        else None
-    )
     expected_entries = (
         [item for item in (expected_obj.get("checks") or ()) if isinstance(item, dict)]
         if expected_obj is not None
@@ -2368,9 +2397,6 @@ def _verify_plan_report_correspondence(
         for item in expected_entries
         if isinstance(item.get("name"), str)
     }
-    plan_declares_checks = bool(
-        "checks" in plan_sel or scope_items or expected_obj is not None
-    )
     allowed_checks = set(sel_checks) | allowed_scope_names | expected_names
     if plan_tests and expected_fw:
         allowed_checks.add(expected_fw)

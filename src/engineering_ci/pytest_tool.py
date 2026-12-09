@@ -13,9 +13,11 @@ import sys
 import sysconfig
 import tempfile
 import tomllib
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from importlib import metadata
 from pathlib import Path
+from typing import NamedTuple
 
 _SESSION_PATH_ENV = "ECI_PYTEST_SESSION_PYTHONPATH"
 _TOOL_PACKAGES = ("pytest", "_pytest")
@@ -225,8 +227,14 @@ def _filter_checkout_paths(paths, *, project_root: Path, checkout: Path):
         return paths
     helper = implementation_sources()["engineering_ci/git_source.py"]
     spec = importlib.util.spec_from_file_location("_eci_pytest_git_source", helper)
+    if spec is None or spec.loader is None:
+        raise PytestToolError("git_source_helper_unavailable")
     git_source = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(git_source)
+    sys.modules[spec.name] = git_source
+    try:
+        spec.loader.exec_module(git_source)
+    finally:
+        sys.modules.pop(spec.name, None)
 
     stale = git_source.stale_source_paths(
         [*sys.path, *paths], project_root=project_root, checkout=checkout
@@ -443,6 +451,103 @@ def launcher_command(
     ]
 
 
+class BoundPytestInvocation(NamedTuple):
+    """Single source-bound Host pytest invocation synthesized from actual checkout."""
+
+    argv: tuple[str, ...]
+    cwd: Path
+    candidate_source: str
+    lock_path: Path | None
+    source_checkout: Path | None
+    environment: dict[str, str]
+    source_kind: str
+    targets: tuple[str, ...]
+    full_suite: bool
+    junit_path: Path | None
+    report_directory: Path | None
+    record_path: Path | None
+
+
+def bind_actual_invocation(
+    arguments: Sequence[str],
+    *,
+    python: str | Path,
+    root: Path | str,
+    candidate_source: str | Path,
+    environment: Mapping[str, str],
+    lock_path: Path | str | None = None,
+    source_checkout: Path | str | None = None,
+    record_path: Path | str | None = None,
+    source_kind: str = "worktree",
+    targets: Sequence[str] = (),
+    full_suite: bool = False,
+    junit_path: Path | str | None = None,
+    report_directory: Path | str | None = None,
+    launcher: Path | str | None = None,
+) -> BoundPytestInvocation:
+    """Synthesize one complete Host pytest invocation bound to the actual checkout.
+
+    Projects the invocation environment through :func:`project_invocation_env`,
+    binds report output directory prior to temporary checkout cleanup, and builds
+    the exact launcher argv without mutating process-global state.
+    """
+    from engineering_ci.tool_environment import project_invocation_env
+
+    cwd = Path(root).resolve()
+    resolved_lock = Path(lock_path) if lock_path is not None else None
+    resolved_checkout = (
+        Path(source_checkout).resolve()
+        if source_checkout is not None
+        else (cwd if resolved_lock is not None else None)
+    )
+    resolved_report_dir = (
+        Path(report_directory) if report_directory is not None else None
+    )
+    resolved_junit = Path(junit_path).resolve() if junit_path is not None else None
+    resolved_record = Path(record_path) if record_path is not None else None
+
+    env_input = dict(environment)
+    if resolved_report_dir is not None:
+        env_input["ECI_PYTEST_REPORT_DIRECTORY"] = str(resolved_report_dir)
+
+    projected = project_invocation_env(
+        env_input,
+        mode="pytest_session",
+        candidate_source=str(candidate_source),
+        lock_path=resolved_lock,
+        session_path_env=_SESSION_PATH_ENV,
+    )
+    command = launcher_command(
+        list(arguments),
+        python=python,
+        launcher=Path(launcher).resolve()
+        if launcher is not None
+        else Path(__file__).resolve(),
+        candidate_source=str(candidate_source),
+        lock_path=str(resolved_lock) if resolved_lock is not None else "",
+        record_path=str(resolved_record) if resolved_record is not None else "",
+        source_checkout=(
+            str(resolved_checkout)
+            if (resolved_lock is not None and resolved_checkout is not None)
+            else ""
+        ),
+    )
+    return BoundPytestInvocation(
+        argv=tuple(command),
+        cwd=cwd,
+        candidate_source=str(candidate_source),
+        lock_path=resolved_lock,
+        source_checkout=resolved_checkout,
+        environment=projected.to_dict(),
+        source_kind=source_kind,
+        targets=tuple(targets),
+        full_suite=bool(full_suite),
+        junit_path=resolved_junit,
+        report_directory=resolved_report_dir,
+        record_path=resolved_record,
+    )
+
+
 def run_pytest(
     arguments,
     *,
@@ -453,18 +558,13 @@ def run_pytest(
     lock_path=None,
     source_checkout=None,
     capture=None,
+    source_kind="worktree",
+    targets=(),
+    full_suite=False,
+    junit_path=None,
+    report_directory=None,
 ):
     """Capture launcher readiness separately from the native pytest exit."""
-    from engineering_ci.tool_environment import project_invocation_env
-
-    projected = project_invocation_env(
-        environment,
-        mode="pytest_session",
-        candidate_source=candidate_source,
-        lock_path=lock_path,
-        session_path_env=_SESSION_PATH_ENV,
-    )
-    projected_env = projected.to_dict()
     capturing = capture is not None
     with (
         tempfile.TemporaryDirectory(prefix="eci-pytest-")
@@ -472,22 +572,27 @@ def run_pytest(
         else nullcontext()
     ) as directory:
         path = Path(directory) / "launch.json" if directory is not None else None
-        command = launcher_command(
+        invocation = bind_actual_invocation(
             arguments,
             python=python,
-            launcher=Path(__file__).resolve(),
+            root=root,
             candidate_source=candidate_source,
-            lock_path=lock_path if lock_path is not None else "",
-            record_path=path or "",
-            source_checkout=(source_checkout or root.resolve())
-            if lock_path is not None
-            else "",
+            environment=environment,
+            lock_path=lock_path,
+            source_checkout=source_checkout,
+            record_path=path,
+            source_kind=source_kind,
+            targets=targets,
+            full_suite=full_suite,
+            junit_path=junit_path,
+            report_directory=report_directory,
         )
+        command = list(invocation.argv)
         try:
             result = subprocess.run(
                 command,
-                cwd=root,
-                env=projected_env,
+                cwd=invocation.cwd,
+                env=invocation.environment,
                 capture_output=capturing,
                 encoding="utf-8" if capturing else None,
                 errors="replace" if capturing else None,
@@ -525,7 +630,7 @@ def run_pytest(
             "stderr": result.stderr,
             "argv": command,
             "executable": command[0],
-            "execution_source": str(root.resolve()),
+            "execution_source": str(invocation.cwd),
             "launch": launch,
             **launch_tool_identity(launch),
         }

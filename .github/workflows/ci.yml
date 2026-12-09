@@ -46,6 +46,9 @@ jobs:
       version: ${{ steps.decide.outputs.version }}
       lock: ${{ steps.decide.outputs.lock }}
       candidate_status: ${{ steps.decide.outputs.candidate_status }}
+      plan_artifact_id: ${{ steps.plan_bundle.outputs.artifact-id }}
+      plan_sha256: ${{ steps.decide.outputs.plan_sha256 }}
+      plan_mode: ${{ steps.decide.outputs.plan_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -112,8 +115,14 @@ jobs:
               case "$path" in
                 .github/workflows/ci.yml|src/engineering_ci/ci_applicability.py|\
                 src/engineering_ci/ci_check_inputs.py|src/engineering_ci/cli/__init__.py|\
+                src/engineering_ci/cli/dispatch.py|\
+                src/engineering_ci/identity/schemas/ci_plan_bundle_manifest.v1.schema.json|\
+                src/engineering_ci/identity/wire_types/ci_plan_bundle_manifest_v1_schema.py|\
+                src/engineering_ci/native_checks.py|\
                 src/engineering_ci/selection.py|tests/test_ci_applicability.py|\
-                .dagger/src/engineering_ci_module/*)
+                tests/test_stage02_plan_target_host.py|\
+                src/engineering_ci/planning/*|src/engineering_ci/dependency/*|\
+                src/engineering_ci/configuration/*|.dagger/src/engineering_ci_module/*)
                   force_full "self_verification_inputs"
                   break
                   ;;
@@ -144,6 +153,9 @@ jobs:
             --root .
             --event "$EVENT_NAME"
             --output "$RUNNER_TEMP/ci-applicability.json"
+            --plan-bundle-dir "$RUNNER_TEMP/ci-plan-bundle"
+            --run-id "${GITHUB_RUN_ID:-}"
+            --run-attempt "${GITHUB_RUN_ATTEMPT:-}"
             --github-output "$GITHUB_OUTPUT"
             --summary "$GITHUB_STEP_SUMMARY"
           )
@@ -164,13 +176,19 @@ jobs:
           if [[ "$FORCE_FULL" != "false" ]]; then
             args+=(--full --full-reason "${FULL_REASON:-workflow_guard_unavailable}")
           fi
+          # Stage 02 / #184: actual impact decisions consume locked Tach 0.35.3
+          # native map observations (uvx pin), not declared TOML alone.
+          args+=(--use-native-tach)
           uv run --locked --no-sync "${args[@]}"
       - name: Upload applicability decision
+        id: plan_bundle
         if: ${{ always() && !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ci-applicability
-          path: ${{ runner.temp }}/ci-applicability.json
+          path: |
+            ${{ runner.temp }}/ci-applicability.json
+            ${{ runner.temp }}/ci-plan-bundle
           if-no-files-found: ignore
           retention-days: 7
 

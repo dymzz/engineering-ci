@@ -1,0 +1,2415 @@
+"""Independent strong Plan and Expected verification without importing ``selection``.
+
+This module physically cuts the K01 cycle (``selection <-> expected_checks <->
+plan_contract``) by implementing ``validate_plan``, ``validate_projection``,
+``verify_per_ref_source_handoff`` and ``verify_plan_projection`` strictly over
+lower-level Source, Configuration, Dependency DAG and pure Planning modules.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .. import check_contract, git_source, hygiene, source_inventory, sources
+from ..configuration import selection as selection_config_mod
+from ..dependency import contract as dependency_contract
+from . import projection as planning_projection
+from . import scope as planning_scope
+from . import view as planning_view
+
+PLAN_KIND = "engineering-ci-selection-plan"
+PLAN_VERSION = 2
+CHECK_SCOPE_STATUSES = frozenset(
+    {
+        "selected",
+        "unknown",
+        "not_applicable",
+        "targeted",
+        "escalated",
+        "no_tests",
+        "no_changes",
+    }
+)
+GIT_SNAPSHOTS = frozenset({"worktree", "index", "commit", "push", "pr_merge", "multi"})
+WORKFLOW_SCRIPT_CHECK_NAMES = planning_scope.WORKFLOW_SCRIPT_CHECK_NAMES
+
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_SHA256_REF_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_CHECK_ID_RE = re.compile(r"eci/[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)+")
+
+
+class PlanVerificationError(ValueError):
+    """Raised when independent Plan or Expected projection verification fails."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def _canon_key(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _string_list(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(s, str) and bool(s) for s in value
+    )
+
+
+def _string_list_mapping(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(k, str)
+        and isinstance(v, list)
+        and all(isinstance(item, str) for item in v)
+        for k, v in value.items()
+    )
+
+
+def _plan_uses_native_tach(
+    plan: Any,
+    sel_per_ref: Any = None,
+) -> bool:
+    if isinstance(plan, Mapping):
+        inputs = plan.get("inputs")
+        if isinstance(inputs, Mapping):
+            tach_in = inputs.get("tach")
+            if isinstance(tach_in, Mapping) and tach_in.get("graph_status") in {
+                "native_tach",
+                "native_tach_failed",
+            }:
+                return True
+    if isinstance(sel_per_ref, list):
+        for entry in sel_per_ref:
+            if not isinstance(entry, Mapping):
+                continue
+            snap = entry.get("source_snapshot_ref")
+            if isinstance(snap, Mapping) and snap.get("tach_graph_status") in {
+                "native_tach",
+                "native_tach_failed",
+            }:
+                return True
+    return False
+
+
+def _per_ref_full_flags(sel_per_ref: Any) -> list[bool] | None:
+    if not isinstance(sel_per_ref, list):
+        return None
+    return [
+        bool(entry.get("full_tests", False)) if isinstance(entry, Mapping) else False
+        for entry in sel_per_ref
+    ]
+
+
+def _validate_tach_input(
+    tach: Any,
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    if not isinstance(tach, dict):
+        raise error_type("inputs_invalid")
+    if "path" in tach and not isinstance(tach["path"], str):
+        raise error_type("inputs_invalid")
+    if tach.get("sha256") is not None and not _SHA256_HEX_RE.fullmatch(
+        str(tach["sha256"])
+    ):
+        raise error_type("inputs_invalid")
+    graph_status = tach.get("graph_status")
+    if graph_status is not None and graph_status not in {
+        "declared_toml",
+        "native_tach",
+        "unavailable",
+        "native_tach_failed",
+    }:
+        raise error_type("inputs_invalid")
+    if graph_status == "native_tach":
+        modules = tach.get("modules")
+        reverse = tach.get("reverse")
+        file_reverse = tach.get("file_reverse")
+        tool_version = tach.get("tool_version")
+        native_exit_code = tach.get("native_exit_code")
+        if (
+            not isinstance(modules, list)
+            or any(not isinstance(m, str) for m in modules)
+            or not _string_list_mapping(reverse)
+            or not _string_list_mapping(file_reverse)
+            or not isinstance(tool_version, str)
+            or not tool_version.strip()
+            or type(native_exit_code) is not int
+            or native_exit_code != 0
+        ):
+            raise error_type("inputs_invalid")
+        assert isinstance(reverse, dict)
+        assert isinstance(file_reverse, dict)
+        raw_roots = tach.get("source_roots") or ()
+        raw_exclude = tach.get("exclude") or ()
+        if not isinstance(raw_roots, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_roots
+        ):
+            raise error_type("inputs_invalid")
+        if not isinstance(raw_exclude, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_exclude
+        ):
+            raise error_type("inputs_invalid")
+        expected_mod_digest = planning_scope.tach_graph_digest(modules, reverse)
+        expected_file_digest = planning_scope.tach_file_graph_digest(file_reverse)
+        expected_eff_digest = planning_scope.effective_tach_graph_digest(
+            status="native_tach",
+            modules=modules,
+            reverse=reverse,
+            file_reverse=file_reverse,
+            source_roots=raw_roots,
+            exclude=raw_exclude,
+            tach_sha256=tach.get("sha256"),
+            tool_version=tool_version,
+        )
+        if (
+            tach.get("module_graph_digest") is not None
+            and tach.get("module_graph_digest") != expected_mod_digest
+        ):
+            raise error_type("inputs_invalid")
+        if tach.get("file_graph_digest") != expected_file_digest:
+            raise error_type("inputs_invalid")
+        if tach.get("graph_digest") != expected_eff_digest:
+            raise error_type("inputs_invalid")
+    elif (
+        graph_status == "declared_toml"
+        and tach.get("graph_digest") is not None
+        and isinstance(tach.get("modules"), list)
+        and isinstance(tach.get("reverse"), dict)
+    ):
+        modules = tach["modules"]
+        reverse = tach["reverse"]
+        if any(not isinstance(m, str) for m in modules) or not _string_list_mapping(
+            reverse
+        ):
+            raise error_type("inputs_invalid")
+        if tach.get("graph_digest") != planning_scope.tach_graph_digest(
+            modules, reverse
+        ):
+            raise error_type("inputs_invalid")
+
+
+def _selection_for_validation(
+    plan: Any,
+    *,
+    root: Path | str | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+):
+    if not isinstance(plan, Mapping):
+        return None, None, None
+    inputs = plan.get("inputs") or {}
+    cfg_input = inputs.get("config") if isinstance(inputs, Mapping) else None
+    sel_cfg = None
+    if isinstance(cfg_input, dict) and isinstance(cfg_input.get("normalized"), dict):
+        repo_root = (
+            (plan.get("git") or {}).get("repo_root")
+            if isinstance(plan.get("git"), Mapping)
+            else None
+        )
+        try:
+            sel_cfg = selection_config_mod.verify_config_identity_matches_file(
+                cfg_input, root=root or repo_root
+            )
+        except selection_config_mod.SelectionError as error:
+            raise error_type(error.code) from None
+    tach_input = inputs.get("tach") if isinstance(inputs, Mapping) else None
+    tach_graph = None
+    all_tests = None
+    if isinstance(tach_input, Mapping):
+        if isinstance(tach_input.get("modules"), list) and isinstance(
+            tach_input.get("reverse"), dict
+        ):
+            tach_graph = (
+                tuple(tach_input["modules"]),
+                {str(k): list(v) for k, v in tach_input["reverse"].items()},
+            )
+        if isinstance(tach_input.get("all_tests"), list):
+            all_tests = tuple(tach_input["all_tests"])
+    return sel_cfg, tach_graph, all_tests
+
+
+def _hygiene_config_for_validation(
+    plan: Any,
+    *,
+    sel_cfg: Any = None,
+    error_type: type[ValueError] = PlanVerificationError,
+):
+    if not isinstance(plan, Mapping):
+        return None
+    inputs = plan.get("inputs") or {}
+    hygiene_input = inputs.get("hygiene") if isinstance(inputs, Mapping) else None
+    if isinstance(hygiene_input, dict) and isinstance(
+        hygiene_input.get("normalized"), dict
+    ):
+        try:
+            return hygiene.config_from_identity(hygiene_input)
+        except hygiene.HygieneError as error:
+            raise error_type(error.code) from None
+    if sel_cfg is not None:
+        return selection_config_mod.fallback_hygiene_config(sel_cfg)
+    return None
+
+
+def _sources_for_validation(
+    plan: Any, *, error_type: type[ValueError] = PlanVerificationError
+):
+    if not isinstance(plan, Mapping):
+        return None, None
+    inputs = plan.get("inputs") or {}
+    src_input = inputs.get("sources") if isinstance(inputs, Mapping) else None
+    if isinstance(src_input, dict) and isinstance(src_input.get("normalized"), dict):
+        try:
+            return sources.config_from_identity(src_input), src_input
+        except sources.SourcesError as error:
+            raise error_type(error.code) from None
+    return None, src_input if isinstance(src_input, dict) else None
+
+
+def _resolve_per_ref_odb_root(
+    plan: Any, explicit_root: Path | str | None = None
+) -> Path | None:
+    """Return a verified Git ODB root with target tree objects, or None in non-ODB mode."""
+    if explicit_root is not None:
+        candidate = Path(explicit_root)
+    elif isinstance(plan, Mapping) and isinstance(plan.get("git"), Mapping):
+        repo_root_str = plan["git"].get("repo_root", "")
+        if not isinstance(repo_root_str, str) or not repo_root_str:
+            return None
+        candidate = Path(repo_root_str)
+    else:
+        return None
+    if git_source.resolve_git_dir(candidate) is None:
+        return None
+    resolved_root = candidate.resolve()
+    refs = (
+        (plan.get("git") or {}).get("references") or ()
+        if isinstance(plan, Mapping) and isinstance(plan.get("git"), Mapping)
+        else ()
+    )
+    for ref in refs:
+        if not isinstance(ref, Mapping) or ref.get("ref_action") == "delete":
+            continue
+        tree = ref.get("tree")
+        if (
+            not isinstance(tree, str)
+            or not tree
+            or git_source.run_git_text(
+                resolved_root, "cat-file", "-e", f"{tree}^{{tree}}"
+            ).returncode
+            != 0
+        ):
+            return None
+    return resolved_root
+
+
+def _lookup_materialized_source(
+    materialized_sources: Any, plan_ref: Mapping[str, Any], idx: int
+) -> Any:
+    if not isinstance(materialized_sources, Mapping):
+        return None
+    for key in (
+        plan_ref.get("tree"),
+        plan_ref.get("remote_ref"),
+        plan_ref.get("local_ref"),
+        plan_ref.get("source_ref"),
+        idx,
+    ):
+        if key is not None and key in materialized_sources:
+            return materialized_sources[key]
+    return None
+
+
+def verify_per_ref_source_handoff(
+    plan: Any,
+    *,
+    root: Path | str | None = None,
+    materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+    _cached_selection: tuple[Any, Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Assess non-ODB vs ODB per-Ref Source-bound verification with explicit axes.
+
+    Never claims ``status == "verified"`` when ODB is readable but Selection
+    configuration is absent/unreconstructible for non-delete refs.
+    """
+    if not isinstance(plan, dict):
+        raise error_type("expected_checks_invalid")
+    git = plan.get("git") or {}
+    if not isinstance(git, dict) or git.get("snapshot") != "multi":
+        return {"status": "not_applicable", "reason": "not_multi_ref"}
+    refs = git.get("references") or []
+    expected = plan.get("expected_checks") or {}
+    proj_per_ref = expected.get("per_ref") if isinstance(expected, dict) else None
+    selection_block = plan.get("selection") or {}
+    sel_per_ref = (
+        selection_block.get("per_ref") if isinstance(selection_block, dict) else None
+    )
+    if (
+        not isinstance(proj_per_ref, list)
+        or not isinstance(sel_per_ref, list)
+        or len(proj_per_ref) != len(refs)
+        or len(sel_per_ref) != len(refs)
+    ):
+        raise error_type("expected_per_ref_source_unverifiable")
+    inputs_block = plan.get("inputs") or {}
+    sel_cfg, _tach_graph, _all_tests = (
+        _cached_selection
+        if _cached_selection is not None
+        else _selection_for_validation(plan, root=root, error_type=error_type)
+    )
+    hygiene_config = _hygiene_config_for_validation(
+        plan, sel_cfg=sel_cfg, error_type=error_type
+    )
+    sources_config, sources_identity = _sources_for_validation(
+        plan, error_type=error_type
+    )
+    authority_axis = (
+        expected.get("authority_status", "not_applicable")
+        if isinstance(expected, dict)
+        else "not_applicable"
+    )
+    odb_root = _resolve_per_ref_odb_root(plan, root)
+    non_delete_refs = [
+        ref
+        for ref in refs
+        if isinstance(ref, dict) and ref.get("ref_action") != "delete"
+    ]
+    if odb_root is not None:
+        for plan_ref, sel_entry, proj_ref in zip(
+            refs, sel_per_ref, proj_per_ref, strict=True
+        ):
+            try:
+                planning_scope.verify_per_ref_source_snapshot(
+                    sel_entry,
+                    plan_ref=plan_ref,
+                    proj_ref=proj_ref,
+                    inputs=inputs_block,
+                )
+            except planning_scope.SelectionError:
+                raise error_type("expected_per_ref_source_unverifiable") from None
+        if non_delete_refs and sel_cfg is None:
+            return {
+                "status": "unknown",
+                "reason": "selection_config_unverifiable",
+                "origin": "git_odb",
+                "internal_snapshot_status": "consistent",
+                "verified_refs": [
+                    idx
+                    for idx, ref in enumerate(refs)
+                    if isinstance(ref, dict) and ref.get("ref_action") == "delete"
+                ],
+                "missing_refs": [
+                    ref.get("source_ref")
+                    or ref.get("remote_ref")
+                    or ref.get("local_ref")
+                    or ref.get("tree")
+                    or idx
+                    for idx, ref in enumerate(refs)
+                    if not (isinstance(ref, dict) and ref.get("ref_action") == "delete")
+                ],
+                "axes": {
+                    "tree_membership": "verified",
+                    "content_binding": "verified",
+                    "config_binding": "unverifiable",
+                    "inventory_status": "verified",
+                    "projection_replay": "unverifiable",
+                    "authority_status": authority_axis,
+                },
+            }
+        if sel_cfg is not None and refs:
+            recomputed_sel_entries, _recomputed_scopes = (
+                planning_scope.per_ref_selections_and_scopes(
+                    refs,
+                    sel_cfg,
+                    odb_root,
+                    full=bool(
+                        selection_block.get("full_tests", False)
+                        if isinstance(selection_block, dict)
+                        else False
+                    ),
+                    hygiene_config=hygiene_config,
+                    sources_config=sources_config,
+                    sources_identity=sources_identity,
+                    tach_graph=None,
+                    all_tests=None,
+                    config_path=(inputs_block.get("config") or {}).get("path") or None,
+                    hygiene_config_path=(inputs_block.get("hygiene") or {}).get("path")
+                    or None,
+                    sources_config_path=(inputs_block.get("sources") or {}).get("path")
+                    or None,
+                    content_version=source_inventory.content_version(plan["git"]),
+                    use_native_tach=_plan_uses_native_tach(plan, sel_per_ref),
+                    tach_executable=tach_executable,
+                    tach_runner=tach_runner,
+                    per_ref_full=_per_ref_full_flags(sel_per_ref),
+                )
+            )
+            if sel_per_ref != recomputed_sel_entries:
+                raise error_type("expected_per_ref_selection_mismatch")
+        return {
+            "status": "verified",
+            "origin": "git_odb",
+            "internal_snapshot_status": "consistent",
+            "verified_refs": list(range(len(refs))),
+            "missing_refs": [],
+            "axes": {
+                "tree_membership": "verified",
+                "content_binding": "verified",
+                "config_binding": "verified",
+                "inventory_status": "verified",
+                "projection_replay": "verified",
+                "authority_status": authority_axis,
+            },
+        }
+
+    verified_refs: list[int] = []
+    missing_refs: list[Any] = []
+    non_delete_count = 0
+    for idx, (plan_ref, sel_entry, proj_ref) in enumerate(
+        zip(refs, sel_per_ref, proj_per_ref, strict=True)
+    ):
+        try:
+            planning_scope.verify_per_ref_source_snapshot(
+                sel_entry,
+                plan_ref=plan_ref,
+                proj_ref=proj_ref,
+                inputs=inputs_block,
+            )
+        except planning_scope.SelectionError:
+            raise error_type("expected_per_ref_source_unverifiable") from None
+        if plan_ref.get("ref_action") == "delete":
+            verified_refs.append(idx)
+            continue
+        non_delete_count += 1
+        mat_dir = _lookup_materialized_source(materialized_sources, plan_ref, idx)
+        if mat_dir is None:
+            missing_refs.append(
+                plan_ref.get("source_ref")
+                or plan_ref.get("remote_ref")
+                or plan_ref.get("local_ref")
+                or plan_ref.get("tree")
+                or idx
+            )
+            continue
+        if sel_cfg is None:
+            raise error_type("expected_per_ref_source_unverifiable")
+        try:
+            planning_scope.verify_materialized_source_snapshot(
+                sel_entry,
+                mat_dir,
+                sel_cfg=sel_cfg,
+                full=bool(
+                    sel_entry.get(
+                        "full_tests",
+                        selection_block.get("full_tests", False)
+                        if isinstance(selection_block, dict)
+                        else False,
+                    )
+                ),
+                hygiene_config=hygiene_config,
+                sources_config=sources_config,
+                sources_identity=sources_identity,
+                plan_ref=plan_ref,
+                proj_ref=proj_ref,
+                inputs=inputs_block,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
+            )
+        except planning_scope.SelectionError:
+            raise error_type("expected_per_ref_source_unverifiable") from None
+        verified_refs.append(idx)
+
+    if missing_refs:
+        return {
+            "status": "unknown",
+            "reason": "source_handoff_insufficient",
+            "internal_snapshot_status": "consistent",
+            "origin": None,
+            "verified_refs": verified_refs,
+            "missing_refs": missing_refs,
+            "axes": {
+                "tree_membership": "unverified",
+                "content_binding": "unverified",
+                "config_binding": "unverified",
+                "inventory_status": "unverified",
+                "projection_replay": "unverified",
+                "authority_status": authority_axis,
+            },
+        }
+    return {
+        "status": "verified",
+        "origin": (
+            "ref_deleted_only" if non_delete_count == 0 else "materialized_source_tree"
+        ),
+        "internal_snapshot_status": "consistent",
+        "verified_refs": verified_refs,
+        "missing_refs": [],
+        "axes": {
+            "tree_membership": "ref_deleted" if non_delete_count == 0 else "verified",
+            "content_binding": "ref_deleted" if non_delete_count == 0 else "verified",
+            "config_binding": "ref_deleted" if non_delete_count == 0 else "verified",
+            "inventory_status": "ref_deleted" if non_delete_count == 0 else "verified",
+            "projection_replay": "verified",
+            "authority_status": authority_axis,
+        },
+    }
+
+
+def _validate_profile_check_mappings(
+    checks: Sequence[Mapping[str, Any]],
+    *,
+    declared_checks: Any = None,
+    resolved: planning_projection.ResolvedExpectedRules,
+    conflicts: Sequence[Mapping[str, Any]],
+    is_delete: bool = False,
+    is_multi: bool = False,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    present_names = {item.get("name") for item in checks}
+    expected_names = set(resolved.required_by_check) | set(resolved.advisory_by_check)
+    if not (expected_names <= present_names):
+        raise error_type("expected_obligation_mapping_mismatch")
+    if (
+        isinstance(declared_checks, list)
+        and not is_delete
+        and not (set(declared_checks) <= present_names)
+    ):
+        raise error_type("expected_declared_check_missing")
+    waived_map = resolved.waived_obligations_by_check or {}
+    recorded_inapp = {
+        c.get("check"): c.get("obligation_refs")
+        for c in (conflicts or [])
+        if isinstance(c, dict) and c.get("kind") == "inapplicable_required_obligation"
+    }
+    for item in checks:
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise error_type("expected_check_invalid")
+        req_obs = resolved.required_by_check.get(name, [])
+        if item.get("required_by_obligations") != req_obs:
+            raise error_type("expected_obligation_mapping_mismatch")
+        if item.get("advisory_for_obligations") != resolved.advisory_by_check.get(
+            name, []
+        ):
+            raise error_type("expected_obligation_mapping_mismatch")
+        if item.get("obligation_refs") != resolved.obligations_by_check.get(name, []):
+            raise error_type("expected_obligation_mapping_mismatch")
+        if name in resolved.rule_conflicts_by_check and (
+            item.get("rule_ref") is not None
+            or item.get("rule_status") != "conflict"
+            or item.get("policy_status") != "conflict"
+        ):
+            raise error_type("expected_rule_conflict_unrecorded")
+        unwaived_req_obs = [
+            ob_ref
+            for ob_ref in req_obs
+            if _canon_key(ob_ref) not in waived_map.get(name, set())
+        ]
+        if (
+            not is_multi
+            and item.get("applicability", {}).get("status") == "not_applicable"
+            and unwaived_req_obs
+            and (
+                item.get("policy_status") != "conflict"
+                or recorded_inapp.get(name) != unwaived_req_obs
+            )
+        ):
+            raise error_type("expected_inapplicable_obligation_unrecorded")
+    recorded_rule_conflicts = {
+        c.get("check")
+        for c in (conflicts or [])
+        if isinstance(c, dict) and c.get("kind") == "conflicting_rule_requirements"
+    }
+    if not (set(resolved.rule_conflicts_by_check) <= recorded_rule_conflicts):
+        raise error_type("expected_rule_conflict_unrecorded")
+
+
+def _validate_per_ref(
+    expected: Mapping[str, Any],
+    git: Mapping[str, Any],
+    *,
+    check_scope: Sequence[Any] | None = None,
+    plan: Any = None,
+    root: Path | str | None = None,
+    materialized_sources: Mapping[Any, Any] | None = None,
+    sel_cfg: Any = None,
+    tach_graph: Any = None,
+    all_tests: Any = None,
+    hygiene_config: Any = None,
+    sources_config: Any = None,
+    sources_identity: Any = None,
+    authority_proven: bool = True,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
+) -> None:
+    refs = git.get("references") or []
+    per_ref = expected.get("per_ref")
+    if git.get("snapshot") != "multi" and per_ref is None:
+        return
+    if not isinstance(per_ref, list) or len(per_ref) != len(refs):
+        raise error_type("expected_per_ref_mismatch")
+    schema_version = planning_view._parse_expected_version(
+        expected.get("schema_version", planning_view.EXPECTED_VERSION),
+        error_type=error_type,
+    )
+    profile = (
+        expected.get("effective_profile")
+        if schema_version == planning_view.EXPECTED_V2
+        else None
+    )
+    scope_by_name = {
+        name: item
+        for item in (check_scope or [])
+        if isinstance(item, dict)
+        and isinstance((name := item.get("name")), str)
+        and name
+    }
+    selection_block = (
+        (plan or {}).get("selection") if isinstance(plan, Mapping) else None
+    )
+    code_prefixes = (
+        selection_block.get("code_prefixes")
+        if isinstance(selection_block, Mapping)
+        else None
+    )
+    source_prefixes = (
+        selection_block.get("source_prefixes")
+        if isinstance(selection_block, Mapping)
+        else None
+    )
+    weaver_prefixes = (
+        selection_block.get("weaver_prefixes")
+        if isinstance(selection_block, Mapping)
+        else None
+    )
+    odb_root = _resolve_per_ref_odb_root(plan, root)
+    inputs_block = (plan.get("inputs") or {}) if isinstance(plan, Mapping) else {}
+    cfg_path_str = (
+        (inputs_block.get("config") or {}).get("path") or None
+        if isinstance(inputs_block.get("config"), Mapping)
+        else None
+    )
+    hyg_path_str = (
+        (inputs_block.get("hygiene") or {}).get("path") or None
+        if isinstance(inputs_block.get("hygiene"), Mapping)
+        else None
+    )
+    src_path_str = (
+        (inputs_block.get("sources") or {}).get("path") or None
+        if isinstance(inputs_block.get("sources"), Mapping)
+        else None
+    )
+    recomputed_scopes = None
+    ref_selections_by_idx: dict[int, Any] = {}
+    recomputed_sel_entries = None
+    verified_mats: list[Path | None] = []
+    authority_axis = (
+        expected.get("authority_status", "not_applicable")
+        if isinstance(expected, Mapping)
+        else "not_applicable"
+    )
+    if sel_cfg is not None and refs:
+        sel_per_ref_existing = (
+            selection_block.get("per_ref")
+            if isinstance(selection_block, Mapping)
+            else None
+        )
+        if odb_root is not None:
+            recomputed_sel_entries, recomputed_scopes = (
+                planning_scope.per_ref_selections_and_scopes(
+                    refs,
+                    sel_cfg,
+                    odb_root,
+                    full=bool(
+                        selection_block.get("full_tests", False)
+                        if isinstance(selection_block, Mapping)
+                        else False
+                    ),
+                    hygiene_config=hygiene_config,
+                    sources_config=sources_config,
+                    sources_identity=sources_identity,
+                    tach_graph=None,
+                    all_tests=None,
+                    config_path=cfg_path_str,
+                    hygiene_config_path=hyg_path_str,
+                    sources_config_path=src_path_str,
+                    content_version=source_inventory.content_version(plan["git"]),
+                    use_native_tach=_plan_uses_native_tach(plan, sel_per_ref_existing),
+                    tach_executable=tach_executable,
+                    tach_runner=tach_runner,
+                    per_ref_full=_per_ref_full_flags(sel_per_ref_existing),
+                )
+            )
+            if (
+                isinstance(selection_block, Mapping)
+                and "per_ref" in selection_block
+                and selection_block["per_ref"] != recomputed_sel_entries
+            ):
+                raise error_type("expected_per_ref_selection_mismatch")
+            if isinstance(selection_block, Mapping) and "per_ref" in selection_block:
+                for plan_ref, sel_entry, proj_ref in zip(
+                    refs, recomputed_sel_entries, per_ref, strict=True
+                ):
+                    try:
+                        planning_scope.verify_per_ref_source_snapshot(
+                            sel_entry,
+                            plan_ref=plan_ref,
+                            proj_ref=proj_ref,
+                            inputs=inputs_block,
+                        )
+                    except planning_scope.SelectionError:
+                        raise error_type(
+                            "expected_per_ref_source_unverifiable"
+                        ) from None
+                if _handoff_sink is not None and git.get("snapshot") == "multi":
+                    _handoff_sink["result"] = {
+                        "status": "verified",
+                        "origin": "git_odb",
+                        "internal_snapshot_status": "consistent",
+                        "verified_refs": list(range(len(refs))),
+                        "missing_refs": [],
+                        "axes": {
+                            "tree_membership": "verified",
+                            "content_binding": "verified",
+                            "config_binding": "verified",
+                            "inventory_status": "verified",
+                            "projection_replay": "verified",
+                            "authority_status": authority_axis,
+                        },
+                    }
+            ref_selections_by_idx = {
+                idx: entry for idx, entry in enumerate(recomputed_sel_entries)
+            }
+        else:
+            sel_per_ref = sel_per_ref_existing
+            if not isinstance(sel_per_ref, list) or len(sel_per_ref) != len(refs):
+                raise error_type("expected_per_ref_source_unverifiable")
+            recomputed_scopes = []
+            non_delete_count = 0
+            for idx, (plan_ref, sel_entry, proj_ref) in enumerate(
+                zip(refs, sel_per_ref, per_ref, strict=True)
+            ):
+                is_delete = plan_ref.get("ref_action") == "delete"
+                mat_dir = _lookup_materialized_source(
+                    materialized_sources, plan_ref, idx
+                )
+                try:
+                    if is_delete:
+                        planning_scope.verify_per_ref_source_snapshot(
+                            sel_entry,
+                            plan_ref=plan_ref,
+                            proj_ref=proj_ref,
+                            inputs=inputs_block,
+                        )
+                        verified_mats.append(None)
+                    elif mat_dir is not None:
+                        non_delete_count += 1
+                        planning_scope.verify_materialized_source_snapshot(
+                            sel_entry,
+                            mat_dir,
+                            sel_cfg=sel_cfg,
+                            full=bool(
+                                sel_entry.get(
+                                    "full_tests",
+                                    selection_block.get("full_tests", False)
+                                    if isinstance(selection_block, Mapping)
+                                    else False,
+                                )
+                            ),
+                            hygiene_config=hygiene_config,
+                            sources_config=sources_config,
+                            sources_identity=sources_identity,
+                            plan_ref=plan_ref,
+                            proj_ref=proj_ref,
+                            inputs=inputs_block,
+                            tach_executable=tach_executable,
+                            tach_runner=tach_runner,
+                        )
+                        verified_mats.append(Path(mat_dir))
+                    else:
+                        planning_scope.verify_per_ref_source_snapshot(
+                            sel_entry,
+                            plan_ref=plan_ref,
+                            proj_ref=proj_ref,
+                            inputs=inputs_block,
+                        )
+                        raise error_type("expected_per_ref_source_unverifiable")
+                except planning_scope.SelectionError:
+                    raise error_type("expected_per_ref_source_unverifiable") from None
+                scope_list = sel_entry.get("check_scope")
+                if not isinstance(scope_list, list):
+                    raise error_type("expected_per_ref_source_unverifiable")
+                recomputed_scopes.append(scope_list)
+                ref_selections_by_idx[idx] = sel_entry
+            if _handoff_sink is not None and git.get("snapshot") == "multi":
+                _handoff_sink["result"] = {
+                    "status": "verified",
+                    "origin": (
+                        "ref_deleted_only"
+                        if non_delete_count == 0
+                        else "materialized_source_tree"
+                    ),
+                    "internal_snapshot_status": "consistent",
+                    "verified_refs": list(range(len(refs))),
+                    "missing_refs": [],
+                    "axes": {
+                        "tree_membership": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "content_binding": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "config_binding": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "inventory_status": (
+                            "ref_deleted" if non_delete_count == 0 else "verified"
+                        ),
+                        "projection_replay": "verified",
+                        "authority_status": authority_axis,
+                    },
+                }
+
+    for idx, (plan_ref, proj_ref) in enumerate(zip(refs, per_ref, strict=True)):
+        if not isinstance(proj_ref, dict):
+            raise error_type("expected_per_ref_invalid")
+        ref_checks = proj_ref.get("checks")
+        if not isinstance(ref_checks, list):
+            raise error_type("expected_per_ref_invalid")
+        (
+            source_label,
+            expected_baseline,
+            expected_ref_event,
+            expected_ref_source,
+        ) = planning_projection.ref_event_and_source(plan_ref)
+        ref_action = plan_ref.get("ref_action")
+        if (
+            proj_ref.get("source_ref") != source_label
+            or proj_ref.get("local_ref") != plan_ref.get("local_ref")
+            or proj_ref.get("remote_ref") != plan_ref.get("remote_ref")
+            or proj_ref.get("ref_action") != ref_action
+            or proj_ref.get("object_type") != plan_ref.get("object_type")
+            or proj_ref.get("force_push") != bool(plan_ref.get("force_push", False))
+            or proj_ref.get("baseline_status") != plan_ref.get("baseline_status")
+            or proj_ref.get("baseline_ref") != expected_baseline
+        ):
+            raise error_type("expected_baseline_mismatch")
+        if proj_ref.get("event_ref") != expected_ref_event:
+            raise error_type("expected_per_ref_event_mismatch")
+        if proj_ref.get("source") != expected_ref_source:
+            raise error_type("expected_per_ref_source_mismatch")
+        expected_scope = planning_view.scope_identity(
+            expected.get("consumer"),
+            expected.get("profile_ref"),
+            expected.get("profile_source"),
+            expected_ref_event,
+            expected_ref_source,
+            expected.get("selection_rule_ref"),
+            expected.get("hygiene_rule_ref"),
+            expected.get("sources_rule_ref"),
+            profile_sha256=profile.get("profile_sha256") if profile else None,
+            evaluated_at=profile.get("evaluated_at") if profile else None,
+        )
+        if proj_ref.get("scope_id") != expected_scope:
+            raise error_type("expected_per_ref_scope_id_mismatch")
+
+        target_ref = plan_ref.get("remote_ref") or plan_ref.get("local_ref")
+        if schema_version == planning_view.EXPECTED_V2 and profile is not None:
+            resolved = planning_projection.resolve_expected_rules(
+                profile,
+                hygiene_rule=expected.get("hygiene_rule_ref"),
+                sources_rule=expected.get("sources_rule_ref"),
+                selection_rule=expected.get("selection_rule_ref"),
+                weaver_rule=expected.get("selection_rule_ref"),
+                target_ref=target_ref,
+                ref_action=ref_action,
+            )
+        else:
+            resolved = planning_projection.ResolvedExpectedRules(
+                {}, {}, {}, {}, {}, {}, []
+            )
+
+        plan_ref_obs = list(plan_ref.get("non_check_obligations") or ())
+        if ref_action == "delete" and "ref_deletion" not in plan_ref_obs:
+            raise error_type("expected_per_ref_obligations_mismatch")
+        expected_non_check = planning_projection.expected_non_check_obligations(
+            plan_ref_obs,
+            resolved.profile_non_check,
+            source_ref=source_label,
+        )
+        actual_non_check = proj_ref.get("non_check_obligations")
+        if (
+            not isinstance(actual_non_check, list)
+            or actual_non_check != expected_non_check
+        ):
+            raise error_type("expected_per_ref_obligations_mismatch")
+
+        ref_paths = set(plan_ref.get("paths") or ())
+        for item in ref_checks:
+            if not isinstance(item, dict):
+                raise error_type("expected_check_invalid")
+            if "job_refs" in item or "job_ref" in item:
+                raise error_type("expected_routing_forbidden")
+            if item.get("expected_check_ref") != planning_view.entry_identity(item):
+                raise error_type("expected_check_ref_mismatch")
+            if item.get("baseline_ref") != expected_baseline:
+                raise error_type("expected_baseline_mismatch")
+            if item.get("event_ref") != expected_ref_event:
+                raise error_type("expected_per_ref_event_mismatch")
+            if item.get("source_ref") != expected_ref_source:
+                raise error_type("expected_per_ref_source_mismatch")
+            item_paths = {
+                ref_item.get("path")
+                for ref_item in item.get("input_refs", [])
+                if ref_item.get("kind") == "changed_path"
+            }
+            if item.get("name") not in {"unittest", "pytest"} and not (
+                item_paths <= ref_paths
+            ):
+                raise error_type("expected_per_ref_input_mismatch")
+            if ref_action == "delete" and (
+                item.get("applicability", {}).get("status") == "selected"
+            ):
+                raise error_type("expected_per_ref_applicability_mismatch")
+
+        if (
+            not plan_ref.get("complete")
+            and ref_action != "delete"
+            and proj_ref.get("status") != "unknown"
+        ):
+            raise error_type("expected_per_ref_status_invalid")
+
+        if schema_version == planning_view.EXPECTED_V2 and profile is not None:
+            _validate_profile_check_mappings(
+                ref_checks,
+                declared_checks=profile.get("declared_checks"),
+                resolved=resolved,
+                conflicts=proj_ref.get("conflicts") or [],
+                is_delete=(ref_action == "delete"),
+                error_type=error_type,
+            )
+
+        if check_scope is not None:
+            if (
+                recomputed_sel_entries is not None
+                and isinstance(selection_block, Mapping)
+                and "per_ref" in selection_block
+                and (
+                    proj_ref.get("source_snapshot_ref")
+                    != recomputed_sel_entries[idx].get("source_snapshot_ref")
+                    or proj_ref.get("config_source_binding")
+                    != recomputed_sel_entries[idx].get("config_source_binding")
+                )
+            ):
+                raise error_type("expected_per_ref_source_unverifiable")
+            ref_root = (
+                odb_root
+                if odb_root is not None
+                else (verified_mats[idx] if idx < len(verified_mats) else None)
+            )
+            cfg_input = (
+                inputs_block.get("config")
+                if isinstance(inputs_block, Mapping)
+                else None
+            )
+            ref_sel_rule = (
+                cfg_input.get("effective_check_config_ref")
+                if isinstance(cfg_input, Mapping)
+                else None
+            )
+            ref_wf_rules = planning_projection.resolve_workflow_rules(
+                ref_sel_rule,
+                sel_cfg,
+                root=ref_root,
+                file_digests=(
+                    cfg_input.get("workflow_config_digests")
+                    if isinstance(cfg_input, Mapping)
+                    else None
+                ),
+            )
+            recomputed = planning_projection.recompute_ref_projection(
+                plan_ref,
+                scope_by_name=scope_by_name,
+                selection_rule=expected.get("selection_rule_ref"),
+                hygiene_rule=expected.get("hygiene_rule_ref"),
+                sources_rule=expected.get("sources_rule_ref"),
+                consumer=expected.get("consumer"),
+                profile_ref=expected.get("profile_ref"),
+                profile_source=expected.get("profile_source"),
+                hygiene_config=hygiene_config,
+                code_prefixes=code_prefixes,
+                source_prefixes=source_prefixes,
+                weaver_prefixes=weaver_prefixes,
+                effective_profile=profile,
+                root=ref_root,
+                ref_scope=(
+                    recomputed_scopes[idx]
+                    if recomputed_scopes is not None and idx < len(recomputed_scopes)
+                    else None
+                ),
+                ref_selection=ref_selections_by_idx.get(idx),
+                sources_config=sources_config,
+                sources_identity=sources_identity,
+                selection_check_rule=ref_sel_rule,
+                workflow_rule_by_check=ref_wf_rules,
+                authority_proven=authority_proven,
+            )
+            recomputed_by_name = {c["name"]: c for c in recomputed["checks"]}
+            actual_names = [c.get("name") for c in ref_checks]
+            expected_names = [c["name"] for c in recomputed["checks"]]
+            if actual_names != expected_names:
+                raise error_type("expected_per_ref_applicability_mismatch")
+            for item in ref_checks:
+                exp_item = recomputed_by_name[item["name"]]
+                if item.get("applicability") != exp_item.get("applicability"):
+                    raise error_type("expected_per_ref_applicability_mismatch")
+                if item.get("input_refs") != exp_item.get("input_refs"):
+                    raise error_type("expected_per_ref_input_mismatch")
+                if (
+                    item.get("policy_status") != exp_item.get("policy_status")
+                    or item.get("rule_ref") != exp_item.get("rule_ref")
+                    or item.get("rule_status") != exp_item.get("rule_status")
+                ):
+                    raise error_type("expected_per_ref_conflicts_mismatch")
+            if (proj_ref.get("conflicts") or []) != recomputed["conflicts"]:
+                raise error_type("expected_per_ref_conflicts_mismatch")
+            if proj_ref.get("status") != recomputed["status"]:
+                raise error_type("expected_per_ref_status_invalid")
+
+        if proj_ref.get("expected_set_ref") != planning_view.set_identity(
+            ref_checks,
+            actual_non_check,
+            schema_version=schema_version,
+            error_type=error_type,
+        ):
+            raise error_type("expected_set_ref_mismatch")
+
+
+def validate_projection(
+    expected: Any,
+    git: Mapping[str, Any],
+    check_scope: Sequence[Any] | None = None,
+    *,
+    plan: Any = None,
+    root: Path | str | None = None,
+    materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Recompute identities and independently verify an Expected projection."""
+    if not isinstance(expected, dict):
+        raise error_type("expected_checks_invalid")
+    sel_cfg, tach_graph, all_tests = (
+        _selection_for_validation(plan, root=root, error_type=error_type)
+        if isinstance(plan, Mapping)
+        else (None, None, None)
+    )
+    hygiene_config = _hygiene_config_for_validation(
+        plan, sel_cfg=sel_cfg, error_type=error_type
+    )
+    sources_config, sources_identity = _sources_for_validation(
+        plan, error_type=error_type
+    )
+    schema_version = planning_view._parse_expected_version(
+        expected.get("schema_version", planning_view.EXPECTED_VERSION),
+        error_type=error_type,
+    )
+    projection_source = expected.get("projection_source")
+    if projection_source not in planning_projection.PROJECTION_SOURCES:
+        raise error_type("expected_projection_source_unsupported")
+    if (
+        schema_version == planning_view.EXPECTED_VERSION
+        and projection_source != "check_scope"
+    ):
+        raise error_type("expected_projection_source_unsupported")
+    if (
+        schema_version == planning_view.EXPECTED_V2
+        and projection_source != "effective_profile"
+    ):
+        raise error_type("expected_projection_source_unsupported")
+
+    checks = expected.get("checks")
+    if not isinstance(checks, list):
+        raise error_type("expected_checks_invalid")
+    profile: dict[str, Any] | None = None
+    authority_proven = True
+    if projection_source == "check_scope":
+        if check_scope is None:
+            raise error_type("expected_check_scope_missing")
+        scope_names = [str(item.get("name")) for item in check_scope]
+        expected_names = [str(item.get("name")) for item in checks]
+        if len(scope_names) != len(set(scope_names)) or sorted(scope_names) != sorted(
+            expected_names
+        ):
+            raise error_type("expected_scope_mismatch")
+        git_non_check = git.get("non_check_obligations") or []
+        if git_non_check or git.get("ref_action") == "delete":
+            expected_non_check = planning_projection.expected_non_check_obligations(
+                git_non_check
+            )
+            if expected.get("non_check_obligations") != expected_non_check:
+                raise error_type("expected_non_check_obligations_mismatch")
+    else:
+        parsed_prof = planning_scope.parse_effective_profile(
+            expected.get("effective_profile"), git=git, error_type=error_type
+        )
+        profile = parsed_prof.raw
+        canonical_phase = profile.get("phase")
+        expected_phase = expected.get("phase")
+        phase_status = expected.get("phase_status")
+        if canonical_phase is not None:
+            if expected_phase != canonical_phase or phase_status != "unverified":
+                raise error_type("effective_profile_phase_untrusted")
+        elif expected_phase is not None or phase_status not in {
+            None,
+            "not_applicable",
+        }:
+            raise error_type("effective_profile_phase_untrusted")
+        authority_proven = planning_scope.verify_profile_authority(
+            profile,
+            selection_rule=expected.get("selection_rule_ref"),
+            hygiene_rule=expected.get("hygiene_rule_ref"),
+            sources_rule=expected.get("sources_rule_ref"),
+            config_policy=getattr(sel_cfg, "effective_profile_policy", None),
+            error_type=error_type,
+        )
+        if expected.get("trusted_admission_status", "not_evaluated") != "not_evaluated":
+            raise error_type("expected_trusted_admission_unproven")
+        auth_status = expected.get("authority_status")
+        if auth_status not in {"verified", "unverified"}:
+            raise error_type("effective_profile_authority_untrusted")
+        if phase_status not in {None, "not_applicable", "unverified"}:
+            raise error_type("effective_profile_phase_untrusted")
+        if phase_status == "unverified" and (
+            expected.get("status") == "complete"
+            or expected.get("consumer_completeness") == "expected_domain_complete"
+        ):
+            raise error_type("expected_phase_complete_unproven")
+        if auth_status == "verified" and not authority_proven:
+            raise error_type("expected_complete_unproven")
+        if not authority_proven and expected.get("consumer_completeness") == (
+            "expected_domain_complete"
+        ):
+            raise error_type("expected_complete_unproven")
+        if isinstance(plan, Mapping):
+            prof_input = (plan.get("inputs") or {}).get("effective_profile")
+            gen_sha = (plan.get("generator") or {}).get("effective_profile_sha256")
+            if (
+                not isinstance(prof_input, Mapping)
+                or (prof_input.get("effective_profile_ref") or {}).get("sha256")
+                != profile.get("profile_sha256")
+                or prof_input.get("profile_ref") != profile.get("profile_ref")
+                or prof_input.get("profile_revision") != profile.get("profile_revision")
+                or prof_input.get("approval_source") != profile.get("approval_source")
+                or prof_input.get("evaluated_at") != profile.get("evaluated_at")
+                or prof_input.get("domain_complete")
+                != bool(profile.get("domain_complete", False))
+                or prof_input.get("authority_verified")
+                != bool(profile.get("authority_verified", False))
+                or gen_sha != profile.get("profile_sha256")
+            ):
+                raise error_type("effective_profile_input_mismatch")
+        is_multi = git.get("snapshot") == "multi"
+        target_ref = planning_scope._scope_target(git) if not is_multi else None
+        ref_action = git.get("ref_action") if not is_multi else None
+        ref_scopes = (
+            planning_projection.multi_ref_scopes(git.get("references"))
+            if is_multi
+            else None
+        )
+        resolved = planning_projection.resolve_expected_rules(
+            profile,
+            hygiene_rule=expected.get("hygiene_rule_ref"),
+            sources_rule=expected.get("sources_rule_ref"),
+            selection_rule=expected.get("selection_rule_ref"),
+            weaver_rule=expected.get("selection_rule_ref"),
+            target_ref=target_ref,
+            ref_action=ref_action,
+            ref_scopes=ref_scopes,
+        )
+        expected_non_check = planning_projection.expected_non_check_obligations(
+            git.get("non_check_obligations") or (),
+            resolved.profile_non_check,
+        )
+        if git.get("ref_action") == "delete" and "ref_deletion" not in (
+            git.get("non_check_obligations") or ()
+        ):
+            raise error_type("expected_non_check_obligations_mismatch")
+        if expected.get("non_check_obligations") != expected_non_check:
+            raise error_type("expected_non_check_obligations_mismatch")
+        is_delete = git.get("ref_action") == "delete"
+        _validate_profile_check_mappings(
+            checks,
+            declared_checks=profile.get("declared_checks"),
+            resolved=resolved,
+            conflicts=expected.get("conflicts") or [],
+            is_delete=is_delete,
+            is_multi=is_multi,
+            error_type=error_type,
+        )
+        scope_by_name = {
+            str(item.get("name")): item
+            for item in (check_scope or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        if check_scope is not None:
+            present_names = {str(item.get("name")) for item in checks}
+            for name, scope_item in scope_by_name.items():
+                if (
+                    not is_delete
+                    and scope_item.get("status")
+                    not in {"not_applicable", "no_tests", "no_changes"}
+                    and name not in present_names
+                ):
+                    raise error_type("expected_scope_mismatch")
+            for item in checks:
+                name = str(item.get("name"))
+                origin = scope_by_name.get(name)
+                app = item.get("applicability") or {}
+                if origin is not None and app.get("status") != "config_conflict":
+                    if app.get("status") != origin.get("status") or app.get(
+                        "reason"
+                    ) != origin.get("reason"):
+                        raise error_type("expected_applicability_mismatch")
+                    expected_inputs = planning_projection.scope_input_paths(item)
+                    if expected_inputs != list(origin.get("inputs", [])):
+                        raise error_type("expected_input_mismatch")
+        configured_domain = planning_projection.configured_domain_names(
+            scope_by_name,
+            hygiene_config,
+            expected.get("sources_rule_ref"),
+            is_delete=is_delete,
+        )
+        declared_checks = profile.get("declared_checks")
+        declared_complete = isinstance(declared_checks, list) and (
+            configured_domain <= set(declared_checks)
+        )
+        per_ref_list = expected.get("per_ref")
+        per_ref_incomplete = bool(
+            isinstance(per_ref_list, list)
+            and any(
+                isinstance(r, dict) and r.get("status") != "complete"
+                for r in per_ref_list
+            )
+        )
+        if expected.get("status") == "complete" and (
+            not authority_proven
+            or is_multi
+            or not profile.get("domain_complete")
+            or not declared_complete
+            or expected.get("missing")
+            or expected.get("conflicts")
+            or per_ref_incomplete
+            or any(
+                item.get("definition_status") != "resolved"
+                or item.get("rule_status") != "resolved"
+                or item.get("applicability", {}).get("status")
+                in {"unknown", "incomplete", "blocked"}
+                for item in checks
+            )
+        ):
+            raise error_type("expected_complete_unproven")
+
+    for item in checks:
+        if not isinstance(item, dict):
+            raise error_type("expected_check_invalid")
+        if "job_refs" in item or "job_ref" in item:
+            raise error_type("expected_routing_forbidden")
+        if item.get("expected_check_ref") != planning_view.entry_identity(item):
+            raise error_type("expected_check_ref_mismatch")
+        if schema_version == planning_view.EXPECTED_V2 and not isinstance(
+            item.get("obligation_refs"), list
+        ):
+            raise error_type("expected_obligation_refs_invalid")
+    if expected.get("expected_set_ref") != planning_view.set_identity(
+        checks,
+        expected.get("non_check_obligations") or (),
+        schema_version=schema_version,
+        error_type=error_type,
+    ):
+        raise error_type("expected_set_ref_mismatch")
+
+    source = expected.get("source_ref")
+    try:
+        check_contract.validate_source_ref(source)
+    except check_contract.CheckContractError as error:
+        raise error_type(error.code) from None
+    assert isinstance(source, dict)
+    if git.get("snapshot") is not None and source.get("snapshot") != git["snapshot"]:
+        raise error_type("expected_source_mismatch")
+    snapshot = git.get("snapshot")
+    declared = source.get("declared_target_tree")
+    if snapshot == "index":
+        target = git.get("execution_tree") or git.get("index_tree")
+        if not target or declared != target:
+            raise error_type("expected_source_mismatch")
+    elif snapshot in {"commit", "push"}:
+        target = git.get("execution_tree") or git.get("tree")
+        if target and declared != target:
+            raise error_type("expected_source_mismatch")
+    elif snapshot == "pr_merge":
+        target = git.get("merge_tree") or git.get("execution_tree")
+        if target and declared != target:
+            raise error_type("expected_source_mismatch")
+    elif snapshot == "worktree":
+        target = git.get("tree")
+        if target and declared != target:
+            raise error_type("expected_source_mismatch")
+    content = git.get("content_binding")
+    if isinstance(content, dict) and content.get("digest"):
+        expected_digest = None if content.get("unverified_paths") else content["digest"]
+        if source.get("content_digest") != expected_digest:
+            raise error_type("expected_content_binding_mismatch")
+    changed = sorted(git.get("changed_paths") or [])
+    scope_paths = sorted(source.get("verified_input_scope") or [])
+    if scope_paths != changed:
+        raise error_type("expected_source_scope_mismatch")
+    if isinstance(content, dict) and isinstance(content.get("paths"), dict):
+        binding_paths = sorted(content["paths"])
+        if binding_paths != scope_paths:
+            raise error_type("expected_source_scope_mismatch")
+
+    _validate_per_ref(
+        expected,
+        git,
+        check_scope=check_scope,
+        plan=plan,
+        root=root,
+        materialized_sources=materialized_sources,
+        sel_cfg=sel_cfg,
+        tach_graph=tach_graph,
+        all_tests=all_tests,
+        hygiene_config=hygiene_config,
+        sources_config=sources_config,
+        sources_identity=sources_identity,
+        authority_proven=authority_proven,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        error_type=error_type,
+        _handoff_sink=_handoff_sink,
+    )
+    if snapshot != "multi":
+        expected_baseline = planning_view.baseline_ref_for_changes(git)
+        for item in checks:
+            if item.get("baseline_ref") != expected_baseline:
+                raise error_type("expected_baseline_mismatch")
+
+    if projection_source == "check_scope" and check_scope is not None:
+        scope_by_name = {item.get("name"): item for item in check_scope}
+        for item in checks:
+            origin = scope_by_name.get(item.get("name"))
+            if origin is None:
+                raise error_type("expected_scope_mismatch")
+            if item.get("applicability", {}).get("status") != origin.get("status"):
+                raise error_type("expected_applicability_mismatch")
+            if item.get("applicability", {}).get("reason") != origin.get("reason"):
+                raise error_type("expected_applicability_mismatch")
+            expected_inputs = planning_projection.scope_input_paths(item)
+            if expected_inputs != list(origin.get("inputs", [])):
+                raise error_type("expected_input_mismatch")
+
+    event = expected.get("event_ref")
+    if not isinstance(event, dict):
+        raise error_type("expected_event_invalid")
+    for key in ("base_ref", "head_ref", "base_commit", "head_commit", "base_tree"):
+        if event.get(key) != git.get(key):
+            raise error_type("expected_event_mismatch")
+    if (
+        git.get("baseline_status") == "unborn"
+        and event.get("baseline_status") != "unborn"
+    ):
+        raise error_type("expected_event_mismatch")
+    expected_refs = sorted(
+        (dict(item) for item in event.get("references", [])),
+        key=_canon_key,
+    )
+    plan_refs = sorted(
+        (dict(item) for item in (git.get("references") or [])),
+        key=_canon_key,
+    )
+    if expected_refs != plan_refs:
+        raise error_type("expected_event_mismatch")
+    for item in checks:
+        if item.get("event_ref") != event:
+            raise error_type("expected_entry_event_mismatch")
+        if item.get("source_ref") != source:
+            raise error_type("expected_entry_source_mismatch")
+        if item.get("profile_ref") != expected.get("profile_ref"):
+            raise error_type("expected_entry_profile_mismatch")
+        if item.get("selection_rule_ref") != expected.get("selection_rule_ref"):
+            raise error_type("expected_entry_rule_mismatch")
+    expected_scope = planning_view.scope_identity(
+        expected.get("consumer"),
+        expected.get("profile_ref"),
+        expected.get("profile_source"),
+        expected.get("event_ref"),
+        expected.get("source_ref"),
+        expected.get("selection_rule_ref"),
+        expected.get("hygiene_rule_ref"),
+        expected.get("sources_rule_ref"),
+        profile_sha256=profile.get("profile_sha256") if profile else None,
+        evaluated_at=profile.get("evaluated_at") if profile else None,
+    )
+    if expected.get("scope_id") != expected_scope:
+        raise error_type("expected_scope_id_mismatch")
+    return expected
+
+
+def _validate_expected_block(
+    expected: Any,
+    git: Mapping[str, Any],
+    plan: Mapping[str, Any],
+    *,
+    root: Path | str | None = None,
+    materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(expected, dict):
+        raise error_type("expected_checks_invalid")
+    if expected.get("kind") != planning_view.EXPECTED_KIND:
+        raise error_type("expected_checks_invalid")
+    schema_version = expected.get("schema_version")
+    if type(schema_version) is not int or schema_version not in {1, 2}:
+        raise error_type("expected_checks_schema_unsupported")
+    if expected.get("status") not in planning_view.EXPECTED_STATUSES:
+        raise error_type("expected_status_invalid")
+    projection_source = expected.get("projection_source")
+    if schema_version == 1:
+        if expected.get("status") == "complete":
+            raise error_type("expected_complete_unproven")
+        if expected.get("consumer_completeness") != "not_claimed":
+            raise error_type("expected_consumer_completeness_unproven")
+        if projection_source != "check_scope":
+            raise error_type("expected_projection_source_unsupported")
+    else:
+        if projection_source != "effective_profile":
+            raise error_type("expected_checks_schema_unsupported")
+        if expected.get("consumer_completeness") not in {
+            "expected_domain_complete",
+            "incomplete_conflict",
+            "incomplete_profile",
+            "per_ref_container_only",
+            "unknown",
+        }:
+            raise error_type("expected_consumer_completeness_invalid")
+        if expected.get("authority_status") not in {"verified", "unverified"}:
+            raise error_type("effective_profile_authority_untrusted")
+        if expected.get("trusted_admission_status", "not_evaluated") != "not_evaluated":
+            raise error_type("expected_trusted_admission_unproven")
+        if expected.get("observed_input_closure_status") not in {
+            "not_observed",
+            "observed",
+            "complete",
+        }:
+            raise error_type("expected_observed_closure_invalid")
+        if "non_check_obligations" in expected and not isinstance(
+            expected["non_check_obligations"], list
+        ):
+            raise error_type("expected_non_check_obligations_invalid")
+
+    plan_view = planning_view.read_plan_view(plan, error_type=error_type)
+    check_scope_arg: list[dict[str, Any]] | None = (
+        list(plan_view.check_scope) if plan_view.has_explicit_scope else None
+    )
+    if schema_version == 1 and check_scope_arg is None:
+        raise error_type("expected_check_scope_missing")
+    rule = expected.get("selection_rule_ref")
+    generator = plan.get("generator")
+    if (
+        not isinstance(rule, dict)
+        or rule.get("name") != "engineering-ci.selection"
+        or not isinstance(rule.get("sha256"), str)
+        or not isinstance(generator, dict)
+        or not isinstance(generator.get("config_sha256"), str)
+        or rule["sha256"] != f"sha256:{generator['config_sha256']}"
+    ):
+        raise error_type("expected_selection_rule_mismatch")
+    for key in ("scope_id", "expected_set_ref"):
+        val = expected.get(key)
+        if not isinstance(val, str) or not _SHA256_REF_RE.fullmatch(val):
+            raise error_type(f"expected_{key}_invalid")
+    checks = expected.get("checks")
+    if not isinstance(checks, list):
+        raise error_type("expected_checks_invalid")
+    refs = [item.get("expected_check_ref") for item in checks if isinstance(item, dict)]
+    if len(refs) != len(set(refs)):
+        raise error_type("expected_duplicate")
+    validate_projection(
+        expected,
+        git,
+        check_scope_arg,
+        plan=plan,
+        root=root,
+        materialized_sources=materialized_sources,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        error_type=error_type,
+        _handoff_sink=_handoff_sink,
+    )
+    seen: set[str] = set()
+    for item in checks:
+        if not isinstance(item, dict):
+            raise error_type("expected_check_invalid")
+        if item.get("definition_status") not in {"resolved", "unknown"}:
+            raise error_type("expected_definition_status_invalid")
+        definition = check_contract.definition_for(
+            item.get("name"), item.get("definition_version")
+        )
+        check_id = item.get("check_id")
+        if item.get("definition_status") == "resolved":
+            if (
+                definition is None
+                or check_id != definition.check_id
+                or item.get("definition_version") != definition.definition_version
+            ):
+                raise error_type("expected_definition_mismatch")
+        elif definition is not None or check_id is not None:
+            raise error_type("expected_definition_mismatch")
+        if check_id is not None and (
+            not isinstance(check_id, str) or not _CHECK_ID_RE.fullmatch(check_id)
+        ):
+            raise error_type("expected_check_id_invalid")
+        ref = item.get("expected_check_ref")
+        if not isinstance(ref, str) or not _SHA256_REF_RE.fullmatch(ref):
+            raise error_type("expected_check_ref_invalid")
+        if ref in seen:
+            raise error_type("expected_duplicate")
+        seen.add(ref)
+        applicability = item.get("applicability")
+        if not isinstance(applicability, dict) or not isinstance(
+            applicability.get("status"), str
+        ):
+            raise error_type("expected_applicability_invalid")
+        if not isinstance(item.get("policy_status"), str):
+            raise error_type("expected_policy_invalid")
+    missing = expected.get("missing")
+    if not isinstance(missing, list) or any(
+        not isinstance(item, str) for item in missing
+    ):
+        raise error_type("expected_missing_invalid")
+    conflicts = expected.get("conflicts") or []
+    if schema_version == 1:
+        if conflicts:
+            raise error_type("expected_conflicts_unresolved")
+        if not checks and (
+            expected.get("status") != "unknown"
+            or expected.get("definitions_status") != "unknown"
+        ):
+            raise error_type("expected_status_inconsistent")
+        if missing and expected.get("definitions_status") == "requested_names_complete":
+            raise error_type("expected_status_inconsistent")
+    else:
+        if conflicts and (
+            expected.get("status") == "complete"
+            or expected.get("consumer_completeness") != "incomplete_conflict"
+        ):
+            raise error_type("expected_status_inconsistent")
+        if expected.get("status") == "complete" and (
+            expected.get("consumer_completeness") != "expected_domain_complete"
+            or expected.get("definitions_status") != "domain_complete"
+            or expected.get("applicability_status") != "domain_complete"
+            or missing
+            or conflicts
+            or not isinstance(
+                (expected.get("effective_profile") or {}).get("declared_checks"), list
+            )
+            or not (expected.get("effective_profile") or {}).get("domain_complete")
+            or any(
+                item.get("rule_status") != "resolved"
+                or item.get("definition_status") != "resolved"
+                or item.get("applicability", {}).get("status")
+                in {"unknown", "incomplete"}
+                for item in checks
+            )
+        ):
+            raise error_type("expected_complete_unproven")
+        if missing and expected.get("definitions_status") in {
+            "requested_names_complete",
+            "domain_complete",
+        }:
+            raise error_type("expected_status_inconsistent")
+    unknown_names = sorted(
+        str(item.get("name"))
+        for item in checks
+        if item.get("definition_status") == "unknown"
+    )
+    if sorted(missing) != unknown_names:
+        raise error_type("expected_status_inconsistent")
+    return expected
+
+
+def _validate_consumer_fields(
+    value: Mapping[str, Any],
+    chosen: Mapping[str, Any],
+    git: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    for container in (value, chosen):
+        if "check_scope" in container:
+            scope = container["check_scope"]
+            if not isinstance(scope, list) or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("name"), str)
+                or not item["name"]
+                or not isinstance(item.get("status"), str)
+                or not item["status"]
+                for item in scope
+            ):
+                raise error_type("check_scope_invalid")
+            if any(item["status"] not in CHECK_SCOPE_STATUSES for item in scope):
+                raise error_type("check_scope_status_unsupported")
+    if (
+        "check_scope" in value
+        and "check_scope" in chosen
+        and value["check_scope"] != chosen["check_scope"]
+    ):
+        raise error_type("check_scope_conflict")
+    if "checks" in chosen and not _string_list(chosen["checks"]):
+        raise error_type("checks_invalid")
+    if "code_prefixes" in chosen and not _string_list(chosen["code_prefixes"]):
+        raise error_type("code_prefixes_invalid")
+    if "source_prefixes" in chosen and not _string_list(chosen["source_prefixes"]):
+        raise error_type("source_prefixes_invalid")
+    if "weaver_prefixes" in chosen and (
+        not isinstance(chosen["weaver_prefixes"], dict)
+        or any(
+            not isinstance(k, str) or not _string_list(v)
+            for k, v in chosen["weaver_prefixes"].items()
+        )
+    ):
+        raise error_type("weaver_prefixes_invalid")
+    if not _string_list(chosen.get("prerequisites", [])):
+        raise error_type("dependency_prerequisites_invalid")
+    if chosen.get("tach_graph_validation") is not None and not isinstance(
+        chosen["tach_graph_validation"], dict
+    ):
+        raise error_type("tach_graph_validation_invalid")
+    if "src_root" in chosen and not isinstance(chosen["src_root"], str):
+        raise error_type("src_root_invalid")
+    for key in (
+        "snapshot",
+        "execution_tree",
+        "index_tree",
+        "index_file",
+        "head_commit",
+        "base_commit",
+        "base_tree",
+        "source_tree_id",
+        "tree",
+        "merge_tree",
+        "base_tip",
+        "base_ref",
+        "head_ref",
+    ):
+        if git.get(key) is not None and not isinstance(git[key], str):
+            raise error_type("git_invalid")
+    if git.get("snapshot") is not None and git["snapshot"] not in GIT_SNAPSHOTS:
+        raise error_type("git_snapshot_unsupported")
+    try:
+        source_inventory.content_version(git)
+    except ValueError as error:
+        raise error_type("source_tree_id_version_invalid") from error
+    unborn_baseline = (
+        git.get("base_tree") is not None or git.get("baseline_status") == "unborn"
+    )
+    if unborn_baseline and (
+        git.get("snapshot") != "index"
+        or git.get("head_ref") != "HEAD"
+        or git.get("head_commit") is not None
+        or git.get("base_tip") is not None
+        or git.get("tree") is not None
+        or not check_contract.is_unborn_index_baseline(git)
+    ):
+        raise error_type("index_unborn_baseline_invalid")
+    if (
+        git.get("snapshot") == "index"
+        and git.get("execution_tree")
+        and git.get("index_tree")
+        and git["execution_tree"] != git["index_tree"]
+    ):
+        raise error_type("index_source_identity_mismatch")
+    if "changed_paths" in git and not _string_list(git["changed_paths"]):
+        raise error_type("git_invalid")
+    if "deleted_paths" in git:
+        deleted = git["deleted_paths"]
+        if not _string_list(deleted) or any(
+            not source_inventory.is_valid_logical_member_path(path) for path in deleted
+        ):
+            raise error_type("git_deleted_paths_invalid")
+    content = git.get("content_binding")
+    if content is not None and (
+        not isinstance(content, dict)
+        or (
+            content.get("digest") is not None and not isinstance(content["digest"], str)
+        )
+    ):
+        raise error_type("git_invalid")
+    inputs = value.get("inputs")
+    if inputs is not None and not isinstance(inputs, dict):
+        raise error_type("inputs_invalid")
+    for key in ("config", "hygiene", "sources"):
+        declared = (inputs or {}).get(key)
+        if declared is not None:
+            if not isinstance(declared, dict) or (
+                "path" in declared and not isinstance(declared["path"], str)
+            ):
+                raise error_type("inputs_invalid")
+            if declared.get("sha256") is not None and not _SHA256_HEX_RE.fullmatch(
+                str(declared["sha256"])
+            ):
+                raise error_type("inputs_invalid")
+            if declared.get("schema_version") is not None and (
+                type(declared["schema_version"]) is not int
+            ):
+                raise error_type("inputs_invalid")
+            eff = declared.get(
+                "effective_config_ref"
+                if key == "config"
+                else "effective_check_config_ref"
+            )
+            if eff is not None and (
+                not isinstance(eff, dict)
+                or not isinstance(eff.get("name"), str)
+                or not isinstance(eff.get("version"), str)
+                or not isinstance(eff.get("sha256"), str)
+            ):
+                raise error_type("inputs_invalid")
+    if isinstance(inputs, dict) and "tach" in inputs and inputs["tach"] is not None:
+        _validate_tach_input(inputs["tach"], error_type=error_type)
+    binding_obj = value.get("post_completion")
+    if binding_obj is not None:
+        if not isinstance(binding_obj, dict):
+            raise error_type("post_completion_invalid")
+        for key in (
+            "weaver_config",
+            "otlp",
+            "expectations",
+            "registry",
+            "matcher_config",
+            "advice_policies",
+        ):
+            declared = binding_obj.get(key)
+            if declared is not None and (
+                not isinstance(declared, dict)
+                or ("path" in declared and not isinstance(declared["path"], str))
+            ):
+                raise error_type("post_completion_invalid")
+        manifest = (binding_obj.get("registry") or {}).get("manifest")
+        if manifest is not None and not isinstance(manifest, dict):
+            raise error_type("post_completion_invalid")
+
+
+def _validate_declaration_ref(
+    edge: Mapping[str, Any],
+    generator: Mapping[str, Any],
+    *,
+    expected_section: str | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    declaration = edge.get("declaration_ref")
+    if (
+        edge.get("source_binding_ref") != "git"
+        or not isinstance(declaration, dict)
+        or not isinstance(declaration.get("path"), str)
+        or not declaration["path"]
+        or declaration.get("sha256") != generator.get("config_sha256")
+        or not isinstance(declaration.get("sha256"), str)
+        or not _SHA256_HEX_RE.fullmatch(declaration["sha256"])
+        or not isinstance(declaration.get("section"), str)
+        or not declaration["section"]
+        or (expected_section is not None and declaration["section"] != expected_section)
+    ):
+        raise error_type("dependency_binding_invalid")
+
+
+def _validate_action(
+    actions: Mapping[str, Any],
+    name: str,
+    edge: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    spec = actions.get(name)
+    resolved = dependency_contract.supported_action(spec)
+    if spec is not None and not resolved:
+        raise error_type("dependency_action_unsupported")
+    if resolved:
+        assert isinstance(spec, dict)
+        if spec["type"] in {"command", "dagger_command"}:
+            argv = spec.get("argv")
+            if (
+                not isinstance(argv, list)
+                or not argv
+                or any(not isinstance(a, str) or not a for a in argv)
+            ):
+                raise error_type("dependency_action_parameters_invalid")
+            if spec["type"] == "dagger_command":
+                dependency_contract.validate_dagger_command(spec, error_type=error_type)
+                if edge.get("dependency_kind") == "policy_only":
+                    raise error_type("dagger_command_requires_pre_execution")
+        elif not isinstance(spec.get("commit"), str) or not spec["commit"]:
+            raise error_type("dependency_action_parameters_invalid")
+    if edge.get("resolution") != ("resolved" if resolved else "unresolved") or edge.get(
+        "unresolved_reason"
+    ) != (None if resolved else "action_parameters_missing"):
+        raise error_type("dependency_resolution_invalid")
+
+
+def _validate_dependency_v1(
+    contract: Mapping[str, Any],
+    names: Sequence[str],
+    actions: Mapping[str, Any],
+    generator: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    semantics = contract.get("required_semantics")
+    if not isinstance(semantics, list) or semantics != [dependency_contract.SEMANTIC]:
+        raise error_type("dependency_semantics_unsupported")
+    edges = contract.get("edges")
+    if not isinstance(edges, list):
+        raise error_type("dependency_edges_invalid")
+    found: list[str] = []
+    for edge in edges:
+        if not isinstance(edge, dict) or edge.get("dependency_kind") != "policy_only":
+            raise error_type("dependency_kind_unsupported")
+        producer, consumer = edge.get("producer_ref"), edge.get("consumer_ref")
+        if (
+            not isinstance(producer, dict)
+            or producer.get("kind") != "prerequisite_action"
+            or producer.get("name") not in names
+        ):
+            raise error_type("dependency_producer_invalid")
+        if consumer != {"kind": "execution_report", "name": "prerequisites"}:
+            raise error_type("dependency_consumer_unsupported")
+        if (
+            edge.get("requires_pass") is not False
+            or "output_ref" not in edge
+            or edge["output_ref"] is not None
+        ):
+            raise error_type("dependency_condition_unsupported")
+        _validate_declaration_ref(
+            edge,
+            generator,
+            expected_section=f"prerequisite_actions.{producer['name']}",
+            error_type=error_type,
+        )
+        if edge.get("execution_phase") != "post_check":
+            raise error_type("dependency_phase_unsupported")
+        _validate_action(actions, producer["name"], edge, error_type=error_type)
+        found.append(producer["name"])
+    if sorted(found) != sorted(names):
+        raise error_type("dependency_inventory_mismatch")
+
+
+def _validate_dependency_v2(
+    value: Mapping[str, Any],
+    contract: Mapping[str, Any],
+    names: Sequence[str],
+    actions: Mapping[str, Any],
+    generator: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    semantics = contract.get("required_semantics")
+    if (
+        not isinstance(semantics, list)
+        or not semantics
+        or any(
+            not isinstance(item, str)
+            or item not in dependency_contract.SUPPORTED_SEMANTICS
+            for item in semantics
+        )
+        or len(set(semantics)) != len(semantics)
+    ):
+        raise error_type("dependency_semantics_unsupported")
+    edges = contract.get("edges")
+    if not isinstance(edges, list):
+        raise error_type("dependency_edges_invalid")
+    plan_view = planning_view.read_plan_view(value, error_type=error_type)
+    selected_checks = plan_view.scoped_active_check_names
+    found_prereqs: set[str] = set()
+    pre_pairs: list[
+        tuple[dependency_contract.NodeKey, dependency_contract.NodeKey]
+    ] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            raise error_type("dependency_edges_invalid")
+        kind = edge.get("dependency_kind")
+        if (
+            not isinstance(kind, str)
+            or kind not in dependency_contract.DEPENDENCY_KINDS
+        ):
+            raise error_type("dependency_kind_unsupported")
+        if dependency_contract.KIND_SEMANTIC[kind] not in semantics:
+            raise error_type("dependency_semantics_unsupported")
+        # Shared base wire grammar with Config parse_edges (same helper).
+        shape_edge: dict[str, Any] = {
+            "dependency_kind": kind,
+            "producer_ref": edge.get("producer_ref"),
+            "consumer_ref": edge.get("consumer_ref"),
+        }
+        if "requires_pass" in edge:
+            shape_edge["requires_pass"] = edge["requires_pass"]
+        if "output_ref" in edge:
+            shape_edge["output_ref"] = edge["output_ref"]
+        try:
+            shaped = dependency_contract.validate_edge_wire_shape(
+                shape_edge,
+                version=2,
+                allow_policy_only=True,
+                error_type=error_type,
+                kind_code="dependency_kind_unsupported",
+                producer_code=(
+                    "dependency_producer_unsupported"
+                    if kind == "data"
+                    and isinstance(edge.get("producer_ref"), Mapping)
+                    and edge["producer_ref"].get("kind") == "check"
+                    else "dependency_producer_invalid"
+                ),
+                consumer_code="dependency_consumer_unsupported",
+                condition_code="dependency_condition_unsupported",
+            )
+        except error_type as shape_error:
+            # Prefer Plan's output_ref-specific codes for data edges.
+            if (
+                kind == "data"
+                and str(shape_error) == "dependency_condition_unsupported"
+                and "output_ref" in edge
+            ):
+                dependency_contract.validate_output_ref(
+                    edge.get("output_ref"), error_type=error_type
+                )
+            raise
+        producer, consumer = shaped["producer_ref"], shaped["consumer_ref"]
+        p_kind, p_name = producer["kind"], producer["name"]
+        if p_kind == "prerequisite_action":
+            if not isinstance(p_name, str) or p_name not in names:
+                raise error_type("dependency_producer_invalid")
+            _validate_action(actions, p_name, edge, error_type=error_type)
+            _validate_declaration_ref(
+                edge,
+                generator,
+                expected_section=f"prerequisite_actions.{p_name}",
+                error_type=error_type,
+            )
+            found_prereqs.add(p_name)
+        elif p_kind == "check" and kind != "policy_only":
+            if kind == "data":
+                raise error_type("dependency_producer_unsupported")
+            if not isinstance(p_name, str) or p_name not in selected_checks:
+                raise error_type("dependency_producer_invalid")
+            if (
+                edge.get("resolution") != "resolved"
+                or edge.get("unresolved_reason") is not None
+            ):
+                raise error_type("dependency_resolution_invalid")
+            _validate_declaration_ref(edge, generator, error_type=error_type)
+        else:
+            raise error_type("dependency_producer_invalid")
+        # Grammar already checked kind/consumer/condition values. Plan still
+        # requires the keys to be present and the consumer to be in scope.
+        if "requires_pass" not in edge or "output_ref" not in edge:
+            raise error_type("dependency_condition_unsupported")
+        if kind == "policy_only":
+            if edge.get("execution_phase") != "post_check":
+                raise error_type("dependency_phase_unsupported")
+            continue
+        c_kind = consumer.get("kind")
+        in_scope = c_kind == "check" and consumer.get("name") in selected_checks
+        artifact_consumer = kind == "data" and consumer == {
+            "kind": "execution_report",
+            "name": "artifacts",
+        }
+        if c_kind != "tests" and not in_scope and not artifact_consumer:
+            raise error_type("dependency_consumer_unsupported")
+        if edge.get("execution_phase") != "pre_execution":
+            raise error_type("dependency_phase_unsupported")
+        pre_pairs.append(
+            (
+                dependency_contract.node_key(producer),
+                dependency_contract.node_key(consumer),
+            )
+        )
+    if found_prereqs != set(names):
+        raise error_type("dependency_inventory_mismatch")
+    dependency_contract.check_cycles(pre_pairs, error_type=error_type)
+
+
+def _plan_check_names(value: Mapping[str, Any], chosen: Mapping[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for item in chosen.get("checks") or ():
+        if isinstance(item, str):
+            names.add(item)
+    for source in (chosen.get("check_scope"), value.get("check_scope")):
+        for item in source or ():
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                names.add(item["name"])
+    return names
+
+
+def _validate_workflow_config_snapshot(
+    value: Mapping[str, Any],
+    chosen: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    if not (_plan_check_names(value, chosen) & WORKFLOW_SCRIPT_CHECK_NAMES):
+        return
+    inputs = value.get("inputs")
+    config = inputs.get("config") if isinstance(inputs, Mapping) else None
+    if not isinstance(config, Mapping) or "workflow_config_digests" not in config:
+        raise error_type("workflow_config_snapshot_missing")
+    if not isinstance(config["workflow_config_digests"], dict):
+        raise error_type("workflow_config_snapshot_invalid")
+
+
+def _record_tach_verification(
+    sink: dict[str, Any] | None, status: str, reason: str | None = None
+) -> str:
+    if sink is not None:
+        sink["tach_graph_verification"] = {"status": status, "reason": reason}
+    return status
+
+
+def _independent_changed_paths(
+    root: Path | str, git: Mapping[str, Any]
+) -> set[str] | None:
+    """Changed paths from Git itself. None when this snapshot cannot be listed."""
+    snapshot = git.get("snapshot")
+    base = git.get("base_commit") or git.get("base_ref")
+    head = git.get("head_commit") or git.get("head_ref")
+    if (
+        snapshot in {"commit", "push"}
+        and isinstance(base, str)
+        and isinstance(head, str)
+    ):
+        listed = git_source.run_git_text(
+            root, "diff", "--name-only", "--no-renames", base, head
+        )
+    elif snapshot == "worktree" and isinstance(base, str) and base:
+        listed = git_source.run_git_text(
+            root, "diff", "--name-only", "--no-renames", base
+        )
+    else:
+        return None
+    if listed.returncode != 0:
+        return None
+    names = {
+        line.replace("\\", "/") for line in listed.stdout.splitlines() if line.strip()
+    }
+    if snapshot == "worktree":
+        untracked = git_source.run_git_text(
+            root, "ls-files", "--others", "--exclude-standard"
+        )
+        if untracked.returncode != 0:
+            return None
+        names.update(
+            line.replace("\\", "/")
+            for line in untracked.stdout.splitlines()
+            if line.strip()
+        )
+    return names
+
+
+def _independently_verify_single_source_tach(
+    plan: Mapping[str, Any],
+    *,
+    root: Path | str | None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
+) -> str:
+    """Re-observe native Tach and, when that succeeds, replay targeted tests.
+
+    Returns ``verified``, ``unverifiable`` or ``not_applicable``. A missing tool
+    or root is unverifiable, not a forged-graph failure and not a verified pass.
+    Multi-ref Plans keep their existing ODB replay. Full and non-impact plans
+    are not_applicable.
+    """
+    git = plan.get("git") if isinstance(plan.get("git"), Mapping) else {}
+    chosen = plan.get("selection") if isinstance(plan.get("selection"), Mapping) else {}
+    if not isinstance(git, Mapping) or git.get("snapshot") == "multi":
+        return _record_tach_verification(_handoff_sink, "not_applicable", "multi_ref")
+    # Same selected-mode facts as Plan Bundle mode derivation. A self-reported
+    # status other than "targeted" does not cancel the proof when tests would
+    # still execute as selected.
+    selected_mode = (
+        not chosen.get("full_tests")
+        and not chosen.get("escalated")
+        and chosen.get("status") != "blocked"
+        and bool(chosen.get("tests"))
+    )
+    inputs = plan.get("inputs") if isinstance(plan.get("inputs"), Mapping) else {}
+    tach = inputs.get("tach") if isinstance(inputs, Mapping) else None
+    claims_native = (
+        isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
+    )
+    explicit = chosen.get("decision_origin") == "explicit"
+    if not selected_mode or explicit:
+        if not claims_native or explicit:
+            return _record_tach_verification(
+                _handoff_sink, "not_applicable", "no_native_replay_obligation"
+            )
+    elif not claims_native:
+        # Automatic selected impact without a native graph is missing proof,
+        # not a case with no proof obligation.
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "native_graph_not_bound"
+        )
+    if root is None:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "root_unavailable"
+        )
+    tach_path = tach.get("path") if isinstance(tach.get("path"), str) else "tach.toml"
+    # Tree vs worktree follows the Plan git snapshot, not the self-reported
+    # source_origin string.
+    if git.get("snapshot") in {"worktree", None}:
+        tree = None
+    else:
+        tree = git.get("execution_tree") or git.get("tree")
+        if not isinstance(tree, str):
+            tree = None
+    src_root = (
+        chosen.get("src_root") if isinstance(chosen.get("src_root"), str) else "src"
+    )
+    observed = planning_scope.observe_tach_impact_graph(
+        root,
+        tach_path,
+        src_root=src_root,
+        tree=tree,
+        tests_dir=(
+            chosen.get("tests_dir")
+            if isinstance(chosen.get("tests_dir"), str)
+            else "tests"
+        ),
+        use_native_cli=True,
+        tach_executable=tach_executable,
+        runner=tach_runner,
+    )
+    if observed.status != "native_tach" or observed.native_exit_code != 0:
+        if observed.native_tach_status in {
+            "unavailable",
+            "version_mismatch",
+            "config_path_unsupported",
+            "materialization_failed",
+        }:
+            return _record_tach_verification(
+                _handoff_sink,
+                "unverifiable",
+                observed.reason or observed.native_tach_status,
+            )
+        raise error_type("tach_graph_observation_mismatch")
+    if observed.graph_digest != tach.get("graph_digest"):
+        raise error_type("tach_graph_digest_mismatch")
+    if tach.get(
+        "file_graph_digest"
+    ) is not None and observed.file_graph_digest != tach.get("file_graph_digest"):
+        raise error_type("tach_graph_digest_mismatch")
+    if not selected_mode:
+        return _record_tach_verification(_handoff_sink, "verified", "graph_only")
+    sel_cfg, _, _ = _selection_for_validation(plan, root=root, error_type=error_type)
+    if sel_cfg is None:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "selection_config_unavailable"
+        )
+    try:
+        changeset = planning_view.read_changeset(plan, root, error_type=error_type)
+    except error_type:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "changeset_unreadable"
+        )
+    if not changeset.complete:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "changeset_incomplete"
+        )
+    actual_paths = _independent_changed_paths(root, git)
+    if actual_paths is None:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "comparison_scope_unreadable"
+        )
+    declared_paths = set(changeset.paths) | set(changeset.deleted_paths)
+    if actual_paths != declared_paths:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "comparison_scope_mismatch"
+        )
+    try:
+        replayed = planning_scope.select(
+            changeset,
+            sel_cfg,
+            root=root,
+            full=False,
+            tach_graph=observed,
+            use_native_tach=True,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+        )
+    except planning_scope.SelectionError:
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "selection_replay_failed"
+        )
+    # Same test list with a different escalation/full/status is a different mode.
+    if (
+        tuple(replayed.tests) != tuple(chosen.get("tests") or ())
+        or bool(replayed.full_tests) != bool(chosen.get("full_tests"))
+        or bool(replayed.escalated) != bool(chosen.get("escalated"))
+        or replayed.status != chosen.get("status")
+    ):
+        raise error_type("tach_selection_mismatch")
+    return _record_tach_verification(_handoff_sink, "verified", None)
+
+
+def validate_plan(
+    value: Any,
+    *,
+    root: Path | str | None = None,
+    materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+    _handoff_sink: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strong fail-closed Plan validation shared by CLI, Python and Dagger entries."""
+    if not isinstance(value, dict) or value.get("kind") != PLAN_KIND:
+        raise error_type("plan_invalid")
+    version = value.get("schema_version")
+    if type(version) is not int or version not in {1, PLAN_VERSION}:
+        raise error_type("plan_schema_unsupported")
+    chosen, git = value.get("selection"), value.get("git")
+    if not isinstance(chosen, dict) or not isinstance(git, dict):
+        raise error_type("plan_invalid")
+    tests = chosen.get("tests")
+    if not isinstance(tests, list) or any(not isinstance(t, str) for t in tests):
+        raise error_type("tests_invalid")
+    framework = chosen.get("framework", "unittest")
+    if not isinstance(framework, str) or framework not in {"pytest", "unittest"}:
+        raise error_type("framework_invalid")
+    _validate_consumer_fields(value, chosen, git, error_type=error_type)
+    _independently_verify_single_source_tach(
+        value,
+        root=root,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        error_type=error_type,
+        _handoff_sink=_handoff_sink,
+    )
+    if version == PLAN_VERSION:
+        _validate_workflow_config_snapshot(value, chosen, error_type=error_type)
+    if "expected_checks" in value:
+        if version != PLAN_VERSION:
+            raise error_type("expected_checks_requires_plan_v2")
+        _validate_expected_block(
+            value["expected_checks"],
+            git,
+            value,
+            root=root,
+            materialized_sources=materialized_sources,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            error_type=error_type,
+            _handoff_sink=_handoff_sink,
+        )
+    contract = value.get("dependency_contract")
+    if version == 1:
+        if "dependency_contract" in value:
+            raise error_type("dependency_contract_requires_plan_v2")
+        return value
+    if not isinstance(contract, dict):
+        raise error_type("dependency_contract_missing")
+    dep_version = contract.get("schema_version")
+    if (
+        type(dep_version) is not int
+        or dep_version not in dependency_contract.SUPPORTED_DEPENDENCY_VERSIONS
+    ):
+        raise error_type("dependency_schema_unsupported")
+    names = chosen.get("prerequisites", [])
+    if (
+        not isinstance(names, list)
+        or any(not isinstance(n, str) or not n for n in names)
+        or len(set(names)) != len(names)
+    ):
+        raise error_type("dependency_prerequisites_invalid")
+    actions = value.get("prerequisite_actions", {})
+    if not isinstance(actions, dict):
+        raise error_type("dependency_actions_invalid")
+    generator = value.get("generator")
+    if not isinstance(generator, dict):
+        raise error_type("dependency_binding_invalid")
+    if dep_version == 1:
+        _validate_dependency_v1(
+            contract, names, actions, generator, error_type=error_type
+        )
+    else:
+        _validate_dependency_v2(
+            value, contract, names, actions, generator, error_type=error_type
+        )
+    return value
+
+
+def verify_plan_projection(
+    plan: Any,
+    *,
+    root: Path | str | None = None,
+    materialized_sources: Mapping[Any, Any] | None = None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> dict[str, Any]:
+    """Run independent strong Plan, Expected and per-Ref handoff verification."""
+    handoff_sink: dict[str, Any] = {}
+    validated = validate_plan(
+        plan,
+        root=root,
+        materialized_sources=materialized_sources,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        error_type=error_type,
+        _handoff_sink=handoff_sink,
+    )
+    view = planning_view.read_plan_view(validated, error_type=error_type)
+    handoff = (
+        handoff_sink["result"]
+        if "result" in handoff_sink
+        else verify_per_ref_source_handoff(
+            validated,
+            root=root,
+            materialized_sources=materialized_sources,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            error_type=error_type,
+        )
+    )
+    tach_proof = handoff_sink.get("tach_graph_verification") or {
+        "status": "not_applicable"
+    }
+    handoff_status = handoff.get("status")
+    if tach_proof.get("status") == "unverifiable":
+        # A per-ref handoff of not_applicable must not promote an unproven
+        # single-Source graph into an overall verified admission.
+        overall = "unverifiable"
+    elif handoff_status in {"verified", "not_applicable"}:
+        overall = "verified"
+    else:
+        overall = handoff_status or "unknown"
+    return {
+        "status": overall,
+        "plan_schema_version": view.schema_version,
+        "scope_source": view.scope_source,
+        "per_ref_handoff": handoff,
+        "tach_graph_verification": tach_proof,
+    }

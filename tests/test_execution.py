@@ -3495,7 +3495,7 @@ def test_tach_external_unauthorized_failure_is_preserved_with_attribution(
         check_scope=[{"name": "tach", "status": "selected"}],
     )
 
-    def fake_hygiene_run(changes, cfg, *, root, runner):
+    def fake_hygiene_run(changes, cfg, *, root, runner, **_kwargs):
         return {
             "status": "failed",
             "checks": [
@@ -3562,6 +3562,20 @@ def test_target_test_gate_blocks_before_container_startup():
     gated_tach["selection"]["requires_tach_check"] = True
     gated_tach["selection"]["tach_graph_validation"] = {"status": "not_executed"}
     assert execution.target_test_gate(gated_tach) == ("tach_graph_unvalidated", None)
+    contradicted = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
+    contradicted["selection"]["requires_tach_check"] = True
+    contradicted["selection"]["tach_graph_validation"] = {
+        "status": "passed",
+        "exit_code": 127,
+    }
+    assert execution.target_test_gate(contradicted) == ("tach_graph_unvalidated", None)
+    admitted = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
+    admitted["selection"]["requires_tach_check"] = True
+    admitted["selection"]["tach_graph_validation"] = {
+        "status": "passed",
+        "exit_code": 0,
+    }
+    assert execution.target_test_gate(admitted) is None
 
     gated_cov = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
     gated_cov["selection"]["coverage_required"] = True
@@ -3686,11 +3700,12 @@ def test_execution_propagates_code_prefixes_and_blocks_unplanned_tach_external(r
     without_ext["check_scope"] = [
         item for item in without_ext["check_scope"] if item["name"] != "tach_external"
     ]
-    without_ext["selection"]["check_scope"] = [
-        item
-        for item in without_ext["selection"].get("check_scope", [])
-        if item["name"] != "tach_external"
-    ]
+    if "check_scope" in without_ext["selection"]:
+        without_ext["selection"]["check_scope"] = [
+            item
+            for item in without_ext["selection"]["check_scope"]
+            if item["name"] != "tach_external"
+        ]
     if "expected_checks" in without_ext:
         without_ext["expected_checks"]["checks"] = [
             item
@@ -5940,7 +5955,9 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
                     "sha256": hashlib.sha256(hyg_path.read_bytes()).hexdigest(),
                 }
             },
-            "check_scope": [{"name": "whitespace", "inputs": list(changed)}],
+            "check_scope": [
+                {"name": "whitespace", "status": "selected", "inputs": list(changed)}
+            ],
             "expected_checks": {"checks": [entry]},
         }
 

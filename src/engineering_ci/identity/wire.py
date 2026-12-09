@@ -34,6 +34,10 @@ _BUNDLED_SCHEMAS: dict[tuple[str, int], str] = {
     ("declared_config.hygiene", 1): "declared_config.hygiene.v1.schema.json",
     ("declared_config.sources", 1): "declared_config.sources.v1.schema.json",
     ("declared_config.selection", 1): "declared_config.selection.v1.schema.json",
+    (
+        "engineering-ci-plan-bundle-manifest",
+        1,
+    ): "ci_plan_bundle_manifest.v1.schema.json",
 }
 
 

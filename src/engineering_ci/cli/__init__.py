@@ -98,7 +98,7 @@ def main(argv=None):
     elif namespace.command == "dagger-telemetry":
         from engineering_ci.dagger_telemetry import main as invoke
     elif namespace.command == "ci-applicability":
-        from engineering_ci.ci_applicability import main as invoke
+        from .dispatch import ci_applicability_main as invoke
     else:
         from .download import main as invoke
     return invoke(args)

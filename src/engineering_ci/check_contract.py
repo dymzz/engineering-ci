@@ -18,11 +18,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from . import weaver_tool
 from .identity import wire
@@ -164,6 +164,23 @@ class CheckDefinition:
     requires_baseline: bool = False
     requires_post_completion: bool = False
     tool_requirements: tuple[ToolRequirement, ...] = ()
+
+
+@dataclass(frozen=True)
+class ObservedToolResolution:
+    """Result of resolving one observed native tool invocation against a requirement."""
+
+    access_id: str | None
+    tool: dict[str, Any] | None
+    status: Literal[
+        "resolved",
+        "not_executed",
+        "no_requirement",
+        "unknown_access",
+        "invalid_access",
+        "ambiguous",
+    ]
+    reason: str | None = None
 
 
 class SourceRef(TypedDict):
@@ -614,18 +631,166 @@ def file_digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _resolve_registered_version(
+    check_id: object,
+    version: object,
+    *,
+    version_error_code: str = "check_version_invalid",
+) -> CheckDefinition:
+    """Single strict version and registered CheckDefinition authority."""
+    if not isinstance(check_id, str) or check_id not in _CURRENT_BY_ID:
+        raise CheckContractError("result_check_unknown")
+    try:
+        parsed_version = wire.parse_version(version, "definition")
+    except wire.WireError as error:
+        raise CheckContractError(version_error_code) from error
+    assert isinstance(parsed_version, int)
+    return _registered_definition(check_id, parsed_version)
+
+
+def parse_check_definition(
+    raw_or_name: object,
+    *,
+    version: object = None,
+) -> CheckDefinition:
+    """Parse and strictly validate one registered CheckDefinition.
+
+    Accepts a built-in Check name (e.g. ``"whitespace"``), a registered
+    ``check_id`` (e.g. ``"eci/hygiene/whitespace"``), a :class:`CheckDefinition`
+    instance, or a mapping representation. Strictly rejects ``bool``/``float``
+    versions, unknown fields, unknown execution categories and unregistered
+    definitions.
+    """
+    if isinstance(raw_or_name, str):
+        check_id = check_id_for(raw_or_name) or raw_or_name
+        if check_id not in _CURRENT_BY_ID:
+            raise CheckContractError("result_check_unknown")
+        if version is None:
+            definition = _CURRENT_BY_ID[check_id]
+        else:
+            definition = _resolve_registered_version(check_id, version)
+        return validate_definition(definition)
+    if isinstance(raw_or_name, Mapping):
+        allowed = {
+            "check_id",
+            "definition_version",
+            "tool_id",
+            "access_id",
+            "rule_ref",
+            "profile_ref",
+            "requires_baseline",
+            "requires_post_completion",
+            "tool_requirements",
+        }
+        extra = set(raw_or_name) - allowed
+        if extra or "check_id" not in raw_or_name:
+            raise CheckContractError("check_definition_invalid")
+        raw_version = raw_or_name.get(
+            "definition_version", 1 if version is None else version
+        )
+        try:
+            parsed_version = wire.parse_version(raw_version, "definition")
+        except wire.WireError as error:
+            raise CheckContractError("check_version_invalid") from error
+        payload = dict(raw_or_name)
+        payload["definition_version"] = parsed_version
+        try:
+            definition = CheckDefinition(**payload)
+        except TypeError as error:
+            raise CheckContractError("check_definition_invalid") from error
+        return validate_definition(definition)
+    if isinstance(raw_or_name, CheckDefinition):
+        return validate_definition(raw_or_name)
+    raise CheckContractError("check_definition_invalid")
+
+
+def resolve_observed_tool(
+    definition: CheckDefinition,
+    observed: Mapping[str, Any],
+    *,
+    requirement: ToolRequirement | None = None,
+    fallback_access: str | None = None,
+) -> ObservedToolResolution:
+    """Resolve actual tool evidence against one declared ToolRequirement.
+
+    Explicit ``access_id`` claims are validated strictly and never silently
+    substituted with a default alternative. When an explicit access is unknown
+    or invalid, ``tool`` stays ``None`` so raw native exit/evidence facts are
+    preserved while satisfaction fails closed.
+    """
+    if requirement is None:
+        return ObservedToolResolution(
+            access_id=fallback_access,
+            tool=None,
+            status="no_requirement",
+        )
+    has_explicit = "access_id" in observed and observed.get("access_id") is not None
+    alternative: ToolIdentity | None = None
+    if has_explicit:
+        requested = observed.get("access_id")
+        if not isinstance(requested, str) or not requested:
+            return ObservedToolResolution(
+                access_id=None,
+                tool=None,
+                status="invalid_access",
+                reason="observed_tool_access_invalid",
+            )
+        for candidate in requirement.alternatives:
+            if candidate.access_id == requested:
+                alternative = candidate
+                break
+        if alternative is None:
+            return ObservedToolResolution(
+                access_id=requested,
+                tool=None,
+                status="unknown_access",
+                reason="observed_tool_access_unknown",
+            )
+    elif len(requirement.alternatives) == 1:
+        alternative = requirement.alternatives[0]
+    else:
+        return ObservedToolResolution(
+            access_id=None,
+            tool=None,
+            status="ambiguous",
+            reason="observed_tool_access_ambiguous",
+        )
+
+    executable = observed.get("executable")
+    exit_code = observed.get("exit_code")
+    if executable is None and exit_code is None:
+        return ObservedToolResolution(
+            access_id=alternative.access_id,
+            tool=None,
+            status="not_executed",
+        )
+    resolved_ref = tool_ref(
+        alternative.access_id,
+        tool_id=observed.get("tool_id"),
+        tool_id_source=observed.get("tool_id_source"),
+        version=observed.get("tool_version"),
+        artifact_sha256=observed.get("artifact_sha256"),
+        authority=alternative.authority,
+        executable=executable,
+    )
+    return ObservedToolResolution(
+        access_id=alternative.access_id,
+        tool=resolved_ref,
+        status="resolved",
+    )
+
+
 def validate_definition(definition):
-    if isinstance(definition, dict):
-        definition = CheckDefinition(**definition)
+    if isinstance(definition, Mapping):
+        return parse_check_definition(definition)
     if not isinstance(definition, CheckDefinition):
         raise CheckContractError("check_definition_invalid")
     if not CHECK_ID_PATTERN.fullmatch(definition.check_id):
         raise CheckContractError("check_id_invalid")
-    if (
-        type(definition.definition_version) is not int
-        or definition.definition_version < 1
-    ):
-        raise CheckContractError("check_version_invalid")
+    try:
+        wire.parse_version(definition.definition_version, "definition")
+    except wire.WireError as error:
+        raise CheckContractError("check_version_invalid") from error
     if type(definition.requires_baseline) is not bool:
         raise CheckContractError("check_baseline_requirement_invalid")
     if type(definition.requires_post_completion) is not bool:
@@ -636,7 +801,7 @@ def validate_definition(definition):
     # Use the same reference validation as validate_result(), including digest.
     _validate_reference(definition.rule_ref, "rule_ref")
     _validate_reference(definition.profile_ref, "profile_ref")
-    registered = _registered_definition(
+    registered = _resolve_registered_version(
         definition.check_id, definition.definition_version
     )
     # A definition is accepted only when its Check declares one execution
@@ -1096,18 +1261,21 @@ def validate_result(result):
     if not isinstance(result, dict) or result.get("kind") != RESULT_KIND:
         raise CheckContractError("result_invalid")
     schema_version = result.get("schema_version")
-    if schema_version not in SUPPORTED_RESULT_VERSIONS:
+    try:
+        parsed_schema = wire.parse_version(schema_version, "schema")
+    except wire.WireError as error:
+        raise CheckContractError("result_schema_unsupported") from error
+    if parsed_schema not in SUPPORTED_RESULT_VERSIONS:
         raise CheckContractError("result_schema_unsupported")
     check = result.get("check")
     if not isinstance(check, dict):
         raise CheckContractError("result_check_invalid")
     check_id = check.get("check_id")
-    if check_id not in set(CHECK_IDS.values()):
-        raise CheckContractError("result_check_unknown")
-    version = check.get("definition_version")
-    if type(version) is not int or version < 1:
-        raise CheckContractError("result_check_version_invalid")
-    builtin = _registered_definition(check_id, version)
+    builtin = _resolve_registered_version(
+        check_id,
+        check.get("definition_version"),
+        version_error_code="result_check_version_invalid",
+    )
     _validate_reference(check.get("rule_ref"), "rule_ref")
     _validate_reference(check.get("profile_ref"), "profile_ref")
     status = result.get("status")
