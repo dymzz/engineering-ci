@@ -560,19 +560,14 @@ def resolve_new_ref_baseline(
     explicit_baseline: str | None = None,
 ) -> str | None:
     """Resolve controlled new-ref baseline from CLI override or ci-selection.toml [push]."""
-    if explicit_baseline:
-        return explicit_baseline
-    push_cfg = getattr(config, "push", None)
-    if push_cfg is None:
-        return None
-    target_ref = str(remote_ref or local_ref or "")
-    if target_ref:
-        if target_ref in push_cfg.target_baselines:
-            return push_cfg.target_baselines[target_ref]
-        for pattern, baseline in push_cfg.target_baselines.items():
-            if pattern.endswith("/*") and target_ref.startswith(pattern[:-1]):
-                return baseline
-    return push_cfg.new_ref_baseline
+    from .. import git_source
+
+    return git_source._resolve_new_ref_baseline(
+        config,
+        remote_ref=remote_ref,
+        local_ref=local_ref,
+        explicit_baseline=explicit_baseline,
+    )
 
 
 def fallback_hygiene_config(config: Config) -> hygiene.Config:

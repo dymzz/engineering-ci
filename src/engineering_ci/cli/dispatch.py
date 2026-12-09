@@ -217,6 +217,8 @@ def _extract_applicability_facts(
                 "status": item["status"],
             }
         )
+    if {item["name"] for item in catalog_checks} != set(catalog):
+        raise DispatchError("plan_bundle_applicability_invalid")
     expected_invocations = ci_applicability._planned_invocations(catalog_checks)
 
     def _planned_signature(item: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -544,6 +546,7 @@ def read_ci_plan_bundle(
     declared_plan_sha = manifest["plan_sha256"]
     plan_payload: dict[str, Any] | None = None
     actual_plan_sha: str | None = None
+    plan_verification: dict[str, Any] | None = None
 
     if plan_status == "composed":
         if (
@@ -569,7 +572,10 @@ def read_ci_plan_bundle(
         if expected_plan_sha256 is not None and actual_plan_sha != expected_plan_sha256:
             raise DispatchError("plan_bundle_digest_mismatch")
         if verify_plan:
-            planning_verification.validate_plan(
+            # Structural validation still runs inside the strong facade. The
+            # returned status is the independent-proof verdict; unverifiable
+            # is not a structural failure and is not reported as verified.
+            plan_verification = planning_verification.verify_plan_projection(
                 plan_payload,
                 root=root,
                 tach_executable=tach_executable,
@@ -652,6 +658,7 @@ def read_ci_plan_bundle(
         "plan": plan_payload,
         "plan_sha256": actual_plan_sha,
         "plan_mode": plan_mode,
+        "plan_verification": plan_verification,
     }
 
 

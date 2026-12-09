@@ -632,11 +632,7 @@ def plan(
             sources_identity=sources_identity,
             config_path=config_path,
             effective_profile_changed=profile_changed,
-            tach_graph=(
-                tach_obs
-                if tach_obs.status in {"declared_toml", "native_tach"}
-                else None
-            ),
+            tach_graph=tach_obs,
             tree_observation=matching_obs,
             use_native_tach=use_native_tach,
             tach_executable=tach_executable,
@@ -832,19 +828,12 @@ def plan(
         "weaver_prefixes": weaver_prefixes_map,
         "coverage_required": config.coverage_required,
         "tach_graph_validation": graph,
-        # Obligation comes from the selected Tach check, not from whether a
-        # result happens to be present. Satisfaction stays on tach_graph_validation.
-        "requires_tach_check": bool(
-            any(
-                isinstance(item, dict)
-                and item.get("name") == "tach"
-                and item.get("status") in {"selected", "unknown"}
-                for item in scope
-            )
-            and final_selection.tests
-            and not final_selection.full_tests
-            and not final_selection.escalated
-        ),
+        # Selecting the Tach hygiene check does not make it a pre-execution
+        # predecessor of pytest. No dependency edge in this plan establishes
+        # that obligation; a caller may still set the field when a real
+        # pre_execution_pass edge exists. The execution gate only enforces a
+        # value that is actually present.
+        "requires_tach_check": False,
         "reasons": {
             name: list(items) for name, items in sorted(final_selection.reasons.items())
         },

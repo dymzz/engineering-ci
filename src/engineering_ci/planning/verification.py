@@ -2106,17 +2106,21 @@ def _independently_verify_single_source_tach(
     chosen = plan.get("selection") if isinstance(plan.get("selection"), Mapping) else {}
     if not isinstance(git, Mapping) or git.get("snapshot") == "multi":
         return _record_tach_verification(_handoff_sink, "not_applicable", "multi_ref")
-    targeted = (
-        chosen.get("status") == "targeted"
+    # Same selected-mode facts as Plan Bundle mode derivation. A self-reported
+    # status other than "targeted" does not cancel the proof when tests would
+    # still execute as selected.
+    selected_mode = (
+        not chosen.get("full_tests")
+        and not chosen.get("escalated")
+        and chosen.get("status") != "blocked"
         and bool(chosen.get("tests"))
-        and not chosen.get("full_tests")
     )
     inputs = plan.get("inputs") if isinstance(plan.get("inputs"), Mapping) else {}
     tach = inputs.get("tach") if isinstance(inputs, Mapping) else None
     claims_native = (
         isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
     )
-    if not targeted and not claims_native:
+    if not claims_native:
         return _record_tach_verification(
             _handoff_sink, "not_applicable", "no_native_impact_decision"
         )
@@ -2168,7 +2172,7 @@ def _independently_verify_single_source_tach(
         "file_graph_digest"
     ) is not None and observed.file_graph_digest != tach.get("file_graph_digest"):
         raise error_type("tach_graph_digest_mismatch")
-    if not targeted:
+    if not selected_mode:
         return _record_tach_verification(_handoff_sink, "verified", "graph_only")
     sel_cfg, _, _ = _selection_for_validation(plan, root=root, error_type=error_type)
     if sel_cfg is None:

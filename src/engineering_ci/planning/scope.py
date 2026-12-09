@@ -1150,8 +1150,27 @@ def observe_tach_impact_graph(
 
 
 def _live_source_content_id(root: Path) -> str | None:
-    """Content identity of a mutable worktree. Immutable Git trees use their OID."""
-    inventory = source_inventory.observe_members(root, exclude_nested_git_dirs=True)
+    """Content identity of the Source trees a Tach graph can actually read.
+
+    Immutable Git trees use their OID instead. This does not walk ``.venv`` or
+    other non-source directories.
+    """
+    paths: list[str] = []
+    for prefix in ("src", "tests", ".dagger"):
+        base = root / prefix
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if path.is_file() and ".git" not in path.parts:
+                paths.append(path.relative_to(root).as_posix())
+    for name in ("tach.toml", ".tach.toml"):
+        if (root / name).is_file():
+            paths.append(name)
+    if not paths:
+        return None
+    inventory = source_inventory.observe_members(
+        root, paths, exclude_nested_git_dirs=True
+    )
     if getattr(inventory, "status", None) == "unavailable":
         return None
     try:
@@ -1160,6 +1179,37 @@ def _live_source_content_id(root: Path) -> str | None:
         )
     except (OSError, ValueError):
         return None
+
+
+_USABLE_GRAPH_STATUSES = frozenset({"declared_toml", "native_tach"})
+
+
+def graph_observation_matches(
+    candidate: ImpactGraphObservation | None,
+    supplied: ImpactGraphObservation | None,
+) -> bool:
+    """Whether ``candidate`` is the same usable observation as ``supplied``.
+
+    A failed or missing new observation does not authorize an older success.
+    Worktree observations (``tree is None``) also require the same content id.
+    """
+    if candidate is None or supplied is None:
+        return False
+    if supplied.status not in _USABLE_GRAPH_STATUSES:
+        return False
+    if (
+        candidate.status != supplied.status
+        or candidate.tach_path != supplied.tach_path
+        or candidate.tach_sha256 != supplied.tach_sha256
+        or candidate.graph_digest != supplied.graph_digest
+        or candidate.tree != supplied.tree
+    ):
+        return False
+    if candidate.tree is None:
+        return bool(candidate.source_content_id) and (
+            candidate.source_content_id == supplied.source_content_id
+        )
+    return True
 
 
 def _is_ignored(path: str, config: Config) -> bool:
@@ -1199,6 +1249,14 @@ def resolve_impact(
     obs_graph: ImpactGraphObservation | None
     exec_tree = getattr(changes, "execution_tree", None)
 
+    if (
+        isinstance(graph, ImpactGraphObservation)
+        and graph.status not in _USABLE_GRAPH_STATUSES
+    ):
+        obs_graph = graph
+    else:
+        obs_graph = None
+
     def _graph_matches(
         candidate: ImpactGraphObservation, expected_tree: str | None
     ) -> bool:
@@ -1208,7 +1266,9 @@ def resolve_impact(
             return candidate.status == "native_tach"
         return candidate.status in {"declared_toml", "native_tach"}
 
-    if tree_in_odb and exec_tree:
+    if obs_graph is not None:
+        pass
+    elif tree_in_odb and exec_tree:
         if isinstance(graph, ImpactGraphObservation) and _graph_matches(
             graph, exec_tree
         ):
@@ -2698,7 +2758,14 @@ def _selection_matches_inputs(
     targeted_auto = (
         not full and candidate.status == "targeted" and bool(candidate.tests)
     )
-    if (
+    if isinstance(tach_graph, ImpactGraphObservation):
+        # A new failed observation is an input. It must not be dropped so an
+        # older successful Selection can match.
+        if tach_graph.status not in _USABLE_GRAPH_STATUSES:
+            return False
+        if not graph_observation_matches(candidate.impact_graph, tach_graph):
+            return False
+    elif (
         use_native_tach
         and targeted_auto
         and (
@@ -2707,19 +2774,6 @@ def _selection_matches_inputs(
         )
     ):
         return False
-    if isinstance(tach_graph, ImpactGraphObservation):
-        graph = candidate.impact_graph
-        if graph is None:
-            if targeted_auto:
-                return False
-        elif (
-            graph.tach_path != tach_graph.tach_path
-            or graph.tach_sha256 != tach_graph.tach_sha256
-            or graph.status != tach_graph.status
-            or graph.graph_digest != tach_graph.graph_digest
-            or graph.tree != tach_graph.tree
-        ):
-            return False
     if all_tests is not None:
         if candidate.resolved_all_tests is None:
             if targeted_auto:

@@ -1755,6 +1755,59 @@ def test_p3_single_profile_parse_and_single_odb_replay_in_verify_plan_projection
     assert replay_calls == 1
 
 
+def test_failed_native_reobservation_does_not_restore_prior_success(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    repo = tmp_path / "repo"
+    base = _init_git_repo(repo)
+    (repo / "src" / "pkg" / "core.py").write_text("VALUE = 2\n", encoding="utf-8")
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    cs = selection.changeset(repo, base=base, mode="worktree")
+
+    def runner(argv, cwd):
+        if _tach_argv_tail(argv) == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"src/pkg/core.py": ["src/pkg/app.py"]}), ""
+        )
+
+    chosen = selection.select(
+        cs, cfg, root=repo, use_native_tach=True, tach_runner=runner
+    )
+    assert chosen.impact_graph is not None
+    assert chosen.impact_graph.status == "native_tach"
+    assert chosen.escalated is False
+
+    real_observe = planning_scope.observe_tach_impact_graph
+
+    def fail_reobserve(*args, **kwargs):
+        observed = real_observe(*args, **kwargs)
+        return replace(
+            observed,
+            status="native_tach_failed",
+            native_tach_status="failed",
+            reason="tach_map_exit_1",
+            graph_digest=None,
+        )
+
+    monkeypatch.setattr(planning_scope, "observe_tach_impact_graph", fail_reobserve)
+    (repo / "src" / "pkg" / "core.py").write_text("VALUE = 3\n", encoding="utf-8")
+    payload = selection.plan(
+        chosen,
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        use_native_tach=True,
+        tach_runner=runner,
+    )
+    assert payload["inputs"]["tach"]["graph_status"] == "native_tach_failed"
+    assert payload["selection"]["escalated"] is True
+
+
 def test_group_e_plan_bundle_schema_first_and_strict_reader_cross_validation(tmp_path):
     from engineering_ci.identity import wire as identity_wire
     from engineering_ci.identity.wire_types import (
@@ -1995,6 +2048,27 @@ def test_group_e_plan_bundle_schema_first_and_strict_reader_cross_validation(tmp
                 },
             ),
             "planned_disagrees_with_check_status",
+        ),
+        (
+            lambda doc: (
+                doc["layer_3_planned_scope"].__setitem__(
+                    "checks",
+                    [
+                        item
+                        for item in doc["layer_3_planned_scope"]["checks"]
+                        if item.get("name") != "tests"
+                    ],
+                ),
+                doc["layer_3_planned_scope"].__setitem__(
+                    "invocations",
+                    [
+                        item
+                        for item in doc["layer_3_planned_scope"]["invocations"]
+                        if item.get("job") != "sync-tool-tests"
+                    ],
+                ),
+            ),
+            "missing_catalog_check",
         ),
     ):
         bad = json.loads(json.dumps(good_app))

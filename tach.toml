@@ -64,7 +64,7 @@ depends_on = ["engineering_ci._io", "engineering_ci._paths"]
 
 [[modules]]
 path = "engineering_ci.configuration.selection"
-depends_on = ["engineering_ci.authority.records", "engineering_ci.check_contract", "engineering_ci.configuration.binding", "engineering_ci.configuration.wire", "engineering_ci.dependency.contract", "engineering_ci.hygiene", "engineering_ci.identity.digest", "engineering_ci.identity.wire_types"]
+depends_on = ["engineering_ci.authority.records", "engineering_ci.check_contract", "engineering_ci.configuration.binding", "engineering_ci.configuration.wire", "engineering_ci.dependency.contract", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci.identity.digest", "engineering_ci.identity.wire_types"]
 
 [[modules]]
 path = "engineering_ci.configuration.wire"
