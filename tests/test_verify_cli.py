@@ -78,7 +78,9 @@ def test_verify_preserves_native_output_and_completion(
         ("lefthook", "version"): b"2.2.2\n",
         ("lefthook", "dump", "--format", "json"): config,
     }
-    monkeypatch.setattr(verify.subprocess, "check_output", _check_output_from_map(outputs))
+    monkeypatch.setattr(
+        verify.subprocess, "check_output", _check_output_from_map(outputs)
+    )
     native_outputs = {"stdout": b"raw \xff\r\n", "stderr": b"diagnostic\n"}
 
     def run_git(command, **kwargs):
@@ -121,7 +123,9 @@ def test_interrupted_verify_has_no_completed_receipt(tmp_path, monkeypatch, caps
         ("lefthook", "version"): b"2.2.2\n",
         ("lefthook", "dump", "--format", "json"): b'{"verify":{}}\n',
     }
-    monkeypatch.setattr(verify.subprocess, "check_output", _check_output_from_map(outputs))
+    monkeypatch.setattr(
+        verify.subprocess, "check_output", _check_output_from_map(outputs)
+    )
 
     def run_git(command, **kwargs):
         assert command[0] == "git"
@@ -348,7 +352,9 @@ def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys
         ("lefthook", "version"): b"2.2.2\n",
         ("lefthook", "dump", "--format", "json"): b'{"pre-commit":{}}\n',
     }
-    monkeypatch.setattr(verify.subprocess, "check_output", _check_output_from_map(outputs))
+    monkeypatch.setattr(
+        verify.subprocess, "check_output", _check_output_from_map(outputs)
+    )
     monkeypatch.setattr(
         verify.subprocess,
         "run",

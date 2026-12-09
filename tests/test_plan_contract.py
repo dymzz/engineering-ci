@@ -409,7 +409,9 @@ def test_optional_legacy_snapshot_keeps_the_existing_binding_default(
         from subprocess import CompletedProcess
 
         if args[:2] == ("rev-parse", "--show-toplevel"):
-            return CompletedProcess(args=("git", *args), returncode=128, stdout="", stderr="")
+            return CompletedProcess(
+                args=("git", *args), returncode=128, stdout="", stderr=""
+            )
         raise AssertionError(f"unexpected git call: {args}")
 
     monkeypatch.setattr(execution.selection, "_git", _no_enclosing_toplevel)
