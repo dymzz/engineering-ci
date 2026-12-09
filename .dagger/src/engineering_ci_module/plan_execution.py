@@ -1232,15 +1232,16 @@ async def _execute_dag(
             seen_consumer_objects = set()
 
             def record_data_failure(producer_ref, edge_item, reason_code, extra=None):
+                blocked, failure, _closure = dependency_contract.project_blocked_edge(
+                    producer_ref=producer_ref,
+                    consumer_ref=edge_item.get("consumer_ref"),
+                    output_ref=edge_item.get("output_ref"),
+                    reason=reason_code,
+                    data=True,
+                    extra=extra,
+                )
                 block_reasons.append(reason_code)
-                blocked_by.append({"producer_ref": producer_ref, "reason": reason_code})
-                failure = {
-                    "producer_ref": producer_ref,
-                    "output_ref": edge_item.get("output_ref"),
-                    "reason": reason_code,
-                }
-                if extra:
-                    failure.update(extra)
+                blocked_by.append(blocked)
                 data_failures.append(failure)
 
             for edge, producer_out in zip(edges, upstream, strict=True):
@@ -1273,18 +1274,17 @@ async def _execute_dag(
                     and p_ref["kind"] != "prerequisite_action"
                 ):
                     reason = "data_check_producer_unsupported"
-                    record_data_failure(p_ref, edge, reason)
-                    closure_records.append(
-                        {
-                            "producer_ref": p_ref,
-                            "consumer_ref": edge["consumer_ref"],
-                            "output_ref": edge.get("output_ref"),
-                            "verified": False,
-                            "reason": reason,
-                            "sha256": None,
-                            "materialized_files": [],
-                        }
+                    _blocked, _failure, closure = (
+                        dependency_contract.project_blocked_edge(
+                            producer_ref=p_ref,
+                            consumer_ref=edge["consumer_ref"],
+                            output_ref=edge.get("output_ref"),
+                            reason=reason,
+                            data=True,
+                        )
                     )
+                    record_data_failure(p_ref, edge, reason)
+                    closure_records.append(closure)
                     continue
                 producer_root = (
                     execution.producer_artifact_root(artifact_root, p_ref)

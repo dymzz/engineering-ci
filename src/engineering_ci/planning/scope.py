@@ -820,12 +820,18 @@ def _normalize_native_tach_map(
             return None
         raw_entries.append((key, tuple(dependents)))
     owners: dict[str, str] = {}
-    for key, _deps in raw_entries:
-        norm_key = _normalized(key)
-        prior = owners.get(norm_key)
-        if prior is not None and prior != key:
+
+    def _claim(raw: str) -> bool:
+        norm = _normalized(raw)
+        prior = owners.get(norm)
+        if prior is not None and prior != raw:
+            return False
+        owners[norm] = raw
+        return True
+
+    for key, dependents in raw_entries:
+        if not _claim(key) or any(not _claim(item) for item in dependents):
             return None
-        owners[norm_key] = key
     normalized: dict[str, tuple[str, ...]] = {}
     for key, dependents in raw_entries:
         norm_key = _normalized(key)

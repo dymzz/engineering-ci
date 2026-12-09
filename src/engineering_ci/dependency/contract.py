@@ -534,6 +534,42 @@ def artifact_paths_overlap(first: str, second: str, *, casefold: bool = False) -
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+def project_blocked_edge(
+    *,
+    producer_ref: Mapping[str, Any],
+    consumer_ref: Mapping[str, Any] | None,
+    output_ref: Mapping[str, Any] | None,
+    reason: str,
+    data: bool = False,
+    extra: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Shared blocked-by, data-failure and unverified-closure facts.
+
+    Host and Dagger keep their own materialization. This is only the common
+    projection of one failed pre-execution edge.
+    """
+    blocked_by = {"producer_ref": producer_ref, "reason": reason}
+    if not data:
+        return blocked_by, None, None
+    failure: dict[str, Any] = {
+        "producer_ref": producer_ref,
+        "output_ref": output_ref,
+        "reason": reason,
+    }
+    if extra:
+        failure.update(extra)
+    closure = {
+        "producer_ref": producer_ref,
+        "consumer_ref": consumer_ref,
+        "output_ref": output_ref,
+        "verified": False,
+        "reason": reason,
+        "sha256": None,
+        "materialized_files": [],
+    }
+    return blocked_by, failure, closure
+
+
 def admit_artifact_path(
     seen_paths: Mapping[str, str],
     rel: str,

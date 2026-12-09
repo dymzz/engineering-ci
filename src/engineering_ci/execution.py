@@ -6611,26 +6611,19 @@ def _execute_with_dependencies(
                     and p_kind != "prerequisite_action"
                 ):
                     reason = "data_check_producer_unsupported"
+                    blocked, failure, closure = (
+                        dependency_contract.project_blocked_edge(
+                            producer_ref=p_ref,
+                            consumer_ref=edge["consumer_ref"],
+                            output_ref=edge.get("output_ref"),
+                            reason=reason,
+                            data=True,
+                        )
+                    )
                     block_reasons.append(reason)
-                    blocked_by.append({"producer_ref": p_ref, "reason": reason})
-                    data_failures.append(
-                        {
-                            "producer_ref": p_ref,
-                            "output_ref": edge.get("output_ref"),
-                            "reason": reason,
-                        }
-                    )
-                    closure_records.append(
-                        {
-                            "producer_ref": p_ref,
-                            "consumer_ref": edge["consumer_ref"],
-                            "output_ref": edge.get("output_ref"),
-                            "verified": False,
-                            "reason": reason,
-                            "sha256": None,
-                            "materialized_files": [],
-                        }
-                    )
+                    blocked_by.append(blocked)
+                    data_failures.append(failure)
+                    closure_records.append(closure)
                     continue
                 if p_kind == "prerequisite_action":
                     producer_res = ensure_prereq(p_name)
@@ -6656,34 +6649,35 @@ def _execute_with_dependencies(
                                 paths_overlap=_artifact_paths_overlap,
                             )
                             if conflict is not None:
+                                blocked, failure, _closure = (
+                                    dependency_contract.project_blocked_edge(
+                                        producer_ref=p_ref,
+                                        consumer_ref=edge["consumer_ref"],
+                                        output_ref=edge.get("output_ref"),
+                                        reason=conflict,
+                                        data=True,
+                                    )
+                                )
                                 block_reasons.append(conflict)
-                                blocked_by.append(
-                                    {
-                                        "producer_ref": p_ref,
-                                        "reason": conflict,
-                                    }
-                                )
-                                data_failures.append(
-                                    {
-                                        "producer_ref": p_ref,
-                                        "output_ref": edge.get("output_ref"),
-                                        "reason": conflict,
-                                    }
-                                )
+                                blocked_by.append(blocked)
+                                data_failures.append(failure)
                                 continue
                             seen_paths[rel] = str(producer_root)
                             files.append((producer_root, rel, kind))
                 if not ok:
-                    block_reasons.append(reason)
-                    blocked_by.append({"producer_ref": p_ref, "reason": reason})
-                    if edge.get("dependency_kind") == "data":
-                        data_failures.append(
-                            {
-                                "producer_ref": p_ref,
-                                "output_ref": edge.get("output_ref"),
-                                "reason": reason,
-                            }
+                    blocked, failure, _closure = (
+                        dependency_contract.project_blocked_edge(
+                            producer_ref=p_ref,
+                            consumer_ref=edge["consumer_ref"],
+                            output_ref=edge.get("output_ref"),
+                            reason=reason,
+                            data=edge.get("dependency_kind") == "data",
                         )
+                    )
+                    block_reasons.append(reason)
+                    blocked_by.append(blocked)
+                    if failure is not None:
+                        data_failures.append(failure)
             if data_failures:
                 consumer_ref = dependency_contract.consumer_ref_from_key(consumer_key)
                 delivery = report.setdefault(

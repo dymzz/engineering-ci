@@ -1659,6 +1659,20 @@ def test_group_c_read_changeset_explicit_facts_and_consumer_path(tmp_path):
     cs_missing = execution._changeset_from_plan(missing_status, tmp_path)
     assert cs_missing.complete is False
     assert cs_missing.error == "plan_git_comparison_status_missing"
+    # Historical Plan schema 1 is still read by the same changeset reader.
+    # It may treat baseline + changed_paths as complete. Current plans may not.
+    historical_v1 = {
+        "schema_version": 1,
+        "git": {
+            "snapshot": "commit",
+            "base_commit": "a" * 40,
+            "head_commit": "b" * 40,
+            "changed_paths": ["src/pkg/core.py"],
+        },
+    }
+    cs_v1 = execution._changeset_from_plan(historical_v1, tmp_path)
+    assert cs_v1.complete is True
+    assert cs_v1.error is None
     scopes_missing = hygiene_mod.check_applicability(cs_missing, hyg_cfg, root=tmp_path)
     assert all(item["status"] == "unknown" for item in scopes_missing.values())
 
@@ -1753,6 +1767,26 @@ def test_p3_single_profile_parse_and_single_odb_replay_in_verify_plan_projection
     result = planning_verification.verify_plan_projection(multi_plan, root=repo)
     assert result["status"] == "verified"
     assert replay_calls == 1
+
+
+def test_native_map_rejects_distinct_raw_paths_that_normalize_together():
+    merged = planning_scope._normalize_native_tach_map(
+        json.dumps({r"src\pkg\core.py": [r"src\pkg\app.py"]})
+    )
+    assert merged == {"src/pkg/core.py": ("src/pkg/app.py",)}
+    collided = planning_scope._normalize_native_tach_map(
+        json.dumps(
+            {
+                "src/pkg/core.py": [r"src\pkg\app.py"],
+                r"src\pkg\core.py": ["src/pkg/extra.py"],
+            }
+        )
+    )
+    assert collided is None
+    key_versus_dependent = planning_scope._normalize_native_tach_map(
+        json.dumps({"src/pkg/core.py": [r"src\pkg\core.py"]})
+    )
+    assert key_versus_dependent is None
 
 
 def test_failed_native_reobservation_does_not_restore_prior_success(
