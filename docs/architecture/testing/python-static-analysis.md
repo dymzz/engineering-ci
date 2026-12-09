@@ -42,10 +42,14 @@ the consumer's.
 
 The consumer's `pyproject.toml`, `uv.lock` and source files are never written.
 
-For repository test duplication audits, the existing Pylint R0801 function can
-scan `tests` together so cross-file candidates remain visible. The native report
-identifies candidates for review. Test fixtures and distinct contract assertions
-still need an explicit consolidation decision.
+For repository test duplication audits, the existing Pylint R0801 function scans
+`tests` with `min-similarity-lines=4` and no ignore paths. That is this
+repository's audit scope. `python_pylint` stays a generic command: an omitted
+scan path still means `src`, which is the public default and not this audit.
+`duplicate_a` and `duplicate_b` stay the intentional R0801 positive. An empty
+scan and a file Pylint itself skips stay native exit 0 and `[]`. The stored
+report identifies candidates. Same witness data is shared. Different
+authorization, phase, or failure assertions stay separate.
 
 ```sh
 dagger api call python-pylint --python-version=3.14 --scan-paths=tests
