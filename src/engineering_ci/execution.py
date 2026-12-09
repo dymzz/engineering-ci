@@ -756,7 +756,11 @@ def _run_hygiene_checks(
         else checks
     )
     run_config = dataclasses.replace(config, checks=remaining, tach=effective_tach)
-    run_kwargs = {"root": root, "runner": runner or hygiene._run}
+    run_kwargs = {
+        "root": root,
+        "runner": runner or hygiene._run,
+        "config_ref": dict(config_input) if isinstance(config_input, dict) else None,
+    }
     if code_prefixes is not None:
         run_kwargs["code_prefixes"] = code_prefixes
     ws_before = None
@@ -1499,10 +1503,15 @@ def edge_node_key(ref):
     return dependency_contract.node_key(ref)
 
 
-def pre_execution_edges(plan):
+def pre_execution_edge_index(plan):
+    """Index pre-execution edges once for a Plan; reuse across Host DAG walks."""
     return dependency_contract.index_pre_execution_edges(
         plan, error_type=ExecutionError
-    ).incoming_lists()
+    )
+
+
+def pre_execution_edges(plan):
+    return pre_execution_edge_index(plan).incoming_lists()
 
 
 def artifact_target_paths(files):
@@ -1522,10 +1531,9 @@ def artifact_target_paths(files):
 
 
 def _artifact_paths_overlap(first, second):
-    a, b = first.rstrip("/"), second.rstrip("/")
-    if os.name == "nt":
-        a, b = a.casefold(), b.casefold()
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+    return dependency_contract.artifact_paths_overlap(
+        first, second, casefold=os.name == "nt"
+    )
 
 
 def artifact_directory_id(root):
@@ -2965,13 +2973,11 @@ def verify_producer_artifact_handoff(
         )
         p_root = str(verified["producer_root"])
         rel = verified["rel"]
-        if rel in seen_paths and seen_paths[rel] != p_root:
-            raise ExecutionError("data_artifact_conflict")
-        if any(
-            _artifact_paths_overlap(rel, existing) and owner != p_root
-            for existing, owner in seen_paths.items()
-        ):
-            raise ExecutionError("data_artifact_conflict")
+        conflict = dependency_contract.admit_artifact_path(
+            seen_paths, rel, p_root, paths_overlap=_artifact_paths_overlap
+        )
+        if conflict is not None:
+            raise ExecutionError(conflict)
         seen_paths[rel] = p_root
         closures.append(verified["closure"])
         artifact_tuples.append((verified["producer_root"], rel, verified["kind"]))
@@ -4588,11 +4594,14 @@ def _verify_pre_execution_prerequisites(
                 return None, None, reason or "pre_execution_prerequisite_unproven"
             for obj in closure.get("materialized_objects") or ():
                 rel = obj["path"]
-                if (rel in seen_paths and seen_paths[rel] != str(p_root)) or any(
-                    _artifact_paths_overlap(rel, existing) and owner != str(p_root)
-                    for existing, owner in seen_paths.items()
-                ):
-                    return None, None, "data_artifact_conflict"
+                conflict = dependency_contract.admit_artifact_path(
+                    seen_paths,
+                    rel,
+                    str(p_root),
+                    paths_overlap=_artifact_paths_overlap,
+                )
+                if conflict is not None:
+                    return None, None, conflict
                 seen_paths[rel] = str(p_root)
                 verified_files.append((p_root, rel, obj["kind"]))
             gen_refs = generated_input_refs([closure], consumer_ref)
@@ -6552,6 +6561,7 @@ def _execute_with_dependencies(
     admitted_external_targets=None,
     workflow_source_authority=None,
     produced_artifacts_dir=None,
+    edge_index=None,
 ):
     chosen = plan["selection"]
     tests = tuple(chosen["tests"])
@@ -6559,7 +6569,9 @@ def _execute_with_dependencies(
     selected = _selected_checks(plan)
     prerequisites = list(chosen.get("prerequisites", []))
     selected_by_name = {item.get("name"): item for item in selected}
-    incoming = pre_execution_edges(plan)
+    if edge_index is None:
+        edge_index = pre_execution_edge_index(plan)
+    incoming = edge_index.incoming_lists()
     prereq_cache = {}
     check_cache = {}
     script_cache = {}
@@ -6633,41 +6645,27 @@ def _execute_with_dependencies(
                         for obj in closure.get("materialized_objects") or ():
                             rel = obj["path"]
                             kind = obj["kind"]
-                            if rel in seen_paths and seen_paths[rel] != str(
-                                producer_root
-                            ):
-                                block_reasons.append("data_artifact_conflict")
+                            conflict = dependency_contract.admit_artifact_path(
+                                seen_paths,
+                                rel,
+                                str(producer_root)
+                                if producer_root is not None
+                                else None,
+                                paths_overlap=_artifact_paths_overlap,
+                            )
+                            if conflict is not None:
+                                block_reasons.append(conflict)
                                 blocked_by.append(
                                     {
                                         "producer_ref": p_ref,
-                                        "reason": "data_artifact_conflict",
+                                        "reason": conflict,
                                     }
                                 )
                                 data_failures.append(
                                     {
                                         "producer_ref": p_ref,
                                         "output_ref": edge.get("output_ref"),
-                                        "reason": "data_artifact_conflict",
-                                    }
-                                )
-                                continue
-                            if any(
-                                _artifact_paths_overlap(rel, existing)
-                                and owner != str(producer_root)
-                                for existing, owner in seen_paths.items()
-                            ):
-                                block_reasons.append("data_artifact_conflict")
-                                blocked_by.append(
-                                    {
-                                        "producer_ref": p_ref,
-                                        "reason": "data_artifact_conflict",
-                                    }
-                                )
-                                data_failures.append(
-                                    {
-                                        "producer_ref": p_ref,
-                                        "output_ref": edge.get("output_ref"),
-                                        "reason": "data_artifact_conflict",
+                                        "reason": conflict,
                                     }
                                 )
                                 continue
@@ -7369,7 +7367,8 @@ def execute(
         report["reason"] = bind_reason
         return report
     actions = _prerequisite_actions(plan, prerequisite_actions)
-    if pre_execution_edges(plan):
+    edge_index = pre_execution_edge_index(plan)
+    if edge_index:
         _execute_with_dependencies(
             plan,
             root=root,
@@ -7388,6 +7387,7 @@ def execute(
             admitted_external_targets=admitted_external_targets,
             workflow_source_authority=workflow_source_authority,
             produced_artifacts_dir=produced_artifacts_dir,
+            edge_index=edge_index,
         )
         return _finalize_report(report, plan=plan, root=root)
 

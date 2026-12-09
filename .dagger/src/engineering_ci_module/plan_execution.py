@@ -1102,6 +1102,7 @@ async def _execute_dag(
     python_version,
     weaver_config,
     exported_content_id,
+    edge_index=None,
 ):
     """Map v2 pre_execution_pass and data edges directly onto async Dagger work."""
     import tempfile
@@ -1112,12 +1113,15 @@ async def _execute_dag(
     from pathlib import Path
 
     from engineering_ci import execution, selection
+    from engineering_ci.dependency import contract as dependency_contract
 
     chosen = value.get("selection") or {}
     targets = chosen.get("tests") or []
     framework = chosen.get("framework", "unittest")
     actions = execution._prerequisite_actions(value, None)
-    incoming = execution.pre_execution_edges(value)
+    if edge_index is None:
+        edge_index = execution.pre_execution_edge_index(value)
+    incoming = edge_index.incoming_lists()
     weaver_checks = {"weaver_registry", "weaver_live", "weaver_terminal"}
     host_checks = [
         item for item in selected_checks if item.get("name") not in weaver_checks
@@ -1299,21 +1303,16 @@ async def _execute_dag(
                         for obj in closure.get("materialized_objects") or ():
                             rel = obj["path"]
                             kind = obj["kind"]
-                            if rel in seen_paths and seen_paths[rel] != str(
-                                producer_root
-                            ):
-                                record_data_failure(
-                                    p_ref, edge, "data_artifact_conflict"
-                                )
-                                continue
-                            if any(
-                                execution._artifact_paths_overlap(rel, existing)
-                                and owner != str(producer_root)
-                                for existing, owner in seen_paths.items()
-                            ):
-                                record_data_failure(
-                                    p_ref, edge, "data_artifact_conflict"
-                                )
+                            conflict = dependency_contract.admit_artifact_path(
+                                seen_paths,
+                                rel,
+                                str(producer_root)
+                                if producer_root is not None
+                                else None,
+                                paths_overlap=execution._artifact_paths_overlap,
+                            )
+                            if conflict is not None:
+                                record_data_failure(p_ref, edge, conflict)
                                 continue
                             (outcome,) = await asyncio.gather(
                                 ensure_materialized(producer_root, rel, kind),
@@ -2017,7 +2016,8 @@ async def execute(
                 "directory": exported_directory,
             },
         }
-        if execution.pre_execution_edges(value):
+        edge_index = execution.pre_execution_edge_index(value)
+        if edge_index:
             report, artifacts, mutated = await _execute_dag(
                 module,
                 source,
@@ -2030,6 +2030,7 @@ async def execute(
                 python_version,
                 weaver_config,
                 exported_content_id,
+                edge_index=edge_index,
             )
             if mutated:
                 return make_result(report, artifacts)

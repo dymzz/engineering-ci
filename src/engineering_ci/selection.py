@@ -280,6 +280,8 @@ def _digest(path):
 
 
 def _tach_check(root, config, changes):
+    from engineering_ci import native_checks
+
     if changes.snapshot == "index":
         refusal = index_source_refusal(
             root, changes.execution_tree, index_file=changes.index_file
@@ -288,6 +290,8 @@ def _tach_check(root, config, changes):
         refusal = worktree_tree_refusal(root, changes.execution_tree)
     else:
         refusal = None
+    tach_sha = _digest(root / config.tach)
+    source_tree = changes.execution_tree or changes.tree
     if refusal:
         return {
             "status": "refused",
@@ -295,18 +299,24 @@ def _tach_check(root, config, changes):
             "stdout": "",
             "stderr": f"execution refused: {refusal}",
             "reason": refusal,
-            "tach_sha256": _digest(root / config.tach),
-            "source_tree": changes.execution_tree or changes.tree,
+            "tach_sha256": tach_sha,
+            "source_tree": source_tree,
             "snapshot": changes.snapshot,
         }
+    argv = [*planning_scope.LOCKED_TACH_ARGV, "check"]
+    bound = native_checks.resolve_native_check_input(
+        "tach",
+        changes,
+        root=root,
+        executable=argv[0],
+        argv=argv,
+        config_ref={"path": config.tach, "sha256": tach_sha},
+    )
     try:
         result = subprocess.run(
-            ["tach", "check"],
+            list(bound.argv),
             cwd=root,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             check=False,
         )
     except FileNotFoundError:
@@ -315,18 +325,55 @@ def _tach_check(root, config, changes):
             "exit_code": 127,
             "stdout": "",
             "stderr": "tach not found",
-            "tach_sha256": _digest(root / config.tach),
-            "source_tree": changes.execution_tree or changes.tree,
+            "tach_sha256": tach_sha,
+            "source_tree": source_tree,
             "snapshot": changes.snapshot,
+            "native_check_input": {
+                "source_tree": bound.source_tree,
+                "config_ref": bound.config_ref,
+                "argv": list(bound.argv),
+                "executable": bound.executable,
+            },
         }
+    raw_stdout = result.stdout or b""
+    raw_stderr = result.stderr or b""
+    stdout_text = raw_stdout.decode("utf-8", errors="replace")
+    stderr_text = raw_stderr.decode("utf-8", errors="replace")
+    summary = native_checks.reduce_native_diagnostics(
+        "tach",
+        exit_code=result.returncode,
+        finding_exit_codes=(),
+        unavailable_exit_codes=(127,),
+        require_findings_on_finding_exit=False,
+        forbid_findings_on_zero=False,
+        failure_reason="tach_check_failed",
+        unavailable_reason="tool_unavailable",
+    )
+    if summary.outcome == "clean":
+        status = "passed"
+    elif summary.outcome == "unavailable":
+        status = "unavailable"
+    else:
+        status = "failed"
     return {
-        "status": "passed" if result.returncode == 0 else "failed",
+        "status": status,
         "exit_code": result.returncode,
-        "stdout": result.stdout[-4000:],
-        "stderr": result.stderr[-4000:],
-        "tach_sha256": _digest(root / config.tach),
-        "source_tree": changes.execution_tree or changes.tree,
+        "stdout": stdout_text[-4000:],
+        "stderr": stderr_text[-4000:],
+        "stdout_sha256": "sha256:" + hashlib.sha256(raw_stdout).hexdigest(),
+        "stderr_sha256": "sha256:" + hashlib.sha256(raw_stderr).hexdigest(),
+        "tach_sha256": tach_sha,
+        "source_tree": source_tree,
         "snapshot": changes.snapshot,
+        "locked_tach_version": planning_scope.LOCKED_TACH_VERSION,
+        "native_check_input": {
+            "source_tree": bound.source_tree,
+            "config_ref": bound.config_ref,
+            "argv": list(bound.argv),
+            "executable": bound.executable,
+            "changed_paths": list(bound.changed_paths),
+            "complete": bound.complete,
+        },
     }
 
 
@@ -1243,7 +1290,9 @@ def _host_pytest_targets(
         base_lookup = actual_lookup
     live_lookup = _pytest_source_lookup(root, None)
     intents = planning_scope.resolve_target_intents(
-        targets, declared_outputs=delivered_outputs
+        targets,
+        lookup=actual_lookup,
+        declared_outputs=delivered_outputs,
     )
     bindings = planning_scope.bind_test_targets(
         intents,
@@ -1533,7 +1582,12 @@ def main(argv=None):
     parser.add_argument(
         "--validate-tach",
         action="store_true",
-        help="Run native tach check and bind its result to a --json plan",
+        help="Run locked native tach check and bind its result to a --json plan",
+    )
+    parser.add_argument(
+        "--use-native-tach",
+        action="store_true",
+        help="Observe locked Tach map for impact selection (same as CI Plan composition)",
     )
     parser.add_argument(
         "--junit",
@@ -1597,11 +1651,13 @@ def main(argv=None):
         config = preloaded_config or load_config(config_path)
     except SelectionError as error:
         parser.exit(1, f"selection rejected: {error.code}\n")
+    use_native_tach = bool(args.use_native_tach or args.validate_tach)
     selection = select(
         changes,
         config,
         root=root,
         full=args.full,
+        use_native_tach=use_native_tach,
     )
     if args.json:
         try:
@@ -1614,6 +1670,7 @@ def main(argv=None):
                 if args.validate_tach
                 else None,
                 effective_profile_path=args.effective_profile,
+                use_native_tach=use_native_tach,
             )
         except expected_checks.ExpectedError as error:
             parser.exit(1, f"effective profile rejected: {error.code}\n")

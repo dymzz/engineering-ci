@@ -703,7 +703,7 @@ def test_m4_v06_tach_native_map_closure_and_shared_graph_identity(
     )
     assert plan_payload["inputs"]["tach"]["tool_version"] == "0.35.3"
     assert plan_payload["generator"]["tach_sha256"] == sel.impact_graph.tach_sha256
-    plan_contract.validate(plan_payload, root=repo)
+    plan_contract.validate(plan_payload, root=repo, tach_runner=fake_tach_runner)
 
 
 def test_ip02_c1_compose_and_read_ci_plan_bundle_and_tamper_refusal(tmp_path):
@@ -1139,7 +1139,41 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
     assert "tests.test_live_only" not in plan_payload["inputs"]["tach"]["all_tests"]
     assert plan_payload["inputs"]["tach"]["graph_status"] == "native_tach"
     assert plan_payload["inputs"]["tach"]["source_origin"] == "git_materialized_tree"
-    plan_contract.validate(plan_payload, root=repo)
+    plan_contract.validate(plan_payload, root=repo, tach_runner=runner)
+
+    # Independent single-Source verifier refuses a forged native graph that stays
+    # internally digest-consistent but does not match Source re-observation.
+    tampered_single = json.loads(json.dumps(plan_payload))
+    fake_modules = ["pkg.forged"]
+    fake_reverse = {"pkg.forged": []}
+    fake_file_reverse = {"src/pkg/forged.py": []}
+    tach_in = tampered_single["inputs"]["tach"]
+    tach_in["modules"] = fake_modules
+    tach_in["reverse"] = fake_reverse
+    tach_in["file_reverse"] = fake_file_reverse
+    tach_in["module_graph_digest"] = planning_scope.tach_graph_digest(
+        fake_modules, fake_reverse
+    )
+    tach_in["file_graph_digest"] = planning_scope.tach_file_graph_digest(
+        fake_file_reverse
+    )
+    tach_in["graph_digest"] = planning_scope.effective_tach_graph_digest(
+        status="native_tach",
+        modules=fake_modules,
+        reverse=fake_reverse,
+        file_reverse=fake_file_reverse,
+        source_roots=tach_in.get("source_roots") or (),
+        exclude=tach_in.get("exclude") or (),
+        tach_sha256=tach_in.get("sha256"),
+        tool_version=tach_in.get("tool_version"),
+    )
+    with pytest.raises(
+        (planning_verification.PlanVerificationError, plan_contract.PlanError),
+        match="tach_graph_digest_mismatch|tach_graph_observation_mismatch",
+    ):
+        planning_verification.validate_plan(
+            tampered_single, root=repo, tach_runner=runner
+        )
 
     # Same module graph with two distinct file graphs MUST yield distinct digests!
     file_rev_a = {"src/pkg/core.py": ["src/pkg/app.py"]}
@@ -1167,7 +1201,7 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
     tampered = json.loads(json.dumps(plan_payload))
     tampered["inputs"]["tach"]["file_reverse"]["src/pkg/core.py"] = []
     with pytest.raises(plan_contract.PlanError, match="inputs_invalid"):
-        plan_contract.validate(tampered, root=repo)
+        plan_contract.validate(tampered, root=repo, tach_runner=runner)
 
 
 def test_group_a_native_tach_fail_closed_config_path_and_exact_direct_test_dependents(

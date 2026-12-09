@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -318,7 +319,9 @@ def _tool(
     changes=None,
     full=False,
     generated_input_paths=(),
+    config_ref=None,
 ):
+    bound_input = None
     if changes is not None:
         bound_input = native_checks.resolve_native_check_input(
             name,
@@ -328,6 +331,7 @@ def _tool(
             executable=str(argv[0]),
             argv=argv,
             generated_input_paths=generated_input_paths,
+            config_ref=config_ref,
         )
         run_argv = list(bound_input.argv)
         executable = bound_input.executable or str(argv[0])
@@ -348,20 +352,53 @@ def _tool(
         unavailable_reason="tool_unavailable",
         failure_reason=failure_reason,
     )
+
+    def _with_binding(payload):
+        if bound_input is None:
+            return payload
+        payload["native_check_input"] = {
+            "check_name": bound_input.check_name,
+            "source_tree": bound_input.source_tree,
+            "config_ref": bound_input.config_ref,
+            "executable": bound_input.executable,
+            "argv": list(bound_input.argv),
+            "changed_paths": list(bound_input.changed_paths),
+            "deleted_paths": list(bound_input.deleted_paths),
+            "generated_input_paths": list(bound_input.generated_input_paths),
+            "complete": bound_input.complete,
+            "full": bound_input.full,
+        }
+        return payload
+
     if summary.outcome == "clean":
-        return _result(
-            name,
-            "passed",
-            exit_code=0,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            executable=executable,
-            observation=observation,
+        return _with_binding(
+            _result(
+                name,
+                "passed",
+                exit_code=0,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                executable=executable,
+                observation=observation,
+            )
         )
     if summary.outcome == "advisory":
-        return _result(
+        return _with_binding(
+            _result(
+                name,
+                "advisory",
+                exit_code=summary.exit_code,
+                reason=summary.reason,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                executable=executable,
+                observation=observation,
+            )
+        )
+    return _with_binding(
+        _result(
             name,
-            "advisory",
+            "failed",
             exit_code=summary.exit_code,
             reason=summary.reason,
             stdout=result.stdout,
@@ -369,15 +406,6 @@ def _tool(
             executable=executable,
             observation=observation,
         )
-    return _result(
-        name,
-        "failed",
-        exit_code=summary.exit_code,
-        reason=summary.reason,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        executable=executable,
-        observation=observation,
     )
 
 
@@ -1083,7 +1111,18 @@ def _forwarding(candidates, changes, root, runner):
     return result("passed")
 
 
-def _docs(paths, tracked, changes, root, runner, config, full, *, inventory_ok=True):
+def _docs(
+    paths,
+    tracked,
+    changes,
+    root,
+    runner,
+    config,
+    full,
+    *,
+    inventory_ok=True,
+    config_ref=None,
+):
     changed_docs = _changed_documents(set(paths), config)
     removed = any(not (root / path).exists() for path in paths)
     if not (full or changed_docs or removed):
@@ -1112,10 +1151,13 @@ def _docs(paths, tracked, changes, root, runner, config, full, *, inventory_ok=T
         changes=changes,
         full=full,
         generated_input_paths=getattr(changes, "generated_paths", ()),
+        config_ref=config_ref,
     )
 
 
-def _vulture(root, runner, config, code_changed, *, changes=None, full=False):
+def _vulture(
+    root, runner, config, code_changed, *, changes=None, full=False, config_ref=None
+):
     if not code_changed:
         return _result("vulture", "not_applicable", reason="no_code_changes")
     argv = [
@@ -1134,10 +1176,21 @@ def _vulture(root, runner, config, code_changed, *, changes=None, full=False):
         finding_reason="vulture_findings",
         changes=changes,
         full=full,
+        config_ref=config_ref,
     )
 
 
-def _tach(paths, root, runner, config, code_changed, *, changes=None, full=False):
+def _tach(
+    paths,
+    root,
+    runner,
+    config,
+    code_changed,
+    *,
+    changes=None,
+    full=False,
+    config_ref=None,
+):
     if not code_changed:
         return _result("tach", "not_applicable", reason="no_code_changes")
     if not (root / config.tach.path).is_file():
@@ -1156,10 +1209,13 @@ def _tach(paths, root, runner, config, code_changed, *, changes=None, full=False
         failure_reason="tach_check_failed",
         changes=changes,
         full=full,
+        config_ref=config_ref,
     )
 
 
-def _tach_external(root, runner, config, applicable, *, changes=None, full=False):
+def _tach_external(
+    root, runner, config, applicable, *, changes=None, full=False, config_ref=None
+):
     if not applicable:
         return _result("tach_external", "not_applicable", reason="no_code_changes")
     if not (root / config.tach.path).is_file():
@@ -1176,12 +1232,30 @@ def _tach_external(root, runner, config, applicable, *, changes=None, full=False
         failure_reason="tach_external_failed",
         changes=changes,
         full=full,
+        config_ref=config_ref,
     )
 
 
-def run(changes, config, *, root, runner=_run, full=False, code_prefixes=None):
+def run(
+    changes,
+    config,
+    *,
+    root,
+    runner=_run,
+    full=False,
+    code_prefixes=None,
+    config_ref=None,
+):
     """Run the configured checks once and return native evidence."""
     root = Path(root)
+    bound_config_ref = (
+        dict(config_ref)
+        if isinstance(config_ref, Mapping)
+        else {
+            "schema_version": config.schema_version,
+            "tach_path": config.tach.path,
+        }
+    )
     paths = [str(path) for path in changes.paths]
     generated = sorted(
         {
@@ -1263,22 +1337,44 @@ def run(changes, config, *, root, runner=_run, full=False, code_prefixes=None):
                     config,
                     full,
                     inventory_ok=inventory_ok,
+                    config_ref=bound_config_ref,
                 )
             )
         elif name == "vulture":
             results.append(
-                _vulture(root, runner, config, applicable, changes=changes, full=full)
+                _vulture(
+                    root,
+                    runner,
+                    config,
+                    applicable,
+                    changes=changes,
+                    full=full,
+                    config_ref=bound_config_ref,
+                )
             )
         elif name == "tach":
             results.append(
                 _tach(
-                    paths, root, runner, config, applicable, changes=changes, full=full
+                    paths,
+                    root,
+                    runner,
+                    config,
+                    applicable,
+                    changes=changes,
+                    full=full,
+                    config_ref=bound_config_ref,
                 )
             )
         elif name == "tach_external":
             results.append(
                 _tach_external(
-                    root, runner, config, applicable, changes=changes, full=full
+                    root,
+                    runner,
+                    config,
+                    applicable,
+                    changes=changes,
+                    full=full,
+                    config_ref=bound_config_ref,
                 )
             )
     report["checks"] = results

@@ -1957,6 +1957,44 @@ def _validate_dependency_v2(
             raise error_type("dependency_kind_unsupported")
         if dependency_contract.KIND_SEMANTIC[kind] not in semantics:
             raise error_type("dependency_semantics_unsupported")
+        # Shared base wire grammar with Config parse_edges (same helper).
+        shape_edge: dict[str, Any] = {
+            "dependency_kind": kind,
+            "producer_ref": edge.get("producer_ref"),
+            "consumer_ref": edge.get("consumer_ref"),
+        }
+        if "requires_pass" in edge:
+            shape_edge["requires_pass"] = edge["requires_pass"]
+        if "output_ref" in edge:
+            shape_edge["output_ref"] = edge["output_ref"]
+        try:
+            dependency_contract.validate_edge_wire_shape(
+                shape_edge,
+                version=2,
+                allow_policy_only=True,
+                error_type=error_type,
+                kind_code="dependency_kind_unsupported",
+                producer_code=(
+                    "dependency_producer_unsupported"
+                    if kind == "data"
+                    and isinstance(edge.get("producer_ref"), Mapping)
+                    and edge["producer_ref"].get("kind") == "check"
+                    else "dependency_producer_invalid"
+                ),
+                consumer_code="dependency_consumer_unsupported",
+                condition_code="dependency_condition_unsupported",
+            )
+        except error_type as shape_error:
+            # Prefer Plan's output_ref-specific codes for data edges.
+            if (
+                kind == "data"
+                and str(shape_error) == "dependency_condition_unsupported"
+                and "output_ref" in edge
+            ):
+                dependency_contract.validate_output_ref(
+                    edge.get("output_ref"), error_type=error_type
+                )
+            raise
         producer, consumer = edge.get("producer_ref"), edge.get("consumer_ref")
         if not isinstance(producer, dict):
             raise error_type("dependency_producer_invalid")
@@ -2070,6 +2108,82 @@ def _validate_workflow_config_snapshot(
         raise error_type("workflow_config_snapshot_invalid")
 
 
+def _independently_verify_single_source_tach(
+    plan: Mapping[str, Any],
+    *,
+    root: Path | str | None,
+    tach_executable: str | Sequence[str] = "tach",
+    tach_runner: Callable[..., Any] | None = None,
+    error_type: type[ValueError] = PlanVerificationError,
+) -> None:
+    """Re-observe native Tach for a single-Source Plan; refuse producer self-report.
+
+    Multi-ref Plans already replay graphs via per-ref ODB verification. Single
+    Source Plans with ``graph_status=native_tach`` need the same independent
+    observation when a root (and optionally runner) is available.
+    """
+    if root is None:
+        return
+    git = plan.get("git")
+    if not isinstance(git, Mapping) or git.get("snapshot") == "multi":
+        return
+    inputs = plan.get("inputs")
+    tach = inputs.get("tach") if isinstance(inputs, Mapping) else None
+    if not isinstance(tach, Mapping) or tach.get("graph_status") != "native_tach":
+        return
+    tach_path = tach.get("path") if isinstance(tach.get("path"), str) else "tach.toml"
+    # Re-observe the same Source the Plan bound: live worktree stays unbound to a
+    # Tree OID, while commit/index/push Plans re-materialize execution_tree/tree.
+    source_origin = tach.get("source_origin")
+    if source_origin in {"worktree", "materialized_dir"} or git.get("snapshot") in {
+        "worktree",
+        None,
+    }:
+        tree = None
+    else:
+        tree = git.get("execution_tree") or git.get("tree")
+        if not isinstance(tree, str):
+            tree = None
+    src_root = "src"
+    selection_block = plan.get("selection")
+    if isinstance(selection_block, Mapping) and isinstance(
+        selection_block.get("src_root"), str
+    ):
+        src_root = selection_block["src_root"]
+    observed = planning_scope.observe_tach_impact_graph(
+        root,
+        tach_path,
+        src_root=src_root,
+        tree=tree,
+        use_native_cli=True,
+        tach_executable=tach_executable,
+        runner=tach_runner,
+    )
+    # Without an injected runner, tool/env gaps are not independent proof of a
+    # forged graph; structural digest checks above still apply. When observation
+    # succeeds (or a runner is bound), digests and exit must match exactly.
+    if observed.status != "native_tach":
+        if tach_runner is None and observed.native_tach_status in {
+            "unavailable",
+            "version_mismatch",
+            "config_path_unsupported",
+            "materialization_failed",
+        }:
+            return
+        raise error_type("tach_graph_observation_mismatch")
+    if observed.native_exit_code != 0:
+        raise error_type("tach_graph_observation_mismatch")
+    if observed.graph_digest != tach.get("graph_digest"):
+        raise error_type("tach_graph_digest_mismatch")
+    if tach.get(
+        "file_graph_digest"
+    ) is not None and observed.file_graph_digest != tach.get("file_graph_digest"):
+        raise error_type("tach_graph_digest_mismatch")
+    # native_stdout_sha256 is retained on the Plan for artifact identity; re-runs
+    # against the same Source must match graph digests above. Raw stdout bytes can
+    # differ across materialization temp paths.
+
+
 def validate_plan(
     value: Any,
     *,
@@ -2096,6 +2210,13 @@ def validate_plan(
     if not isinstance(framework, str) or framework not in {"pytest", "unittest"}:
         raise error_type("framework_invalid")
     _validate_consumer_fields(value, chosen, git, error_type=error_type)
+    _independently_verify_single_source_tach(
+        value,
+        root=root,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        error_type=error_type,
+    )
     if version == PLAN_VERSION:
         _validate_workflow_config_snapshot(value, chosen, error_type=error_type)
     if "expected_checks" in value:

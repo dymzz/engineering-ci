@@ -2628,10 +2628,12 @@ def _selection_matches_inputs(
 ) -> bool:
     """Return True only when ``candidate`` was produced from the exact same final inputs."""
     expected_cfg_digest = selection_config_digest(config)
-    if candidate.config_digest is not None:
-        if candidate.config_digest != expected_cfg_digest:
-            return False
-    elif tuple(candidate.checks) != tuple(config.checks):
+    # Require a concrete config digest on both sides. Soft-matching on checks
+    # alone when config_digest is missing is insufficient final-input identity.
+    if (
+        candidate.config_digest is None
+        or candidate.config_digest != expected_cfg_digest
+    ):
         return False
     if (
         candidate.changeset.snapshot != changes.snapshot
@@ -3629,7 +3631,7 @@ def per_ref_selections_and_scopes(
                 config=config,
                 full=ref_full,
                 tach_graph=ref_graph_for_tree,
-                all_tests=None,
+                all_tests=all_tests,
                 use_native_tach=use_native_tach,
             ):
                 ref_sel = candidate

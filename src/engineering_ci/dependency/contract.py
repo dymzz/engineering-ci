@@ -202,116 +202,20 @@ def parse_edges(
     for edge in raw:
         if not isinstance(edge, Mapping):
             raise error_type(invalid_code)
-        kind = edge.get("dependency_kind")
-        if not isinstance(kind, str) or kind not in DEPENDENCY_KINDS:
-            raise error_type(invalid_code)
-        if parsed_version == 1 and kind != "policy_only":
-            raise error_type(invalid_code)
-        if parsed_version == 2 and kind == "policy_only" and not allow_policy_only:
-            raise error_type(invalid_code)
-
-        producer = edge.get("producer_ref")
-        if not isinstance(producer, Mapping):
-            raise error_type(invalid_code)
-        p_kind = producer.get("kind")
-        p_name = producer.get("name")
-        if (
-            p_kind not in {"prerequisite_action", "check"}
-            or not isinstance(p_name, str)
-            or not p_name
-        ):
-            raise error_type(invalid_code)
-        if kind == "policy_only" and p_kind != "prerequisite_action":
-            raise error_type(invalid_code)
-        if kind == "data" and p_kind != "prerequisite_action":
-            raise error_type(invalid_code)
-
-        consumer = edge.get("consumer_ref")
-        if not isinstance(consumer, Mapping):
-            raise error_type(invalid_code)
-        c_kind = consumer.get("kind")
-        normalized_consumer: ConsumerRef
-        if kind == "policy_only":
-            if (
-                c_kind != "execution_report"
-                or consumer.get("name") != "prerequisites"
-                or set(consumer) != {"kind", "name"}
-            ):
-                raise error_type(invalid_code)
-            normalized_consumer = cast(
-                ConsumerRef,
-                {"kind": "execution_report", "name": "prerequisites"},
-            )
-        elif c_kind == "tests" and set(consumer) == {"kind"}:
-            normalized_consumer = {"kind": "tests"}
-        elif (
-            c_kind == "check"
-            and isinstance(consumer.get("name"), str)
-            and bool(consumer.get("name"))
-            and set(consumer) == {"kind", "name"}
-        ):
-            normalized_consumer = {"kind": "check", "name": consumer["name"]}
-        elif (
-            kind == "data"
-            and c_kind == "execution_report"
-            and consumer.get("name") == "artifacts"
-            and set(consumer) == {"kind", "name"}
-        ):
-            normalized_consumer = {
-                "kind": "execution_report",
-                "name": "artifacts",
-            }
-        else:
-            raise error_type(invalid_code)
-
-        normalized_output: OutputRef | None
-        if kind == "policy_only":
-            requires_pass = edge.get("requires_pass", False)
-            if requires_pass is not False or edge.get("output_ref") is not None:
-                raise error_type(invalid_code)
-            normalized_output = None
-        elif kind == "pre_execution_pass":
-            requires_pass = edge.get("requires_pass", True)
-            if requires_pass is not True or edge.get("output_ref") is not None:
-                raise error_type(invalid_code)
-            normalized_output = None
-        else:
-            requires_pass = edge.get("requires_pass", True)
-            if type(requires_pass) is not bool:
-                raise error_type(invalid_code)
-            output_ref = edge.get("output_ref")
-            if output_ref is None:
-                raise error_type(invalid_code)
-            try:
-                validate_output_ref(output_ref, error_type=DependencyContractError)
-            except DependencyContractError as error:
-                raise error_type(invalid_code) from error
-            assert isinstance(output_ref, Mapping)
-            normalized_output = {
-                "kind": output_ref["kind"],
-                "path": output_ref["path"],
-            }
-            sha256 = output_ref.get("sha256")
-            if sha256 is not None:
-                normalized_output["sha256"] = sha256
-
-        normalized_producer: ProducerRef = cast(
-            ProducerRef, {"kind": p_kind, "name": p_name}
-        )
-        entry = cast(
-            DependencyEdge,
-            {
-                "producer_ref": normalized_producer,
-                "consumer_ref": normalized_consumer,
-                "dependency_kind": kind,
-                "requires_pass": requires_pass,
-                "output_ref": normalized_output,
-            },
+        entry = validate_edge_wire_shape(
+            edge,
+            version=parsed_version,
+            allow_policy_only=allow_policy_only,
+            error_type=error_type,
+            kind_code=invalid_code,
+            producer_code=invalid_code,
+            consumer_code=invalid_code,
+            condition_code=invalid_code,
         )
         parsed.append(entry)
-        if kind != "policy_only":
+        if entry["dependency_kind"] != "policy_only":
             pre_pairs.append(
-                (node_key(normalized_producer), node_key(normalized_consumer))
+                (node_key(entry["producer_ref"]), node_key(entry["consumer_ref"]))
             )
 
     try:
@@ -620,3 +524,162 @@ def evaluate_edge(
             return False, closure["reason"], entry
         return True, None, entry
     return True, None, None
+
+
+def artifact_paths_overlap(first: str, second: str, *, casefold: bool = False) -> bool:
+    """Pure path identity/overlap judgment shared by Host and Dagger adapters."""
+    a, b = first.rstrip("/"), second.rstrip("/")
+    if casefold:
+        a, b = a.casefold(), b.casefold()
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def admit_artifact_path(
+    seen_paths: Mapping[str, str],
+    rel: str,
+    producer_root: str | None,
+    *,
+    paths_overlap: Callable[[str, str], bool] | None = None,
+    casefold: bool = False,
+) -> str | None:
+    """Return ``data_artifact_conflict`` when ``rel`` collides with a prior delivery.
+
+    Shared pure judgment for Host and Dagger consumer delivery. Adapters keep
+    their own materialization and cache commit timing.
+    """
+    overlap = paths_overlap or (
+        lambda left, right: artifact_paths_overlap(left, right, casefold=casefold)
+    )
+    owner = str(producer_root) if producer_root is not None else ""
+    if rel in seen_paths and seen_paths[rel] != owner:
+        return "data_artifact_conflict"
+    if any(
+        overlap(rel, existing) and existing_owner != owner
+        for existing, existing_owner in seen_paths.items()
+    ):
+        return "data_artifact_conflict"
+    return None
+
+
+def validate_edge_wire_shape(
+    edge: Mapping[str, Any],
+    *,
+    version: int = 2,
+    allow_policy_only: bool = False,
+    error_type: type[ValueError] = DependencyContractError,
+    kind_code: str = "dependency_edges_invalid",
+    producer_code: str = "dependency_edges_invalid",
+    consumer_code: str = "dependency_edges_invalid",
+    condition_code: str = "dependency_edges_invalid",
+) -> DependencyEdge:
+    """Shared base wire grammar for Config ``parse_edges`` and Plan verification.
+
+    Plan-specific resolution, phase, declaration and selected-scope checks remain
+    in the verifier; Config defaults stay in ``parse_edges``.
+    """
+    kind = edge.get("dependency_kind")
+    if not isinstance(kind, str) or kind not in DEPENDENCY_KINDS:
+        raise error_type(kind_code)
+    if version == 1 and kind != "policy_only":
+        raise error_type(kind_code)
+    if version == 2 and kind == "policy_only" and not allow_policy_only:
+        raise error_type(kind_code)
+
+    producer = edge.get("producer_ref")
+    if not isinstance(producer, Mapping):
+        raise error_type(producer_code)
+    p_kind = producer.get("kind")
+    p_name = producer.get("name")
+    if (
+        p_kind not in {"prerequisite_action", "check"}
+        or not isinstance(p_name, str)
+        or not p_name
+    ):
+        raise error_type(producer_code)
+    if kind == "policy_only" and p_kind != "prerequisite_action":
+        raise error_type(producer_code)
+    if kind == "data" and p_kind != "prerequisite_action":
+        raise error_type(producer_code)
+
+    consumer = edge.get("consumer_ref")
+    if not isinstance(consumer, Mapping):
+        raise error_type(consumer_code)
+    c_kind = consumer.get("kind")
+    normalized_consumer: ConsumerRef
+    if kind == "policy_only":
+        if (
+            c_kind != "execution_report"
+            or consumer.get("name") != "prerequisites"
+            or set(consumer) != {"kind", "name"}
+        ):
+            raise error_type(consumer_code)
+        normalized_consumer = cast(
+            ConsumerRef,
+            {"kind": "execution_report", "name": "prerequisites"},
+        )
+    elif c_kind == "tests" and set(consumer) == {"kind"}:
+        normalized_consumer = {"kind": "tests"}
+    elif (
+        c_kind == "check"
+        and isinstance(consumer.get("name"), str)
+        and bool(consumer.get("name"))
+        and set(consumer) == {"kind", "name"}
+    ):
+        normalized_consumer = {"kind": "check", "name": consumer["name"]}
+    elif (
+        kind == "data"
+        and c_kind == "execution_report"
+        and consumer.get("name") == "artifacts"
+        and set(consumer) == {"kind", "name"}
+    ):
+        normalized_consumer = {
+            "kind": "execution_report",
+            "name": "artifacts",
+        }
+    else:
+        raise error_type(consumer_code)
+
+    normalized_output: OutputRef | None
+    if kind == "policy_only":
+        requires_pass = edge.get("requires_pass", False)
+        if requires_pass is not False or edge.get("output_ref") is not None:
+            raise error_type(condition_code)
+        normalized_output = None
+    elif kind == "pre_execution_pass":
+        requires_pass = edge.get("requires_pass", True)
+        if requires_pass is not True or edge.get("output_ref") is not None:
+            raise error_type(condition_code)
+        normalized_output = None
+    else:
+        requires_pass = edge.get("requires_pass", True)
+        if type(requires_pass) is not bool:
+            raise error_type(condition_code)
+        output_ref = edge.get("output_ref")
+        if output_ref is None:
+            raise error_type(condition_code)
+        try:
+            validate_output_ref(output_ref, error_type=DependencyContractError)
+        except DependencyContractError as error:
+            raise error_type(condition_code) from error
+        assert isinstance(output_ref, Mapping)
+        normalized_output = {
+            "kind": output_ref["kind"],
+            "path": output_ref["path"],
+        }
+        sha256 = output_ref.get("sha256")
+        if sha256 is not None:
+            normalized_output["sha256"] = sha256
+
+    normalized_producer: ProducerRef = cast(
+        ProducerRef, {"kind": p_kind, "name": p_name}
+    )
+    return cast(
+        DependencyEdge,
+        {
+            "producer_ref": normalized_producer,
+            "consumer_ref": normalized_consumer,
+            "dependency_kind": kind,
+            "requires_pass": requires_pass,
+            "output_ref": normalized_output,
+        },
+    )

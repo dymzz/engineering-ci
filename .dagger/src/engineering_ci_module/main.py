@@ -1552,7 +1552,9 @@ class EngineeringCi:
                             do_not_follow_symlinks=True,
                         ):
                             members[path] = "file"
-                intents = planning_scope.resolve_target_intents([target])
+                intents = planning_scope.resolve_target_intents(
+                    [target], lookup=members.get
+                )
                 bindings = planning_scope.bind_test_targets(
                     intents,
                     members.get,
