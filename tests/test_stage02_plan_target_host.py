@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1088,7 +1089,11 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
         "[module_tests]\n"
         '"pkg.core" = ["tests.test_core"]\n'
         '"pkg.app" = ["tests.test_app"]\n'
-        '"pkg.extra" = ["tests.test_extra"]\n',
+        '"pkg.extra" = ["tests.test_extra"]\n'
+        "[[non_code_rules]]\n"
+        'exact = "résource.txt"\n'
+        'tests = ["tests.test_core"]\n'
+        'reason = "core fixture"\n',
         encoding="utf-8",
     )
     _git(repo, "add", "-A")
@@ -1096,6 +1101,7 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
     base = _git(repo, "rev-parse", "HEAD").strip()
 
     (repo / "src" / "pkg" / "core.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / "résource.txt").write_text("fixture\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "change core")
     head = _git(repo, "rev-parse", "HEAD").strip()
@@ -1148,6 +1154,31 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
     )
     assert proven["status"] == "verified"
     assert proven["tach_graph_verification"]["status"] == "verified"
+
+    incomplete_changes = replace(cs, paths=("src/pkg/core.py",))
+    incomplete_selection = selection.select(
+        incomplete_changes,
+        cfg,
+        root=repo,
+        tach_graph=sel.impact_graph,
+        use_native_tach=True,
+        tach_runner=runner,
+    )
+    incomplete = selection.plan(
+        incomplete_selection,
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        use_native_tach=True,
+        tach_runner=runner,
+    )
+    incomplete_proof = planning_verification.verify_plan_projection(
+        incomplete, root=repo, tach_runner=runner
+    )
+    assert incomplete_proof["status"] == "unverifiable"
+    assert incomplete_proof["tach_graph_verification"]["reason"] == (
+        "comparison_scope_mismatch"
+    )
 
     # Independent single-Source verifier refuses a forged native graph that stays
     # internally digest-consistent but does not match Source re-observation.
@@ -1791,7 +1822,7 @@ def test_automatic_selected_without_native_graph_is_unverifiable():
         planning_verification._independently_verify_single_source_tach(
             explicit, root=None
         )
-        == "not_applicable"
+        == "unverifiable"
     )
     full = json.loads(json.dumps(plan))
     full["selection"]["full_tests"] = True
@@ -1819,6 +1850,33 @@ def test_native_map_rejects_distinct_raw_paths_that_normalize_together():
         json.dumps({"src/pkg/core.py": [r"src\pkg\core.py"]})
     )
     assert key_versus_dependent is None
+
+
+def test_live_tach_refuses_observation_during_custom_inventory_change(tmp_path):
+    source = tmp_path / "code"
+    tests = tmp_path / "quality"
+    source.mkdir()
+    tests.mkdir()
+    (source / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tach.toml").write_text(
+        'source_roots = ["code"]\n[[modules]]\npath = "app"\n',
+        encoding="utf-8",
+    )
+
+    def runner(argv, cwd):
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
+        assert cwd == tmp_path
+        (tests / "test_new.py").write_text("import app\n", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    graph = planning_scope.observe_tach_impact_graph(
+        tmp_path, tests_dir="quality", use_native_cli=True, runner=runner
+    )
+    assert graph.status == "native_tach_failed"
+    assert graph.reason == "tach_source_not_stable"
+    assert graph.native_exit_code == 0
+    assert graph.source_content_id is None
 
 
 def test_failed_native_reobservation_does_not_restore_prior_success(

@@ -129,6 +129,11 @@ def read_config_bytes(path, *, limit, error_type):
     ).require_bytes()
 
 
+def config_source_text(raw: bytes) -> str:
+    """Compare Git and checkout config text while retaining each raw digest."""
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _require_observation(observed, error_type):
     if observed.status == "oversized":
         raise error_type("config_too_large")

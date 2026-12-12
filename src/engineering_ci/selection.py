@@ -493,6 +493,7 @@ def plan(
                 tests_dir=config.tests_dir,
                 tach_path=observed_graph.tach_path,
                 exclude=observed_graph.exclude,
+                tach_sha256=observed_graph.tach_sha256,
             )
         )
     if (

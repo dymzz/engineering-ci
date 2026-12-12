@@ -8,6 +8,7 @@ lower-level Source, Configuration, Dependency DAG and pure Planning modules.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import check_contract, git_source, hygiene, source_inventory, sources
+from ..configuration import binding
 from ..configuration import selection as selection_config_mod
 from ..dependency import contract as dependency_contract
 from . import projection as planning_projection
@@ -2086,44 +2088,83 @@ def _record_tach_verification(
     return status
 
 
-def _independent_changed_paths(
-    root: Path | str, git: Mapping[str, Any]
-) -> set[str] | None:
-    """Changed paths from Git itself. None when this snapshot cannot be listed."""
-    snapshot = git.get("snapshot")
-    base = git.get("base_commit") or git.get("base_ref")
-    head = git.get("head_commit") or git.get("head_ref")
+def _observe_plan_comparison(
+    declared: git_source.ChangeSet,
+) -> git_source.ChangeSet | None:
+    """Replay the snapshot with Git's own comparison and path identities."""
+    snapshot = declared.snapshot
+    base, head = declared.base_commit, declared.head_commit
+    if not base or not head:
+        return None
+    if snapshot == "push":
+        return git_source.changeset(
+            declared.root, base=base, mode="push", before=base, after=head
+        )
+    if snapshot == "pr_merge" and declared.base_tip:
+        return git_source.changeset(
+            declared.root, base=declared.base_tip, head=head, mode="pr"
+        )
+    if snapshot in {"commit", "worktree", "index"}:
+        # A live observation belongs to the actual HEAD/index supplied by root.
+        target = "HEAD" if snapshot in {"worktree", "index"} else head
+        return git_source.changeset(
+            declared.root, base=base, head=target, mode=snapshot
+        )
+    return None
+
+
+def _replay_selection_config(
+    plan: Mapping[str, Any],
+    comparison: git_source.ChangeSet,
+    *,
+    error_type: type[ValueError],
+) -> selection_config_mod.Config | None:
+    inputs = plan.get("inputs")
+    identity = inputs.get("config") if isinstance(inputs, Mapping) else None
     if (
-        snapshot in {"commit", "push"}
-        and isinstance(base, str)
-        and isinstance(head, str)
+        not isinstance(identity, dict)
+        or identity.get("policy_scope") != "repo_target_tree"
     ):
-        listed = git_source.run_git_text(
-            root, "diff", "--name-only", "--no-renames", base, head
-        )
-    elif snapshot == "worktree" and isinstance(base, str) and base:
-        listed = git_source.run_git_text(
-            root, "diff", "--name-only", "--no-renames", base
-        )
-    else:
         return None
-    if listed.returncode != 0:
+    ref = identity.get("effective_check_config_ref")
+    path = ref.get("path") if isinstance(ref, dict) else None
+    if not source_inventory.is_valid_logical_member_path(path):
         return None
-    names = {
-        line.replace("\\", "/") for line in listed.stdout.splitlines() if line.strip()
-    }
-    if snapshot == "worktree":
-        untracked = git_source.run_git_text(
-            root, "ls-files", "--others", "--exclude-standard"
-        )
-        if untracked.returncode != 0:
+    try:
+        if comparison.execution_tree is None:
+            return selection_config_mod.verify_config_identity_matches_file(
+                {**identity, "path": path}, root=comparison.root, require_file=True
+            )
+        object_name = f"{comparison.execution_tree}:{path}"
+        size = git_source.run_git_text(comparison.root, "cat-file", "-s", object_name)
+        if size.returncode != 0:
             return None
-        names.update(
-            line.replace("\\", "/")
-            for line in untracked.stdout.splitlines()
-            if line.strip()
+        if int(size.stdout) > selection_config_mod.MAX_CONFIG_BYTES:
+            raise error_type("config_too_large")
+        blob = git_source.run_git_bytes(
+            comparison.root, "cat-file", "blob", object_name
         )
-    return names
+        if blob.returncode != 0:
+            return None
+        declared = selection_config_mod.config_from_identity(identity)
+        observed = selection_config_mod.parse_config_bytes(blob.stdout)
+        if selection_config_mod.normalize_config(
+            observed
+        ) != selection_config_mod.normalize_config(declared):
+            raise error_type("config_identity_file_mismatch")
+        if hashlib.sha256(blob.stdout).hexdigest() != identity.get("sha256"):
+            checkout = selection_config_mod.bind_config(path, root=comparison.root)
+            if checkout.identity["sha256"] != identity.get(
+                "sha256"
+            ) or binding.config_source_text(
+                checkout.observation.require_bytes()
+            ) != binding.config_source_text(blob.stdout):
+                raise error_type("config_identity_file_mismatch")
+        return observed
+    except selection_config_mod.SelectionError as error:
+        if error.code in {"config_missing", "config_identity_file_missing"}:
+            return None
+        raise error_type(error.code) from None
 
 
 def _independently_verify_single_source_tach(
@@ -2160,44 +2201,70 @@ def _independently_verify_single_source_tach(
     claims_native = (
         isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
     )
-    explicit = chosen.get("decision_origin") == "explicit"
-    if not selected_mode or explicit:
-        if not claims_native or explicit:
-            return _record_tach_verification(
-                _handoff_sink, "not_applicable", "no_native_replay_obligation"
-            )
-    elif not claims_native:
+    if chosen.get("decision_origin") == "explicit" and selected_mode:
+        # Serialized intent cannot independently authorize an explicit target list.
+        return _record_tach_verification(
+            _handoff_sink, "unverifiable", "explicit_selection_unbound"
+        )
+    if not claims_native:
         # Automatic selected impact without a native graph is missing proof,
         # not a case with no proof obligation.
         return _record_tach_verification(
-            _handoff_sink, "unverifiable", "native_graph_not_bound"
+            _handoff_sink,
+            "unverifiable" if selected_mode else "not_applicable",
+            "native_graph_not_bound"
+            if selected_mode
+            else "no_native_replay_obligation",
         )
     if root is None:
         return _record_tach_verification(
             _handoff_sink, "unverifiable", "root_unavailable"
         )
+    declared = planning_view.read_changeset(plan, root, error_type=error_type)
+    observed_comparison = None
+    sel_cfg = None
+    if selected_mode:
+        if not declared.complete:
+            return _record_tach_verification(
+                _handoff_sink, "unverifiable", "changeset_incomplete"
+            )
+        observed_comparison = _observe_plan_comparison(declared)
+        if observed_comparison is None or not observed_comparison.complete:
+            return _record_tach_verification(
+                _handoff_sink, "unverifiable", "comparison_scope_unreadable"
+            )
+        if (
+            observed_comparison.base_commit != declared.base_commit
+            or observed_comparison.head_commit != declared.head_commit
+            or observed_comparison.execution_tree != declared.execution_tree
+            or set(observed_comparison.paths) != set(declared.paths)
+            or set(observed_comparison.deleted_paths) != set(declared.deleted_paths)
+            or observed_comparison.deleted_paths_resolved
+            != declared.deleted_paths_resolved
+        ):
+            return _record_tach_verification(
+                _handoff_sink, "unverifiable", "comparison_scope_mismatch"
+            )
+        sel_cfg = _replay_selection_config(
+            plan, observed_comparison, error_type=error_type
+        )
+        if sel_cfg is None:
+            return _record_tach_verification(
+                _handoff_sink, "unverifiable", "selection_config_unavailable"
+            )
     tach_path = tach.get("path") if isinstance(tach.get("path"), str) else "tach.toml"
-    # Tree vs worktree follows the Plan git snapshot, not the self-reported
-    # source_origin string.
-    if git.get("snapshot") in {"worktree", None}:
-        tree = None
-    else:
-        tree = git.get("execution_tree") or git.get("tree")
-        if not isinstance(tree, str):
-            tree = None
-    src_root = (
-        chosen.get("src_root") if isinstance(chosen.get("src_root"), str) else "src"
-    )
+    src_root = chosen.get("src_root")
+    tests_dir = chosen.get("tests_dir")
     observed = planning_scope.observe_tach_impact_graph(
         root,
-        tach_path,
-        src_root=src_root,
-        tree=tree,
-        tests_dir=(
-            chosen.get("tests_dir")
-            if isinstance(chosen.get("tests_dir"), str)
-            else "tests"
-        ),
+        sel_cfg.tach if sel_cfg is not None else tach_path,
+        src_root=sel_cfg.src_root
+        if sel_cfg is not None
+        else (src_root if isinstance(src_root, str) else "src"),
+        tree=(observed_comparison or declared).execution_tree,
+        tests_dir=sel_cfg.tests_dir
+        if sel_cfg is not None
+        else (tests_dir if isinstance(tests_dir, str) else "tests"),
         use_native_cli=True,
         tach_executable=tach_executable,
         runner=tach_runner,
@@ -2208,6 +2275,7 @@ def _independently_verify_single_source_tach(
             "version_mismatch",
             "config_path_unsupported",
             "materialization_failed",
+            "source_changed",
         }:
             return _record_tach_verification(
                 _handoff_sink,
@@ -2221,36 +2289,11 @@ def _independently_verify_single_source_tach(
         "file_graph_digest"
     ) is not None and observed.file_graph_digest != tach.get("file_graph_digest"):
         raise error_type("tach_graph_digest_mismatch")
-    if not selected_mode:
+    if observed_comparison is None:
         return _record_tach_verification(_handoff_sink, "verified", "graph_only")
-    sel_cfg, _, _ = _selection_for_validation(plan, root=root, error_type=error_type)
-    if sel_cfg is None:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "selection_config_unavailable"
-        )
-    try:
-        changeset = planning_view.read_changeset(plan, root, error_type=error_type)
-    except error_type:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "changeset_unreadable"
-        )
-    if not changeset.complete:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "changeset_incomplete"
-        )
-    actual_paths = _independent_changed_paths(root, git)
-    if actual_paths is None:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "comparison_scope_unreadable"
-        )
-    declared_paths = set(changeset.paths) | set(changeset.deleted_paths)
-    if actual_paths != declared_paths:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "comparison_scope_mismatch"
-        )
     try:
         replayed = planning_scope.select(
-            changeset,
+            observed_comparison,
             sel_cfg,
             root=root,
             full=False,

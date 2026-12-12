@@ -971,17 +971,15 @@ def observe_tach_impact_graph(
         if tree is not None
         else ("worktree" if (root_path / ".git").exists() else "materialized_dir")
     )
-    # Identity is taken before the tool runs, over the roots this observation uses.
+    live_scope = {
+        "roots": source_roots or (src_root,),
+        "tests_dir": tests_dir,
+        "tach_path": rel,
+        "exclude": exclude,
+        "tach_sha256": tach_sha256,
+    }
     live_content_id = (
-        _live_source_content_id(
-            root_path,
-            roots=source_roots or (src_root,),
-            tests_dir=tests_dir,
-            tach_path=rel,
-            exclude=exclude,
-        )
-        if tree is None
-        else None
+        _live_source_content_id(root_path, **live_scope) if tree is None else None
     )
 
     if use_native_cli:
@@ -1118,6 +1116,18 @@ def observe_tach_impact_graph(
                 native_stderr = str(error)[:1024]
         else:
             _invoke_in(root_path)
+            if status == "native_tach" and (
+                live_content_id is None
+                or _live_source_content_id(root_path, **live_scope) != live_content_id
+            ):
+                status = "native_tach_failed"
+                native_status = "source_changed"
+                reason = "tach_source_not_stable"
+                live_content_id = None
+                file_reverse = {}
+                merged_reverse = {
+                    name: list(deps) for name, deps in declared_reverse.items()
+                }
 
     frozen_reverse = {
         name: tuple(dict.fromkeys(deps))
@@ -1173,23 +1183,28 @@ def _live_source_content_id(
     tests_dir: str = "tests",
     tach_path: str = "tach.toml",
     exclude: Sequence[str] = (),
+    tach_sha256: str | None = None,
 ) -> str | None:
     """Content identity of the configured Source roots and test directory.
 
     Computed from the same roots, excludes and tach path the graph uses.
     Immutable Git trees keep their OID instead of this scan.
     """
-    prefixes: list[str] = []
-    for item in (*roots, tests_dir):
-        norm = _normalized(str(item)).strip("/")
-        if norm and norm not in prefixes:
-            prefixes.append(norm)
+    root = root.resolve()
+    prefixes = {_normalized(item).rstrip("/") or "." for item in (*roots, tests_dir)}
+    if any(
+        prefix != "." and not source_inventory.is_valid_logical_member_path(prefix)
+        for prefix in prefixes
+    ):
+        return None
     excluded = tuple(_normalized(item).strip("/") for item in exclude if item)
-    paths: list[str] = []
+    paths: set[str] = set()
     for prefix in prefixes:
         base = root / prefix
+        if not base.resolve().is_relative_to(root):
+            return None
         if base.is_file():
-            paths.append(prefix)
+            paths.add(prefix)
             continue
         if not base.is_dir():
             continue
@@ -1199,16 +1214,25 @@ def _live_source_content_id(
             rel = path.relative_to(root).as_posix()
             if any(rel == item or rel.startswith(item + "/") for item in excluded):
                 continue
-            paths.append(rel)
+            paths.add(rel)
     tach_norm = _normalized(tach_path)
-    if tach_norm and (root / tach_norm).is_file() and tach_norm not in paths:
-        paths.append(tach_norm)
+    for name in (tach_norm, "tach.toml", ".tach.toml", ".gitignore"):
+        if (
+            source_inventory.is_valid_logical_member_path(name)
+            and (root / name).is_file()
+        ):
+            paths.add(name)
     if not paths:
         return None
     inventory = source_inventory.observe_members(
         root, paths, exclude_nested_git_dirs=True
     )
-    if getattr(inventory, "status", None) == "unavailable":
+    if inventory.status != "complete":
+        return None
+    if tach_sha256 is not None and not any(
+        member.path == tach_norm and member.sha256 == tach_sha256
+        for member in inventory.members
+    ):
         return None
     try:
         return source_inventory.content_id(
@@ -1371,6 +1395,12 @@ def resolve_impact(
     effective_roots = obs_graph.source_roots or (config.src_root,)
     tests_dir_norm = _normalized(config.tests_dir)
     native_active = obs_graph.status == "native_tach"
+    # Tach's reverse map omits keys with no dependents. A path appearing as
+    # a dependent still participated in the native graph.
+    native_files = set(obs_graph.file_reverse)
+    native_files.update(
+        path for dependents in obs_graph.file_reverse.values() for path in dependents
+    )
     selected: set[str] = set()
     reasons: dict[str, list[str]] = {}
     changed_modules: set[str] = set()
@@ -1445,9 +1475,12 @@ def resolve_impact(
             # A native graph that never observed this test file cannot prove
             # its import closure; escalate instead of treating the file alone
             # as a complete impact decision.
-            if native_active and norm_path in obs_graph.file_reverse:
+            requires_native_test_graph = native_active or (
+                tests_dir_norm in effective_roots and not rules
+            )
+            if norm_path in native_files:
                 changed_files.add(norm_path)
-            elif native_active:
+            elif requires_native_test_graph:
                 return ImpactResolution(
                     changed_modules=tuple(sorted(changed_modules)),
                     impacted_modules=(),
@@ -3092,9 +3125,7 @@ def ref_config_binding(
                 else None
             )
             try:
-                local_text = (
-                    raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-                )
+                local_text = binding.config_source_text(raw_bytes)
                 normalized_text_sha256 = hashlib.sha256(
                     local_text.encode("utf-8")
                 ).hexdigest()
@@ -3104,11 +3135,7 @@ def ref_config_binding(
             target_text = None
             if shown.returncode == 0:
                 try:
-                    target_text = (
-                        shown.stdout.decode("utf-8")
-                        .replace("\r\n", "\n")
-                        .replace("\r", "\n")
-                    )
+                    target_text = binding.config_source_text(shown.stdout)
                 except UnicodeError:
                     target_text = None
             policy_record: dict[str, Any] = {

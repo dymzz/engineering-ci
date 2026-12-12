@@ -69,18 +69,18 @@ argv = ["python", "-m", "your_wheel_smoke"]
 
 ## Engineering CI project adoption
 
-The root `tach.toml` describes imports in the shipped `src/engineering_ci`
-package. Tach 0.35.3 generates the dependency lists with `tach sync` and
-validates them with `tach check --exact`. Register new Python module paths in
-the graph when they are added. Existing cycles are part of the observed graph.
-Cycle removal and dependency bans are tracked by #162 B1.
+The root `tach.toml` configures `src`, `tests` and `.dagger/src` for the
+Tach 0.35.3 file map. Selection follows native reverse import edges from
+that map. `tach sync` and `tach check --exact` maintain the separately
+declared module constraints for `src/engineering_ci`.
 
-`ci-selection.toml` records test consumers for the audited module groups,
-shared fixtures and test helpers. Strict reverse-closure selection escalates
-when any impacted module lacks a mapping. Review non-import consumers alongside the graph when
-extending mappings. String-based entry points, Dagger sources, configuration
-and fixtures can affect tests through paths that Tach cannot observe. Global
-inputs, shared pytest setup and unknown paths retain conservative escalation.
+`ci-selection.toml` records test consumers for audited module groups and
+shared fixtures. Test-to-test imports discovered by Tach feed the same
+reverse closure. A test that appears only as a dependent still participates
+in the map. Selection escalates when an adopted test path lacks native
+coverage or an impacted module lacks a required mapping. String-based
+entry points, runtime loading, fixture resources and shared pytest setup
+can affect tests independently of import edges.
 
 This project adoption is the first #162 A2 slice after #165 was closed. It uses
 the existing explicit Host Selection and Dagger Tach entry points. Default
@@ -102,10 +102,9 @@ for the native commands and the bound Plan query.
   same snapshot as a commit.
 - A missing base/head or failed diff produces `complete: false`. Selection then
   escalates and never reports zero changes.
-- Push/PR event objects and simulated merge trees are not implemented in this
-  slice; callers must pass explicit commits they actually hold.
-- Paths from NUL-separated Git reports are preserved exactly (backslashes are
-  normalised only); leading spaces are not stripped.
+- Push and PR comparisons use their respective Git snapshot modes below.
+- Comparison preserves logical paths from NUL-separated Git reports, including
+  literal backslashes on POSIX and names that Git would quote in text output.
 
 ### Snapshot modes and execution binding
 
@@ -131,6 +130,15 @@ byte comparison `not_requested`. `PlanExecution.enforce` interprets the native
 verdict. A Git Hook using that result as a check of the captured Index also
 requires an independently verified byte binding and same-Invocation
 reconciliation. Evidence admission is a separate #63 decision.
+
+Independent verification of an automatic selected Plan reads the same Git
+comparison again, binds its Selection configuration to the observed Source,
+and replays the targets with a new native Tach observation. In a Windows
+checkout, the config hash still identifies the observed bytes. The existing
+config-text comparison also reconciles those bytes with the Git blob after
+line-ending conversion. A Bundle reader can bind the comparison to supplied
+expected base, head and tree values. Full plans and explicit targets keep
+their own scope semantics.
 
 Selection Plans carry `git.source_tree_id_version` for the directory content
 identity. Version 2 binds each member's kind, length-framed path, byte length

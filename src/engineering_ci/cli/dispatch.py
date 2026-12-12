@@ -571,21 +571,12 @@ def read_ci_plan_bundle(
             raise DispatchError("plan_bundle_digest_mismatch")
         if expected_plan_sha256 is not None and actual_plan_sha != expected_plan_sha256:
             raise DispatchError("plan_bundle_digest_mismatch")
-        if verify_plan:
-            # Structural validation still runs inside the strong facade. The
-            # returned status is the independent-proof verdict; unverifiable
-            # is not a structural failure and is not reported as verified.
-            plan_verification = planning_verification.verify_plan_projection(
-                plan_payload,
-                root=root,
-                tach_executable=tach_executable,
-                tach_runner=tach_runner,
-                error_type=DispatchError,
-            )
         plan_git = plan_payload.get("git")
         plan_sel = plan_payload.get("selection")
         if not isinstance(plan_git, Mapping) or not isinstance(plan_sel, Mapping):
             raise DispatchError("plan_bundle_plan_invalid")
+        if plan_mode == "selected" and plan_sel.get("decision_origin") == "explicit":
+            raise DispatchError("plan_bundle_automatic_selection_required")
         if (
             plan_git.get("snapshot") != app_candidate["snapshot"]
             or plan_git.get("base_commit") != app_candidate["base_commit"]
@@ -649,6 +640,15 @@ def read_ci_plan_bundle(
         and manifest["run_attempt"] != expected_run_attempt
     ):
         raise DispatchError("plan_bundle_run_mismatch")
+
+    if verify_plan and plan_payload is not None:
+        plan_verification = planning_verification.verify_plan_projection(
+            plan_payload,
+            root=root,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            error_type=DispatchError,
+        )
 
     return {
         "manifest": dict(manifest),
