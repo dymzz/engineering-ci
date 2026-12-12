@@ -2,6 +2,8 @@
 
 ## 复审 6315123909
 
+托管 Attempt 1 的唯一失败是 Source 边界测试。它原先要求公开 Tach 方法直接写出过滤调用。断言现沿 Tach 入口、共享 runner 和容器构造器检查同一 Source 边界。已本地复现旧失败并跑完该模块的 57 项测试。本次补提只调整测试与验收记录，原生行为仍由 460c026 的同一实现提供。[首次失败报告](https://github.com/dymzz/engineering-ci/actions/runs/49037423443/artifacts/16643727691) · [定向复现和修正原件](review-6315123909-source-boundary.zip)
+
 本轮以 `6a7a4788ba8a642008b0d2343837a748d976a43f` 为基线，修复 #184 的 F01、F03 和 F04。Windows 使用 #193 原工作树、共享 uv 环境及固定 Dagger Engine。原件包含实际 Git 差分、命令、原始输出、Plan、独立证明和测试报告。[复审](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6315123909) · [原件 ZIP](review-6315123909.zip)
 
 | 事项 | 实际对照 |
