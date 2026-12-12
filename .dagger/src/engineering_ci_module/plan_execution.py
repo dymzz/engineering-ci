@@ -897,7 +897,7 @@ def _make_hygiene_runner(
     exec_cache=None,
     allow_container_workflow_tools=True,
 ):
-    """Delegate missing Lychee / read-only Git / pinned workflow calls to Dagger containers."""
+    """Route supported native tool calls over the consumer's Dagger Source."""
     from engineering_ci import hygiene
 
     _readonly_git = {
@@ -924,6 +924,15 @@ def _make_hygiene_runner(
         argv_list = [str(item) for item in argv]
         tool = argv_list[0] if argv_list else ""
         tool_name = Path(tool).name if tool else ""
+        if argv_list == ["tach", "check"] and hasattr(module, "_run_tach"):
+            outcome = asyncio.run_coroutine_threadsafe(
+                module._run_tach(consumer_source), loop
+            ).result()
+            completed = subprocess.CompletedProcess(
+                argv_list, outcome["exit_code"], outcome["stdout"], outcome["stderr"]
+            )
+            completed.observation = outcome["observation"]
+            return completed
         if (
             (tool == "/usr/local/bin/lychee" or tool_name == "lychee")
             and shutil.which(tool) is None
@@ -1545,7 +1554,9 @@ async def _execute_dag(
                 return entry, None, {}
             if kind == "tests":
                 block_reason, blocked_by, delivered = await resolve_incoming(("tests",))
-                gate = execution.target_test_gate(value)
+                gate = execution.target_test_gate(
+                    value, test_edges=incoming.get(("tests",), ())
+                )
                 if gate is not None:
                     requirement, coverage_scope = gate
                     payload = {

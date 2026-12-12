@@ -1055,6 +1055,32 @@ def test_v2_pre_execution_pass_gates_only_dependent_dagger_consumer(
         asyncio.run(saved.enforce())
 
 
+def test_dagger_hygiene_routes_default_tach_with_its_original_result(modules, tmp_path):
+    _, collector = modules
+    source = MemoryDirectory({"tach.toml": 'source_roots = ["src"]\n'})
+    observation = {"execution_location": "dagger_container", "tool_version": "0.35.3"}
+
+    class Native(NativeDouble):
+        async def _run_tach(self, actual_source):
+            assert actual_source is source
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "native Tach rejection",
+                "observation": observation,
+            }
+
+    async def invoke():
+        runner = collector._make_hygiene_runner(
+            Native(), source, asyncio.get_running_loop()
+        )
+        return await asyncio.to_thread(runner, ["tach", "check"], tmp_path)
+
+    result = asyncio.run(invoke())
+    assert (result.returncode, result.stderr) == (1, "native Tach rejection")
+    assert result.observation == observation
+
+
 def test_artifact_directory_id_has_unambiguous_boundaries(tmp_path):
     first = tmp_path / "first"
     first.mkdir()

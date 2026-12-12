@@ -5932,12 +5932,22 @@ def _native_results(
             reason=item.get("reason") or resolved_links.reason,
         )
         return [inventory_result, links_result]
+    observed_tool = item
+    observation = item.get("observation")
+    if (
+        name == "tach"
+        and execution_context == "dagger_export"
+        and isinstance(observation, dict)
+        and observation.get("execution_location") == "dagger_container"
+    ):
+        origin, resolved_runner = "dagger", "execution:dagger"
+        observed_tool = {**item, "tool_version": observation.get("tool_version")}
     requirement = (
         definition.tool_requirements[0] if definition.tool_requirements else None
     )
     resolved_tool = check_contract.resolve_observed_tool(
         definition,
-        item,
+        observed_tool,
         requirement=requirement,
         fallback_access=name,
     )
@@ -6842,7 +6852,7 @@ def _execute_with_dependencies(
                     )
 
         test_refused = False
-        gate = target_test_gate(plan)
+        gate = target_test_gate(plan, test_edges=incoming.get(("tests",), ()))
         test_block_reason, test_blocked_by, test_files = resolve_incoming(("tests",))
         if not tests:
             report["tests"] = {"status": "not_executed", "exit_code": 3}
@@ -7194,7 +7204,7 @@ def _finalize_report(report, *, plan, root):
     return report
 
 
-def target_test_gate(plan):
+def target_test_gate(plan, *, test_edges=None):
     """Return blocked (reason, coverage_scope) before launching any test runner."""
     chosen = (plan or {}).get("selection") or {}
     tests = tuple(chosen.get("tests") or ())
@@ -7213,7 +7223,18 @@ def target_test_gate(plan):
             or (exit_code is not None and exit_code != 0)
         )
     ):
-        return "tach_graph_unvalidated", None
+        # Older Plans can carry the prevalidated gate alongside a typed edge.
+        # In that case the actual DAG predecessor supplies the only PASS.
+        if test_edges is None:
+            test_edges = (
+                pre_execution_edge_index(plan).incoming_lists().get(("tests",), ())
+            )
+        if not any(
+            edge["dependency_kind"] == "pre_execution_pass"
+            and dependency_contract.node_key(edge["producer_ref"]) == ("check", "tach")
+            for edge in test_edges
+        ):
+            return "tach_graph_unvalidated", None
     if chosen.get("coverage_required"):
         return "coverage_evidence_required", "not_measured"
     return None

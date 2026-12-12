@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import tomllib
 from pathlib import Path
 
 from . import hygiene
@@ -237,15 +236,9 @@ def _observe_effective_profile(path):
 
 
 def _decode_effective_profile(path, raw, *, git=None):
-    resolved = Path(path)
-    try:
-        if resolved.suffix.lower() == ".toml":
-            loaded = tomllib.loads(raw.decode("utf-8"))
-        else:
-            loaded = wire.decode_document(raw, max_bytes=len(raw)).payload
-    except (ValueError, UnicodeError, wire.WireError):
-        raise ExpectedError("effective_profile_invalid") from None
-    return validate_effective_profile(loaded, git=git)
+    return planning_scope.decode_effective_profile(
+        path, raw, git=git, error_type=ExpectedError
+    )
 
 
 def load_effective_profile(path, *, git=None):

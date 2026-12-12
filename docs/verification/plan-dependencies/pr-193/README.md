@@ -1,5 +1,21 @@
 # #193 原生影响图与 Plan 复验
 
+## 复审 6315123909
+
+本轮以 `6a7a4788ba8a642008b0d2343837a748d976a43f` 为基线，修复 #184 的 F01、F03 和 F04。Windows 使用 #193 原工作树、共享 uv 环境及固定 Dagger Engine。原件包含实际 Git 差分、命令、原始输出、Plan、独立证明和测试报告。[复审](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6315123909) · [原件 ZIP](review-6315123909.zip)
+
+| 事项 | 实际对照 |
+| --- | --- |
+| F01 原生前置 | 修订前 Host 的 Tach 退出 0，pytest 仍因 `tach_graph_unvalidated` 跳过。修订后同一个字节绑定的 Commit Plan 在 Host 与 Dagger 中均按 typed PASS 边执行。前置通过时 pytest 退出 0，前置失败时测试被阻断，合法并列失败仍执行 pytest。带旧字段的 Plan 在 typed 边存在时也通过 |
+| F01 Dagger Tool | 容器 Source 已验证后复现模块进程找不到 Tach 的原生 127。Plan 改用已有锁定版容器工具入口，报告记录 Dagger 来源和 Tach 0.35.3 的原生退出。现行 Hook 免去规划时的单独 Check，显式 `--validate-tach` 与历史无 typed 边的门禁继续拥有各自用途 |
+| F03 义务复验 | 原先遗漏一个非 Tach PASS 边仍为 `verified` 的同一 Plan 现被拒绝。新实测拒绝遗漏 PASS、DATA 和适用 Check。正常及合法 scope-only 均独立通过。实际配置 override 和 Target Tree 由定向回归覆盖 |
+| F04 测试清册 | 在自定义目录复现 Map 前新增测试及 Tach 排除目录新增测试。修订前两例各漏一项，修订后每例两项均进入 Plan。稳定事实复用一次 Map，变化后重新观察 |
+
+定向 pytest 共 399 项完成，锁定 Ruff 和 Tach exact 通过。F02/F05 补证使用真实项目 Git 变更，显式映射的生产路径选出 4 个目标，未覆盖的 Dagger Runtime 路径实测升级。原生闭包命中现行人工清册中的 5 项。逐项复核上一轮 66 个原件及受检差分与基线提交完全一致。[原 A2 义务](https://github.com/dymzz/engineering-ci/issues/162#issuecomment-7279747448) · [C2 义务](https://github.com/dymzz/engineering-ci/issues/178)
+
+本轮将 Plan 中的 Check Scope、PASS/DATA 与前置清册对账接到同一 RefDecision，内部组合退出仅供中间预览的 activation。历史 API 和真实 override 继续走既有合同。后续仍有跨根、动态消费的覆盖对账及历史 locator 的完整验证。#187 承接托管 selected Job 的实际消费。[#184](https://github.com/dymzz/engineering-ci/issues/184) · [#187](https://github.com/dymzz/engineering-ci/issues/187)
+
+
 本轮承接 [#184](https://github.com/dymzz/engineering-ci/issues/184) 和 [Review 6267323718](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6267323718)。提交前 HEAD 为 `01a9be1fb8a7ecc6a84b74ef64b3f4cb50fa485d`，核对的主线为 `b08dd96783f92a89e0f363db205334f05d5ecd90`。原件包保存受检差分和命令的双向 Git 快照。[下载原件](review-6267323718.zip)
 
 | 复审事项 | 原生结果 |

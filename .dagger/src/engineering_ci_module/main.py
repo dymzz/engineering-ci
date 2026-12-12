@@ -1197,37 +1197,33 @@ class EngineeringCi:
         )
         return json.dumps(report, ensure_ascii=False, sort_keys=True)
 
+    async def _run_tach(self, source: dagger.Directory) -> dict:
+        argv = ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", "check"]
+        result = await self._exec_uv_tool(source, argv)
+        result["observation"] = {
+            "execution_location": "dagger_container",
+            "freshness_policy": "native_exec_cache",
+            "process_started_at": result["process_started_at"],
+            "process_finished_at": result["process_finished_at"],
+            "argv": argv,
+            "tool_version": tooling.TACH_VERSION,
+            "origin_execution_attributed": False,
+        }
+        return result
+
     @function
-    async def tach_check(
-        self,
-        source: _FilteredSource,
-    ) -> str:
+    async def tach_check(self, source: _FilteredSource) -> str:
         """Run pinned Tach inside the existing uv image; Source keeps non-Python files."""
-        container = (
-            dag.container()
-            .from_(tooling.UV_IMAGE)
-            .with_env_variable("UV_NO_MANAGED_PYTHON", "1")
-            .with_env_variable("UV_PYTHON_DOWNLOADS", "0")
-            .with_mounted_cache(
-                "/root/.cache/uv",
-                dag.cache_volume("engineering-ci-uv-native-tools"),
-            )
-            .with_directory("/workspace", self._bound_public_source(source))
-            .with_workdir("/workspace")
-        )
-        result = container.with_exec(
-            ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", "check"],
-            expect=dagger.ReturnType.ANY,
-        )
-        exit_code = await result.exit_code()
+        result = await self._run_tach(source)
+        exit_code = result["exit_code"]
         return json.dumps(
             {
                 "tool": "tach",
                 "version": tooling.TACH_VERSION,
                 "status": "passed" if exit_code == 0 else "failed",
                 "exit_code": exit_code,
-                "stdout": await result.stdout(),
-                "stderr": await result.stderr(),
+                "stdout": result["stdout"],
+                "stderr": result["stderr"],
             },
             ensure_ascii=False,
             sort_keys=True,

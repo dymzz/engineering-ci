@@ -485,17 +485,14 @@ def plan(
         and observed_graph.tree is None
         and observed_graph.source_content_id
     ):
-        same_worktree = (
-            observed_graph.source_content_id
-            == planning_scope._live_source_content_id(
-                Path(root),
-                roots=observed_graph.source_roots or (config.src_root,),
-                tests_dir=config.tests_dir,
-                tach_path=observed_graph.tach_path,
-                exclude=observed_graph.exclude,
-                tach_sha256=observed_graph.tach_sha256,
-            )
-        )
+        same_worktree = planning_scope._observe_live_source(
+            Path(root),
+            roots=observed_graph.source_roots or (config.src_root,),
+            tests_dir=config.tests_dir,
+            tach_path=observed_graph.tach_path,
+            exclude=observed_graph.exclude,
+            tach_sha256=observed_graph.tach_sha256,
+        ) == (observed_graph.source_content_id, observed_graph.live_test_paths)
     if (
         isinstance(observed_graph, ImpactGraphObservation)
         and observed_graph.tach_path == config.tach
@@ -840,17 +837,6 @@ def plan(
         "coverage_required": config.coverage_required,
         "tach_graph_validation": graph,
         "decision_origin": decision_origin,
-        # A Tach hygiene check is not a pytest precondition unless a real
-        # pre_execution_pass edge says so. The execution gate reads this field;
-        # it is not inferred from check applicability.
-        "requires_tach_check": any(
-            edge.get("dependency_kind") == "pre_execution_pass"
-            and edge.get("requires_pass") is True
-            and (edge.get("producer_ref") or {}).get("name") == "tach"
-            and (edge.get("producer_ref") or {}).get("kind") == "check"
-            and (edge.get("consumer_ref") or {}).get("kind") == "tests"
-            for edge in active_edges
-        ),
         "reasons": {
             name: list(items) for name, items in sorted(final_selection.reasons.items())
         },

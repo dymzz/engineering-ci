@@ -620,6 +620,7 @@ class ImpactGraphObservation:
     tree: str | None = None
     source_origin: str = "worktree"
     source_content_id: str | None = None
+    live_test_paths: tuple[str, ...] | None = None
 
     def as_pair(self) -> tuple[tuple[str, ...], dict[str, list[str]]]:
         return self.modules, {k: list(v) for k, v in self.reverse.items()}
@@ -885,6 +886,7 @@ def observe_tach_impact_graph(
     use_native_cli: bool = False,
     tach_executable: str | Sequence[str] = "tach",
     runner: Callable[..., Any] | None = None,
+    _materialized_root: Path | None = None,
 ) -> ImpactGraphObservation:
     """Observe Tach declared TOML + optional source-bound native ``tach map``.
 
@@ -978,8 +980,8 @@ def observe_tach_impact_graph(
         "exclude": exclude,
         "tach_sha256": tach_sha256,
     }
-    live_content_id = (
-        _live_source_content_id(root_path, **live_scope) if tree is None else None
+    live_snapshot = (
+        _observe_live_source(root_path, **live_scope) if tree is None else None
     )
 
     if use_native_cli:
@@ -1107,8 +1109,14 @@ def observe_tach_impact_graph(
         if tree is not None:
             source_origin = "git_materialized_tree"
             try:
-                with git_source.materialized_tree(root_path, tree) as (mat_dir, _env):
-                    _invoke_in(mat_dir)
+                if _materialized_root is not None:
+                    _invoke_in(_materialized_root)
+                else:
+                    with git_source.materialized_tree(root_path, tree) as (
+                        mat_dir,
+                        _env,
+                    ):
+                        _invoke_in(mat_dir)
             except (git_source.GitSourceError, OSError) as error:
                 status = "native_tach_failed"
                 native_status = "materialization_failed"
@@ -1117,18 +1125,20 @@ def observe_tach_impact_graph(
         else:
             _invoke_in(root_path)
             if status == "native_tach" and (
-                live_content_id is None
-                or _live_source_content_id(root_path, **live_scope) != live_content_id
+                live_snapshot is None
+                or _observe_live_source(root_path, **live_scope) != live_snapshot
             ):
                 status = "native_tach_failed"
                 native_status = "source_changed"
                 reason = "tach_source_not_stable"
-                live_content_id = None
+                live_snapshot = None
                 file_reverse = {}
                 merged_reverse = {
                     name: list(deps) for name, deps in declared_reverse.items()
                 }
 
+    if status == "native_tach_failed":
+        live_snapshot = None
     frozen_reverse = {
         name: tuple(dict.fromkeys(deps))
         for name, deps in sorted(merged_reverse.items())
@@ -1172,11 +1182,12 @@ def observe_tach_impact_graph(
         reason=reason,
         tree=tree,
         source_origin=source_origin,
-        source_content_id=live_content_id,
+        source_content_id=live_snapshot[0] if live_snapshot else None,
+        live_test_paths=live_snapshot[1] if live_snapshot else None,
     )
 
 
-def _live_source_content_id(
+def _observe_live_source(
     root: Path,
     *,
     roots: Sequence[str] = (),
@@ -1184,14 +1195,12 @@ def _live_source_content_id(
     tach_path: str = "tach.toml",
     exclude: Sequence[str] = (),
     tach_sha256: str | None = None,
-) -> str | None:
-    """Content identity of the configured Source roots and test directory.
-
-    Computed from the same roots, excludes and tach path the graph uses.
-    Immutable Git trees keep their OID instead of this scan.
-    """
+) -> tuple[str, tuple[str, ...]] | None:
+    """Bind a live graph and discoverable tests to one member observation."""
     root = root.resolve()
-    prefixes = {_normalized(item).rstrip("/") or "." for item in (*roots, tests_dir)}
+    test_root = _normalized(tests_dir).rstrip("/") or "."
+    test_prefix = PurePosixPath(test_root)
+    prefixes = {_normalized(item).rstrip("/") or "." for item in roots} | {test_root}
     if any(
         prefix != "." and not source_inventory.is_valid_logical_member_path(prefix)
         for prefix in prefixes
@@ -1199,6 +1208,7 @@ def _live_source_content_id(
         return None
     excluded = tuple(_normalized(item).strip("/") for item in exclude if item)
     paths: set[str] = set()
+    test_paths: set[str] = set()
     for prefix in prefixes:
         base = root / prefix
         if not base.resolve().is_relative_to(root):
@@ -1212,7 +1222,11 @@ def _live_source_content_id(
             if not path.is_file() or ".git" in path.parts:
                 continue
             rel = path.relative_to(root).as_posix()
-            if any(rel == item or rel.startswith(item + "/") for item in excluded):
+            if PurePosixPath(rel).is_relative_to(test_prefix) and path.match(
+                "test_*.py"
+            ):
+                test_paths.add(rel)
+            elif any(rel == item or rel.startswith(item + "/") for item in excluded):
                 continue
             paths.add(rel)
     tach_norm = _normalized(tach_path)
@@ -1235,11 +1249,12 @@ def _live_source_content_id(
     ):
         return None
     try:
-        return source_inventory.content_id(
+        content_id = source_inventory.content_id(
             inventory, version=source_inventory.MEMBER_CONTENT_VERSION
         )
     except (OSError, ValueError):
         return None
+    return (content_id, tuple(sorted(test_paths))) if content_id is not None else None
 
 
 _USABLE_GRAPH_STATUSES = frozenset({"declared_toml", "native_tach"})
@@ -2486,11 +2501,13 @@ def select(
     use_native_tach: bool = False,
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
+    _preview_dependencies: bool = True,
 ) -> Selection:
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
         raise SelectionError(str(changes.source_refusal))
     root_path = Path(root)
+    preview_root = root_path if _preview_dependencies else None
     cfg_digest = selection_config_digest(config)
     if getattr(changes, "snapshot", None) == "multi" and getattr(
         changes, "references", ()
@@ -2656,6 +2673,7 @@ def select(
         else None
     )
     tree_member_paths: set[str] | None = None
+    resolved_all_tests: tuple[str, ...] | None = None
     if tree_in_odb and tree_obs is not None:
         tree_tests = tree_test_modules_from_members(
             tree_obs, config.tests_dir, source_lookup
@@ -2673,26 +2691,36 @@ def select(
                 continue
     elif all_tests is not None:
         resolved_all_tests = tuple(all_tests)
-    else:
-        resolved_all_tests = test_modules(root_path, config.tests_dir, source_lookup)
+
+    def test_inventory(graph=None):
+        if resolved_all_tests is not None:
+            return resolved_all_tests
+        if graph is not None and graph.live_test_paths is not None:
+            return tuple(
+                sorted(
+                    discovered_test_target(PurePosixPath(path), source_lookup)
+                    for path in graph.live_test_paths
+                )
+            )
+        return test_modules(root_path, config.tests_dir, source_lookup)
 
     if full:
         return _escalated(
             changes,
             config,
-            resolved_all_tests,
+            test_inventory(),
             "Explicitly requested full suite",
             full_tests=True,
-            root=root_path,
+            root=preview_root,
             tree_observations=obs_bundle,
         )
     if not changes.complete:
         return _escalated(
             changes,
             config,
-            resolved_all_tests,
+            test_inventory(),
             f"Git input could not be resolved: {changes.error}",
-            root=root_path,
+            root=preview_root,
             tree_observations=obs_bundle,
         )
     paths = list(changes.paths)
@@ -2705,7 +2733,7 @@ def select(
             escalated=False,
             reasons={"skipped": ["No changed files detected"]},
             tree_observations=obs_bundle,
-            resolved_all_tests=resolved_all_tests,
+            resolved_all_tests=test_inventory(),
             config_digest=cfg_digest,
         )
     for path in paths:
@@ -2715,9 +2743,9 @@ def select(
             return _escalated(
                 changes,
                 config,
-                resolved_all_tests,
+                test_inventory(),
                 f"Global configuration modified: {path}",
-                root=root_path,
+                root=preview_root,
                 tree_observations=obs_bundle,
             )
 
@@ -2737,10 +2765,10 @@ def select(
         return _escalated(
             changes,
             config,
-            resolved_all_tests,
+            test_inventory(impact.graph),
             impact.escalation_reason,
             impact.reasons or None,
-            root=root_path,
+            root=preview_root,
             tree_observations=obs_bundle,
             impact_graph=impact.graph,
         )
@@ -2768,7 +2796,7 @@ def select(
             )
         )
     prerequisites = set(base_prereqs)
-    if config.dependency_edges:
+    if _preview_dependencies and config.dependency_edges:
         active_checks = _active_check_names(changes, config, root_path)
         _, prerequisites = dependency_contract.activate_edges(
             config.dependency_edges,
@@ -2788,7 +2816,7 @@ def select(
         base_prerequisites=base_prereqs,
         tree_observations=obs_bundle,
         impact_graph=impact.graph,
-        resolved_all_tests=resolved_all_tests,
+        resolved_all_tests=test_inventory(impact.graph),
         config_digest=cfg_digest,
     )
 
@@ -2918,6 +2946,7 @@ def evaluate_scope(
             use_native_tach=use_native_tach,
             tach_executable=tach_executable,
             tach_runner=tach_runner,
+            _preview_dependencies=False,
         )
     scope = check_scope(
         sel,
@@ -2945,6 +2974,8 @@ def evaluate_scope(
         base_prereqs,
         configured_prerequisites=config.prerequisites,
     )
+    if sel.prerequisites != effective_prereqs:
+        sel = replace(sel, prerequisites=frozenset(effective_prereqs))
     return RefDecision(
         index=0,
         source_ref=changes.head_ref or changes.head_commit,
@@ -4134,6 +4165,17 @@ def match_profile_event(
         covered = expected_targets <= allowed_targets
     if not expected_targets or not covered:
         raise error_type("effective_profile_event_mismatch")
+
+
+def decode_effective_profile(path, raw, *, git=None, error_type=SelectionError):
+    try:
+        if Path(path).suffix.lower() == ".toml":
+            profile = tomllib.loads(raw.decode("utf-8"))
+        else:
+            profile = identity_wire.decode_document(raw, max_bytes=len(raw)).payload
+    except (ValueError, UnicodeError, identity_wire.WireError):
+        raise error_type("effective_profile_invalid") from None
+    return parse_effective_profile(profile, git=git, error_type=error_type).raw
 
 
 def parse_effective_profile(

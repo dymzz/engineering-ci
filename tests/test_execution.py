@@ -3576,6 +3576,19 @@ def test_target_test_gate_blocks_before_container_startup():
         "exit_code": 0,
     }
     assert execution.target_test_gate(admitted) is None
+    typed = {
+        "producer_ref": {"kind": "check", "name": "tach"},
+        "consumer_ref": {"kind": "tests"},
+        "dependency_kind": "pre_execution_pass",
+        "execution_phase": "pre_execution",
+    }
+    gated_tach["dependency_contract"] = {"schema_version": 2, "edges": [typed]}
+    assert execution.target_test_gate(gated_tach) is None
+    gated_tach["selection"]["coverage_required"] = True
+    assert execution.target_test_gate(gated_tach) == (
+        "coverage_evidence_required",
+        "not_measured",
+    )
 
     gated_cov = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
     gated_cov["selection"]["coverage_required"] = True
@@ -3596,7 +3609,7 @@ def test_target_test_gate_blocks_before_container_startup():
     assert native_section.index(
         "execution.target_test_gate(value)"
     ) < native_section.index("_tests(")
-    assert dag_section.index("execution.target_test_gate(value)") < dag_section.index(
+    assert dag_section.index("execution.target_test_gate(") < dag_section.index(
         "_tests("
     )
 

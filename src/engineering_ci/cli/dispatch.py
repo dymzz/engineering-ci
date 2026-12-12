@@ -385,6 +385,7 @@ def compose_ci_plan(
                 use_native_tach=use_native_tach,
                 tach_executable=tach_executable,
                 tach_runner=tach_runner,
+                _preview_dependencies=False,
             )
             composed = selection.plan(
                 sel,

@@ -133,12 +133,26 @@ reconciliation. Evidence admission is a separate #63 decision.
 
 Independent verification of an automatic selected Plan reads the same Git
 comparison again, binds its Selection configuration to the observed Source,
-and replays the targets with a new native Tach observation. In a Windows
+and replays its RefDecision with a new native Tach observation. The resulting
+test targets, Check scope, dependency edges and prerequisite actions must
+agree with the Plan. The immutable replay uses the same materialized Git Tree
+for the graph and policy inputs. In a Windows
 checkout, the config hash still identifies the observed bytes. The existing
 config-text comparison also reconciles those bytes with the Git blob after
 line-ending conversion. A Bundle reader can bind the comparison to supplied
 expected base, head and tree values. Full plans and explicit targets keep
 their own scope semantics.
+
+In a worktree, native Tach and test discovery share an observed member set.
+Test discovery includes eligible files under the configured test directory
+even if a Tach exclusion removes them from the import map. The Plan may
+reuse that observation while the relevant Source and test inventory match.
+
+A typed Tach PASS edge is satisfied by the producer's actual result in
+the Host or Dagger dependency graph. Dagger Plan checks use the pinned
+runner shared with the standalone Tach check. An explicit `select --validate-tach`
+still records its native Check result. Older Plans may require a prevalidated
+result through the historical gate when no typed Tach edge supplies it.
 
 Selection Plans carry `git.source_tree_id_version` for the directory content
 identity. Version 2 binds each member's kind, length-framed path, byte length

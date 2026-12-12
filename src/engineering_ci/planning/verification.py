@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -2113,14 +2115,7 @@ def _observe_plan_comparison(
     return None
 
 
-def _replay_selection_config(
-    plan: Mapping[str, Any],
-    comparison: git_source.ChangeSet,
-    *,
-    error_type: type[ValueError],
-) -> selection_config_mod.Config | None:
-    inputs = plan.get("inputs")
-    identity = inputs.get("config") if isinstance(inputs, Mapping) else None
+def _replay_bound_config(identity, binder, source, checkout, *, error_type):
     if (
         not isinstance(identity, dict)
         or identity.get("policy_scope") != "repo_target_tree"
@@ -2128,43 +2123,185 @@ def _replay_selection_config(
         return None
     ref = identity.get("effective_check_config_ref")
     path = ref.get("path") if isinstance(ref, dict) else None
+    if path is None:
+        path = identity.get("path")
     if not source_inventory.is_valid_logical_member_path(path):
         return None
+
+    def bind_at(root):
+        location = binding.ConfigLocation.resolve(path, root=root)
+        return binder(location) if location.policy_scope == "repo_target_tree" else None
+
     try:
-        if comparison.execution_tree is None:
-            return selection_config_mod.verify_config_identity_matches_file(
-                {**identity, "path": path}, root=comparison.root, require_file=True
-            )
-        object_name = f"{comparison.execution_tree}:{path}"
-        size = git_source.run_git_text(comparison.root, "cat-file", "-s", object_name)
-        if size.returncode != 0:
+        observed = bind_at(source)
+        if observed is None:
             return None
-        if int(size.stdout) > selection_config_mod.MAX_CONFIG_BYTES:
-            raise error_type("config_too_large")
-        blob = git_source.run_git_bytes(
-            comparison.root, "cat-file", "blob", object_name
-        )
-        if blob.returncode != 0:
-            return None
-        declared = selection_config_mod.config_from_identity(identity)
-        observed = selection_config_mod.parse_config_bytes(blob.stdout)
-        if selection_config_mod.normalize_config(
-            observed
-        ) != selection_config_mod.normalize_config(declared):
-            raise error_type("config_identity_file_mismatch")
-        if hashlib.sha256(blob.stdout).hexdigest() != identity.get("sha256"):
-            checkout = selection_config_mod.bind_config(path, root=comparison.root)
-            if checkout.identity["sha256"] != identity.get(
+        witness = observed
+        if observed.identity["sha256"] != identity.get("sha256"):
+            witness = bind_at(checkout)
+            if witness is None:
+                return None
+            if witness.identity["sha256"] != identity.get(
                 "sha256"
             ) or binding.config_source_text(
-                checkout.observation.require_bytes()
-            ) != binding.config_source_text(blob.stdout):
+                witness.observation.require_bytes()
+            ) != binding.config_source_text(observed.observation.require_bytes()):
                 raise error_type("config_identity_file_mismatch")
+        if not binding.DeclaredConfig.from_input(identity).matches_model(
+            witness.identity
+        ):
+            raise error_type("config_identity_file_mismatch")
         return observed
-    except selection_config_mod.SelectionError as error:
+    except (
+        selection_config_mod.SelectionError,
+        hygiene.HygieneError,
+        sources.SourcesError,
+    ) as error:
         if error.code in {"config_missing", "config_identity_file_missing"}:
             return None
         raise error_type(error.code) from None
+
+
+def _replay_profile_changed(profile, source, comparison, *, error_type):
+    if not isinstance(profile, Mapping) or profile.get("path") is None:
+        return False
+    path = profile["path"]
+    if not source_inventory.is_valid_logical_member_path(path):
+        return None
+
+    def read_at(root):
+        location = binding.ConfigLocation.resolve(path, root=root)
+        if location.policy_scope != "repo_target_tree":
+            raise selection_config_mod.SelectionError("config_missing")
+        return binding.read_config_bytes(
+            location.path,
+            limit=selection_config_mod.MAX_CONFIG_BYTES,
+            error_type=selection_config_mod.SelectionError,
+        )
+
+    try:
+        raw = read_at(source)
+        if hashlib.sha256(raw).hexdigest() != profile.get("sha256"):
+            checkout_raw = read_at(comparison.root)
+            if hashlib.sha256(checkout_raw).hexdigest() != profile.get(
+                "sha256"
+            ) or binding.config_source_text(checkout_raw) != binding.config_source_text(
+                raw
+            ):
+                raise error_type("effective_profile_input_mismatch")
+    except selection_config_mod.SelectionError as error:
+        if error.code == "config_missing":
+            return None
+        raise error_type(error.code) from None
+    decoded = planning_scope.decode_effective_profile(path, raw, error_type=error_type)
+    if decoded["profile_sha256"] != profile.get("profile_sha256"):
+        raise error_type("effective_profile_input_mismatch")
+    return path in comparison.paths
+
+
+def _edge_facts(contract):
+    fields = (
+        "producer_ref",
+        "consumer_ref",
+        "dependency_kind",
+        "requires_pass",
+        "output_ref",
+    )
+    return Counter(
+        _canon_key({name: edge.get(name) for name in fields})
+        for edge in contract["edges"]
+    )
+
+
+def _verify_replayed_decision(
+    plan,
+    chosen,
+    comparison,
+    source,
+    selection_config,
+    observed,
+    tree_members,
+    *,
+    error_type,
+):
+    inputs = plan["inputs"]
+    policies = {}
+    for slot, binder in (
+        ("hygiene", hygiene.bind_config),
+        ("sources", sources.bind_config),
+    ):
+        if slot in inputs:
+            policies[slot] = _replay_bound_config(
+                inputs[slot],
+                binder,
+                source,
+                comparison.root,
+                error_type=error_type,
+            )
+            if policies[slot] is None:
+                return "decision_config_unavailable"
+        elif (source / f"ci-{slot}.toml").exists():
+            return "decision_config_unavailable"
+    profile_changed = _replay_profile_changed(
+        inputs.get("effective_profile"),
+        source,
+        comparison,
+        error_type=error_type,
+    )
+    if profile_changed is None:
+        return "effective_profile_unavailable"
+    hygiene_binding, sources_binding = policies.get("hygiene"), policies.get("sources")
+    cfg = selection_config.model
+    try:
+        decision = planning_scope.evaluate_scope(
+            comparison,
+            cfg,
+            source,
+            full=False,
+            tach_graph=observed,
+            use_native_tach=True,
+            tree_observation=tree_members,
+            hygiene_config=hygiene_binding.model if hygiene_binding else None,
+            sources_config=sources_binding.model if sources_binding else None,
+            sources_identity=sources_binding.identity if sources_binding else None,
+            config_path=selection_config.location.declared,
+            effective_profile_changed=profile_changed,
+        )
+    except planning_scope.SelectionError:
+        return "selection_replay_failed"
+    replayed = decision.selection
+    if (
+        replayed.tests != tuple(chosen.get("tests") or ())
+        or replayed.full_tests != bool(chosen.get("full_tests"))
+        or replayed.escalated != bool(chosen.get("escalated"))
+        or replayed.status != chosen.get("status")
+        or chosen.get("framework", "unittest") != cfg.framework
+        or bool(chosen.get("coverage_required")) != cfg.coverage_required
+    ):
+        raise error_type("tach_selection_mismatch")
+    view = planning_view.read_plan_view(plan, error_type=error_type)
+    if decision.check_scope != view.check_scope:
+        raise error_type("decision_check_scope_mismatch")
+    config_ref = inputs["config"]
+    expected = dependency_contract.project_dependency_contract(
+        decision.active_edges,
+        decision.effective_prerequisites,
+        cfg.prerequisite_actions,
+        declaration={"path": config_ref["path"], "sha256": config_ref["sha256"]},
+        selected_by="targeted",
+        reason=replayed.escalation_reason,
+    )
+    if (
+        decision.effective_prerequisites != frozenset(view.prerequisites)
+        or _edge_facts(expected) != _edge_facts(plan["dependency_contract"])
+        or any(
+            _canon_key(plan.get("prerequisite_actions", {}).get(name))
+            != _canon_key(cfg.prerequisite_actions.get(name))
+            for name in decision.effective_prerequisites
+        )
+    ):
+        raise error_type("dependency_activation_mismatch")
+    return None
 
 
 def _independently_verify_single_source_tach(
@@ -2222,7 +2359,6 @@ def _independently_verify_single_source_tach(
         )
     declared = planning_view.read_changeset(plan, root, error_type=error_type)
     observed_comparison = None
-    sel_cfg = None
     if selected_mode:
         if not declared.complete:
             return _record_tach_verification(
@@ -2245,76 +2381,98 @@ def _independently_verify_single_source_tach(
             return _record_tach_verification(
                 _handoff_sink, "unverifiable", "comparison_scope_mismatch"
             )
-        sel_cfg = _replay_selection_config(
-            plan, observed_comparison, error_type=error_type
-        )
-        if sel_cfg is None:
-            return _record_tach_verification(
-                _handoff_sink, "unverifiable", "selection_config_unavailable"
+    with ExitStack() as resources:
+        tree = (observed_comparison or declared).execution_tree
+        source = Path(root)
+        native_root = None
+        tree_members = None
+        config_bound = None
+        if observed_comparison is not None:
+            if tree is not None:
+                try:
+                    source, _ = resources.enter_context(
+                        git_source.materialized_tree(root, tree)
+                    )
+                except (git_source.GitSourceError, OSError):
+                    return _record_tach_verification(
+                        _handoff_sink,
+                        "unverifiable",
+                        "tach_tree_materialization_failed",
+                    )
+                native_root = source
+                tree_members = planning_scope.observe_tree_members(root, tree)
+                if tree_members is None or tree_members.status != "complete":
+                    return _record_tach_verification(
+                        _handoff_sink, "unverifiable", "pytest_target_tree_unavailable"
+                    )
+            config_bound = _replay_bound_config(
+                inputs.get("config"),
+                selection_config_mod.bind_config,
+                source,
+                root,
+                error_type=error_type,
             )
-    tach_path = tach.get("path") if isinstance(tach.get("path"), str) else "tach.toml"
-    src_root = chosen.get("src_root")
-    tests_dir = chosen.get("tests_dir")
-    observed = planning_scope.observe_tach_impact_graph(
-        root,
-        sel_cfg.tach if sel_cfg is not None else tach_path,
-        src_root=sel_cfg.src_root
-        if sel_cfg is not None
-        else (src_root if isinstance(src_root, str) else "src"),
-        tree=(observed_comparison or declared).execution_tree,
-        tests_dir=sel_cfg.tests_dir
-        if sel_cfg is not None
-        else (tests_dir if isinstance(tests_dir, str) else "tests"),
-        use_native_cli=True,
-        tach_executable=tach_executable,
-        runner=tach_runner,
-    )
-    if observed.status != "native_tach" or observed.native_exit_code != 0:
-        if observed.native_tach_status in {
-            "unavailable",
-            "version_mismatch",
-            "config_path_unsupported",
-            "materialization_failed",
-            "source_changed",
-        }:
-            return _record_tach_verification(
-                _handoff_sink,
-                "unverifiable",
-                observed.reason or observed.native_tach_status,
-            )
-        raise error_type("tach_graph_observation_mismatch")
-    if observed.graph_digest != tach.get("graph_digest"):
-        raise error_type("tach_graph_digest_mismatch")
-    if tach.get(
-        "file_graph_digest"
-    ) is not None and observed.file_graph_digest != tach.get("file_graph_digest"):
-        raise error_type("tach_graph_digest_mismatch")
-    if observed_comparison is None:
-        return _record_tach_verification(_handoff_sink, "verified", "graph_only")
-    try:
-        replayed = planning_scope.select(
-            observed_comparison,
-            sel_cfg,
-            root=root,
-            full=False,
-            tach_graph=observed,
-            use_native_tach=True,
+            if config_bound is None:
+                return _record_tach_verification(
+                    _handoff_sink, "unverifiable", "selection_config_unavailable"
+                )
+
+        cfg = config_bound.model if config_bound is not None else None
+        tach_path = tach.get("path")
+        src_root, tests_dir = chosen.get("src_root"), chosen.get("tests_dir")
+        observed = planning_scope.observe_tach_impact_graph(
+            root,
+            cfg.tach
+            if cfg is not None
+            else (tach_path if isinstance(tach_path, str) else "tach.toml"),
+            src_root=cfg.src_root
+            if cfg is not None
+            else (src_root if isinstance(src_root, str) else "src"),
+            tree=tree,
+            tests_dir=cfg.tests_dir
+            if cfg is not None
+            else (tests_dir if isinstance(tests_dir, str) else "tests"),
+            use_native_cli=True,
             tach_executable=tach_executable,
-            tach_runner=tach_runner,
+            runner=tach_runner,
+            _materialized_root=native_root,
         )
-    except planning_scope.SelectionError:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "selection_replay_failed"
+        if observed.status != "native_tach" or observed.native_exit_code != 0:
+            if observed.native_tach_status in {
+                "unavailable",
+                "version_mismatch",
+                "config_path_unsupported",
+                "materialization_failed",
+                "source_changed",
+            }:
+                return _record_tach_verification(
+                    _handoff_sink,
+                    "unverifiable",
+                    observed.reason or observed.native_tach_status,
+                )
+            raise error_type("tach_graph_observation_mismatch")
+        if observed.graph_digest != tach.get("graph_digest"):
+            raise error_type("tach_graph_digest_mismatch")
+        if (
+            tach.get("file_graph_digest") is not None
+            and observed.file_graph_digest != tach["file_graph_digest"]
+        ):
+            raise error_type("tach_graph_digest_mismatch")
+        if observed_comparison is None or plan.get("schema_version") == 1:
+            return _record_tach_verification(_handoff_sink, "verified", "graph_only")
+        reason = _verify_replayed_decision(
+            plan,
+            chosen,
+            observed_comparison,
+            source,
+            config_bound,
+            observed,
+            tree_members,
+            error_type=error_type,
         )
-    # Same test list with a different escalation/full/status is a different mode.
-    if (
-        tuple(replayed.tests) != tuple(chosen.get("tests") or ())
-        or bool(replayed.full_tests) != bool(chosen.get("full_tests"))
-        or bool(replayed.escalated) != bool(chosen.get("escalated"))
-        or replayed.status != chosen.get("status")
-    ):
-        raise error_type("tach_selection_mismatch")
-    return _record_tach_verification(_handoff_sink, "verified", None)
+        if reason is not None:
+            return _record_tach_verification(_handoff_sink, "unverifiable", reason)
+        return _record_tach_verification(_handoff_sink, "verified", None)
 
 
 def validate_plan(
@@ -2343,14 +2501,6 @@ def validate_plan(
     if not isinstance(framework, str) or framework not in {"pytest", "unittest"}:
         raise error_type("framework_invalid")
     _validate_consumer_fields(value, chosen, git, error_type=error_type)
-    _independently_verify_single_source_tach(
-        value,
-        root=root,
-        tach_executable=tach_executable,
-        tach_runner=tach_runner,
-        error_type=error_type,
-        _handoff_sink=_handoff_sink,
-    )
     if version == PLAN_VERSION:
         _validate_workflow_config_snapshot(value, chosen, error_type=error_type)
     if "expected_checks" in value:
@@ -2371,36 +2521,44 @@ def validate_plan(
     if version == 1:
         if "dependency_contract" in value:
             raise error_type("dependency_contract_requires_plan_v2")
-        return value
-    if not isinstance(contract, dict):
-        raise error_type("dependency_contract_missing")
-    dep_version = contract.get("schema_version")
-    if (
-        type(dep_version) is not int
-        or dep_version not in dependency_contract.SUPPORTED_DEPENDENCY_VERSIONS
-    ):
-        raise error_type("dependency_schema_unsupported")
-    names = chosen.get("prerequisites", [])
-    if (
-        not isinstance(names, list)
-        or any(not isinstance(n, str) or not n for n in names)
-        or len(set(names)) != len(names)
-    ):
-        raise error_type("dependency_prerequisites_invalid")
-    actions = value.get("prerequisite_actions", {})
-    if not isinstance(actions, dict):
-        raise error_type("dependency_actions_invalid")
-    generator = value.get("generator")
-    if not isinstance(generator, dict):
-        raise error_type("dependency_binding_invalid")
-    if dep_version == 1:
-        _validate_dependency_v1(
-            contract, names, actions, generator, error_type=error_type
-        )
     else:
-        _validate_dependency_v2(
-            value, contract, names, actions, generator, error_type=error_type
-        )
+        if not isinstance(contract, dict):
+            raise error_type("dependency_contract_missing")
+        dep_version = contract.get("schema_version")
+        if (
+            type(dep_version) is not int
+            or dep_version not in dependency_contract.SUPPORTED_DEPENDENCY_VERSIONS
+        ):
+            raise error_type("dependency_schema_unsupported")
+        names = chosen.get("prerequisites", [])
+        if (
+            not isinstance(names, list)
+            or any(not isinstance(n, str) or not n for n in names)
+            or len(set(names)) != len(names)
+        ):
+            raise error_type("dependency_prerequisites_invalid")
+        actions = value.get("prerequisite_actions", {})
+        if not isinstance(actions, dict):
+            raise error_type("dependency_actions_invalid")
+        generator = value.get("generator")
+        if not isinstance(generator, dict):
+            raise error_type("dependency_binding_invalid")
+        if dep_version == 1:
+            _validate_dependency_v1(
+                contract, names, actions, generator, error_type=error_type
+            )
+        else:
+            _validate_dependency_v2(
+                value, contract, names, actions, generator, error_type=error_type
+            )
+    _independently_verify_single_source_tach(
+        value,
+        root=root,
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        error_type=error_type,
+        _handoff_sink=_handoff_sink,
+    )
     return value
 
 

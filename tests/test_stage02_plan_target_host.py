@@ -1093,8 +1093,28 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
         "[[non_code_rules]]\n"
         'exact = "résource.txt"\n'
         'tests = ["tests.test_core"]\n'
-        'reason = "core fixture"\n',
+        'reason = "core fixture"\n'
+        "[[dependency_edges]]\n"
+        'producer_ref = {kind = "check", name = "whitespace"}\n'
+        'consumer_ref = {kind = "tests"}\n'
+        'dependency_kind = "pre_execution_pass"\n'
+        "[prerequisite_actions.prepare]\n"
+        'type = "command"\nargv = ["python", "-c", "print(1)"]\n'
+        "[[dependency_edges]]\n"
+        'producer_ref = {kind = "prerequisite_action", name = "prepare"}\n'
+        'consumer_ref = {kind = "tests"}\n'
+        'dependency_kind = "data"\nrequires_pass = false\n'
+        'output_ref = {kind = "file", path = "tests/generated.txt"}\n'
+        "[[dependency_edges]]\n"
+        'producer_ref = {kind = "prerequisite_action", name = "prepare"}\n'
+        'consumer_ref = {kind = "execution_report", name = "artifacts"}\n'
+        'dependency_kind = "data"\nrequires_pass = false\n'
+        'output_ref = {kind = "file", path = "tests/report.txt"}\n',
         encoding="utf-8",
+    )
+    override = repo / "hygiene-override.toml"
+    override.write_text(
+        'schema_version = 1\nchecks = ["whitespace"]\n', encoding="utf-8"
     )
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "setup v1")
@@ -1138,6 +1158,7 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
         config=cfg,
         config_path=repo / "ci-selection.toml",
         root=repo,
+        hygiene_config_path=override,
         use_native_tach=True,
         tach_runner=runner,
     )
@@ -1155,6 +1176,30 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
     assert proven["status"] == "verified"
     assert proven["tach_graph_verification"]["status"] == "verified"
 
+    scope_only = json.loads(json.dumps(plan_payload))
+    del scope_only["expected_checks"]
+    assert (
+        planning_verification.verify_plan_projection(
+            scope_only,
+            root=repo,
+            tach_runner=runner,
+        )["status"]
+        == "verified"
+    )
+    for kind in ("pre_execution_pass", "data"):
+        omitted = json.loads(json.dumps(plan_payload))
+        edges = omitted["dependency_contract"]["edges"]
+        missing = next(
+            e
+            for e in edges
+            if e["consumer_ref"]["kind"] == "tests" and e["dependency_kind"] == kind
+        )
+        edges.remove(missing)
+        with pytest.raises(
+            plan_contract.PlanError, match="dependency_activation_mismatch"
+        ):
+            plan_contract.validate(omitted, root=repo, tach_runner=runner)
+
     incomplete_changes = replace(cs, paths=("src/pkg/core.py",))
     incomplete_selection = selection.select(
         incomplete_changes,
@@ -1169,6 +1214,7 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
         config=cfg,
         config_path=repo / "ci-selection.toml",
         root=repo,
+        hygiene_config_path=override,
         use_native_tach=True,
         tach_runner=runner,
     )
@@ -1877,6 +1923,78 @@ def test_live_tach_refuses_observation_during_custom_inventory_change(tmp_path):
     assert graph.reason == "tach_source_not_stable"
     assert graph.native_exit_code == 0
     assert graph.source_content_id is None
+
+
+@pytest.mark.parametrize("before_map", [True, False])
+def test_live_plan_replays_test_discovery_with_the_graph(
+    tmp_path, monkeypatch, before_map
+):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "quality" / "ignored").mkdir(parents=True)
+    (repo / "quality/test_seed.py").write_text(
+        "def test_seed(): assert True\n", encoding="utf-8"
+    )
+    (repo / "tach.toml").write_text(
+        'source_roots = ["src", "quality"]\nexclude = ["quality/ignored"]\n'
+        '[[modules]]\npath = "pkg"\n',
+        encoding="utf-8",
+    )
+    config_path = repo / "ci-selection.toml"
+    config_path.write_text(
+        'schema_version = 1\nframework = "pytest"\ntests_dir = "quality"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "configure custom inventory")
+    (repo / "unmapped.txt").write_text("unknown input\n", encoding="utf-8")
+    changes = selection.changeset(repo, base="HEAD", mode="worktree")
+    cfg = selection.load_config(config_path)
+    relative = (
+        "quality/test_added.py" if before_map else "quality/ignored/test_added.py"
+    )
+    observe = planning_scope.resolve_impact
+    maps = []
+
+    def add_test():
+        (repo / relative).write_text(
+            "def test_added(): assert True\n", encoding="utf-8"
+        )
+
+    def add_before_map(*args, **kwargs):
+        add_test()
+        return observe(*args, **kwargs)
+
+    def runner(argv, cwd):
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "tach 0.35.3\n", "")
+        maps.append(cwd)
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    if before_map:
+        monkeypatch.setattr(planning_scope, "resolve_impact", add_before_map)
+    chosen = selection.select(
+        changes, cfg, root=repo, use_native_tach=True, tach_runner=runner
+    )
+    if not before_map:
+        add_test()
+    value = selection.plan(
+        chosen,
+        config=cfg,
+        config_path=config_path,
+        root=repo,
+        use_native_tach=True,
+        tach_runner=runner,
+    )
+    assert value["selection"]["escalated"]
+    assert value["selection"]["tests"] == list(value["inputs"]["tach"]["all_tests"])
+    assert value["selection"]["tests"] == sorted(
+        (
+            "quality.test_seed",
+            relative.removesuffix(".py").replace("/", "."),
+        )
+    )
+    assert len(maps) == (1 if before_map else 2)
 
 
 def test_failed_native_reobservation_does_not_restore_prior_success(
