@@ -473,54 +473,8 @@ def plan(
         selection.changeset.references
     )
 
-    # Reuse a graph only when it is bound to the same immutable Tree, or to the
-    # same live content identity. tree=None is not an identity.
     observed_graph = getattr(selection, "impact_graph", None)
     tach_obs: ImpactGraphObservation | None = None
-    same_tree = bool(exec_tree) and getattr(observed_graph, "tree", None) == exec_tree
-    same_worktree = False
-    if (
-        not exec_tree
-        and isinstance(observed_graph, ImpactGraphObservation)
-        and observed_graph.tree is None
-        and observed_graph.source_content_id
-    ):
-        same_worktree = planning_scope._observe_live_source(
-            Path(root),
-            roots=observed_graph.source_roots or (config.src_root,),
-            tests_dir=config.tests_dir,
-            tach_path=observed_graph.tach_path,
-            exclude=observed_graph.exclude,
-            tach_sha256=observed_graph.tach_sha256,
-        ) == (observed_graph.source_content_id, observed_graph.live_test_paths)
-    if (
-        isinstance(observed_graph, ImpactGraphObservation)
-        and observed_graph.tach_path == config.tach
-        and (same_tree or same_worktree)
-        and observed_graph.status in {"declared_toml", "native_tach"}
-        and (not use_native_tach or observed_graph.status == "native_tach")
-    ):
-        tach_obs = observed_graph
-    elif not is_multi:
-        obs_tree = exec_tree if exec_tree else None
-        if obs_tree is not None and (
-            matching_obs is None or matching_obs.status != "complete"
-        ):
-            tree_check = planning_scope.observe_tree_members(root, obs_tree)
-            if tree_check is not None and tree_check.status == "complete":
-                matching_obs = tree_check
-            else:
-                obs_tree = None
-        tach_obs = planning_scope.observe_tach_impact_graph(
-            root,
-            config.tach,
-            src_root=config.src_root,
-            tree=obs_tree,
-            tests_dir=config.tests_dir,
-            use_native_cli=use_native_tach,
-            tach_executable=tach_executable,
-            runner=tach_runner,
-        )
 
     profile_changed = False
     if resolved_profile_path is not None:
@@ -618,7 +572,6 @@ def plan(
             configured_prerequisites=config.prerequisites,
         )
     else:
-        assert tach_obs is not None
         # Missing config_digest is an explicit caller target list. Do not stamp
         # the current config digest onto it; that would impersonate an automatic
         # decision produced under this config.
@@ -640,7 +593,13 @@ def plan(
             sources_identity=sources_identity,
             config_path=config_path,
             effective_profile_changed=profile_changed,
-            tach_graph=tach_obs,
+            tach_graph=(
+                observed_graph
+                if observed_graph is not None
+                and observed_graph.status in {"declared_toml", "native_tach"}
+                and (not use_native_tach or observed_graph.status == "native_tach")
+                else None
+            ),
             tree_observation=matching_obs,
             use_native_tach=use_native_tach,
             tach_executable=tach_executable,
@@ -653,7 +612,21 @@ def plan(
         if final_selection.impact_graph is not None:
             tach_obs = final_selection.impact_graph
 
-    assert tach_obs is not None
+    if tach_obs is None:
+        if exec_tree and matching_obs is None:
+            matching_obs = planning_scope.observe_tree_members(root, exec_tree)
+        tach_obs = planning_scope.observe_tach_impact_graph(
+            root,
+            config.tach,
+            src_root=config.src_root,
+            tree=exec_tree
+            if matching_obs is not None and matching_obs.status == "complete"
+            else None,
+            tests_dir=config.tests_dir,
+            use_native_cli=use_native_tach,
+            tach_executable=tach_executable,
+            runner=tach_runner,
+        )
 
     tach_graph = (
         tach_obs.as_pair()
@@ -740,9 +713,7 @@ def plan(
         and final_selection.changeset.paths
         else None
     )
-    weaver_prefixes_map = {
-        "weaver_semantic_conventions": list(config.check_scope.weaver_prefixes)
-    }
+    consumer_config = planning_scope.plan_consumer_config(config)
     wf_digests = workflow_analysis.workflow_config_digests(root, config.workflow_checks)
     expected = expected_checks.derive_expected_checks(
         final_selection.changeset,
@@ -757,7 +728,7 @@ def plan(
         effective_profile=loaded_profile,
         code_prefixes=config.check_scope.code_prefixes,
         source_prefixes=config.check_scope.source_prefixes,
-        weaver_prefixes=weaver_prefixes_map,
+        weaver_prefixes=consumer_config["weaver_prefixes"],
         selection_config=config,
         per_ref_scopes=per_ref_scopes,
         per_ref_selections=per_ref_entries,
@@ -828,13 +799,7 @@ def plan(
         "escalated": final_selection.escalated,
         "escalation_reason": final_selection.escalation_reason,
         "full_tests": final_selection.full_tests,
-        "framework": config.framework,
-        "tests_dir": config.tests_dir,
-        "src_root": config.src_root,
-        "code_prefixes": list(config.check_scope.code_prefixes),
-        "source_prefixes": list(config.check_scope.source_prefixes),
-        "weaver_prefixes": weaver_prefixes_map,
-        "coverage_required": config.coverage_required,
+        **consumer_config,
         "tach_graph_validation": graph,
         "decision_origin": decision_origin,
         "reasons": {

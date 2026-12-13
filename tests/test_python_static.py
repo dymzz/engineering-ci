@@ -1153,8 +1153,14 @@ class SourceBoundaryTests(unittest.TestCase):
         self.assertIn("_bound_public_source", methods["_uv_container"])
         self.assertIn("_bound_public_source", methods["_weaver_execution"])
         self.assertIn("self._run_tach(source)", methods["tach_check"])
-        self.assertIn("self._exec_uv_tool(source, argv)", methods["_run_tach"])
-        self.assertIn("self._uv_tool_container(source)", methods["_exec_uv_tool"])
+        self.assertIn(
+            "self._exec_uv_tool(source, argv, _bound_source=_bound_source)",
+            methods["_run_tach"],
+        )
+        self.assertIn(
+            "self._uv_tool_container(source, _bound_source=_bound_source)",
+            methods["_exec_uv_tool"],
+        )
         self.assertIn(
             "repository_scan_filter_refusal", methods["_run_repository_script"]
         )

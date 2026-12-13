@@ -34,11 +34,9 @@ checks = [
 [module_tests]
 # Register audited test consumers. A missing mapping in the reverse closure
 # keeps the existing escalation to the discovered suite for other modules.
-"engineering_ci.dependency_security" = [
-    "tests.test_dependency_security",
-    "tests.test_dependency_security_git",
-    "tests.test_manual_release",
-]
+# Both import-based security tests are reached by native Tach and by the
+# declared reverse edge from tools.security. Release workflow uses a separate path.
+"engineering_ci.dependency_security" = ["tests.test_manual_release"]
 "engineering_ci.local_actions_handoff" = [
     "tests.test_d_f02_interop",
     "tests.test_local_actions_handoff",

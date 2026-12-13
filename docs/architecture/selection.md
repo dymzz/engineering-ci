@@ -131,26 +131,35 @@ verdict. A Git Hook using that result as a check of the captured Index also
 requires an independently verified byte binding and same-Invocation
 reconciliation. Evidence admission is a separate #63 decision.
 
-Independent verification of an automatic selected Plan reads the same Git
-comparison again, binds its Selection configuration to the observed Source,
-and replays its RefDecision with a new native Tach observation. The resulting
-test targets, Check scope, dependency edges and prerequisite actions must
-agree with the Plan. The immutable replay uses the same materialized Git Tree
-for the graph and policy inputs. In a Windows
+Independent verification of an automatic Plan reads the same Git comparison
+again and replays its RefDecision against the bound Selection configuration.
+The replay checks the test targets, full or escalated mode, Check scope,
+dependency edges and prerequisite actions. A targeted decision that uses a
+native impact graph must match a new Tach observation. Full inventory and
+graph-free decisions use the same replay without a native Map. The immutable
+replay uses one materialized Git Tree for the graph and policy inputs. In a Windows
 checkout, the config hash still identifies the observed bytes. The existing
 config-text comparison also reconciles those bytes with the Git blob after
 line-ending conversion. A Bundle reader can bind the comparison to supplied
-expected base, head and tree values. Full plans and explicit targets keep
-their own scope semantics.
+expected base, head and tree values. Graph-only proof records the graph
+observation. Explicit targets and historical Plans can still be read, with
+the proof reporting whether the execution decision could be verified.
+
+The Plan projects the configured framework, source and test roots, coverage,
+and Check prefixes from the same effective Selection configuration. Host
+and Dagger use the projected source root when launching pytest. Dagger also
+checks the repo-bound projection against the exported Source before tests.
 
 In a worktree, native Tach and test discovery share an observed member set.
 Test discovery includes eligible files under the configured test directory
-even if a Tach exclusion removes them from the import map. The Plan may
-reuse that observation while the relevant Source and test inventory match.
+even if a Tach exclusion removes them from the import map. Public impact and
+scope evaluation reuse a live observation while its Source and test inventory
+match. A fixed Git Tree can reuse its bound observation.
 
 A typed Tach PASS edge is satisfied by the producer's actual result in
-the Host or Dagger dependency graph. Dagger Plan checks use the pinned
-runner shared with the standalone Tach check. An explicit `select --validate-tach`
+the Host or Dagger dependency graph. Dagger Plan checks pass their bound Source
+and generated files into the pinned Tach runner. The standalone Tach check
+binds its own Source. An explicit `select --validate-tach`
 still records its native Check result. Older Plans may require a prevalidated
 result through the historical gate when no typed Tach edge supplies it.
 

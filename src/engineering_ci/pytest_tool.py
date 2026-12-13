@@ -272,7 +272,9 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
                 "Remove the obsolete editable or .pth binding, then ensure dependencies with "
                 "uv sync --locked --no-install-project --inexact --group dev."
             )
-    paths = [str(Path(source).resolve()), *paths]
+    candidate = str(Path(source).resolve())
+    if paths[:1] != [candidate]:
+        paths.insert(0, candidate)
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     return list(dict.fromkeys(str(Path(entry or ".").resolve()) for entry in paths))
 
@@ -292,10 +294,12 @@ def _launch(
         # its dependencies load, instead of appending them after tool selection.
         cwd_entry = _native_cwd_entry()
         try:
-            if lock_path:
+            if lock_path or source:
                 # Startup bindings are validated against the interpreter's own
                 # sys.path before any session root is added.
-                paths = _bind_source_session(source, inherited, lock_path, checkout)
+                paths = _bind_source_session(
+                    source, inherited, lock_path, checkout if lock_path else ""
+                )
                 front = list(dict.fromkeys([*filter(None, [cwd_entry]), *paths]))
                 sys.path[:0] = front
                 pytest_main, record = _load_pytest(

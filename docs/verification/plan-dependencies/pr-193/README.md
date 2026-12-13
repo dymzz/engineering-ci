@@ -1,5 +1,22 @@
 # #193 原生影响图与 Plan 复验
 
+## 复审 6317300319
+
+本轮以 `267ac427b2b63f3ff8c1a46aa3eb05b11a8af029` 为基线。Windows 在已准备的 #193 工作树和共享 uv 环境中用标准入口执行。原件包括修改前后 Plan、实际 argv 与原生退出、Dagger JUnit、定向 pytest 报告，以及逐项 Git 差分。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6317300319) · [本轮原件](review-6317300319.zip)
+
+| 事项 | 实测结果 |
+| --- | --- |
+| F03-R1 | 只改 `escalated` 的遗漏 PASS Plan 从独立证明 `verified`、Host pytest 退出 0，变为 `tach_selection_mismatch` 且 pytest 未启动。合法自动升级及完整清册、仅 Check、无工作均通过。截断的全量清册被拒绝。历史 graph-only 保留图证明，完整决策仍为 `unverifiable` |
+| F03-R2 | Host 与 Dagger 的实际 pytest 都从自定义根导入 `primary`。同一 Tree 内替代根在 pytest 启动前被拒绝。带真实 Git Context 的 Dagger 正例全部通过。无 Git Context 的另一个正例中 pytest 成功，whitespace 返回 `git_diff_failed`，对应原件分别记录 |
+| F01-R | 默认 `check` 与 `check-external` 复用锁定 Tach。相同 tracked 和 Overlay 导入违反声明时，Tach 都实际退出 1 并指向具体文件。生成用例记录 Overlay 摘要。显式缺失的工具返回 127。standalone 仍绑定自己的 Source |
+| F04-R 与 IP05.C1/C4 | 稳定的 live 选择复用一次 Map，传回旧 Selection 和旧图时重新观察并选中新增测试。双 ref 控制中公开 preview 2 次，内部 preview 0 次，最终 per-ref 2 次，另有独立 aggregate |
+| F02/F05 与 IP12.C1 | 五个真实生产路径的原生及声明模式对照支持退出两条重复人工映射，现有实际目标均保留。Host 与 Dagger 通过共享 PASS 与报告投影记录已经执行的 Check 及交付失败。保留两侧独立的物化和 Overlay 过程 |
+
+受影响的代码、配置和测试共 13 个文件，新增 456 行、删除 313 行。Windows 定向 pytest 940 项通过、14 项跳过，锁定 Ruff 和 Tach exact 通过。原件包共 188 个成员。上一轮两份原件共 232 个成员已复算 SHA-256，两份受检差分与对应历史提交逐字节一致。
+
+原件中的对账索引覆盖 8 个实施包、39 项操作及 93 个有效定位，记录 Git blob、调用位置、现行处置与验证。仓库外调用者清册和全量 A0–A5 独立审阅仍缺证据。托管 selected Job 的接线继续由 #187 承接。[原实施职责](https://github.com/dymzz/engineering-ci/issues/184) · [历史审阅](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6264150467) · [托管消费](https://github.com/dymzz/engineering-ci/issues/187)
+
+
 ## 复审 6315123909
 
 托管 Attempt 1 的唯一失败是 Source 边界测试。它原先要求公开 Tach 方法直接写出过滤调用。断言现沿 Tach 入口、共享 runner 和容器构造器检查同一 Source 边界。已本地复现旧失败并跑完该模块的 57 项测试。本次补提只调整测试与验收记录，原生行为仍由 460c026 的同一实现提供。[首次失败报告](https://github.com/dymzz/engineering-ci/actions/runs/49037423443/artifacts/16643727691) · [定向复现和修正原件](review-6315123909-source-boundary.zip)

@@ -5935,7 +5935,7 @@ def _native_results(
     observed_tool = item
     observation = item.get("observation")
     if (
-        name == "tach"
+        name in {"tach", "tach_external"}
         and execution_context == "dagger_export"
         and isinstance(observation, dict)
         and observation.get("execution_location") == "dagger_container"
@@ -7075,19 +7075,7 @@ def _finalize_report(report, *, plan, root):
             ),
         )
         report["checks"].append({"name": report["framework"], **tests})
-    delivery = report.get("artifact_delivery")
-    if isinstance(delivery, dict):
-        for consumer in delivery.get("consumers", []):
-            consumer["failures"] = sorted(
-                consumer.get("failures", []),
-                key=lambda item: json.dumps(item, sort_keys=True),
-            )
-        delivery["consumers"] = sorted(
-            delivery.get("consumers", []),
-            key=lambda item: json.dumps(item, sort_keys=True),
-        )
-        if delivery.get("consumers") and delivery["consumers"][0].get("failures"):
-            delivery["reason"] = delivery["consumers"][0]["failures"][0].get("reason")
+    dependency_contract.normalize_artifact_delivery(report)
     tests_res = report.get("tests") or {}
     tests_failed = bool(report.get("targets") and tests_res.get("status") == "failed")
     hygiene_or_source_failed = any(

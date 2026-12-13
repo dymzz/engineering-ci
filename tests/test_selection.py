@@ -1240,8 +1240,11 @@ def test_pytest_runner_preserves_relative_pythonpath_for_explicit_child_cwd(
     ), capture
 
 
+@pytest.mark.parametrize(
+    "lock_path", ["uv.lock", ""], ids=["locked", "dependency-only"]
+)
 def test_pytest_binds_relative_candidate_source_when_child_changes_directory(
-    tmp_path, installed_pytest
+    tmp_path, installed_pytest, lock_path
 ):
     _, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
     python, _ = installed_pytest
@@ -1266,19 +1269,14 @@ def test_pytest_binds_relative_candidate_source_when_child_changes_directory(
         encoding="utf-8",
     )
     result = subprocess.run(
-        [
-            str(python),
-            "-X",
-            "utf8",
-            "-P",
-            str(ROOT / "src/engineering_ci/pytest_tool.py"),
-            "src",
-            "uv.lock",
-            "",
-            ".",
-            "test_source.py",
-            "-q",
-        ],
+        pytest_tool.launcher_command(
+            ["test_source.py", "-q"],
+            python=python,
+            launcher=ROOT / "src/engineering_ci/pytest_tool.py",
+            candidate_source="src",
+            lock_path=lock_path,
+            source_checkout="." if lock_path else "",
+        ),
         cwd=linked,
         env=env,
         capture_output=True,

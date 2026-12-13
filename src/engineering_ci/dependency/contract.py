@@ -13,6 +13,7 @@ All internal graph nodes use a canonical tuple :data:`NodeKey`:
 from __future__ import annotations
 
 import graphlib
+import json
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -568,6 +569,24 @@ def project_blocked_edge(
         "materialized_files": [],
     }
     return blocked_by, failure, closure
+
+
+def normalize_artifact_delivery(report: dict[str, Any]) -> None:
+    """Order per-consumer delivery failures and derive the report's reason."""
+    delivery = report.get("artifact_delivery")
+    if not isinstance(delivery, dict):
+        return
+    for consumer in delivery.get("consumers", []):
+        consumer["failures"] = sorted(
+            consumer.get("failures", []),
+            key=lambda item: json.dumps(item, sort_keys=True),
+        )
+    consumers = sorted(
+        delivery.get("consumers", []), key=lambda item: json.dumps(item, sort_keys=True)
+    )
+    delivery["consumers"] = consumers
+    if consumers and consumers[0].get("failures"):
+        delivery["reason"] = consumers[0]["failures"][0].get("reason")
 
 
 def admit_artifact_path(

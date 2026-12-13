@@ -1055,14 +1055,22 @@ def test_v2_pre_execution_pass_gates_only_dependent_dagger_consumer(
         asyncio.run(saved.enforce())
 
 
-def test_dagger_hygiene_routes_default_tach_with_its_original_result(modules, tmp_path):
+@pytest.mark.parametrize("command", ["check", "check-external"])
+def test_dagger_hygiene_routes_default_tach_with_its_original_result(
+    modules, tmp_path, command
+):
     _, collector = modules
     source = MemoryDirectory({"tach.toml": 'source_roots = ["src"]\n'})
+    bound = MemoryDirectory(
+        {"tach.toml": 'source_roots = ["src"]\n', "addition.py": ""}
+    )
     observation = {"execution_location": "dagger_container", "tool_version": "0.35.3"}
 
     class Native(NativeDouble):
-        async def _run_tach(self, actual_source):
+        async def _run_tach(self, actual_source, actual_command, *, _bound_source):
             assert actual_source is source
+            assert actual_command == command
+            assert _bound_source is bound
             return {
                 "exit_code": 1,
                 "stdout": "",
@@ -1072,9 +1080,9 @@ def test_dagger_hygiene_routes_default_tach_with_its_original_result(modules, tm
 
     async def invoke():
         runner = collector._make_hygiene_runner(
-            Native(), source, asyncio.get_running_loop()
+            Native(), source, asyncio.get_running_loop(), consumed_source=bound
         )
-        return await asyncio.to_thread(runner, ["tach", "check"], tmp_path)
+        return await asyncio.to_thread(runner, ["tach", command], tmp_path)
 
     result = asyncio.run(invoke())
     assert (result.returncode, result.stderr) == (1, "native Tach rejection")

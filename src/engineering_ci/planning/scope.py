@@ -1260,6 +1260,25 @@ def _observe_live_source(
 _USABLE_GRAPH_STATUSES = frozenset({"declared_toml", "native_tach"})
 
 
+def _live_observation_matches(
+    graph: ImpactGraphObservation, config: Config, root: Path
+) -> bool:
+    return (
+        graph.tach_path == config.tach
+        and graph.status in _USABLE_GRAPH_STATUSES
+        and graph.source_content_id is not None
+        and _observe_live_source(
+            root,
+            roots=graph.source_roots or (config.src_root,),
+            tests_dir=config.tests_dir,
+            tach_path=graph.tach_path,
+            exclude=graph.exclude,
+            tach_sha256=graph.tach_sha256,
+        )
+        == (graph.source_content_id, graph.live_test_paths)
+    )
+
+
 def graph_observation_matches(
     candidate: ImpactGraphObservation | None,
     supplied: ImpactGraphObservation | None,
@@ -1319,6 +1338,8 @@ def resolve_impact(
     use_native_tach: bool = False,
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
+    _materialized_root: Path | None = None,
+    _observed_graph: ImpactGraphObservation | None = None,
 ) -> ImpactResolution:
     """Resolve impacted modules, files and test targets using one Tach graph observation."""
     root_path = Path(root)
@@ -1338,9 +1359,15 @@ def resolve_impact(
     ) -> bool:
         if candidate.tach_path != config.tach or candidate.tree != expected_tree:
             return False
-        if use_native_tach:
-            return candidate.status == "native_tach"
-        return candidate.status in {"declared_toml", "native_tach"}
+        if candidate.status not in _USABLE_GRAPH_STATUSES or (
+            use_native_tach and candidate.status != "native_tach"
+        ):
+            return False
+        return (
+            expected_tree is not None
+            or candidate is _observed_graph
+            or _live_observation_matches(candidate, config, root_path)
+        )
 
     if obs_graph is not None:
         pass
@@ -1359,6 +1386,7 @@ def resolve_impact(
                 use_native_cli=use_native_tach,
                 tach_executable=tach_executable,
                 runner=tach_runner,
+                _materialized_root=_materialized_root,
             )
     elif isinstance(graph, ImpactGraphObservation) and _graph_matches(graph, None):
         obs_graph = graph
@@ -1712,6 +1740,21 @@ class Selection:
         default=(), repr=False, compare=False
     )
     config_digest: str | None = field(default=None, repr=False, compare=False)
+
+
+def plan_consumer_config(config: Config) -> dict[str, Any]:
+    """Project the configuration read by Plan consumers and independent replay."""
+    return {
+        "framework": config.framework,
+        "tests_dir": config.tests_dir,
+        "src_root": config.src_root,
+        "coverage_required": config.coverage_required,
+        "code_prefixes": list(config.check_scope.code_prefixes),
+        "source_prefixes": list(config.check_scope.source_prefixes),
+        "weaver_prefixes": {
+            "weaver_semantic_conventions": list(config.check_scope.weaver_prefixes)
+        },
+    }
 
 
 def selection_config_digest(config: Config) -> str:
@@ -2502,6 +2545,8 @@ def select(
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
     _preview_dependencies: bool = True,
+    _materialized_root: Path | None = None,
+    _observed_graph: ImpactGraphObservation | None = None,
 ) -> Selection:
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
@@ -2542,6 +2587,7 @@ def select(
                 use_native_tach=use_native_tach,
                 tach_executable=tach_executable,
                 tach_runner=tach_runner,
+                _preview_dependencies=_preview_dependencies,
             )
             for obs in ref_sel.tree_observations:
                 if obs.status == "complete" and obs.locator.tree:
@@ -2748,20 +2794,23 @@ def select(
                 root=preview_root,
                 tree_observations=obs_bundle,
             )
-
-    impact = resolve_impact(
-        changes,
-        config,
-        root=root_path,
-        graph=tach_graph,
-        source_lookup=source_lookup,
-        tree_member_paths=tree_member_paths,
-        tree_in_odb=tree_in_odb,
-        use_native_tach=use_native_tach,
-        tach_executable=tach_executable,
-        tach_runner=tach_runner,
-    )
-    if impact.escalation_reason is not None:
+    impact = None
+    if any(not _is_ignored(path, config) for path in paths):
+        impact = resolve_impact(
+            changes,
+            config,
+            root=root_path,
+            graph=tach_graph,
+            source_lookup=source_lookup,
+            tree_member_paths=tree_member_paths,
+            tree_in_odb=tree_in_odb,
+            use_native_tach=use_native_tach,
+            tach_executable=tach_executable,
+            tach_runner=tach_runner,
+            _materialized_root=_materialized_root,
+            _observed_graph=_observed_graph,
+        )
+    if impact is not None and impact.escalation_reason is not None:
         return _escalated(
             changes,
             config,
@@ -2773,8 +2822,9 @@ def select(
             impact_graph=impact.graph,
         )
 
-    selected = set(impact.selected_tests)
-    ordered = impact.selected_tests
+    ordered = impact.selected_tests if impact is not None else ()
+    selected = set(ordered)
+    graph = impact.graph if impact is not None else None
     if source_lookup is None:
         base_prereqs = frozenset(
             name
@@ -2811,12 +2861,12 @@ def select(
         checks=config.checks,
         status="targeted" if ordered else "no_tests",
         escalated=False,
-        reasons=impact.reasons,
+        reasons=impact.reasons if impact is not None else {},
         prerequisites=frozenset(prerequisites),
         base_prerequisites=base_prereqs,
         tree_observations=obs_bundle,
-        impact_graph=impact.graph,
-        resolved_all_tests=test_inventory(impact.graph),
+        impact_graph=graph,
+        resolved_all_tests=test_inventory(graph),
         config_digest=cfg_digest,
     )
 
@@ -2904,6 +2954,7 @@ def evaluate_scope(
     use_native_tach: bool = False,
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
+    _materialized_root: Path | None = None,
 ) -> RefDecision:
     """Evaluate one authoritative :class:`RefDecision` (selection, check scope & DAG).
 
@@ -2930,6 +2981,20 @@ def evaluate_scope(
             use_native_tach=use_native_tach,
         )
     )
+    if can_reuse and changes.execution_tree is None:
+        graph = selection_result.impact_graph
+        if graph is not None:
+            can_reuse = _live_observation_matches(graph, config, Path(root))
+            if not can_reuse:
+                tach_graph = None
+        elif all_tests is None and selection_result.resolved_all_tests is not None:
+            lookup = (
+                pytest_source_lookup(root, None)
+                if config.framework == "pytest"
+                else None
+            )
+            all_tests = test_modules(root, config.tests_dir, lookup)
+            can_reuse = all_tests == selection_result.resolved_all_tests
     if explicit_selection is not None:
         sel = explicit_selection
     elif can_reuse and selection_result is not None:
@@ -2947,6 +3012,7 @@ def evaluate_scope(
             tach_executable=tach_executable,
             tach_runner=tach_runner,
             _preview_dependencies=False,
+            _materialized_root=_materialized_root,
         )
     scope = check_scope(
         sel,
@@ -3697,6 +3763,8 @@ def verify_materialized_source_snapshot(
             use_native_tach=ref_use_native,
             tach_executable=tach_executable,
             tach_runner=tach_runner,
+            _preview_dependencies=False,
+            _observed_graph=tg_obs,
         )
         binding_ok = config_binding.get("status") in {
             "verified",
@@ -3861,6 +3929,7 @@ def per_ref_selections_and_scopes(
                     use_native_tach=use_native_tach,
                     tach_executable=tach_executable,
                     tach_runner=tach_runner,
+                    _preview_dependencies=False,
                 )
             if (
                 tree

@@ -1199,6 +1199,19 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
             plan_contract.PlanError, match="dependency_activation_mismatch"
         ):
             plan_contract.validate(omitted, root=repo, tach_runner=runner)
+        if kind == "pre_execution_pass":
+            omitted["selection"]["escalated"] = True
+            with pytest.raises(
+                plan_contract.PlanError, match="tach_selection_mismatch"
+            ):
+                plan_contract.validate(omitted, root=repo, tach_runner=runner)
+
+    rebound = json.loads(json.dumps(plan_payload))
+    rebound["selection"]["src_root"] = "alternate"
+    with pytest.raises(
+        plan_contract.PlanError, match="decision_consumer_config_mismatch"
+    ):
+        plan_contract.validate(rebound, root=repo, tach_runner=runner)
 
     incomplete_changes = replace(cs, paths=("src/pkg/core.py",))
     incomplete_selection = selection.select(

@@ -915,8 +915,10 @@ class EngineeringCi:
             .with_workdir("/workspace")
         )
 
-    async def _exec_uv_tool(self, source: dagger.Directory, argv: list[str]) -> dict:
-        container = self._uv_tool_container(source)
+    async def _exec_uv_tool(
+        self, source: dagger.Directory, argv: list[str], *, _bound_source=None
+    ) -> dict:
+        container = self._uv_tool_container(source, _bound_source=_bound_source)
         return await _exec_capture(container, argv)
 
     async def _run_repository_script(self, source, policy, arguments, tool_key):
@@ -1197,9 +1199,11 @@ class EngineeringCi:
         )
         return json.dumps(report, ensure_ascii=False, sort_keys=True)
 
-    async def _run_tach(self, source: dagger.Directory) -> dict:
-        argv = ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", "check"]
-        result = await self._exec_uv_tool(source, argv)
+    async def _run_tach(
+        self, source: dagger.Directory, command="check", *, _bound_source=None
+    ) -> dict:
+        argv = ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", command]
+        result = await self._exec_uv_tool(source, argv, _bound_source=_bound_source)
         result["observation"] = {
             "execution_location": "dagger_container",
             "freshness_policy": "native_exec_cache",
@@ -1495,6 +1499,7 @@ class EngineeringCi:
         _target_source: dagger.Directory | None = None,
         _repository_suite: bool = False,
         _plan_full_suite: bool = False,
+        _src_root: str | None = None,
     ) -> _PytestExecution:
         """Execute once and collect JUnit evidence even when tests fail."""
         repository_source = _repository_suite
@@ -1589,6 +1594,9 @@ class EngineeringCi:
                 python="python",
                 launcher=launcher,
                 record_path=_PYTEST_LAUNCH_RECORD,
+                candidate_source=f"/workspace/{_src_root}"
+                if _src_root is not None
+                else "",
             )
         if repository_source:
             prepared = prepared.with_env_variable(
