@@ -12,6 +12,7 @@ without pulling in ``identity`` or third-party schema dependencies.
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -22,6 +23,54 @@ if TYPE_CHECKING:
 
 LOCKED_TACH_VERSION = "0.35.3"
 LOCKED_TACH_ARGV = ("uvx", "--from", f"tach=={LOCKED_TACH_VERSION}", "tach")
+TACH_CONFIG_EXIT = 65
+
+# Tach 0.35.3's Map CLI can replace a failed pyproject parse with ProjectConfig().
+# Use the same native parser and Map implementation with the actual parsed object.
+_BOUND_PYPROJECT_MAP = f"""
+import sys
+from pathlib import Path
+from tach import __version__, extension
+from tach.cli import parse_arguments, tach_map
+
+if __version__ != sys.argv[1]:
+    raise SystemExit(f"Tach version mismatch: {{__version__}}")
+root = Path.cwd()
+try:
+    config = extension.parse_project_config_from_pyproject(root / "pyproject.toml")
+except Exception as error:
+    print(error, file=sys.stderr)
+    raise SystemExit({TACH_CONFIG_EXIT}) from None
+args, _ = parse_arguments(sys.argv[2:])
+tach_map(config, root, args.output, args.direction, args.closure)
+""".strip()
+
+
+def tach_map_argv(prefix: Sequence[str], config_path: str) -> list[str] | None:
+    """Return the pinned Map invocation for the discovered configuration."""
+    args = ["map", "--direction", "dependents", "-o", "-"]
+    if config_path != "pyproject.toml":
+        return [*prefix, *args]
+    if prefix and Path(prefix[0]).stem.lower() == "uvx" and prefix[-1] == "tach":
+        python = [*prefix[:-1], "python"]
+    elif list(prefix) in (["tach"], ["tach.exe"]):
+        # An installed console shim can sit next to an unrelated python.exe.
+        python = [*LOCKED_TACH_ARGV[:-1], "python"]
+    else:
+        executable = shutil.which(prefix[0]) if len(prefix) == 1 else None
+        if executable is None:
+            return None
+        interpreter = (
+            Path(executable)
+            .resolve()
+            .with_name(
+                "python.exe" if Path(executable).suffix.lower() == ".exe" else "python"
+            )
+        )
+        if not interpreter.is_file():
+            return None
+        python = [str(interpreter)]
+    return [*python, "-I", "-c", _BOUND_PYPROJECT_MAP, LOCKED_TACH_VERSION, *args]
 
 
 def tach_config_discovery_error(root: Path, path: str, raw: bytes | None) -> str | None:

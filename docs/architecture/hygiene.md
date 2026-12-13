@@ -51,6 +51,9 @@ declared file to match that discovery. A hidden, renamed or shadowed file
 is refused before native execution. An explicitly installed Tach executable
 uses the same command and working-directory contract. Native Check evidence
 records the discovered file path and digest alongside the Hygiene policy identity.
+For `pyproject.toml`, the bound Map passes the native parser's result directly
+to Tach's Map implementation in the locked runtime. A parser error becomes a
+failed observation. Check and External Check retain their own native verdicts.
 
 ## Checks and activity
 

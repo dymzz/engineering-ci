@@ -1090,6 +1090,80 @@ def _make_tach_runner(file_map_by_marker: dict[str, dict[str, list[str]]]):
     return runner
 
 
+@pytest.mark.parametrize(
+    ("map_exits", "decision", "graph"),
+    [
+        ((17, 0), "escalated", "native_tach_failed"),
+        ((17, 18), "escalated", "native_tach_failed"),
+        ((0, 0), "targeted", "native_tach"),
+    ],
+    ids=["failure-then-success", "failure-then-failure", "stable-success"],
+)
+def test_per_ref_snapshot_keeps_the_decision_graph(
+    tmp_path, git_tree_export, map_exits, decision, graph
+):
+    repo = tmp_path / "repo"
+    base = _init_git_repo(repo)
+    (repo / "src/pkg/core.py").write_text("VALUE = 8\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref change")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    changes = selection.changeset_multi(
+        repo, [("refs/heads/main", head, "refs/heads/main", base)]
+    )
+    cfg_path = repo / "ci-selection.toml"
+    cfg = selection.load_config(cfg_path)
+    maps = []
+
+    def runner(argv, cwd):
+        if _tach_argv_tail(argv) == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
+        code = map_exits[len(maps)]
+        maps.append(code)
+        return subprocess.CompletedProcess(
+            argv, code, '{"src/pkg/core.py":["src/pkg/app.py"]}', ""
+        )
+
+    chosen = selection.select(
+        changes, cfg, root=repo, use_native_tach=True, tach_runner=runner
+    )
+    plan = selection.plan(
+        chosen,
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+        use_native_tach=True,
+        tach_runner=runner,
+    )
+    ref = plan["selection"]["per_ref"][0]
+    assert ref["status"] == decision
+    assert ref["source_snapshot_ref"]["tach_graph_status"] == graph
+    if decision == "escalated":
+        assert ref["escalation_reason"].endswith("tach_map_exit_17")
+    assert maps == [map_exits[0]]
+
+    maps.clear()
+    assert (
+        planning_verification.verify_plan_projection(
+            plan, root=repo, tach_runner=runner
+        )["status"]
+        == "verified"
+    )
+    assert maps == [map_exits[0]]
+
+    maps.clear()
+    plan["git"]["repo_root"] = str(tmp_path / "no-odb")
+    tree = changes.references[0]["tree"]
+    exported = git_tree_export(repo, tree, tmp_path / "export", autocrlf="false")
+    handoff = planning_verification.verify_per_ref_source_handoff(
+        plan, materialized_sources={tree: exported}, tach_runner=runner
+    )
+    assert handoff["axes"]["projection_replay"] == "declared_changes"
+    assert maps == [map_exits[0]]
+
+
 def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_graph(
     tmp_path,
 ):
@@ -1544,6 +1618,7 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
         "def test_extra(): assert True\n", encoding="utf-8"
     )
     (repo / "marker.txt").write_text("base\n", encoding="utf-8")
+    (repo / "retired.txt").write_text("tracked by Git only\n", encoding="utf-8")
     (repo / "tach.toml").write_text(
         'source_roots = ["src"]\n'
         "[[modules]]\n"
@@ -1564,7 +1639,7 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
         'tests_dir = "tests"\n'
         'src_root = "src"\n'
         "strict_modules = true\n"
-        'ignored_files = ["marker.txt"]\n'
+        'ignored_files = ["marker.txt", "retired.txt"]\n'
         'checks = ["hygiene"]\n'
         "[module_tests]\n"
         '"pkg.core" = ["tests.test_core"]\n'
@@ -1588,6 +1663,8 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
     _git(repo, "checkout", "-qb", "branch_b", base)
     (repo / "marker.txt").write_text("tree_b\n", encoding="utf-8")
     (repo / "src" / "pkg" / "core.py").write_text("VALUE = 22\n", encoding="utf-8")
+    (repo / "src" / "pkg" / "extra.py").write_text("E = 2\n", encoding="utf-8")
+    (repo / "retired.txt").unlink()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "branch b")
     head_b = _git(repo, "rev-parse", "HEAD").strip()
@@ -1637,6 +1714,7 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
         plan_payload, root=repo, tach_runner=runner
     )
     assert ver["status"] == "verified"
+    assert ver["per_ref_handoff"]["axes"]["git_comparison"] == "verified"
     partial = json.loads(json.dumps(plan_payload))
     del partial["inputs"]["config"]["normalized"]
     verified_refs = planning_verification.verify_plan_projection(
@@ -1654,6 +1732,68 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
     tampered["selection"]["per_ref"][1]["tests"] = ["tests.test_core"]
     with pytest.raises(planning_verification.PlanVerificationError):
         planning_verification.validate_plan(tampered, root=repo, tach_runner=runner)
+
+    # A producer can generate a coherent decision from an incomplete declaration.
+    # Read the actual before/after records instead of endorsing that decision.
+    for field, omitted in (
+        ("paths", "src/pkg/core.py"),
+        ("deleted_paths", "retired.txt"),
+    ):
+        first, second = multi_cs.references
+        assert omitted in second[field]
+        narrowed = {
+            **second,
+            field: [path for path in second[field] if path != omitted],
+        }
+        incomplete = replace(
+            multi_cs,
+            references=(first, narrowed),
+            **{field: tuple(sorted(set(first[field]) | set(narrowed[field])))},
+        )
+        projected = selection.plan(
+            selection.select(
+                incomplete, cfg, root=repo, use_native_tach=True, tach_runner=runner
+            ),
+            config=cfg,
+            config_path=repo / "ci-selection.toml",
+            root=repo,
+            use_native_tach=True,
+            tach_runner=runner,
+        )
+        for verify in (
+            planning_verification.verify_per_ref_source_handoff,
+            planning_verification.verify_plan_projection,
+        ):
+            with pytest.raises(
+                planning_verification.PlanVerificationError,
+                match="expected_per_ref_comparison_mismatch",
+            ):
+                verify(projected, root=repo, tach_runner=runner)
+
+    narrowed_aggregate = json.loads(json.dumps(plan_payload))
+    narrowed_aggregate["selection"]["tests"].remove("tests.test_extra")
+    with pytest.raises(
+        planning_verification.PlanVerificationError, match="tach_selection_mismatch"
+    ):
+        planning_verification.verify_plan_projection(
+            narrowed_aggregate, root=repo, tach_runner=runner
+        )
+    narrowed_paths = json.loads(json.dumps(plan_payload))
+    narrowed_paths["git"]["changed_paths"].remove("src/pkg/extra.py")
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="expected_multi_comparison_mismatch",
+    ):
+        planning_verification.verify_per_ref_source_handoff(
+            narrowed_paths, root=repo, tach_runner=runner
+        )
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="expected_source_scope_mismatch",
+    ):
+        planning_verification.verify_plan_projection(
+            narrowed_paths, root=repo, tach_runner=runner
+        )
 
     # Materialized non-ODB replay independently verifies native Tach per ref
     mat_a = tmp_path / "mat_a"
@@ -1674,16 +1814,24 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
         shutil.copytree(tmp_b, mat_b)
     non_odb_plan = json.loads(json.dumps(plan_payload))
     non_odb_plan["git"]["repo_root"] = str(tmp_path / "no-such-odb")
+    materialized = {
+        multi_cs.references[0]["tree"]: mat_a,
+        multi_cs.references[1]["tree"]: mat_b,
+    }
     mat_handoff = planning_verification.verify_per_ref_source_handoff(
         non_odb_plan,
-        materialized_sources={
-            multi_cs.references[0]["tree"]: mat_a,
-            multi_cs.references[1]["tree"]: mat_b,
-        },
+        materialized_sources=materialized,
         tach_runner=runner,
     )
     assert mat_handoff["status"] == "verified"
     assert mat_handoff["origin"] == "materialized_source_tree"
+    assert mat_handoff["axes"]["git_comparison"] == "unverifiable"
+    assert (
+        planning_verification.verify_plan_projection(
+            non_odb_plan, materialized_sources=materialized, tach_runner=runner
+        )["status"]
+        == "unverifiable"
+    )
 
     # Tampering a materialized file breaks native replay
     (mat_b / "marker.txt").write_text("tree_a\n", encoding="utf-8")
@@ -2657,9 +2805,47 @@ def _find_real_tach_cmd() -> list[str] | None:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if probe.returncode == 0 and probe.stdout.strip().startswith("tach "):
+        if (
+            probe.returncode == 0
+            and probe.stdout.strip() == f"tach {planning_scope.LOCKED_TACH_VERSION}"
+        ):
             return cmd
     return None
+
+
+@pytest.mark.parametrize(
+    ("exact", "outcome"),
+    [("true", "native_tach"), ('"invalid"', "native_tach_failed")],
+    ids=["valid-config", "rejected-config"],
+)
+def test_native_map_requires_the_declared_pyproject_to_parse(tmp_path, exact, outcome):
+    tach_cmd = _find_real_tach_cmd()
+    if tach_cmd is None:
+        pytest.skip("locked Tach is unavailable")
+    (tmp_path / "src/pkg").mkdir(parents=True)
+    (tmp_path / "src/pkg/core.py").write_text("VALUE = 8\n", encoding="utf-8")
+    (tmp_path / "src/pkg/app.py").write_text(
+        "from pkg.core import VALUE\nRESULT = VALUE + 1\n", encoding="utf-8"
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.tach]\nsource_roots = ["src"]\nexact = {exact}\n'
+        '[[tool.tach.modules]]\npath = "pkg.core"\ndepends_on = []\n'
+        '[[tool.tach.modules]]\npath = "pkg.app"\ndepends_on = ["pkg.core"]\n',
+        encoding="utf-8",
+    )
+    if native_checks.tach_map_argv(tach_cmd, "pyproject.toml") is None:
+        pytest.skip("the installed Tach runtime has no adjacent Python interpreter")
+    graph = planning_scope.observe_tach_impact_graph(
+        tmp_path, "pyproject.toml", use_native_cli=True, tach_executable=tach_cmd
+    )
+    assert graph.status == outcome, (graph.native_argv, graph.native_stderr)
+    if outcome == "native_tach":
+        assert graph.file_reverse["src/pkg/core.py"] == ("src/pkg/app.py",)
+        assert graph.native_exit_code == 0
+    else:
+        assert graph.graph_digest is None
+        assert graph.reason == "tach_native_config_parse_failed"
+        assert graph.native_exit_code == native_checks.TACH_CONFIG_EXIT
 
 
 def test_group_a_real_locked_tach_0353_on_git_tree_vs_live_worktree(tmp_path):

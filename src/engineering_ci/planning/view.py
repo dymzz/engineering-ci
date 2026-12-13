@@ -462,7 +462,15 @@ def read_changeset(
         "old_object_unavailable",
     }
 
-    has_baseline = bool(git.get("base_commit") or git.get("base_tree"))
+    raw_refs = git.get("references")
+    has_baseline = bool(git.get("base_commit") or git.get("base_tree")) or (
+        git.get("snapshot") == "multi"
+        and isinstance(raw_refs, list)
+        and bool(raw_refs)
+        and all(
+            isinstance(ref, Mapping) and ref.get("complete") is True for ref in raw_refs
+        )
+    )
     if comparison_status is not None:
         if comparison_status == "deleted":
             complete = ref_action == "delete" and reason_str is None
@@ -537,7 +545,6 @@ def read_changeset(
     deleted = (
         tuple(str(p) for p in raw_deleted) if isinstance(raw_deleted, list) else ()
     )
-    raw_refs = git.get("references")
     references = (
         tuple(dict(item) for item in raw_refs if isinstance(item, Mapping))
         if isinstance(raw_refs, list)

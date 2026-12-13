@@ -555,34 +555,20 @@ def plan(
                 tests_dir=config.tests_dir,
                 use_native_cli=False,
             )
-        scope = planning_scope.check_scope(
-            final_selection,
+        decision = planning_scope.evaluate_scope(
+            final_selection.changeset,
             config,
             root,
+            explicit_selection=final_selection,
             hygiene_config=loaded_hygiene,
             sources_config=loaded_sources,
             sources_identity=sources_identity,
             config_path=config_path,
-            full=final_selection.full_tests,
             effective_profile_changed=profile_changed,
         )
-        active_checks = frozenset(
-            item["name"]
-            for item in scope[1:]
-            if item.get("status") in {"selected", "unknown"}
-        )
-        base_prereqs = (
-            final_selection.prerequisites
-            if final_selection.base_prerequisites is None
-            else final_selection.base_prerequisites
-        )
-        active_edges, effective_prereqs = dependency_contract.activate_edges(
-            config.dependency_edges,
-            final_selection.tests,
-            active_checks,
-            base_prereqs,
-            configured_prerequisites=config.prerequisites,
-        )
+        scope = list(decision.check_scope)
+        active_edges = decision.active_edges
+        effective_prereqs = decision.effective_prerequisites
     else:
         # Missing config_digest is an explicit caller target list. Do not stamp
         # the current config digest onto it; that would impersonate an automatic

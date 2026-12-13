@@ -148,6 +148,13 @@ observed. Full, no-work and Check-only Plans can carry graph diagnostics
 without re-running Map for a graph-free decision. Historical graph-only
 replay verifies the graph component while the decision stays unverified.
 
+For a multi-Ref Plan, an accessible Git object database supplies each push
+comparison. Replay checks the actual before/after relation, target Tree,
+changed paths and deletions before evaluating the Ref and aggregate scope.
+A materialized target directory can establish the content, configuration,
+inventory and replay against the declared changes. Its Git comparison axis
+remains unverifiable when the comparison objects are unavailable.
+
 The Plan projects the configured framework, source and test roots, coverage,
 and Check prefixes from the same effective Selection configuration. Host
 and Dagger use the projected source root when launching pytest. Dagger also

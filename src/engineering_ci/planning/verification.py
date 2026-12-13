@@ -338,6 +338,166 @@ def _lookup_materialized_source(
     return None
 
 
+def _observe_ref_comparison(plan, root, *, error_type):
+    """Independently compare the declared occurrences using the existing push inputs."""
+    git = plan["git"]
+    declared_refs = git["references"]
+    observed = git_source.changeset_multi(
+        root,
+        [
+            {
+                "before": ref.get("raw_before") or ref.get("before"),
+                "after": ref.get("raw_after")
+                or (
+                    "0" * 40 if ref.get("ref_action") == "delete" else ref.get("after")
+                ),
+                "local_ref": ref.get("local_ref"),
+                "remote_ref": ref.get("remote_ref"),
+                "new_ref_baseline": ref.get("before")
+                if ref.get("ref_action") == "create"
+                else None,
+            }
+            for ref in declared_refs
+        ],
+        error_type=error_type,
+    )
+    comparison_verified = observed.complete
+    for declared, actual in zip(declared_refs, observed.references, strict=True):
+        if not (
+            declared.get("complete")
+            and actual["complete"]
+            and "deleted_paths" in declared
+        ):
+            comparison_verified = False
+            continue
+        keys = (
+            "after",
+            "tree",
+            "ref_action",
+            "object_type",
+            "baseline_status",
+            "error",
+        )
+        if (
+            any(actual[key] != declared.get(key) for key in keys)
+            or actual["force_push"] != bool(declared.get("force_push"))
+            or (
+                actual["before"] != declared.get("before")
+                and (actual["ref_action"] != "delete" or actual["before"] is not None)
+            )
+            or any(
+                set(actual[key]) != set(declared.get(key) or ())
+                for key in ("paths", "deleted_paths", "non_check_obligations")
+            )
+        ):
+            raise error_type("expected_per_ref_comparison_mismatch")
+    if not comparison_verified:
+        return None
+    declared = planning_view.read_changeset(plan, root, error_type=error_type)
+    if (
+        not declared.complete
+        or not declared.deleted_paths_resolved
+        or set(declared.paths) != set(observed.paths)
+        or set(declared.deleted_paths) != set(observed.deleted_paths)
+        or set(declared.non_check_obligations) != set(observed.non_check_obligations)
+    ):
+        raise error_type("expected_multi_comparison_mismatch")
+    return observed
+
+
+def _replay_odb_ref_selections(
+    plan,
+    root,
+    cfg,
+    *,
+    hygiene_config,
+    sources_config,
+    sources_identity,
+    authority_axis,
+    tach_executable,
+    tach_runner,
+    error_type,
+):
+    comparison = _observe_ref_comparison(plan, root, error_type=error_type)
+    refs = (
+        comparison.references if comparison is not None else plan["git"]["references"]
+    )
+    chosen = plan.get("selection") or {}
+    inputs = plan.get("inputs") or {}
+    recorded = chosen.get("per_ref")
+    config_path = (inputs.get("config") or {}).get("path")
+    selections: list[planning_scope.Selection] = []
+    entries, scopes = planning_scope.per_ref_selections_and_scopes(
+        refs,
+        cfg,
+        root,
+        full=bool(chosen.get("full_tests")),
+        hygiene_config=hygiene_config,
+        sources_config=sources_config,
+        sources_identity=sources_identity,
+        config_path=config_path,
+        hygiene_config_path=(inputs.get("hygiene") or {}).get("path"),
+        sources_config_path=(inputs.get("sources") or {}).get("path"),
+        content_version=source_inventory.content_version(plan["git"]),
+        use_native_tach=_plan_uses_native_tach(plan, recorded),
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        per_ref_full=_per_ref_full_flags(recorded),
+        collect_selections=selections,
+    )
+    if recorded is not None and entries != recorded:
+        raise error_type("expected_per_ref_selection_mismatch")
+
+    reason = "per_ref_comparison_unverifiable" if comparison is None else None
+    if comparison is not None and chosen.get("decision_origin") == "automatic":
+        profile_changed = _replay_profile_changed(
+            inputs.get("effective_profile"), root, comparison, error_type=error_type
+        )
+        if profile_changed is None:
+            reason = "effective_profile_unavailable"
+        else:
+            aggregate = planning_scope.aggregate_selection_from_per_ref(
+                comparison, cfg, entries, per_ref_selections=selections
+            )
+            decision = planning_scope.evaluate_scope(
+                comparison,
+                cfg,
+                root,
+                explicit_selection=aggregate,
+                hygiene_config=hygiene_config,
+                sources_config=sources_config,
+                sources_identity=sources_identity,
+                config_path=config_path,
+                effective_profile_changed=profile_changed,
+            )
+            _verify_decision_projection(plan, cfg, decision, error_type=error_type)
+    return (
+        entries,
+        scopes,
+        {
+            "status": "unknown" if reason else "verified",
+            "reason": reason,
+            "origin": "git_odb",
+            "internal_snapshot_status": "consistent",
+            "verified_refs": list(range(len(refs))),
+            "missing_refs": [],
+            "axes": {
+                "tree_membership": "verified",
+                "content_binding": "verified",
+                "config_binding": "verified",
+                "inventory_status": "verified",
+                "git_comparison": "verified"
+                if comparison is not None
+                else "unverifiable",
+                "projection_replay": "verified"
+                if comparison is not None
+                else "declared_changes",
+                "authority_status": authority_axis,
+            },
+        },
+    )
+
+
 def verify_per_ref_source_handoff(
     plan: Any,
     *,
@@ -433,40 +593,25 @@ def verify_per_ref_source_handoff(
                     "content_binding": "verified",
                     "config_binding": "unverifiable",
                     "inventory_status": "verified",
+                    "git_comparison": "unverifiable",
                     "projection_replay": "unverifiable",
                     "authority_status": authority_axis,
                 },
             }
         if sel_cfg is not None and refs:
-            recomputed_sel_entries, _recomputed_scopes = (
-                planning_scope.per_ref_selections_and_scopes(
-                    refs,
-                    sel_cfg,
-                    odb_root,
-                    full=bool(
-                        selection_block.get("full_tests", False)
-                        if isinstance(selection_block, dict)
-                        else False
-                    ),
-                    hygiene_config=hygiene_config,
-                    sources_config=sources_config,
-                    sources_identity=sources_identity,
-                    tach_graph=None,
-                    all_tests=None,
-                    config_path=(inputs_block.get("config") or {}).get("path") or None,
-                    hygiene_config_path=(inputs_block.get("hygiene") or {}).get("path")
-                    or None,
-                    sources_config_path=(inputs_block.get("sources") or {}).get("path")
-                    or None,
-                    content_version=source_inventory.content_version(plan["git"]),
-                    use_native_tach=_plan_uses_native_tach(plan, sel_per_ref),
-                    tach_executable=tach_executable,
-                    tach_runner=tach_runner,
-                    per_ref_full=_per_ref_full_flags(sel_per_ref),
-                )
+            _, _, handoff = _replay_odb_ref_selections(
+                plan,
+                odb_root,
+                sel_cfg,
+                hygiene_config=hygiene_config,
+                sources_config=sources_config,
+                sources_identity=sources_identity,
+                authority_axis=authority_axis,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
+                error_type=error_type,
             )
-            if sel_per_ref != recomputed_sel_entries:
-                raise error_type("expected_per_ref_selection_mismatch")
+            return handoff
         return {
             "status": "verified",
             "origin": "git_odb",
@@ -478,6 +623,7 @@ def verify_per_ref_source_handoff(
                 "content_binding": "verified",
                 "config_binding": "verified",
                 "inventory_status": "verified",
+                "git_comparison": "not_applicable",
                 "projection_replay": "verified",
                 "authority_status": authority_axis,
             },
@@ -553,6 +699,7 @@ def verify_per_ref_source_handoff(
                 "content_binding": "unverified",
                 "config_binding": "unverified",
                 "inventory_status": "unverified",
+                "git_comparison": "unverifiable",
                 "projection_replay": "unverified",
                 "authority_status": authority_axis,
             },
@@ -570,7 +717,12 @@ def verify_per_ref_source_handoff(
             "content_binding": "ref_deleted" if non_delete_count == 0 else "verified",
             "config_binding": "ref_deleted" if non_delete_count == 0 else "verified",
             "inventory_status": "ref_deleted" if non_delete_count == 0 else "verified",
-            "projection_replay": "verified",
+            "git_comparison": "not_applicable"
+            if non_delete_count == 0
+            else "unverifiable",
+            "projection_replay": "verified"
+            if non_delete_count == 0
+            else "declared_changes",
             "authority_status": authority_axis,
         },
     }
@@ -707,21 +859,6 @@ def _validate_per_ref(
     )
     odb_root = _resolve_per_ref_odb_root(plan, root)
     inputs_block = (plan.get("inputs") or {}) if isinstance(plan, Mapping) else {}
-    cfg_path_str = (
-        (inputs_block.get("config") or {}).get("path") or None
-        if isinstance(inputs_block.get("config"), Mapping)
-        else None
-    )
-    hyg_path_str = (
-        (inputs_block.get("hygiene") or {}).get("path") or None
-        if isinstance(inputs_block.get("hygiene"), Mapping)
-        else None
-    )
-    src_path_str = (
-        (inputs_block.get("sources") or {}).get("path") or None
-        if isinstance(inputs_block.get("sources"), Mapping)
-        else None
-    )
     recomputed_scopes = None
     ref_selections_by_idx: dict[int, Any] = {}
     recomputed_sel_entries = None
@@ -738,37 +875,20 @@ def _validate_per_ref(
             else None
         )
         if odb_root is not None:
-            recomputed_sel_entries, recomputed_scopes = (
-                planning_scope.per_ref_selections_and_scopes(
-                    refs,
-                    sel_cfg,
+            recomputed_sel_entries, recomputed_scopes, handoff = (
+                _replay_odb_ref_selections(
+                    plan,
                     odb_root,
-                    full=bool(
-                        selection_block.get("full_tests", False)
-                        if isinstance(selection_block, Mapping)
-                        else False
-                    ),
+                    sel_cfg,
                     hygiene_config=hygiene_config,
                     sources_config=sources_config,
                     sources_identity=sources_identity,
-                    tach_graph=None,
-                    all_tests=None,
-                    config_path=cfg_path_str,
-                    hygiene_config_path=hyg_path_str,
-                    sources_config_path=src_path_str,
-                    content_version=source_inventory.content_version(plan["git"]),
-                    use_native_tach=_plan_uses_native_tach(plan, sel_per_ref_existing),
+                    authority_axis=authority_axis,
                     tach_executable=tach_executable,
                     tach_runner=tach_runner,
-                    per_ref_full=_per_ref_full_flags(sel_per_ref_existing),
+                    error_type=error_type,
                 )
             )
-            if (
-                isinstance(selection_block, Mapping)
-                and "per_ref" in selection_block
-                and selection_block["per_ref"] != recomputed_sel_entries
-            ):
-                raise error_type("expected_per_ref_selection_mismatch")
             if isinstance(selection_block, Mapping) and "per_ref" in selection_block:
                 for plan_ref, sel_entry, proj_ref in zip(
                     refs, recomputed_sel_entries, per_ref, strict=True
@@ -785,21 +905,7 @@ def _validate_per_ref(
                             "expected_per_ref_source_unverifiable"
                         ) from None
                 if _handoff_sink is not None and git.get("snapshot") == "multi":
-                    _handoff_sink["result"] = {
-                        "status": "verified",
-                        "origin": "git_odb",
-                        "internal_snapshot_status": "consistent",
-                        "verified_refs": list(range(len(refs))),
-                        "missing_refs": [],
-                        "axes": {
-                            "tree_membership": "verified",
-                            "content_binding": "verified",
-                            "config_binding": "verified",
-                            "inventory_status": "verified",
-                            "projection_replay": "verified",
-                            "authority_status": authority_axis,
-                        },
-                    }
+                    _handoff_sink["result"] = handoff
             ref_selections_by_idx = {
                 idx: entry for idx, entry in enumerate(recomputed_sel_entries)
             }
@@ -888,7 +994,12 @@ def _validate_per_ref(
                         "inventory_status": (
                             "ref_deleted" if non_delete_count == 0 else "verified"
                         ),
-                        "projection_replay": "verified",
+                        "git_comparison": "not_applicable"
+                        if non_delete_count == 0
+                        else "unverifiable",
+                        "projection_replay": "verified"
+                        if non_delete_count == 0
+                        else "declared_changes",
                         "authority_status": authority_axis,
                     },
                 }
@@ -2339,6 +2450,13 @@ def _verify_replayed_decision(
             "not_applicable",
             "decision_graph_not_used",
         )
+    _verify_decision_projection(plan, cfg, decision, error_type=error_type)
+    return None
+
+
+def _verify_decision_projection(plan, cfg, decision, *, error_type):
+    chosen = plan["selection"]
+    replayed = decision.selection
     if (
         replayed.tests != tuple(chosen.get("tests") or ())
         or replayed.full_tests != bool(chosen.get("full_tests"))
@@ -2349,7 +2467,7 @@ def _verify_replayed_decision(
     view = planning_view.read_plan_view(plan, error_type=error_type)
     if decision.check_scope != view.check_scope:
         raise error_type("decision_check_scope_mismatch")
-    config_ref = inputs["config"]
+    config_ref = plan["inputs"]["config"]
     expected = dependency_contract.project_dependency_contract(
         decision.active_edges,
         decision.effective_prerequisites,
@@ -2368,7 +2486,6 @@ def _verify_replayed_decision(
         )
     ):
         raise error_type("dependency_activation_mismatch")
-    return None
 
 
 def _verify_observed_graph(tach, observed, *, error_type):
@@ -2634,6 +2751,12 @@ def verify_plan_projection(
     )
     decision = handoff_sink["decision"]
     proof = decision if decision["status"] != "not_applicable" else handoff
+    if (
+        proof is handoff
+        and handoff.get("status") == "verified"
+        and handoff.get("axes", {}).get("git_comparison") == "unverifiable"
+    ):
+        proof = {"status": "unverifiable", "reason": "per_ref_comparison_unverifiable"}
     return {
         "status": proof.get("status", "unknown"),
         "reason": proof.get("reason"),

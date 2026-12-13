@@ -1008,7 +1008,6 @@ def observe_tach_impact_graph(
             )
         else:
             cmd_prefix = list(tach_executable)
-        argv = [*cmd_prefix, "map", "--direction", "dependents", "-o", "-"]
 
         def _invoke_in(run_cwd: Path) -> None:
             nonlocal file_reverse, status, native_status, reason, tool_version
@@ -1018,13 +1017,19 @@ def observe_tach_impact_graph(
                 status = "native_tach_failed"
                 native_status = "config_path_unsupported"
                 return
-            native_argv = tuple(str(part) for part in argv)
             tool_version = _probe_tach_version(cmd_prefix, run_cwd, runner)
             if tool_version != LOCKED_TACH_VERSION:
                 status = "native_tach_failed"
                 native_status = "version_mismatch"
                 reason = "tach_version_mismatch"
                 return
+            argv = native_checks.tach_map_argv(cmd_prefix, rel)
+            if argv is None:
+                status = "native_tach_failed"
+                native_status = "unavailable"
+                reason = "tach_pyproject_runtime_unavailable"
+                return
+            native_argv = tuple(argv)
             try:
                 if runner is not None:
                     res = runner(argv, run_cwd)
@@ -1100,6 +1105,13 @@ def observe_tach_impact_graph(
                     status = "native_tach_failed"
                     native_status = "invalid_output"
                     reason = "tach_map_output_invalid"
+            elif (
+                rel == "pyproject.toml"
+                and native_exit_code == native_checks.TACH_CONFIG_EXIT
+            ):
+                status = "native_tach_failed"
+                native_status = "config_parse_failed"
+                reason = "tach_native_config_parse_failed"
             else:
                 status = "native_tach_failed"
                 native_status = "failed"
@@ -1345,9 +1357,13 @@ def resolve_impact(
     obs_graph: ImpactGraphObservation | None
     exec_tree = getattr(changes, "execution_tree", None)
 
-    if (
-        isinstance(graph, ImpactGraphObservation)
-        and graph.status not in _USABLE_GRAPH_STATUSES
+    if isinstance(graph, ImpactGraphObservation) and (
+        graph.status not in _USABLE_GRAPH_STATUSES
+        or (
+            graph is _observed_graph
+            and graph.tach_path == config.tach
+            and (not use_native_tach or graph.status == "native_tach")
+        )
     ):
         obs_graph = graph
     else:
@@ -1362,10 +1378,8 @@ def resolve_impact(
             use_native_tach and candidate.status != "native_tach"
         ):
             return False
-        return (
-            expected_tree is not None
-            or candidate is _observed_graph
-            or _live_observation_matches(candidate, config, root_path)
+        return expected_tree is not None or _live_observation_matches(
+            candidate, config, root_path
         )
 
     if obs_graph is not None:
@@ -2914,15 +2928,12 @@ def _selection_matches_inputs(
             return False
         if not graph_observation_matches(candidate.impact_graph, tach_graph):
             return False
-    elif (
-        use_native_tach
-        and targeted_auto
-        and (
-            candidate.impact_graph is None
-            or candidate.impact_graph.status != "native_tach"
-        )
-    ):
-        return False
+    elif use_native_tach:
+        graph_status = candidate.impact_graph.status if candidate.impact_graph else None
+        if graph_status == "declared_toml" or (
+            targeted_auto and graph_status != "native_tach"
+        ):
+            return False
     if all_tests is not None:
         if candidate.resolved_all_tests is None:
             if targeted_auto:
@@ -3335,7 +3346,7 @@ def ref_source_snapshot(
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a tamper-evident per-Ref source snapshot using exact raw bytes."""
+    """Bind exact source bytes and the graph consumed by this Ref decision."""
     tree = ref.get("tree")
     ref_action = ref.get("ref_action")
     tach_sha256: str | None = None
@@ -3361,7 +3372,7 @@ def ref_source_snapshot(
                 root, tree, version=content_version, observation=obs
             )
             source_origin = "git_target_tree" if source_tree_id else "unverifiable"
-            tach_rel = _normalized(config.tach)
+            tach_rel = PurePosixPath(_normalized(config.tach)).as_posix()
             has_tach = any(
                 member.mode != "040000" and member.raw_path == os.fsencode(tach_rel)
                 for member in obs.members
@@ -3371,7 +3382,6 @@ def ref_source_snapshot(
                     impact_graph is not None
                     and impact_graph.tree == tree
                     and impact_graph.tach_path == config.tach
-                    and (not use_native_tach or impact_graph.status == "native_tach")
                 ):
                     tg_obs = impact_graph
                 else:
@@ -3755,9 +3765,7 @@ def verify_materialized_source_snapshot(
             sel_cfg,
             root=mat_path,
             full=full,
-            tach_graph=tg_obs
-            if tg_obs is not None and tg_obs.status in {"declared_toml", "native_tach"}
-            else None,
+            tach_graph=tg_obs,
             all_tests=tuple(mat_tests),
             use_native_tach=ref_use_native,
             tach_executable=tach_executable,
