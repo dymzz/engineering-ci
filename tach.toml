@@ -180,7 +180,7 @@ depends_on = ["engineering_ci.check_contract", "engineering_ci.configuration.sel
 
 [[modules]]
 path = "engineering_ci.planning.scope"
-depends_on = ["engineering_ci._io", "engineering_ci._paths", "engineering_ci.authority.records", "engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci.identity.time", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.sources", "engineering_ci.workflow_analysis"]
+depends_on = ["engineering_ci._io", "engineering_ci._paths", "engineering_ci.authority.records", "engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.git_source", "engineering_ci.hygiene", "engineering_ci.identity.time", "engineering_ci.identity.wire", "engineering_ci.native_checks", "engineering_ci.source_inventory", "engineering_ci.sources", "engineering_ci.workflow_analysis"]
 
 [[modules]]
 path = "engineering_ci.planning.verification"
@@ -276,7 +276,7 @@ depends_on = ["engineering_ci.github_cli", "engineering_ci.release.manifest", "e
 
 [[modules]]
 path = "engineering_ci.selection"
-depends_on = ["engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.expected_checks", "engineering_ci.git_source", "engineering_ci.identity.digest", "engineering_ci.plan_contract", "engineering_ci.planning.scope", "engineering_ci.planning.view", "engineering_ci.pytest_tool", "engineering_ci.semconv_registry", "engineering_ci.source_inventory", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci.native_checks"]
+depends_on = ["engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.expected_checks", "engineering_ci.git_source", "engineering_ci.identity.digest", "engineering_ci.plan_contract", "engineering_ci.planning.scope", "engineering_ci.planning.view", "engineering_ci.pytest_tool", "engineering_ci.semconv_registry", "engineering_ci.source_inventory", "engineering_ci.weaver_tool", "engineering_ci.workflow_analysis", "engineering_ci.native_checks"]
 
 [[modules]]
 path = "engineering_ci.semconv_registry"

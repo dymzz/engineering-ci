@@ -19,7 +19,14 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from .. import git_source, hygiene, source_inventory, sources, workflow_analysis
+from .. import (
+    git_source,
+    hygiene,
+    native_checks,
+    source_inventory,
+    sources,
+    workflow_analysis,
+)
 from .._io import ReadContract, observe_bytes
 from .._paths import stat_source_file
 from ..authority import records as authority_records
@@ -645,11 +652,18 @@ class ImpactResolution:
 
 def parse_tach_config_text(
     text: str,
+    *,
+    config_path: str = "tach.toml",
 ) -> tuple[tuple[str, ...], dict[str, list[str]], tuple[str, ...], tuple[str, ...]]:
     try:
         data = tomllib.loads(text)
     except ValueError:
         raise SelectionError("tach_config_invalid") from None
+    if config_path == "pyproject.toml":
+        tool = data.get("tool")
+        data = tool.get("tach") if isinstance(tool, dict) else None
+        if not isinstance(data, dict):
+            raise SelectionError("tach_config_invalid")
     modules = data.get("modules", [])
     if not isinstance(modules, list):
         raise SelectionError("tach_config_invalid")
@@ -841,9 +855,8 @@ def _normalize_native_tach_map(
 
 
 _TACH_VERSION_RE = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[0-9A-Za-z._+-]*)?)")
-_NATIVE_TACH_SUPPORTED_FILENAMES = frozenset({"tach.toml", ".tach.toml"})
-LOCKED_TACH_VERSION = "0.35.3"
-LOCKED_TACH_ARGV = ("uvx", "--from", f"tach=={LOCKED_TACH_VERSION}", "tach")
+LOCKED_TACH_VERSION = native_checks.LOCKED_TACH_VERSION
+LOCKED_TACH_ARGV = native_checks.LOCKED_TACH_ARGV
 
 
 def _probe_tach_version(
@@ -892,8 +905,8 @@ def observe_tach_impact_graph(
 
     Always hashes exact raw bytes (never ``cat.stdout.encode("utf-8")``).
     When ``use_native_cli`` is enabled:
-    - Refuses non-standard ``tach_rel_path`` filenames unsupported by locked
-      Tach 0.35.3 ``tach map`` (fail-closed rather than reading a wrong file).
+    - Requires the declared configuration to match locked Tach discovery in
+      the actual native working directory.
     - Materializes immutable Git Trees via :func:`git_source.materialized_tree`
       when ``tree`` is supplied so native Tach observes the exact target Tree
       instead of the live checkout.
@@ -902,7 +915,7 @@ def observe_tach_impact_graph(
       errors instead of silently downgrading to ``declared_toml``.
     """
     root_path = Path(root)
-    rel = _normalized(tach_rel_path)
+    rel = PurePosixPath(_normalized(tach_rel_path)).as_posix()
     raw_bytes: bytes | None = None
     if tree is not None:
         blob = git_source.run_git_bytes(root_path, "cat-file", "blob", f"{tree}:{rel}")
@@ -938,7 +951,9 @@ def observe_tach_impact_graph(
     tach_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     try:
         text = raw_bytes.decode("utf-8")
-        modules, declared_reverse, source_roots, exclude = parse_tach_config_text(text)
+        modules, declared_reverse, source_roots, exclude = parse_tach_config_text(
+            text, config_path=rel
+        )
     except (UnicodeError, SelectionError) as error:
         code = (
             error.code if isinstance(error, SelectionError) else "tach_config_invalid"
@@ -985,27 +1000,6 @@ def observe_tach_impact_graph(
     )
 
     if use_native_cli:
-        if rel not in _NATIVE_TACH_SUPPORTED_FILENAMES:
-            frozen_decl = {
-                name: tuple(dict.fromkeys(deps))
-                for name, deps in sorted(merged_reverse.items())
-            }
-            return ImpactGraphObservation(
-                status="native_tach_failed",
-                modules=modules,
-                reverse=frozen_decl,
-                source_roots=source_roots,
-                exclude=exclude,
-                tach_path=tach_rel_path,
-                tach_sha256=tach_sha256,
-                module_graph_digest=tach_graph_digest(modules, frozen_decl),
-                graph_digest=None,
-                native_tach_status="config_path_unsupported",
-                reason="tach_native_config_path_unsupported",
-                tree=tree,
-                source_origin=source_origin,
-            )
-
         if isinstance(tach_executable, str):
             cmd_prefix = (
                 list(LOCKED_TACH_ARGV)
@@ -1015,11 +1009,16 @@ def observe_tach_impact_graph(
         else:
             cmd_prefix = list(tach_executable)
         argv = [*cmd_prefix, "map", "--direction", "dependents", "-o", "-"]
-        native_argv = tuple(str(part) for part in argv)
 
         def _invoke_in(run_cwd: Path) -> None:
             nonlocal file_reverse, status, native_status, reason, tool_version
-            nonlocal native_exit_code, native_stdout_sha256, native_stderr
+            nonlocal native_argv, native_exit_code, native_stdout_sha256, native_stderr
+            reason = native_checks.tach_config_discovery_error(run_cwd, rel, raw_bytes)
+            if reason is not None:
+                status = "native_tach_failed"
+                native_status = "config_path_unsupported"
+                return
+            native_argv = tuple(str(part) for part in argv)
             tool_version = _probe_tach_version(cmd_prefix, run_cwd, runner)
             if tool_version != LOCKED_TACH_VERSION:
                 status = "native_tach_failed"
@@ -1229,8 +1228,8 @@ def _observe_live_source(
             elif any(rel == item or rel.startswith(item + "/") for item in excluded):
                 continue
             paths.add(rel)
-    tach_norm = _normalized(tach_path)
-    for name in (tach_norm, "tach.toml", ".tach.toml", ".gitignore"):
+    tach_norm = PurePosixPath(_normalized(tach_path)).as_posix()
+    for name in (tach_norm, "tach.toml", ".gitignore"):
         if (
             source_inventory.is_valid_logical_member_path(name)
             and (root / name).is_file()

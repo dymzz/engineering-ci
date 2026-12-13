@@ -11,7 +11,7 @@ from typing import Annotated
 import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
-from engineering_ci import pytest_tool
+from engineering_ci import native_checks, pytest_tool
 from engineering_ci.planning import scope as planning_scope
 from engineering_ci.selection import (
     pytest_target_arguments,
@@ -1202,7 +1202,7 @@ class EngineeringCi:
     async def _run_tach(
         self, source: dagger.Directory, command="check", *, _bound_source=None
     ) -> dict:
-        argv = ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", command]
+        argv = [*native_checks.LOCKED_TACH_ARGV, command]
         result = await self._exec_uv_tool(source, argv, _bound_source=_bound_source)
         result["observation"] = {
             "execution_location": "dagger_container",
@@ -1210,7 +1210,7 @@ class EngineeringCi:
             "process_started_at": result["process_started_at"],
             "process_finished_at": result["process_finished_at"],
             "argv": argv,
-            "tool_version": tooling.TACH_VERSION,
+            "tool_version": native_checks.LOCKED_TACH_VERSION,
             "origin_execution_attributed": False,
         }
         return result
@@ -1223,7 +1223,7 @@ class EngineeringCi:
         return json.dumps(
             {
                 "tool": "tach",
-                "version": tooling.TACH_VERSION,
+                "version": native_checks.LOCKED_TACH_VERSION,
                 "status": "passed" if exit_code == 0 else "failed",
                 "exit_code": exit_code,
                 "stdout": result["stdout"],

@@ -16,6 +16,7 @@ from engineering_ci import (
     expected_checks,
     hygiene,
     plan_contract,
+    reconciliation,
     selection,
     sources,
 )
@@ -397,42 +398,76 @@ def test_expected_identity_binds_event_not_local_paths(repo, tmp_path):
     )
 
 
-def test_expected_identity_tampering_is_rejected(repo):
+@pytest.mark.parametrize(
+    ("field", "value", "code", "consumers"),
+    [
+        (
+            ("checks", 0, "applicability", "status"),
+            "x",
+            "expected_check_ref_mismatch",
+            ("plan",),
+        ),
+        (
+            ("checks", 0, "rule_ref"),
+            {"name": "x"},
+            "expected_check_ref_mismatch",
+            ("plan",),
+        ),
+        (
+            ("checks", 0, "input_refs"),
+            [{"path": "x"}],
+            "expected_check_ref_mismatch",
+            ("plan",),
+        ),
+        (
+            ("checks", 0, "name"),
+            "vulture",
+            "expected_check_ref_mismatch",
+            ("reconciliation",),
+        ),
+        (
+            ("expected_set_ref",),
+            "sha256:" + "0" * 64,
+            "expected_set_ref_mismatch",
+            ("plan", "reconciliation"),
+        ),
+        (
+            ("scope_id",),
+            "sha256:" + "0" * 64,
+            "expected_scope_id_mismatch",
+            ("reconciliation",),
+        ),
+        (
+            ("event_ref", "head_ref"),
+            "refs/heads/other",
+            "expected_event_mismatch",
+            ("plan",),
+        ),
+        (
+            ("source_ref", "declared_target_tree"),
+            "0" * 40,
+            "expected_source_mismatch",
+            ("plan",),
+        ),
+    ],
+)
+def test_expected_scope_identity_matrix(repo, field, value, code, consumers):
     plan = make_plan(repo)
-    for mutate, code in (
-        (
-            lambda item: item["applicability"].__setitem__("status", "x"),
-            "expected_check_ref_mismatch",
-        ),
-        (
-            lambda item: item.__setitem__("rule_ref", {"name": "x"}),
-            "expected_check_ref_mismatch",
-        ),
-        (
-            lambda item: item["input_refs"].append({"path": "x"}),
-            "expected_check_ref_mismatch",
-        ),
-    ):
-        tampered = json.loads(json.dumps(plan))
-        mutate(tampered["expected_checks"]["checks"][0])
+    projection = plan["expected_checks"]
+    parent = projection
+    for key in field[:-1]:
+        parent = parent[key]
+    parent[field[-1]] = value
+    if "plan" in consumers:
         with pytest.raises(plan_contract.PlanError) as raised:
-            plan_contract.validate(tampered)
+            plan_contract.validate(plan)
         assert raised.value.code == code
-    tampered = json.loads(json.dumps(plan))
-    tampered["expected_checks"]["expected_set_ref"] = "sha256:" + "0" * 64
-    with pytest.raises(plan_contract.PlanError) as raised:
-        plan_contract.validate(tampered)
-    assert raised.value.code == "expected_set_ref_mismatch"
-    tampered = json.loads(json.dumps(plan))
-    tampered["expected_checks"]["event_ref"]["head_ref"] = "refs/heads/other"
-    with pytest.raises(plan_contract.PlanError) as raised:
-        plan_contract.validate(tampered)
-    assert raised.value.code == "expected_event_mismatch"
-    tampered = json.loads(json.dumps(plan))
-    tampered["expected_checks"]["source_ref"]["declared_target_tree"] = "0" * 40
-    with pytest.raises(plan_contract.PlanError) as raised:
-        plan_contract.validate(tampered)
-    assert raised.value.code == "expected_source_mismatch"
+    if "reconciliation" in consumers:
+        with pytest.raises(reconciliation.ReconciliationError) as raised:
+            reconciliation.reconcile_expected_results(
+                projection, routing=[], resolutions=[], observations=[]
+            )
+        assert raised.value.code == code
 
 
 def test_unknown_check_is_partial_and_no_legal_empty(repo):
@@ -1953,21 +1988,9 @@ def test_p1_2_in_repo_policy_mismatch_blocks_ref_and_prevents_complete(repo):
     assert raised.value.code == "expected_per_ref_status_invalid"
 
 
-def _export_tree(repo_root, tree, dest, tmp_root):
-    dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        "GIT_DIR": str(Path(repo_root) / ".git"),
-        "GIT_INDEX_FILE": str(tmp_root / f"index_{dest.name}"),
-        "GIT_WORK_TREE": str(dest),
-    }
-    subprocess.run(["git", "read-tree", tree], cwd=repo_root, env=env, check=True)
-    subprocess.run(["git", "checkout-index", "-a", "-f"], cwd=dest, env=env, check=True)
-    return dest
-
-
-def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_path):
+def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(
+    repo, tmp_path, git_tree_export
+):
     path, base = repo
     profile = _sample_effective_profile(
         context="push",
@@ -2023,8 +2046,8 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
 
     tree_alpha = p["git"]["references"][0]["tree"]
     tree_beta = p["git"]["references"][1]["tree"]
-    export_alpha = _export_tree(path, tree_alpha, tmp_path / "export_alpha", tmp_path)
-    export_beta = _export_tree(path, tree_beta, tmp_path / "export_beta", tmp_path)
+    export_alpha = git_tree_export(path, tree_alpha, tmp_path / "export_alpha")
+    export_beta = git_tree_export(path, tree_beta, tmp_path / "export_beta")
     mats = {tree_alpha: export_alpha, tree_beta: export_beta}
 
     # Remove .git to simulate a non-ODB consumer (e.g. Dagger/export container).
@@ -2082,7 +2105,7 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
 
 @pytest.mark.parametrize("scope", ["file", "package", "root-file", "root-collision"])
 def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
-    repo, tmp_path, scope
+    repo, tmp_path, scope, git_tree_export
 ):
     path, _ = repo
     policy = path / "ci-selection.toml"
@@ -2167,7 +2190,7 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
     assert plan_contract.validate(plan, root=path) is plan
 
     tree = ref["tree"]
-    exported = _export_tree(path, tree, tmp_path / "export_collision", tmp_path)
+    exported = git_tree_export(path, tree, tmp_path / "export_collision")
     _rmtree(path / ".git")
     sources = {tree: exported}
     assert (
@@ -2180,7 +2203,7 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
 
 
 def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
-    repo, tmp_path
+    repo, tmp_path, git_tree_export
 ):
     path, base = repo
     profile = _sample_effective_profile(
@@ -2225,8 +2248,8 @@ def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
     tree_1 = p["git"]["references"][0]["tree"]
     tree_2 = p["git"]["references"][1]["tree"]
     mats = {
-        tree_1: _export_tree(path, tree_1, tmp_path / "export_1", tmp_path),
-        tree_2: _export_tree(path, tree_2, tmp_path / "export_2", tmp_path),
+        tree_1: git_tree_export(path, tree_1, tmp_path / "export_1"),
+        tree_2: git_tree_export(path, tree_2, tmp_path / "export_2"),
     }
     _rmtree(path / ".git")
 
@@ -2439,7 +2462,7 @@ def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
 
 
 def test_p1_inaccessible_odb_or_missing_target_object_requires_materialized_handoff_or_refuses(
-    repo, tmp_path
+    repo, tmp_path, git_tree_export
 ):
     path, base = repo
     nested_dir = path / ".ci"
@@ -2492,8 +2515,8 @@ def test_p1_inaccessible_odb_or_missing_target_object_requires_materialized_hand
     tree_one = p["git"]["references"][0]["tree"]
     tree_two = p["git"]["references"][1]["tree"]
     mats = {
-        tree_one: _export_tree(path, tree_one, tmp_path / "obj_export_1", tmp_path),
-        tree_two: _export_tree(path, tree_two, tmp_path / "obj_export_2", tmp_path),
+        tree_one: git_tree_export(path, tree_one, tmp_path / "obj_export_1"),
+        tree_two: git_tree_export(path, tree_two, tmp_path / "obj_export_2"),
     }
 
     # Case 1: Git root exists, but its ODB lacks target tree objects -> falls back to materialized handoff or refuses:
@@ -2648,7 +2671,7 @@ def test_phase_profile_projects_check_and_non_check_obligations(repo):
 
 
 def test_f05_per_ref_crlf_checkout_replays_against_raw_lf_odb_materialization(
-    repo, tmp_path
+    repo, tmp_path, git_tree_export
 ):
     """F05: CRLF working tree -> LF ODB target-tree materialization verifies symmetrically."""
     import hashlib
@@ -2706,7 +2729,7 @@ def test_f05_per_ref_crlf_checkout_replays_against_raw_lf_odb_materialization(
     # Export raw LF ODB tree into a git-free directory (core.autocrlf=false)
     # and verify via the non-ODB materialized replay path (root=mat_dir has no .git).
     mat_dir = tmp_path / "raw_lf_mat"
-    _export_tree(path, target_tree, mat_dir, tmp_path)
+    git_tree_export(path, target_tree, mat_dir)
     assert (mat_dir / "ci-selection.toml").read_bytes() == lf_bytes
 
     handoff = expected_checks.verify_per_ref_source_handoff(

@@ -35,6 +35,7 @@ from engineering_ci import (
     source_inventory,
     workflow_analysis,
 )
+from engineering_ci.configuration import binding
 from engineering_ci.configuration import selection as config_selection
 from engineering_ci.dependency import contract as dependency_contract
 from engineering_ci.git_source import (
@@ -291,7 +292,18 @@ def _tach_check(root, config, changes):
         refusal = worktree_tree_refusal(root, changes.execution_tree)
     else:
         refusal = None
-    tach_sha = _digest(root / config.tach)
+    try:
+        raw = binding.read_config_bytes(
+            root / config.tach,
+            limit=config_selection.MAX_CONFIG_BYTES,
+            error_type=SelectionError,
+        )
+    except SelectionError:
+        raw = None
+    tach_sha = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    refusal = refusal or native_checks.tach_config_discovery_error(
+        root, config.tach, raw
+    )
     source_tree = changes.execution_tree or changes.tree
     if refusal:
         return {
@@ -304,7 +316,7 @@ def _tach_check(root, config, changes):
             "source_tree": source_tree,
             "snapshot": changes.snapshot,
         }
-    argv = [*planning_scope.LOCKED_TACH_ARGV, "check"]
+    argv = [*native_checks.LOCKED_TACH_ARGV, "check"]
     bound = native_checks.resolve_native_check_input(
         "tach",
         changes,
@@ -368,7 +380,7 @@ def _tach_check(root, config, changes):
         "tach_sha256": tach_sha,
         "source_tree": source_tree,
         "snapshot": changes.snapshot,
-        "locked_tach_version": planning_scope.LOCKED_TACH_VERSION,
+        "locked_tach_version": native_checks.LOCKED_TACH_VERSION,
         "native_check_input": {
             "source_tree": bound.source_tree,
             "config_ref": bound.config_ref,

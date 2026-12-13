@@ -141,14 +141,19 @@ replay uses one materialized Git Tree for the graph and policy inputs. In a Wind
 checkout, the config hash still identifies the observed bytes. The existing
 config-text comparison also reconciles those bytes with the Git blob after
 line-ending conversion. A Bundle reader can bind the comparison to supplied
-expected base, head and tree values. Graph-only proof records the graph
-observation. Explicit targets and historical Plans can still be read, with
-the proof reporting whether the execution decision could be verified.
+expected base, head and tree values. The top-level verification result
+describes the independent decision, including any Ref handoff. The
+`tach_graph_verification` component describes whether Tach was independently
+observed. Full, no-work and Check-only Plans can carry graph diagnostics
+without re-running Map for a graph-free decision. Historical graph-only
+replay verifies the graph component while the decision stays unverified.
 
 The Plan projects the configured framework, source and test roots, coverage,
 and Check prefixes from the same effective Selection configuration. Host
 and Dagger use the projected source root when launching pytest. Dagger also
 checks the repo-bound projection against the exported Source before tests.
+Independent replay compares the projection with the actual bound configuration
+even when a partial declaration omits its normalized model.
 
 In a worktree, native Tach and test discovery share an observed member set.
 Test discovery includes eligible files under the configured test directory

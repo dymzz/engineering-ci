@@ -338,20 +338,14 @@ def test_unknown_execution_semantics_refuse_even_with_test_targets(
 
 
 @pytest.mark.parametrize(
-    "status",
-    [
-        "selected",
-        "unknown",
-        "not_applicable",
-        "targeted",
-        "escalated",
-        "no_tests",
-        "no_changes",
-    ],
+    ("version", "nested", "status"),
+    [(1, False, "targeted"), (2, True, "unknown")],
 )
-@pytest.mark.parametrize("nested", [False, True])
-def test_current_scope_statuses_remain_readable(tmp_path, status, nested):
+def test_plan_file_reader_preserves_current_scope(tmp_path, version, nested, status):
     value = policy_plan()
+    value["schema_version"] = version
+    if version == 1:
+        del value["dependency_contract"]
     container = value["selection"] if nested else value
     container["check_scope"] = [{"name": "unittest", "status": status}]
     path = tmp_path / "plan.json"

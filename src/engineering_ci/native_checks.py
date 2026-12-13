@@ -14,11 +14,29 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from . import check_contract
+
+LOCKED_TACH_VERSION = "0.35.3"
+LOCKED_TACH_ARGV = ("uvx", "--from", f"tach=={LOCKED_TACH_VERSION}", "tach")
+
+
+def tach_config_discovery_error(root: Path, path: str, raw: bytes | None) -> str | None:
+    """Require the declared file to win the locked Tach CLI's local discovery."""
+    declared = PurePosixPath(path.replace("\\", "/")).as_posix()
+    if declared not in {"tach.toml", "pyproject.toml"}:
+        return "tach_native_config_path_unsupported"
+    if raw is None:
+        return "tach_config_missing"
+    if declared == "pyproject.toml" and (
+        (root / "tach.toml").exists() or b"tool.tach" not in raw
+    ):
+        return "tach_native_config_path_mismatch"
+    return None
+
 
 DiagnosticOutcome = Literal[
     "clean",

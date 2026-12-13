@@ -286,33 +286,6 @@ def activate_edges(
     return tuple(active), activated
 
 
-def parse_and_activate_edges(
-    raw: object,
-    *,
-    tests: Sequence[str],
-    active_checks: Collection[str],
-    base_prerequisites: Collection[str],
-    configured_prerequisites: Collection[str] = (),
-    version: int = 2,
-    error_type: type[ValueError] = DependencyContractError,
-    invalid_code: str = "dependency_edges_invalid",
-) -> tuple[tuple[dict[str, Any], ...], set[str]]:
-    """Parse declared edges strictly and activate applicable edges in one step."""
-    parsed = parse_edges(
-        raw,
-        version=version,
-        error_type=error_type,
-        invalid_code=invalid_code,
-    )
-    return activate_edges(
-        parsed,
-        tests,
-        active_checks,
-        base_prerequisites,
-        configured_prerequisites=configured_prerequisites,
-    )
-
-
 def prerequisite_contract(
     names: Collection[str],
     actions: Mapping[str, Any],

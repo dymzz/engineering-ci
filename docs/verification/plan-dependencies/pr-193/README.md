@@ -1,5 +1,22 @@
 # #193 原生影响图与 Plan 复验
 
+## 复审 6318346702
+
+固定复现基线为 `b8df6c9d2b3e35e469d25d62faf3286fd5dbe10d`。原件包含实际命令、退出码、原始报告、选中节点和受检 Git 差分，已与本次提交一起入库。[复审](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6318346702) · [本轮原件](review-6318346702.zip)
+
+| 事项 | 实际结果 |
+| --- | --- |
+| F03-R3 | 旧版删去 `normalized` 后仍把错误导入根判为 verified，Host 实际导入 alternate。最终 Host、Dagger 和 Bundle 拒绝相同替代根，合法部分声明保留 primary。逐 Ref 的本地真实配置可用时重放通过，配置不可得时仍保留未验证状态 |
+| F01-R2 | Map、Host Hygiene、External Check、Dagger 与显式 Check 使用共同的本地发现合同。根 `tach.toml` 优先，单独的 `[tool.tach]` 受支持。旧版双配置拿到 0 的 Host/Dagger 对照现在于工具启动前拒绝，合法严格配置保留实际 native exit 1 |
+| F03-R4 | 顶层状态报告决策证明，Tach 组件报告实际图证明。full/no-work 携带诊断图仍可验证决策，独立复验的 Map 次数为零。targeted 与历史 graph-only 各重放一次，后者仍没有完整决策证明 |
+| T01–T03、M3T3 | Source export、PlanView、Expected identity、Dependency 及 docs 用共用 fixture 和矩阵接续独有断言。迁移对照从 28 个节点变为 26 个，两侧均通过。精确节点与各自实测耗时可在包内查阅 |
+| M4-T06–T08、M5-T06 | 同一 Plan 实测 Host/Dagger 源码导入与生成测试，两个原生报告均只含预期节点。绑定 Bundle 的真配置／错误配置、逐 Ref Git ODB 与物化、Required 入口均有相应原件或现行测试证据 |
+
+本轮生产代码新增 162 行、删除 177 行，测试新增 469 行、删除 402 行。Windows 扩展回归的 733 个通过节点及实际 Config 缺失的最终定向节点已按唯一测试差量核对，另有 9 个执行与 Required 节点通过。Ruff、Tach exact、Schema 和合同测试通过。
+
+原件在同一责任上链接 39 项操作、93 个历史 Git 定位。已从这个未合并的候选退出只有定义的 `parse_and_activate_edges`，真实 Config 解析与 Scope 激活继续分别复用公共能力。五个实际生产输入保留声明与原生选择，先前两条人工映射的删除继续有效。外部动态消费者清册及独立 A0–A5 的完整验收仍按原任务核对。托管 selected Job 由 #187 承接。
+
+
 ## 复审 6317300319
 
 本轮以 `267ac427b2b63f3ff8c1a46aa3eb05b11a8af029` 为基线。Windows 在已准备的 #193 工作树和共享 uv 环境中用标准入口执行。原件包括修改前后 Plan、实际 argv 与原生退出、Dagger JUnit、定向 pytest 报告，以及逐项 Git 差分。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6317300319) · [本轮原件](review-6317300319.zip)

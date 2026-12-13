@@ -320,6 +320,7 @@ def _tool(
     full=False,
     generated_input_paths=(),
     config_ref=None,
+    tool_config_ref=None,
 ):
     bound_input = None
     if changes is not None:
@@ -332,6 +333,7 @@ def _tool(
             argv=argv,
             generated_input_paths=generated_input_paths,
             config_ref=config_ref,
+            extra={"tool_config_ref": tool_config_ref} if tool_config_ref else None,
         )
         run_argv = list(bound_input.argv)
         executable = bound_input.executable or str(argv[0])
@@ -367,6 +369,7 @@ def _tool(
             "generated_input_paths": list(bound_input.generated_input_paths),
             "complete": bound_input.complete,
             "full": bound_input.full,
+            **bound_input.extra,
         }
         return payload
 
@@ -1181,58 +1184,44 @@ def _vulture(
 
 
 def _tach(
-    paths,
+    name,
     root,
     runner,
     config,
-    code_changed,
+    applicable,
     *,
     changes=None,
     full=False,
     config_ref=None,
 ):
-    if not code_changed:
-        return _result("tach", "not_applicable", reason="no_code_changes")
-    if not (root / config.tach.path).is_file():
-        # Tool has not started: preserve the preparation failure separately
-        # from a native Tach execution verdict.
-        return {
-            **_result("tach", "failed", reason="tach_config_missing"),
-            "execution_started": False,
-            "execution_kind": "not_started",
-        }
-    return _tool(
-        "tach",
-        [config.tach.executable, "check"],
-        root,
-        runner,
-        failure_reason="tach_check_failed",
-        changes=changes,
-        full=full,
-        config_ref=config_ref,
-    )
-
-
-def _tach_external(
-    root, runner, config, applicable, *, changes=None, full=False, config_ref=None
-):
     if not applicable:
-        return _result("tach_external", "not_applicable", reason="no_code_changes")
-    if not (root / config.tach.path).is_file():
+        return _result(name, "not_applicable", reason="no_code_changes")
+    path = config.tach.path
+    try:
+        raw = binding.read_config_bytes(
+            root / path, limit=MAX_CONFIG_BYTES, error_type=HygieneError
+        )
+    except HygieneError:
+        raw = None
+    reason = native_checks.tach_config_discovery_error(root, path, raw)
+    if reason is not None:
         return {
-            **_result("tach_external", "failed", reason="tach_config_missing"),
+            **_result(name, "failed", reason=reason),
             "execution_started": False,
             "execution_kind": "not_started",
         }
+    assert raw is not None
+    external = name == "tach_external"
     return _tool(
-        "tach_external",
-        [config.tach.executable, "check-external"],
+        name,
+        [config.tach.executable, "check-external" if external else "check"],
         root,
         runner,
-        failure_reason="tach_external_failed",
+        failure_reason="tach_external_failed" if external else "tach_check_failed",
         changes=changes,
         full=full,
         config_ref=config_ref,
+        tool_config_ref={"path": path, "sha256": hashlib.sha256(raw).hexdigest()},
     )
 
 
@@ -1347,22 +1336,10 @@ def run(
                     config_ref=bound_config_ref,
                 )
             )
-        elif name == "tach":
+        elif name in {"tach", "tach_external"}:
             results.append(
                 _tach(
-                    paths,
-                    root,
-                    runner,
-                    config,
-                    applicable,
-                    changes=changes,
-                    full=full,
-                    config_ref=bound_config_ref,
-                )
-            )
-        elif name == "tach_external":
-            results.append(
-                _tach_external(
+                    name,
                     root,
                     runner,
                     config,

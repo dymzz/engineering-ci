@@ -220,6 +220,17 @@ def _selection_for_validation(
             )
         except selection_config_mod.SelectionError as error:
             raise error_type(error.code) from None
+    elif root is not None and (plan.get("git") or {}).get("snapshot") == "multi":
+        bound = _replay_bound_config(
+            cfg_input,
+            selection_config_mod.bind_config,
+            root,
+            root,
+            error_type=error_type,
+        )
+        if bound is not None:
+            sel_cfg = bound.model
+            validate_consumer_config(plan["selection"], sel_cfg, error_type=error_type)
     tach_input = inputs.get("tach") if isinstance(inputs, Mapping) else None
     tach_graph = None
     all_tests = None
@@ -2108,11 +2119,11 @@ def _validate_workflow_config_snapshot(
         raise error_type("workflow_config_snapshot_invalid")
 
 
-def _record_tach_verification(
-    sink: dict[str, Any] | None, status: str, reason: str | None = None
+def _record_verification(
+    sink: dict[str, Any] | None, axis: str, status: str, reason: str | None = None
 ) -> str:
     if sink is not None:
-        sink["tach_graph_verification"] = {"status": status, "reason": reason}
+        sink[axis] = {"status": status, "reason": reason}
     return status
 
 
@@ -2250,8 +2261,11 @@ def _verify_replayed_decision(
     tach_executable,
     tach_runner,
     error_type,
+    handoff_sink,
 ):
     inputs = plan["inputs"]
+    cfg = selection_config.model
+    validate_consumer_config(chosen, cfg, error_type=error_type)
     policies = {}
     for slot, binder in (
         ("hygiene", hygiene.bind_config),
@@ -2278,7 +2292,6 @@ def _verify_replayed_decision(
     if profile_changed is None:
         return "effective_profile_unavailable"
     hygiene_binding, sources_binding = policies.get("hygiene"), policies.get("sources")
-    cfg = selection_config.model
     tach = inputs.get("tach")
     claims_native = (
         isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
@@ -2311,8 +2324,21 @@ def _verify_replayed_decision(
         reason = _verify_observed_graph(
             tach, replayed.impact_graph, error_type=error_type
         )
+        _record_verification(
+            handoff_sink,
+            "tach_graph_verification",
+            "unverifiable" if reason else "verified",
+            reason,
+        )
         if reason is not None:
             return reason
+    else:
+        _record_verification(
+            handoff_sink,
+            "tach_graph_verification",
+            "not_applicable",
+            "decision_graph_not_used",
+        )
     if (
         replayed.tests != tuple(chosen.get("tests") or ())
         or replayed.full_tests != bool(chosen.get("full_tests"))
@@ -2366,7 +2392,7 @@ def _verify_observed_graph(tach, observed, *, error_type):
     return None
 
 
-def _independently_verify_single_source_tach(
+def _verify_single_source_decision(
     plan: Mapping[str, Any],
     *,
     root: Path | str | None,
@@ -2376,15 +2402,27 @@ def _independently_verify_single_source_tach(
     _handoff_sink: dict[str, Any] | None = None,
 ) -> str:
     """Replay automatic decisions, or observe only the graph of a legacy Plan."""
+
+    def decision(status, reason=None):
+        return _record_verification(_handoff_sink, "decision", status, reason)
+
     git = plan.get("git") or {}
     chosen = plan.get("selection") or {}
     if git.get("snapshot") == "multi":
-        return _record_tach_verification(_handoff_sink, "not_applicable", "multi_ref")
+        return decision("not_applicable", "multi_ref")
     inputs = plan.get("inputs") or {}
     tach = inputs.get("tach")
     claims_native = (
         isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
     )
+
+    def unavailable(reason):
+        if claims_native:
+            _record_verification(
+                _handoff_sink, "tach_graph_verification", "unverifiable", reason
+            )
+        return decision("unverifiable", reason)
+
     automatic = (
         plan.get("schema_version") == PLAN_VERSION
         and chosen.get("decision_origin") == "automatic"
@@ -2392,21 +2430,13 @@ def _independently_verify_single_source_tach(
     if not automatic:
         has_targets = bool(chosen.get("tests"))
         if chosen.get("decision_origin") == "explicit" and has_targets:
-            return _record_tach_verification(
-                _handoff_sink, "unverifiable", "explicit_selection_unbound"
-            )
+            return decision("unverifiable", "explicit_selection_unbound")
         if not claims_native:
             if has_targets and not chosen.get("full_tests"):
-                return _record_tach_verification(
-                    _handoff_sink, "unverifiable", "native_graph_not_bound"
-                )
-            return _record_tach_verification(
-                _handoff_sink, "not_applicable", "no_native_replay_obligation"
-            )
+                return decision("unverifiable", "native_graph_not_bound")
+            return decision("not_applicable", "no_automatic_replay_obligation")
         if root is None:
-            return _record_tach_verification(
-                _handoff_sink, "unverifiable", "root_unavailable"
-            )
+            return unavailable("root_unavailable")
         declared = planning_view.read_changeset(plan, root, error_type=error_type)
         observed = planning_scope.observe_tach_impact_graph(
             root,
@@ -2419,26 +2449,22 @@ def _independently_verify_single_source_tach(
             runner=tach_runner,
         )
         reason = _verify_observed_graph(tach, observed, error_type=error_type)
-        return _record_tach_verification(
+        _record_verification(
             _handoff_sink,
+            "tach_graph_verification",
             "unverifiable" if reason else "verified",
             reason or "graph_only",
         )
+        return decision("unverifiable", reason or "graph_only")
 
     if root is None:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "root_unavailable"
-        )
+        return unavailable("root_unavailable")
     declared = planning_view.read_changeset(plan, root, error_type=error_type)
     if not declared.complete:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "changeset_incomplete"
-        )
+        return unavailable("changeset_incomplete")
     comparison = _observe_plan_comparison(declared)
     if comparison is None or not comparison.complete:
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "comparison_scope_unreadable"
-        )
+        return unavailable("comparison_scope_unreadable")
     if (
         comparison.base_commit != declared.base_commit
         or comparison.head_commit != declared.head_commit
@@ -2447,9 +2473,7 @@ def _independently_verify_single_source_tach(
         or set(comparison.deleted_paths) != set(declared.deleted_paths)
         or comparison.deleted_paths_resolved != declared.deleted_paths_resolved
     ):
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable", "comparison_scope_mismatch"
-        )
+        return unavailable("comparison_scope_mismatch")
 
     with ExitStack() as resources:
         source = Path(root)
@@ -2460,14 +2484,10 @@ def _independently_verify_single_source_tach(
                     git_source.materialized_tree(root, tree)
                 )
             except (git_source.GitSourceError, OSError):
-                return _record_tach_verification(
-                    _handoff_sink, "unverifiable", "tach_tree_materialization_failed"
-                )
+                return unavailable("tach_tree_materialization_failed")
             tree_members = planning_scope.observe_tree_members(root, tree)
             if tree_members is None or tree_members.status != "complete":
-                return _record_tach_verification(
-                    _handoff_sink, "unverifiable", "pytest_target_tree_unavailable"
-                )
+                return unavailable("pytest_target_tree_unavailable")
         config_bound = _replay_bound_config(
             inputs.get("config"),
             selection_config_mod.bind_config,
@@ -2476,9 +2496,7 @@ def _independently_verify_single_source_tach(
             error_type=error_type,
         )
         if config_bound is None:
-            return _record_tach_verification(
-                _handoff_sink, "unverifiable", "selection_config_unavailable"
-            )
+            return unavailable("selection_config_unavailable")
         reason = _verify_replayed_decision(
             plan,
             chosen,
@@ -2489,10 +2507,9 @@ def _independently_verify_single_source_tach(
             tach_executable=tach_executable,
             tach_runner=tach_runner,
             error_type=error_type,
+            handoff_sink=_handoff_sink,
         )
-        return _record_tach_verification(
-            _handoff_sink, "unverifiable" if reason else "verified", reason
-        )
+        return decision("unverifiable" if reason else "verified", reason)
 
 
 def validate_plan(
@@ -2571,7 +2588,7 @@ def validate_plan(
             _validate_dependency_v2(
                 value, contract, names, actions, generator, error_type=error_type
             )
-    _independently_verify_single_source_tach(
+    _verify_single_source_decision(
         value,
         root=root,
         tach_executable=tach_executable,
@@ -2615,25 +2632,15 @@ def verify_plan_projection(
             error_type=error_type,
         )
     )
-    tach_proof = handoff_sink.get("tach_graph_verification") or {
-        "status": "not_applicable"
-    }
-    handoff_status = handoff.get("status")
-    if (
-        tach_proof.get("status") == "unverifiable"
-        or tach_proof.get("reason") == "graph_only"
-    ):
-        # A per-ref handoff of not_applicable must not promote an unproven
-        # single-Source graph into an overall verified admission.
-        overall = "unverifiable"
-    elif tach_proof.get("status") == "verified" or handoff_status == "verified":
-        overall = "verified"
-    else:
-        overall = handoff_status or "unknown"
+    decision = handoff_sink["decision"]
+    proof = decision if decision["status"] != "not_applicable" else handoff
     return {
-        "status": overall,
+        "status": proof.get("status", "unknown"),
+        "reason": proof.get("reason"),
         "plan_schema_version": view.schema_version,
         "scope_source": view.scope_source,
         "per_ref_handoff": handoff,
-        "tach_graph_verification": tach_proof,
+        "tach_graph_verification": handoff_sink.get(
+            "tach_graph_verification", {"status": "not_applicable", "reason": None}
+        ),
     }

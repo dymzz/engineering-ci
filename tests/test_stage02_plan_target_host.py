@@ -337,7 +337,7 @@ def test_ip01_bind_actual_invocation_and_x02_implementation_closure(tmp_path):
 _SCOPE_ENTRY = st.fixed_dictionaries(
     {
         "name": st.sampled_from(["docs", "whitespace", "tach", "pytest"]),
-        "status": st.sampled_from(["selected", "not_applicable", "unknown"]),
+        "status": st.sampled_from(sorted(plan_contract.CHECK_SCOPE_STATUSES)),
     }
 )
 _SCOPE_LIST = st.lists(_SCOPE_ENTRY, max_size=3)
@@ -348,6 +348,7 @@ _CHECK_NAMES = st.lists(
 
 @settings(max_examples=80, deadline=None)
 @given(
+    schema_version=st.sampled_from([1, 2]),
     has_top=st.booleans(),
     top_scope=_SCOPE_LIST,
     has_nested=st.booleans(),
@@ -355,7 +356,7 @@ _CHECK_NAMES = st.lists(
     legacy_checks=_CHECK_NAMES,
 )
 def test_m4_v03_plan_view_scope_presence_property_matrix(
-    has_top, top_scope, has_nested, nested_scope, legacy_checks
+    schema_version, has_top, top_scope, has_nested, nested_scope, legacy_checks
 ):
     sel: dict = {"tests": [], "framework": "pytest", "prerequisites": []}
     if legacy_checks:
@@ -364,7 +365,7 @@ def test_m4_v03_plan_view_scope_presence_property_matrix(
         sel["check_scope"] = list(nested_scope)
     plan: dict = {
         "kind": plan_contract.PLAN_KIND,
-        "schema_version": 2,
+        "schema_version": schema_version,
         "git": {"snapshot": "worktree", "changed_paths": []},
         "selection": sel,
     }
@@ -510,9 +511,13 @@ def test_m4_v04_odb_handoff_without_selection_config_never_claims_verified(tmp_p
     plan_payload = selection.plan(
         sel, config=cfg, config_path=repo / "ci-selection.toml", root=repo
     )
-    # Strip normalized config so sel_cfg cannot be reconstructed while ODB is readable.
+    # Leave the ODB readable while removing both sources of the effective model.
     stripped = json.loads(json.dumps(plan_payload))
     stripped["inputs"]["config"].pop("normalized", None)
+    config_file = repo / "ci-selection.toml"
+    raw_config = config_file.read_bytes()
+    config_file.unlink()
+    assert _git(repo, "cat-file", "-t", f"{head}^{{tree}}").strip() == "tree"
     handoff = planning_verification.verify_per_ref_source_handoff(stripped, root=repo)
     assert handoff["status"] == "unknown"
     assert handoff["reason"] == "selection_config_unverifiable"
@@ -520,6 +525,7 @@ def test_m4_v04_odb_handoff_without_selection_config_never_claims_verified(tmp_p
     assert handoff["axes"]["projection_replay"] == "unverifiable"
 
     # Full plan verifies cleanly with explicit axes and complete inventory_status.
+    config_file.write_bytes(raw_config)
     full_handoff = planning_verification.verify_per_ref_source_handoff(
         plan_payload, root=repo
     )
@@ -605,6 +611,37 @@ def test_m4_v05_dag_contract_canonical_tuple_node_key_and_cycle_check():
     )
     assert satisfied_pass is False
     assert reason_pass == "pre_execution_prerequisite_failed"
+
+
+@pytest.mark.parametrize(
+    ("producer", "consumer", "kind", "output"),
+    [
+        ("check", "tests", "data", "out.txt"),
+        ("prerequisite_action", "tests", "data", "../escape.txt"),
+        ("check", "check", "pre_execution_pass", None),
+    ],
+    ids=["check-data", "escaping-output", "self-loop"],
+)
+def test_dependency_parser_rejects_invalid_config_edges(
+    tmp_path, producer, consumer, kind, output
+):
+    raw = f"""
+schema_version = 1
+[[dependency_edges]]
+producer_ref = {{ kind = "{producer}", name = "docs" }}
+consumer_ref = {{ kind = "{consumer}"{', name = "docs"' if consumer == "check" else ""} }}
+dependency_kind = "{kind}"
+"""
+    if output is not None:
+        raw += f'output_ref = {{ kind = "file", path = "{output}" }}\n'
+    with pytest.raises(
+        dependency_contract.DependencyContractError, match="dependency_edges_invalid"
+    ):
+        dependency_contract.parse_edges(tomllib.loads(raw)["dependency_edges"])
+    config = tmp_path / "ci-selection.toml"
+    config.write_text(raw, encoding="utf-8")
+    with pytest.raises(selection.SelectionError, match="dependency_edges_invalid"):
+        selection.load_config(config)
 
 
 # ---------------------------------------------------------------------------
@@ -1212,6 +1249,31 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
         plan_contract.PlanError, match="decision_consumer_config_mismatch"
     ):
         plan_contract.validate(rebound, root=repo, tach_runner=runner)
+    partial_config = json.loads(json.dumps(plan_payload))
+    del partial_config["inputs"]["config"]["normalized"]
+    assert (
+        planning_verification.verify_plan_projection(
+            partial_config, root=repo, tach_runner=runner
+        )["status"]
+        == "verified"
+    )
+    for field, value in (
+        ("src_root", "alternate"),
+        ("tests_dir", "other"),
+        ("framework", "unittest"),
+        ("coverage_required", True),
+        ("code_prefixes", ["other/"]),
+        ("source_prefixes", ["other/"]),
+        ("weaver_prefixes", {"weaver_semantic_conventions": ["other/"]}),
+    ):
+        mismatched = {
+            **partial_config,
+            "selection": {**partial_config["selection"], field: value},
+        }
+        with pytest.raises(
+            plan_contract.PlanError, match="decision_consumer_config_mismatch"
+        ):
+            plan_contract.validate(mismatched, root=repo, tach_runner=runner)
 
     incomplete_changes = replace(cs, paths=("src/pkg/core.py",))
     incomplete_selection = selection.select(
@@ -1575,6 +1637,17 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
         plan_payload, root=repo, tach_runner=runner
     )
     assert ver["status"] == "verified"
+    partial = json.loads(json.dumps(plan_payload))
+    del partial["inputs"]["config"]["normalized"]
+    verified_refs = planning_verification.verify_plan_projection(
+        partial, root=repo, tach_runner=runner
+    )
+    assert verified_refs["per_ref_handoff"]["status"] == "verified"
+    partial["selection"]["src_root"] = "other"
+    with pytest.raises(
+        plan_contract.PlanError, match="decision_consumer_config_mismatch"
+    ):
+        plan_contract.validate(partial, root=repo, tach_runner=runner)
 
     # Independent ODB verifier must NOT trust tampered producer selection/graph!
     tampered = json.loads(json.dumps(plan_payload))
@@ -1859,36 +1932,76 @@ def test_p3_single_profile_parse_and_single_odb_replay_in_verify_plan_projection
     assert replay_calls == 1
 
 
-def test_automatic_selected_without_native_graph_is_unverifiable():
-    plan = {
-        "git": {"snapshot": "worktree"},
-        "selection": {
-            "status": "targeted",
-            "tests": ["tests.test_core"],
-            "full_tests": False,
-            "escalated": False,
-            "decision_origin": "automatic",
-        },
-        "inputs": {"tach": {"graph_status": "declared_toml"}},
-    }
-    assert (
-        planning_verification._independently_verify_single_source_tach(plan, root=None)
-        == "unverifiable"
-    )
-    explicit = json.loads(json.dumps(plan))
-    explicit["selection"]["decision_origin"] = "explicit"
-    assert (
-        planning_verification._independently_verify_single_source_tach(
-            explicit, root=None
+@pytest.mark.parametrize(
+    ("mode", "native", "origin", "decision_status", "graph_status", "map_calls"),
+    [
+        ("targeted", True, "automatic", "verified", "verified", 1),
+        ("targeted", False, "automatic", "unverifiable", "not_applicable", 0),
+        ("full", True, "automatic", "verified", "not_applicable", 0),
+        ("no-work", True, "automatic", "verified", "not_applicable", 0),
+        ("targeted", True, None, "unverifiable", "verified", 1),
+        ("targeted", True, "explicit", "unverifiable", "not_applicable", 0),
+    ],
+)
+def test_plan_proof_reports_only_observed_graph(
+    tmp_path, mode, native, origin, decision_status, graph_status, map_calls
+):
+    repo = tmp_path / "repo"
+    base = _init_git_repo(repo)
+    (repo / "src/pkg/core.py").write_text("VALUE = 15\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "Change core")
+    if mode == "no-work":
+        base = _git(repo, "rev-parse", "HEAD").strip()
+    cfg_path = repo / "ci-selection.toml"
+    cfg = selection.load_config(cfg_path)
+    changes = selection.changeset(repo, base=base, mode="commit")
+    calls = []
+
+    def runner(argv, _cwd):
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"src/pkg/core.py": ["tests/test_core.py"]}), ""
         )
-        == "unverifiable"
+
+    chosen = selection.select(
+        changes,
+        cfg,
+        root=repo,
+        full=mode == "full",
+        use_native_tach=native,
+        tach_runner=runner,
     )
-    full = json.loads(json.dumps(plan))
-    full["selection"]["full_tests"] = True
-    assert (
-        planning_verification._independently_verify_single_source_tach(full, root=None)
-        == "not_applicable"
+    plan = selection.plan(
+        chosen,
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+        use_native_tach=native,
+        tach_runner=runner,
     )
+    assert plan["inputs"]["tach"]["graph_status"] == (
+        "native_tach" if native else "declared_toml"
+    )
+    if origin is None:
+        del plan["selection"]["decision_origin"]
+    else:
+        plan["selection"]["decision_origin"] = origin
+    calls.clear()
+    proof = planning_verification.verify_plan_projection(
+        plan, root=repo, tach_runner=runner
+    )
+    assert proof["status"] == decision_status
+    assert proof["tach_graph_verification"]["status"] == graph_status
+    assert len(calls) == map_calls
+    if mode != "targeted":
+        assert proof["tach_graph_verification"]["reason"] == "decision_graph_not_used"
+    if origin is None:
+        assert proof["reason"] == "graph_only"
 
 
 def test_native_map_rejects_distinct_raw_paths_that_normalize_together():
