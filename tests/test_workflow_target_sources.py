@@ -271,10 +271,12 @@ def test_external_target_does_not_close_unrelated_missing_tree_member(tmp_path):
     alias = "scripts/external.sh"
     unrelated = "src/missing.py"
     (root / "scripts").mkdir()
-    _symlink(root / alias, outside)
     _symlink(root / unrelated, root / "src/absent.py")
-    _git(root, "add", "--", alias, unrelated)
-    _git(root, "commit", "-qm", "record two distinct links")
+    _git(root, "add", "--", unrelated)
+    _git(root, "commit", "-qm", "record unrelated dangling link")
+    _symlink(root / alias, outside)
+    _git(root, "add", "--", alias)
+    _git(root, "commit", "-qm", "record external target link")
     plan, _ = _build_plan_and_expected(root, [alias], snapshot="commit")
     selected = next(
         item for item in plan["check_scope"] if item["name"] == "shellcheck"
@@ -691,6 +693,8 @@ def test_approved_external_workflow_uses_project_rules_for_real_tools(tmp_path):
         "self-hosted-runner:\n  labels: [eci-review-runner]\n",
         encoding="utf-8",
     )
+    _git(root, "add", ".github/actionlint.yaml")
+    _git(root, "commit", "-qm", "record project actionlint rules")
     alias = ".github/workflows/outside.yml"
     external = tmp_path / "outside.yml"
     content = UNPINNED_VALID_ACTIONLINT_WORKFLOW.replace(
@@ -699,8 +703,8 @@ def test_approved_external_workflow_uses_project_rules_for_real_tools(tmp_path):
     external.write_bytes(content)
     _symlink(root / alias, external)
     digest = hashlib.sha256(content).hexdigest()
-    _git(root, "add", ".github")
-    _git(root, "commit", "-qm", "record Workflow link and project rules")
+    _git(root, "add", alias)
+    _git(root, "commit", "-qm", "record Workflow link")
     plan, _ = _build_plan_and_expected(root, [alias], snapshot="commit")
     handoff = {
         "admitted_external_targets": {

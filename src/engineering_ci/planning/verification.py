@@ -2676,7 +2676,7 @@ def _verify_single_source_decision(
             )
         elif (
             origin != "explicit"
-            and (origin == "automatic" or git.get("comparison_status") == "incomplete")
+            and git.get("comparison_status") == "incomplete"
             and not chosen.get("escalated")
             and not chosen.get("full_tests")
             and chosen.get("status") in {"targeted", "no_changes", "no_tests"}

@@ -4300,12 +4300,13 @@ def test_f03_r9_multi_ref_cli_per_ref_materialized_execution_and_prerequisites(
     tmp_path,
 ):
     """F03-R9: direct select --mode multi --run executes each Ref in its own materialized Tree."""
-    cli_entry = ROOT / "src" / "engineering_ci" / "cli"
 
     def _run_cli(args: list[str], *, stdin_text: str | None = None):
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
         return subprocess.run(
-            [sys.executable, "-I", "-S", str(cli_entry), *args],
+            [sys.executable, "-P", "-m", "engineering_ci.cli", *args],
             cwd=ROOT,
+            env=env,
             input=stdin_text,
             capture_output=True,
             text=True,
