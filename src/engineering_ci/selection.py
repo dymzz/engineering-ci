@@ -1988,22 +1988,16 @@ def _run_multi_ref_selection(
                         and item.get("status") not in {None, "not_executed"}
                         for item in (report.get("checks") or [])
                     )
-                    tests_block = (
-                        report.get("tests")
-                        if isinstance(report.get("tests"), dict)
-                        else {}
-                    )
+                    raw_tests = report.get("tests")
+                    tests_block = raw_tests if isinstance(raw_tests, dict) else {}
                     tests_status = str(tests_block.get("status") or "not_executed")
                     tests_executed = bool(
                         tests_status != "not_executed"
                         and not tests_block.get("source_refusal")
                         and not tests_block.get("tool_refusal")
                     )
-                    tests_obs = (
-                        tests_block.get("observation")
-                        if isinstance(tests_block.get("observation"), dict)
-                        else {}
-                    )
+                    raw_obs = tests_block.get("observation")
+                    tests_obs = raw_obs if isinstance(raw_obs, dict) else {}
                     tests_exit_code = (
                         tests_block.get("exit_code") if tests_executed else None
                     )
@@ -2015,11 +2009,8 @@ def _run_multi_ref_selection(
                         report.get("status") != "passed" and rep_exit == 0
                     ):
                         rep_exit = 4 if not executed else 1
-                    exec_id = (
-                        report.get("execution_identity")
-                        if isinstance(report.get("execution_identity"), dict)
-                        else {}
-                    )
+                    raw_exec_id = report.get("execution_identity")
+                    exec_id = raw_exec_id if isinstance(raw_exec_id, dict) else {}
                     execution_ref = exec_id.get("execution_ref") if executed else None
                     entry_status = (
                         report.get("status") or ref_sel.status
