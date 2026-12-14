@@ -1,5 +1,20 @@
 # #193 原生影响图与 Plan 复验
 
+## 0f0a103 全量 A0–A5 机审、93 历史定位对账与本轮原件
+
+在基线提交 `0f0a103ca6e84ab4f1886842f7d6bc5ac1a3324d`（Tree `ecb34d73f0b1cefd39efd155eedea7e3895483ad`；PR 比较基线 `74c45de163cbaab6659b2511a19d87860bb4215d`；固定策略版本 `origin/main` `b08dd96783f92a89e0f363db205334f05d5ecd90`）上完成全量本地 A0–A5 机器校验、93 个历史退出定位独立语义对账，并归档本轮 Windows pytest、原生 Lefthook Hook 与 GitHub Actions Run `49237996975` 核验原件。[原件 ZIP](review-0f0a103-a0-a5.zip)（`1,015,614 B`，59 成员含 `manifest-sha256.tsv`，SHA-256 `19cf8b968d7cb237c90318515f1d1b754b01eab247d039cb1fb37e125a608c32`）
+
+| 核验维度 | 实际结果与原件依据 |
+| --- | --- |
+| 策略与 A0–A5 机审 | 固定导出 `origin/main`（`b08dd967`）LF 策略副本（`requirements_sha256=beda04ec...`，`schema_sha256=c042c6bd...`，`policy-manifest=8d6d50cb...`），逐阶段保存并校验 `A1-specification.json`、`A2-structure.json`、`A3-behavior.json`、`A4-verification.json`，合并生成 `review-result.json`（`result_kind="partial_batch"`，`result_sha256=a12e5322...`）并附带全部 `--stage` 与 `--review-md` 经 `validate.py` 校验返回 `exit 0` / `valid: true` / `errors: []`，覆盖 `32/32` 规则族并输出 `review-disclosure.md`。 |
+| 39 项操作与 93 历史定位 | 对照固定设计原件 `ECI_architecture_v1.1.1_resolution_reconciliation.zip`（SHA-256 `2b954ba5...`）逐条提取 `blob_sha` 与行号范围并全量 AST 扫描 214 个 Python 文件（116 生产 + 98 测试）：38/39 主归属操作具备公开实现（1 项已合法退役 `parse_and_activate_edges`）；0 处 K01 上行导入（含惰性导入）；0 处悬空公开符号引用；`tach check --exact` 退出 0；93/93 历史定位语义对账完成（19 退役移除、31 委派门面、20 已迁移消费者、15 就地更新规范所有者、7 合法独立职责保留、1 移交 `#187` 即 `exit:source:0065`、**0 处未退役重复实现**），详单见包内 `reconciliation/reconciliation-93-locators.json`。 |
+| A3 实测与新发现 `A3-N01` | Windows 实测 `ci-applicability --use-native-tach` 产出 Bundle 并由 `read_ci_plan_bundle(verify_plan=True)` 在 13s 内独立重验 `plan_verification=verified` / `tach_graph_verification=verified`；Tach 0.35.3 `file_graph_digest`（`sha256:bb1adbb9...`）与远端 Linux CI 逐字节一致；篡改 `plan.json` 或 `head_sha` 均 fail-closed 拒绝。实测新发现 1 项非阻塞 P3 缺陷 **`A3-N01`**（`src/engineering_ci/planning/scope.py:862-890,1020-1053`）：`_probe_tach_version` 在可执行文件缺失或 `--version` 非零退出（如嵌套 `uv run` 的缓存锁 `rc=2`）时返回 `None`，被统一误报为 `tach_version_mismatch` 且丢失 `native_exit_code`/`native_stderr`（且 `tests/` 尚缺对应负例测试），但 fail-closed 安全边界未受破坏（仍返回 `native_tach_failed` / `unverifiable`）。 |
+| Windows pytest 与 Hook 原件 | 归档 `0f0a103` 的 Windows 定向 pytest 封存原件 `windows-pytest-20261214T143809-bdceee0c/`（`report_sealed=true`，`exitstatus=0`，252/252 通过，0 跳过，含全部 51 项 Stage 02 及两项 H01 测试），以及原生 Lefthook `pre-commit`（`368c01b3d86341a5b10861106b5483e2`，13 文件，`status=matched`）与 `pre-push`（`620ee830b365416496c66a3cc6c4eef4`，11 文件，`receipts[0].status=matched`）全部原件，均精确绑定 Tree `ecb34d73f0b1cefd39efd155eedea7e3895483ad`。 |
+| 远端 CI Run `49237996975` 核验 | 独立下载并校验 [Run 49237996975](https://github.com/dymzz/engineering-ci/actions/runs/49237996975)（5/5 Job 通过，合并提交 `ffa8d573...`）的 `ci-applicability`（`16728116537`）与 `core-test-report`（`16727384566`）：`read_ci_plan_bundle(verify_plan=False)` 校验清单与 Plan 摘要一致，封存 JUnit 共 2,616 项（2,608 通过、0 失败、8 项无关可选环境跳过；Stage 02 51/51 及两项 H01 测试全部通过）。 |
+
+**披露边界与未竟事项**：1）PR #193 历史 13 轮复审（`6236590201`–`6324585222`）均为 GitHub 散文评论、无历史 ReviewResult 2.0/2.1 JSON，故按 `result-format.md` 采用 `partial_batch` 交付并在 `review.md` 与检查项中保留散文对账；2）本轮审阅执行者同时是 `0f0a103` 的作者，属于**已披露的非盲审本地核验**，不替代外部盲审；3）0 阻塞项（P0/P1/P2=0），`H01` 已闭环，`A3-N01`（P3 非阻塞）与 `M4-T08` 托管 selected Job（移交 `#187`）按各自归属承接；4）`validate.py` 退出 0 与本归档不构成 PR 合并或正式发布授权。[#181](https://github.com/dymzz/engineering-ci/issues/181) · [#184](https://github.com/dymzz/engineering-ci/issues/184) · [#187](https://github.com/dymzz/engineering-ci/issues/187)
+
+
 ## 复审 6324585222
 
 H01 及关联组件证明修订（H01.1–H01.6）涉及 #184 的 IP05.C3，基线为 `9c3bc6a46347d66310ec53d9aac9aae7505c10e8`。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6324585222)
