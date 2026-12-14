@@ -14,8 +14,9 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .. import check_contract, git_source, hygiene, source_inventory, sources
 from ..configuration import binding
@@ -338,10 +339,20 @@ def _lookup_materialized_source(
     return None
 
 
-def _observe_ref_comparison(plan, root, *, error_type):
-    """Independently compare the declared occurrences using the existing push inputs."""
+class _RefComparisonObservation(NamedTuple):
+    observed: git_source.ChangeSet
+    effective_refs: tuple[dict[str, Any], ...]
+    all_verified: bool
+
+
+def _observe_ref_comparison(
+    plan: Mapping[str, Any], root: Path | str, *, error_type: type[ValueError]
+) -> _RefComparisonObservation:
+    """Independently compare declared occurrences per Ref without dropping partial facts."""
     git = plan["git"]
     declared_refs = git["references"]
+    sel_block = plan.get("selection")
+    sel_per_ref = sel_block.get("per_ref") if isinstance(sel_block, Mapping) else None
     observed = git_source.changeset_multi(
         root,
         [
@@ -361,48 +372,114 @@ def _observe_ref_comparison(plan, root, *, error_type):
         ],
         error_type=error_type,
     )
-    comparison_verified = observed.complete
-    for declared, actual in zip(declared_refs, observed.references, strict=True):
-        if not (
-            declared.get("complete")
-            and actual["complete"]
-            and "deleted_paths" in declared
-        ):
-            comparison_verified = False
+    all_verified = bool(observed.complete)
+    effective_refs: list[dict[str, Any]] = []
+    for idx, (declared, actual) in enumerate(
+        zip(declared_refs, observed.references, strict=True)
+    ):
+        if not actual["complete"]:
+            all_verified = False
+            if (
+                actual.get("after") is not None
+                and declared.get("after") is not None
+                and actual["after"] != declared.get("after")
+            ) or (
+                actual.get("tree") is not None
+                and declared.get("tree") is not None
+                and actual["tree"] != declared.get("tree")
+            ):
+                raise error_type("expected_per_ref_comparison_mismatch")
+            effective_refs.append(declared)
             continue
-        keys = (
-            "after",
-            "tree",
-            "ref_action",
-            "object_type",
-            "baseline_status",
-            "error",
-        )
-        if (
-            any(actual[key] != declared.get(key) for key in keys)
-            or actual["force_push"] != bool(declared.get("force_push"))
-            or (
-                actual["before"] != declared.get("before")
-                and (actual["ref_action"] != "delete" or actual["before"] is not None)
-            )
-            or any(
-                set(actual[key]) != set(declared.get(key) or ())
-                for key in ("paths", "deleted_paths", "non_check_obligations")
-            )
+
+        # Actual comparison succeeded for this Ref: always verify observed facts
+        # regardless of whether declared omitted deleted_paths or claimed incomplete.
+        if any(
+            actual[key] != declared.get(key)
+            for key in ("after", "tree", "ref_action", "object_type")
         ):
             raise error_type("expected_per_ref_comparison_mismatch")
-    if not comparison_verified:
-        return None
-    declared = planning_view.read_changeset(plan, root, error_type=error_type)
-    if (
-        not declared.complete
-        or not declared.deleted_paths_resolved
-        or set(declared.paths) != set(observed.paths)
-        or set(declared.deleted_paths) != set(observed.deleted_paths)
-        or set(declared.non_check_obligations) != set(observed.non_check_obligations)
-    ):
-        raise error_type("expected_multi_comparison_mismatch")
-    return observed
+        if declared.get("complete"):
+            if (
+                any(
+                    actual[key] != declared.get(key)
+                    for key in ("baseline_status", "error")
+                )
+                or actual["force_push"] != bool(declared.get("force_push"))
+                or (
+                    actual["before"] != declared.get("before")
+                    and (
+                        actual["ref_action"] != "delete" or actual["before"] is not None
+                    )
+                )
+                or any(
+                    set(actual[key]) != set(declared.get(key) or ())
+                    for key in ("paths", "non_check_obligations")
+                )
+            ):
+                raise error_type("expected_per_ref_comparison_mismatch")
+            if "deleted_paths" in declared or declared.get("deleted_paths"):
+                if set(actual["deleted_paths"]) != set(
+                    declared.get("deleted_paths") or ()
+                ):
+                    raise error_type("expected_per_ref_comparison_mismatch")
+            else:
+                all_verified = False
+            effective_refs.append(actual)
+        else:
+            all_verified = False
+            sel_entry = (
+                sel_per_ref[idx]
+                if isinstance(sel_per_ref, list)
+                and idx < len(sel_per_ref)
+                and isinstance(sel_per_ref[idx], Mapping)
+                else {}
+            )
+            ref_escalated = (
+                bool(sel_entry.get("escalated") or sel_entry.get("full_tests"))
+                or sel_entry.get("status") == "blocked"
+                or actual["ref_action"] == "delete"
+            )
+            declared_paths = declared.get("paths") or ()
+            if not ref_escalated or (
+                declared_paths and set(actual["paths"]) != set(declared_paths)
+            ):
+                raise error_type("expected_per_ref_comparison_mismatch")
+            effective_refs.append(declared)
+
+    declared_top = planning_view.read_changeset(plan, root, error_type=error_type)
+    if all_verified:
+        if (
+            not declared_top.complete
+            or not declared_top.deleted_paths_resolved
+            or set(declared_top.paths) != set(observed.paths)
+            or set(declared_top.deleted_paths) != set(observed.deleted_paths)
+            or set(declared_top.non_check_obligations)
+            != set(observed.non_check_obligations)
+        ):
+            raise error_type("expected_multi_comparison_mismatch")
+    else:
+        for declared, actual in zip(declared_refs, observed.references, strict=True):
+            if not (actual["complete"] and declared.get("complete")):
+                continue
+            if (
+                not set(actual["paths"]).issubset(set(declared_top.paths))
+                or not set(actual["non_check_obligations"]).issubset(
+                    set(declared_top.non_check_obligations)
+                )
+                or (
+                    declared_top.deleted_paths_resolved
+                    and not set(actual["deleted_paths"]).issubset(
+                        set(declared_top.deleted_paths)
+                    )
+                )
+            ):
+                raise error_type("expected_multi_comparison_mismatch")
+    return _RefComparisonObservation(
+        observed=observed,
+        effective_refs=tuple(effective_refs),
+        all_verified=all_verified,
+    )
 
 
 def _replay_odb_ref_selections(
@@ -418,10 +495,8 @@ def _replay_odb_ref_selections(
     tach_runner,
     error_type,
 ):
-    comparison = _observe_ref_comparison(plan, root, error_type=error_type)
-    refs = (
-        comparison.references if comparison is not None else plan["git"]["references"]
-    )
+    obs = _observe_ref_comparison(plan, root, error_type=error_type)
+    refs = list(obs.effective_refs)
     chosen = plan.get("selection") or {}
     inputs = plan.get("inputs") or {}
     recorded = chosen.get("per_ref")
@@ -448,21 +523,48 @@ def _replay_odb_ref_selections(
     if recorded is not None and entries != recorded:
         raise error_type("expected_per_ref_selection_mismatch")
 
-    reason = "per_ref_comparison_unverifiable" if comparison is None else None
-    # Multi-ref targets always derive from the Ref decisions, even in Plans
-    # written before decision_origin was recorded.
-    if comparison is not None:
-        profile_changed = _replay_profile_changed(
-            inputs.get("effective_profile"), root, comparison, error_type=error_type
+    if obs.all_verified:
+        effective_comparison = obs.observed
+    else:
+        declared_top = planning_view.read_changeset(plan, root, error_type=error_type)
+        effective_comparison = replace(
+            declared_top,
+            paths=tuple(
+                sorted({path for ref in refs for path in (ref.get("paths") or ())})
+            ),
+            deleted_paths=tuple(
+                sorted(
+                    {path for ref in refs for path in (ref.get("deleted_paths") or ())}
+                )
+            ),
+            non_check_obligations=tuple(
+                sorted(
+                    {
+                        ob
+                        for ref in refs
+                        for ob in (ref.get("non_check_obligations") or ())
+                    }
+                )
+            ),
+            references=tuple(refs),
         )
-        if profile_changed is None:
-            reason = "effective_profile_unavailable"
-        else:
+
+    profile_changed = _replay_profile_changed(
+        inputs.get("effective_profile"),
+        root,
+        effective_comparison,
+        error_type=error_type,
+    )
+    if profile_changed is not None:
+        if obs.all_verified or (
+            isinstance(plan.get("dependency_contract"), Mapping)
+            and isinstance(inputs.get("config"), Mapping)
+        ):
             aggregate = planning_scope.aggregate_selection_from_per_ref(
-                comparison, cfg, entries, per_ref_selections=selections
+                effective_comparison, cfg, entries, per_ref_selections=selections
             )
             decision = planning_scope.evaluate_scope(
-                comparison,
+                effective_comparison,
                 cfg,
                 root,
                 explicit_selection=aggregate,
@@ -473,16 +575,35 @@ def _replay_odb_ref_selections(
                 effective_profile_changed=profile_changed,
             )
             _verify_decision_projection(plan, cfg, decision, error_type=error_type)
+    elif isinstance(plan.get("dependency_contract"), Mapping) and isinstance(
+        inputs.get("config"), Mapping
+    ):
+        _verify_declared_obligations(
+            plan,
+            chosen,
+            effective_comparison,
+            cfg,
+            Path(root),
+            verify_check_scope=False,
+            error_type=error_type,
+        )
+
+    if not obs.all_verified:
+        reason: str | None = "per_ref_comparison_unverifiable"
+        projection_replay = (
+            "declared_changes" if profile_changed is not None else "unverifiable"
+        )
+    elif profile_changed is None:
+        reason = "effective_profile_unavailable"
+        projection_replay = "unverifiable"
+    else:
+        reason = None
+        projection_replay = "verified"
+
     has_non_delete = any(
         isinstance(ref, Mapping) and ref.get("ref_action") != "delete" for ref in refs
     )
     source_axis = "verified" if has_non_delete else "ref_deleted"
-    if comparison is None:
-        projection_replay = "declared_changes"
-    elif reason is None:
-        projection_replay = "verified"
-    else:
-        projection_replay = "unverifiable"
     return (
         entries,
         scopes,
@@ -498,9 +619,7 @@ def _replay_odb_ref_selections(
                 "content_binding": source_axis,
                 "config_binding": source_axis,
                 "inventory_status": source_axis,
-                "git_comparison": "verified"
-                if comparison is not None
-                else "unverifiable",
+                "git_comparison": "verified" if obs.all_verified else "unverifiable",
                 "projection_replay": projection_replay,
                 "authority_status": authority_axis,
             },
@@ -693,7 +812,7 @@ def verify_per_ref_source_handoff(
                     "authority_status": authority_axis,
                 },
             }
-        comparison = _observe_ref_comparison(plan, odb_root, error_type=error_type)
+        obs = _observe_ref_comparison(plan, odb_root, error_type=error_type)
         return {
             "status": "unknown",
             "reason": "selection_config_unverifiable",
@@ -706,9 +825,7 @@ def verify_per_ref_source_handoff(
                 "content_binding": "ref_deleted",
                 "config_binding": "ref_deleted",
                 "inventory_status": "ref_deleted",
-                "git_comparison": "verified"
-                if comparison is not None
-                else "unverifiable",
+                "git_comparison": "verified" if obs.all_verified else "unverifiable",
                 "projection_replay": "unverifiable",
                 "authority_status": authority_axis,
             },
@@ -2480,6 +2597,213 @@ def _edge_facts(contract):
     )
 
 
+def _base_prerequisites_for_declared_tests(
+    cfg: Any,
+    declared_tests: Sequence[str],
+    *,
+    escalated: bool = False,
+    full_tests: bool = False,
+    source: Path,
+    tree_members: git_source.GitMembers | None = None,
+) -> frozenset[str]:
+    if not cfg.prerequisites:
+        return frozenset()
+    if escalated or full_tests:
+        return frozenset(cfg.prerequisites)
+    selected = set(declared_tests)
+    if not selected:
+        return frozenset()
+    if cfg.framework == "pytest":
+        lookup = (
+            planning_scope.pytest_source_lookup_from_members(tree_members)
+            if tree_members is not None
+            else planning_scope.pytest_source_lookup(source, None)
+        )
+        if lookup is not None:
+            identities = {
+                planning_scope.pytest_target_identity(test, lookup) for test in selected
+            }
+            return frozenset(
+                name
+                for name, tests in cfg.prerequisites.items()
+                if any(
+                    planning_scope.pytest_targets_overlap(
+                        chosen_id,
+                        planning_scope.pytest_target_identity(
+                            test, lookup, configured=True
+                        ),
+                    )
+                    for test in tests
+                    for chosen_id in identities
+                )
+            )
+    return frozenset(
+        name
+        for name, tests in cfg.prerequisites.items()
+        if selected.intersection(tests)
+    )
+
+
+def _verify_dependency_projection(
+    plan: Mapping[str, Any],
+    cfg: Any,
+    active_edges: Any,
+    effective_prerequisites: frozenset[str],
+    *,
+    reason: Any = None,
+    error_type: type[ValueError],
+) -> None:
+    view = planning_view.read_plan_view(plan, error_type=error_type)
+    config_ref = plan["inputs"]["config"]
+    expected = dependency_contract.project_dependency_contract(
+        active_edges,
+        effective_prerequisites,
+        cfg.prerequisite_actions,
+        declaration={"path": config_ref["path"], "sha256": config_ref["sha256"]},
+        selected_by="targeted",
+        reason=reason,
+    )
+    if (
+        effective_prerequisites != frozenset(view.prerequisites)
+        or _edge_facts(expected) != _edge_facts(plan["dependency_contract"])
+        or any(
+            _canon_key(plan.get("prerequisite_actions", {}).get(name))
+            != _canon_key(cfg.prerequisite_actions.get(name))
+            for name in effective_prerequisites
+        )
+    ):
+        raise error_type("dependency_activation_mismatch")
+
+
+def _verify_declared_obligations(
+    plan: Mapping[str, Any],
+    chosen: Mapping[str, Any],
+    changeset: git_source.ChangeSet,
+    cfg: Any,
+    source: Path,
+    *,
+    tree_members: git_source.GitMembers | None = None,
+    hygiene_binding: Any = None,
+    sources_binding: Any = None,
+    selection_config_location: Any = None,
+    profile_changed: bool | None = None,
+    verify_check_scope: bool = False,
+    error_type: type[ValueError],
+) -> None:
+    """Verify CheckScope (when inputs permit) and DATA/PASS dependency obligations."""
+    declared_tests = tuple(chosen.get("tests") or ())
+    declared_status = chosen.get("status")
+    escalated = bool(chosen.get("escalated"))
+    full_tests = bool(chosen.get("full_tests"))
+    valid_statuses = {"targeted", "escalated", "no_changes", "no_tests", "blocked"}
+    if changeset.ref_action == "delete" and not declared_tests:
+        valid_statuses.add("not_applicable")
+    if (
+        (declared_status not in valid_statuses)
+        or (declared_status == "escalated" and not (escalated or full_tests))
+        or (declared_status == "blocked" and bool(declared_tests))
+    ):
+        raise error_type("tach_selection_mismatch")
+    base_prereqs = _base_prerequisites_for_declared_tests(
+        cfg,
+        declared_tests,
+        escalated=escalated,
+        full_tests=full_tests,
+        source=source,
+        tree_members=tree_members,
+    )
+    view = planning_view.read_plan_view(plan, error_type=error_type)
+    if verify_check_scope and profile_changed is not None:
+        explicit_sel = planning_scope.Selection(
+            changeset=changeset,
+            tests=declared_tests,
+            checks=cfg.checks,
+            status=str(chosen.get("status") or ""),
+            escalated=escalated,
+            full_tests=full_tests,
+            escalation_reason=chosen.get("escalation_reason"),
+            prerequisites=base_prereqs,
+            base_prerequisites=base_prereqs,
+        )
+        decision = planning_scope.evaluate_scope(
+            changeset,
+            cfg,
+            source,
+            explicit_selection=explicit_sel,
+            hygiene_config=hygiene_binding.model if hygiene_binding else None,
+            sources_config=sources_binding.model if sources_binding else None,
+            sources_identity=sources_binding.identity if sources_binding else None,
+            config_path=selection_config_location,
+            effective_profile_changed=profile_changed,
+        )
+        if decision.check_scope != view.check_scope:
+            raise error_type("decision_check_scope_mismatch")
+        _verify_dependency_projection(
+            plan,
+            cfg,
+            decision.active_edges,
+            decision.effective_prerequisites,
+            reason=chosen.get("escalation_reason"),
+            error_type=error_type,
+        )
+        return
+    active_checks = frozenset(
+        item["name"]
+        for item in view.check_scope[1:]
+        if isinstance(item, Mapping) and item.get("status") in {"selected", "unknown"}
+    )
+    active_edges, effective_prereqs = dependency_contract.activate_edges(
+        cfg.dependency_edges,
+        declared_tests,
+        active_checks,
+        base_prereqs,
+        configured_prerequisites=cfg.prerequisites,
+    )
+    _verify_dependency_projection(
+        plan,
+        cfg,
+        active_edges,
+        frozenset(effective_prereqs),
+        reason=chosen.get("escalation_reason"),
+        error_type=error_type,
+    )
+
+
+def _bind_replay_policies(
+    inputs: Mapping[str, Any],
+    source: Path,
+    comparison: git_source.ChangeSet,
+    *,
+    error_type: type[ValueError],
+) -> tuple[dict[str, Any], bool | None, str | None]:
+    policies: dict[str, Any] = {}
+    for slot, binder in (
+        ("hygiene", hygiene.bind_config),
+        ("sources", sources.bind_config),
+    ):
+        if slot in inputs:
+            policies[slot] = _replay_bound_config(
+                inputs[slot],
+                binder,
+                source,
+                comparison.root,
+                error_type=error_type,
+            )
+            if policies[slot] is None:
+                return policies, None, "decision_config_unavailable"
+        elif (source / f"ci-{slot}.toml").exists():
+            return policies, None, "decision_config_unavailable"
+    profile_changed = _replay_profile_changed(
+        inputs.get("effective_profile"),
+        source,
+        comparison,
+        error_type=error_type,
+    )
+    if profile_changed is None:
+        return policies, None, "effective_profile_unavailable"
+    return policies, profile_changed, None
+
+
 def _verify_replayed_decision(
     plan,
     chosen,
@@ -2496,31 +2820,21 @@ def _verify_replayed_decision(
     inputs = plan["inputs"]
     cfg = selection_config.model
     validate_consumer_config(chosen, cfg, error_type=error_type)
-    policies = {}
-    for slot, binder in (
-        ("hygiene", hygiene.bind_config),
-        ("sources", sources.bind_config),
-    ):
-        if slot in inputs:
-            policies[slot] = _replay_bound_config(
-                inputs[slot],
-                binder,
-                source,
-                comparison.root,
-                error_type=error_type,
-            )
-            if policies[slot] is None:
-                return "decision_config_unavailable"
-        elif (source / f"ci-{slot}.toml").exists():
-            return "decision_config_unavailable"
-    profile_changed = _replay_profile_changed(
-        inputs.get("effective_profile"),
-        source,
-        comparison,
-        error_type=error_type,
+    policies, profile_changed, policy_reason = _bind_replay_policies(
+        inputs, source, comparison, error_type=error_type
     )
-    if profile_changed is None:
-        return "effective_profile_unavailable"
+    if policy_reason is not None:
+        _verify_declared_obligations(
+            plan,
+            chosen,
+            comparison,
+            cfg,
+            source,
+            tree_members=tree_members,
+            verify_check_scope=False,
+            error_type=error_type,
+        )
+        return policy_reason
     hygiene_binding, sources_binding = policies.get("hygiene"), policies.get("sources")
     tach = inputs.get("tach")
     claims_native = (
@@ -2538,7 +2852,7 @@ def _verify_replayed_decision(
             sources_config=sources_binding.model if sources_binding else None,
             sources_identity=sources_binding.identity if sources_binding else None,
             config_path=selection_config.location.declared,
-            effective_profile_changed=profile_changed,
+            effective_profile_changed=bool(profile_changed),
             tach_executable=tach_executable,
             tach_runner=tach_runner,
             _materialized_root=source
@@ -2546,22 +2860,55 @@ def _verify_replayed_decision(
             else None,
         )
     except planning_scope.SelectionError:
+        _verify_declared_obligations(
+            plan,
+            chosen,
+            comparison,
+            cfg,
+            source,
+            tree_members=tree_members,
+            hygiene_binding=hygiene_binding,
+            sources_binding=sources_binding,
+            selection_config_location=selection_config.location.declared,
+            profile_changed=profile_changed,
+            verify_check_scope=True,
+            error_type=error_type,
+        )
         return "selection_replay_failed"
     replayed = decision.selection
     if replayed.impact_graph is not None:
+        graph_reason: str | None = None
         if not claims_native:
-            return "native_graph_not_bound"
-        reason = _verify_observed_graph(
-            tach, replayed.impact_graph, error_type=error_type
-        )
-        _record_verification(
-            handoff_sink,
-            "tach_graph_verification",
-            "unverifiable" if reason else "verified",
-            reason,
-        )
-        if reason is not None:
-            return reason
+            graph_reason = "native_graph_not_bound"
+        else:
+            graph_reason = _verify_observed_graph(
+                tach, replayed.impact_graph, error_type=error_type
+            )
+            _record_verification(
+                handoff_sink,
+                "tach_graph_verification",
+                "unverifiable" if graph_reason else "verified",
+                graph_reason,
+            )
+        if graph_reason is not None:
+            # Graph proof is unavailable/unbound: do not force-equate conservatively
+            # escalated tests against targeted tests, but still verify graph-independent
+            # CheckScope, effective prerequisites, DATA/PASS edges and actions.
+            _verify_declared_obligations(
+                plan,
+                chosen,
+                comparison,
+                cfg,
+                source,
+                tree_members=tree_members,
+                hygiene_binding=hygiene_binding,
+                sources_binding=sources_binding,
+                selection_config_location=selection_config.location.declared,
+                profile_changed=profile_changed,
+                verify_check_scope=True,
+                error_type=error_type,
+            )
+            return graph_reason
     else:
         _record_verification(
             handoff_sink,
@@ -2586,25 +2933,14 @@ def _verify_decision_projection(plan, cfg, decision, *, error_type):
     view = planning_view.read_plan_view(plan, error_type=error_type)
     if decision.check_scope != view.check_scope:
         raise error_type("decision_check_scope_mismatch")
-    config_ref = plan["inputs"]["config"]
-    expected = dependency_contract.project_dependency_contract(
+    _verify_dependency_projection(
+        plan,
+        cfg,
         decision.active_edges,
         decision.effective_prerequisites,
-        cfg.prerequisite_actions,
-        declaration={"path": config_ref["path"], "sha256": config_ref["sha256"]},
-        selected_by="targeted",
         reason=replayed.escalation_reason,
+        error_type=error_type,
     )
-    if (
-        decision.effective_prerequisites != frozenset(view.prerequisites)
-        or _edge_facts(expected) != _edge_facts(plan["dependency_contract"])
-        or any(
-            _canon_key(plan.get("prerequisite_actions", {}).get(name))
-            != _canon_key(cfg.prerequisite_actions.get(name))
-            for name in decision.effective_prerequisites
-        )
-    ):
-        raise error_type("dependency_activation_mismatch")
 
 
 def _verify_observed_graph(tach, observed, *, error_type):
@@ -2628,16 +2964,24 @@ def _verify_observed_graph(tach, observed, *, error_type):
     return None
 
 
-def _verify_escalated_inventory(
+def _verify_partial_target_decision(
     plan: Mapping[str, Any],
     chosen: Mapping[str, Any],
     declared: git_source.ChangeSet,
     root: Path | str,
     *,
+    require_full_inventory: bool = False,
     error_type: type[ValueError],
 ) -> None:
-    """Verify an incomplete escalated/full Plan covers the real full test inventory."""
+    """Verify full/escalated inventory, CheckScope and DATA/PASS edges from target Tree/Config.
+
+    Used whenever independent Git diff is unavailable (e.g. shallow clone missing
+    baseline) or the Plan self-declared incomplete while escalating, reusing the
+    common Selection, CheckScope and dependency activation contracts.
+    """
     if chosen.get("status") == "blocked":
+        if chosen.get("tests"):
+            raise error_type("tach_selection_mismatch")
         return
     inputs = plan.get("inputs") or {}
     cfg_input = inputs.get("config")
@@ -2669,24 +3013,72 @@ def _verify_escalated_inventory(
             return
         cfg = config_bound.model
         validate_consumer_config(chosen, cfg, error_type=error_type)
-        replayed = planning_scope.select(
+        policies, profile_changed, policy_reason = _bind_replay_policies(
+            inputs, source, declared, error_type=error_type
+        )
+        hygiene_binding = policies.get("hygiene")
+        sources_binding = policies.get("sources")
+        policies_ready = policy_reason is None
+        declared_tests = tuple(chosen.get("tests") or ())
+        claims_escalated = bool(chosen.get("escalated") or chosen.get("full_tests"))
+        if require_full_inventory or claims_escalated:
+            replayed = planning_scope.select(
+                declared,
+                cfg,
+                root=source,
+                full=bool(chosen.get("full_tests")) or declared.complete,
+                tree_observation=tree_members,
+                _preview_dependencies=False,
+            )
+            if replayed.tests != declared_tests:
+                raise error_type("tach_selection_mismatch")
+            if not declared.complete:
+                if (
+                    replayed.status != chosen.get("status")
+                    or replayed.escalated != bool(chosen.get("escalated"))
+                    or replayed.full_tests != bool(chosen.get("full_tests"))
+                ):
+                    raise error_type("tach_selection_mismatch")
+            elif chosen.get("status") != "escalated" or not chosen.get("escalated"):
+                raise error_type("tach_selection_mismatch")
+        else:
+            if chosen.get("status") == "escalated":
+                raise error_type("tach_selection_mismatch")
+            if declared_tests:
+                full_inv = set(
+                    planning_scope.select(
+                        declared,
+                        cfg,
+                        root=source,
+                        full=True,
+                        tree_observation=tree_members,
+                        _preview_dependencies=False,
+                    ).tests
+                )
+                generated_targets = {
+                    edge.get("output_ref")
+                    for edge in (plan.get("dependency_contract") or {}).get("edges", ())
+                    if isinstance(edge, Mapping)
+                    and edge.get("dependency_kind") == "data"
+                    and isinstance(edge.get("output_ref"), str)
+                }
+                if not generated_targets and not set(declared_tests).issubset(full_inv):
+                    raise error_type("tach_selection_mismatch")
+        _verify_declared_obligations(
+            plan,
+            chosen,
             declared,
             cfg,
-            root=source,
-            full=bool(chosen.get("full_tests")),
-            tree_observation=tree_members,
-            _preview_dependencies=False,
+            source,
+            tree_members=tree_members,
+            hygiene_binding=hygiene_binding,
+            sources_binding=sources_binding,
+            selection_config_location=config_bound.location.declared,
+            profile_changed=profile_changed,
+            verify_check_scope=policies_ready
+            and (declared.complete or require_full_inventory),
+            error_type=error_type,
         )
-        declared_tests = tuple(chosen.get("tests") or ())
-        if replayed.tests != declared_tests:
-            raise error_type("tach_selection_mismatch")
-        if replayed.tests and (
-            replayed.status != chosen.get("status")
-            or replayed.escalated != bool(chosen.get("escalated"))
-        ):
-            raise error_type("tach_selection_mismatch")
-        if not set(cfg.prerequisites).issubset(set(chosen.get("prerequisites") or ())):
-            raise error_type("dependency_activation_mismatch")
 
 
 def _verify_single_source_decision(
@@ -2732,10 +3124,26 @@ def _verify_single_source_decision(
         # Always attempt independent Git comparison regardless of self-declared
         # comparison_status / comparison_reason / baseline_status / escalated flags.
         comparison = _observe_plan_comparison(declared)
-        narrowed = (
-            not chosen.get("escalated")
-            and not chosen.get("full_tests")
-            and chosen.get("status") in {"targeted", "no_changes", "no_tests"}
+        claims_escalated = bool(chosen.get("escalated") or chosen.get("full_tests"))
+        is_blocked = chosen.get("status") == "blocked"
+        is_deleted_ref = (
+            declared.ref_action == "delete" and declared.execution_tree is None
+        )
+        legacy_non_git_worktree = (
+            not automatic
+            and declared.snapshot == "worktree"
+            and declared.execution_tree is None
+            and git.get("comparison_status") is None
+            and not git.get("comparison_reason")
+            and git.get("baseline_status") is None
+        )
+        git_free_no_baseline = (
+            declared.base_commit is None
+            and git.get("comparison_status") == "complete"
+            and not git.get("comparison_reason")
+            and git.get("baseline_status") != "unknown"
+            and not chosen.get("tests")
+            and chosen.get("status") in {"no_tests", "no_changes"}
         )
         if comparison is not None and comparison.complete:
             comp_unavailable = _check_declared_comparison(
@@ -2745,27 +3153,58 @@ def _verify_single_source_decision(
                 check_deleted_paths=origin != "explicit",
             )
             if not declared.complete and origin != "explicit":
-                if narrowed:
-                    raise error_type("comparison_scope_mismatch")
-                if chosen.get("escalated") or chosen.get("full_tests"):
-                    _verify_escalated_inventory(
-                        plan, chosen, declared, root, error_type=error_type
+                if is_blocked or is_deleted_ref:
+                    if chosen.get("tests"):
+                        raise error_type("tach_selection_mismatch")
+                elif claims_escalated:
+                    _verify_partial_target_decision(
+                        plan,
+                        chosen,
+                        declared,
+                        root,
+                        require_full_inventory=True,
+                        error_type=error_type,
                     )
-        elif declared.complete:
-            comp_unavailable = "comparison_scope_unreadable"
+                else:
+                    raise error_type("comparison_scope_mismatch")
         elif origin != "explicit":
-            suspicious_incomplete = (
-                git.get("comparison_status") != "complete"
-                or bool(git.get("comparison_reason"))
-                or git.get("baseline_status") == "unknown"
-                or bool(chosen.get("tests"))
-            )
-            if narrowed and suspicious_incomplete:
-                raise error_type("comparison_scope_mismatch")
-            if chosen.get("escalated") or chosen.get("full_tests"):
-                _verify_escalated_inventory(
-                    plan, chosen, declared, root, error_type=error_type
-                )
+            if declared.complete:
+                comp_unavailable = "comparison_scope_unreadable"
+                if automatic:
+                    _verify_partial_target_decision(
+                        plan,
+                        chosen,
+                        declared,
+                        root,
+                        require_full_inventory=claims_escalated,
+                        error_type=error_type,
+                    )
+            else:
+                if is_blocked or is_deleted_ref:
+                    if chosen.get("tests"):
+                        raise error_type("tach_selection_mismatch")
+                elif claims_escalated:
+                    _verify_partial_target_decision(
+                        plan,
+                        chosen,
+                        declared,
+                        root,
+                        require_full_inventory=True,
+                        error_type=error_type,
+                    )
+                elif legacy_non_git_worktree:
+                    pass
+                elif not git_free_no_baseline:
+                    raise error_type("comparison_scope_mismatch")
+                elif automatic:
+                    _verify_partial_target_decision(
+                        plan,
+                        chosen,
+                        declared,
+                        root,
+                        require_full_inventory=False,
+                        error_type=error_type,
+                    )
 
     if not automatic:
         has_targets = bool(chosen.get("tests"))
@@ -2803,7 +3242,10 @@ def _verify_single_source_decision(
     assert declared is not None
     if not declared.complete:
         return unavailable("changeset_incomplete")
-    if comp_unavailable is not None:
+    if (
+        comp_unavailable is not None
+        and comp_unavailable != "deleted_paths_unverifiable"
+    ):
         return unavailable(comp_unavailable)
     assert comparison is not None
 
@@ -2841,7 +3283,11 @@ def _verify_single_source_decision(
             error_type=error_type,
             handoff_sink=_handoff_sink,
         )
-        return decision("unverifiable" if reason else "verified", reason)
+        if reason is not None:
+            return decision("unverifiable", reason)
+        if comp_unavailable is not None:
+            return decision("unverifiable", comp_unavailable)
+        return decision("verified", None)
 
 
 def validate_plan(

@@ -1492,6 +1492,9 @@ def run_tests(
                 if resolved_junit.exists():
                     resolved_junit.unlink()
                 arguments.append(f"--junitxml={resolved_junit}")
+            pre_existing_report_dir = (
+                resolved_report_dir is not None and resolved_report_dir.exists()
+            )
             exit_code = run_pytest(
                 [*arguments, *native_targets],
                 python=executable,
@@ -1524,20 +1527,22 @@ def run_tests(
                     for item in target_bindings
                 ]
             launch_rec = capture.get("launch") if capture is not None else None
-            launch_refused = (
-                isinstance(launch_rec, dict) and launch_rec.get("status") == "refused"
+            launch_completed = (
+                isinstance(launch_rec, dict) and launch_rec.get("status") == "completed"
             )
             if (
                 capture is not None
                 and resolved_junit is not None
                 and resolved_junit.is_file()
-                and not launch_refused
+                and launch_completed
             ):
                 capture["junit_written"] = str(resolved_junit)
             if (
                 capture is not None
                 and resolved_report_dir is not None
-                and not launch_refused
+                and not pre_existing_report_dir
+                and launch_completed
+                and f"dir={resolved_report_dir}" in capture.get("stdout", "")
                 and (resolved_report_dir / "summary.json").is_file()
                 and (resolved_report_dir / "metadata.json").is_file()
             ):
@@ -1685,6 +1690,49 @@ def _attach_per_ref_new_baselines(
     return attached
 
 
+def _project_ref_test_execution(
+    *,
+    tests_status: str,
+    refusal: str | None = None,
+    launch: dict | None = None,
+    native_exit: int | None = None,
+    junit_written: str | None = None,
+    report_dir: str | None = None,
+    prerequisites_executed: bool = False,
+    checks_executed: bool = False,
+) -> tuple[bool | None, bool | None, str, int | None, str | None, str | None]:
+    """Project completed / refused / unknown execution facts uniformly across branches."""
+    launch_status = launch.get("status") if isinstance(launch, dict) else None
+    if refusal or tests_status == "not_executed" or launch_status == "refused":
+        t_status = "not_executed"
+        t_executed: bool | None = False
+        t_exit: int | None = None
+        j_path: str | None = None
+        r_dir: str | None = None
+    elif tests_status == "unknown" or (
+        launch_status is not None and launch_status != "completed"
+    ):
+        t_status = "unknown"
+        t_executed = None
+        t_exit = None
+        j_path = None
+        r_dir = None
+    else:
+        t_status = tests_status
+        t_executed = True
+        t_exit = native_exit
+        j_path = junit_written
+        r_dir = report_dir
+
+    if t_executed is True or prerequisites_executed or checks_executed:
+        overall_executed: bool | None = True
+    elif t_executed is None:
+        overall_executed = None
+    else:
+        overall_executed = False
+    return overall_executed, t_executed, t_status, t_exit, j_path, r_dir
+
+
 def _multi_ref_entry(
     *,
     idx: int,
@@ -1694,8 +1742,8 @@ def _multi_ref_entry(
     ref_after: str | None,
     tree: str | None,
     status: str,
-    executed: bool,
-    tests_executed: bool,
+    executed: bool | None,
+    tests_executed: bool | None,
     tests_status: str,
     tests_exit_code: int | None,
     prerequisites_executed: bool,
@@ -1972,6 +2020,8 @@ def _run_multi_ref_selection(
                         continue
                     exec_kwargs = {"root": mat_root, "junit_path": ref_junit}
                     exec_params = inspect.signature(plan_executor).parameters
+                    if "source_checkout" in exec_params:
+                        exec_kwargs["source_checkout"] = resolved_root
                     if "report_root" in exec_params:
                         exec_kwargs["report_root"] = resolved_root
                     if "pytest_report_directory" in exec_params:
@@ -1990,33 +2040,56 @@ def _run_multi_ref_selection(
                     )
                     raw_tests = report.get("tests")
                     tests_block = raw_tests if isinstance(raw_tests, dict) else {}
-                    tests_status = str(tests_block.get("status") or "not_executed")
-                    tests_executed = bool(
-                        tests_status != "not_executed"
-                        and not tests_block.get("source_refusal")
-                        and not tests_block.get("tool_refusal")
-                    )
                     raw_obs = tests_block.get("observation")
                     tests_obs = raw_obs if isinstance(raw_obs, dict) else {}
-                    tests_exit_code = (
-                        tests_block.get("exit_code") if tests_executed else None
-                    )
-                    executed = bool(
-                        tests_executed or prerequisites_executed or checks_executed
+                    raw_launch = tests_block.get("launch") or tests_obs.get("launch")
+                    tests_launch = raw_launch if isinstance(raw_launch, dict) else None
+                    tests_refusal = tests_block.get(
+                        "source_refusal"
+                    ) or tests_block.get("tool_refusal")
+                    raw_tests_exit = tests_block.get("exit_code")
+                    (
+                        executed,
+                        tests_executed,
+                        tests_status,
+                        tests_exit_code,
+                        junit_written,
+                        report_dir_written,
+                    ) = _project_ref_test_execution(
+                        tests_status=str(tests_block.get("status") or "not_executed"),
+                        refusal=str(tests_refusal) if tests_refusal else None,
+                        launch=tests_launch,
+                        native_exit=raw_tests_exit
+                        if type(raw_tests_exit) is int
+                        else None,
+                        junit_written=tests_obs.get("junit_written"),
+                        report_dir=tests_obs.get("pytest_report_directory"),
+                        prerequisites_executed=prerequisites_executed,
+                        checks_executed=checks_executed,
                     )
                     rep_exit = report.get("exit_code")
-                    if type(rep_exit) is not int or (
-                        report.get("status") != "passed" and rep_exit == 0
+                    if (
+                        type(rep_exit) is not int
+                        or (report.get("status") != "passed" and rep_exit == 0)
+                        or (tests_status == "unknown" and rep_exit == 0)
                     ):
-                        rep_exit = 4 if not executed else 1
+                        rep_exit = 4 if executed is not True else 1
                     raw_exec_id = report.get("execution_identity")
                     exec_id = raw_exec_id if isinstance(raw_exec_id, dict) else {}
-                    execution_ref = exec_id.get("execution_ref") if executed else None
-                    entry_status = (
-                        report.get("status") or ref_sel.status
-                        if executed
-                        else (report.get("reason") or "not_executed")
+                    execution_ref = (
+                        exec_id.get("execution_ref") if executed is not False else None
                     )
+                    if executed is True:
+                        entry_status = str(report.get("status") or ref_sel.status)
+                    elif executed is None:
+                        entry_status = str(
+                            tests_block.get("reason")
+                            or (tests_launch.get("reason") if tests_launch else None)
+                            or report.get("reason")
+                            or "unknown"
+                        )
+                    else:
+                        entry_status = str(report.get("reason") or "not_executed")
                     results.append(
                         _multi_ref_entry(
                             idx=idx,
@@ -2032,17 +2105,9 @@ def _run_multi_ref_selection(
                             tests_exit_code=tests_exit_code,
                             prerequisites_executed=prerequisites_executed,
                             exit_code=rep_exit,
-                            junit_path=(
-                                tests_obs.get("junit_written")
-                                if tests_executed
-                                else None
-                            ),
+                            junit_path=junit_written,
                             execution_ref=execution_ref,
-                            pytest_report_directory=(
-                                tests_obs.get("pytest_report_directory")
-                                if tests_executed
-                                else None
-                            ),
+                            pytest_report_directory=report_dir_written,
                         )
                     )
                     continue
@@ -2075,88 +2140,66 @@ def _run_multi_ref_selection(
                 refusal = ref_capture.get("source_refusal") or ref_capture.get(
                     "tool_refusal"
                 )
-                launch = (
-                    ref_capture.get("launch")
-                    if isinstance(ref_capture.get("launch"), dict)
-                    else None
+                raw_ref_launch = ref_capture.get("launch")
+                launch = raw_ref_launch if isinstance(raw_ref_launch, dict) else None
+                native_exit = (
+                    launch.get("native_exit_code")
+                    if launch is not None
+                    and type(launch.get("native_exit_code")) is int
+                    else ref_exit
+                )
+                raw_t_status = "passed" if native_exit == 0 else "failed"
+                (
+                    executed,
+                    tests_executed,
+                    tests_status,
+                    tests_exit_code,
+                    junit_written,
+                    report_dir_written,
+                ) = _project_ref_test_execution(
+                    tests_status=raw_t_status,
+                    refusal=str(refusal) if refusal else None,
+                    launch=launch,
+                    native_exit=native_exit,
+                    junit_written=ref_capture.get("junit_written"),
+                    report_dir=ref_capture.get("pytest_report_directory"),
                 )
                 if refusal:
-                    results.append(
-                        _multi_ref_entry(
-                            idx=idx,
-                            ref_name=ref_name,
-                            ref_action=ref_action,
-                            ref_before=ref_before,
-                            ref_after=ref_after,
-                            tree=ref_cs.execution_tree,
-                            status=str(refusal),
-                            executed=False,
-                            tests_executed=False,
-                            tests_status="not_executed",
-                            tests_exit_code=None,
-                            prerequisites_executed=False,
-                            exit_code=ref_exit if ref_exit != 0 else 4,
-                            junit_path=None,
-                            execution_ref=None,
-                            pytest_report_directory=None,
-                        )
+                    entry_status = str(refusal)
+                    entry_exit = ref_exit if ref_exit != 0 else 4
+                elif tests_executed is None:
+                    entry_status = str(
+                        (launch.get("reason") if launch else None) or "unknown"
                     )
-                elif launch is not None and launch.get("status") != "completed":
-                    l_status = (
-                        "not_executed"
-                        if launch.get("status") == "refused"
-                        else "unknown"
+                    entry_exit = ref_exit if ref_exit != 0 else 4
+                elif tests_executed is False:
+                    entry_status = str(
+                        (launch.get("reason") if launch else None) or "not_executed"
                     )
-                    results.append(
-                        _multi_ref_entry(
-                            idx=idx,
-                            ref_name=ref_name,
-                            ref_action=ref_action,
-                            ref_before=ref_before,
-                            ref_after=ref_after,
-                            tree=ref_cs.execution_tree,
-                            status=str(launch.get("reason") or l_status),
-                            executed=False,
-                            tests_executed=False,
-                            tests_status=l_status,
-                            tests_exit_code=None,
-                            prerequisites_executed=False,
-                            exit_code=ref_exit if ref_exit != 0 else 4,
-                            junit_path=None,
-                            execution_ref=None,
-                            pytest_report_directory=None,
-                        )
-                    )
+                    entry_exit = ref_exit if ref_exit != 0 else 4
                 else:
-                    native_exit = (
-                        launch.get("native_exit_code")
-                        if launch is not None
-                        and type(launch.get("native_exit_code")) is int
-                        else ref_exit
+                    entry_status = tests_status
+                    entry_exit = native_exit
+                results.append(
+                    _multi_ref_entry(
+                        idx=idx,
+                        ref_name=ref_name,
+                        ref_action=ref_action,
+                        ref_before=ref_before,
+                        ref_after=ref_after,
+                        tree=ref_cs.execution_tree,
+                        status=entry_status,
+                        executed=executed,
+                        tests_executed=tests_executed,
+                        tests_status=tests_status,
+                        tests_exit_code=tests_exit_code,
+                        prerequisites_executed=False,
+                        exit_code=entry_exit,
+                        junit_path=junit_written,
+                        execution_ref=None,
+                        pytest_report_directory=report_dir_written,
                     )
-                    t_status = "passed" if native_exit == 0 else "failed"
-                    results.append(
-                        _multi_ref_entry(
-                            idx=idx,
-                            ref_name=ref_name,
-                            ref_action=ref_action,
-                            ref_before=ref_before,
-                            ref_after=ref_after,
-                            tree=ref_cs.execution_tree,
-                            status=t_status,
-                            executed=True,
-                            tests_executed=True,
-                            tests_status=t_status,
-                            tests_exit_code=native_exit,
-                            prerequisites_executed=False,
-                            exit_code=native_exit,
-                            junit_path=ref_capture.get("junit_written"),
-                            execution_ref=None,
-                            pytest_report_directory=ref_capture.get(
-                                "pytest_report_directory"
-                            ),
-                        )
-                    )
+                )
         except (git_source.GitSourceError, OSError) as error:
             print(
                 f"selection {ref_name} refused: materialization_failed: {error}",
@@ -2415,7 +2458,10 @@ def main(argv=None, *, plan_executor=None):
                     )
                     return 4
                 exec_kwargs = {"root": root, "junit_path": args.junit}
-                if "report_root" in inspect.signature(plan_executor).parameters:
+                exec_params = inspect.signature(plan_executor).parameters
+                if "source_checkout" in exec_params:
+                    exec_kwargs["source_checkout"] = root
+                if "report_root" in exec_params:
                     exec_kwargs["report_root"] = root
                 report = plan_executor(single_plan, **exec_kwargs)
                 rep_exit = report.get("exit_code")

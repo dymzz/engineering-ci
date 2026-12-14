@@ -6574,6 +6574,7 @@ def _execute_with_dependencies(
     workflow_source_authority=None,
     produced_artifacts_dir=None,
     edge_index=None,
+    source_checkout=None,
     report_root=None,
     pytest_report_directory=None,
 ):
@@ -6906,8 +6907,8 @@ def _execute_with_dependencies(
                 junit_path=junit_path,
                 full_suite=bool(chosen.get("full_tests")),
                 source_checkout=(
-                    Path(report_root).resolve()
-                    if report_root is not None
+                    Path(source_checkout).resolve()
+                    if source_checkout is not None
                     else root.resolve()
                 ),
                 report_root=report_root,
@@ -7283,6 +7284,7 @@ def execute(
     run_ref=None,
     attempt_ref=None,
     check_names=None,
+    source_checkout=None,
     report_root=None,
     pytest_report_directory=None,
 ):
@@ -7410,6 +7412,7 @@ def execute(
             workflow_source_authority=workflow_source_authority,
             produced_artifacts_dir=produced_artifacts_dir,
             edge_index=edge_index,
+            source_checkout=source_checkout,
             report_root=report_root,
             pytest_report_directory=pytest_report_directory,
         )
@@ -7509,8 +7512,8 @@ def execute(
             junit_path=junit_path,
             full_suite=bool(chosen.get("full_tests")),
             source_checkout=(
-                Path(report_root).resolve()
-                if report_root is not None
+                Path(source_checkout).resolve()
+                if source_checkout is not None
                 else root.resolve()
             ),
             report_root=report_root,

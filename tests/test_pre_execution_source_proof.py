@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -636,47 +637,34 @@ def test_pre_execution_multi_ref_per_ref_and_data_prerequisite_boundaries(tmp_pa
     # Pre-execution data prerequisite: non-empty unrelated artifact_paths NEVER grants closure;
     # genuine verified Producer + output_ref under artifact_root IS bound & checked on reuse:
     wt_plan = _worktree_plan(root, base_b)
-    real_producer_action = {
-        "type": "command",
-        "argv": [
-            sys.executable,
-            "-c",
-            (
-                "import pathlib, sys; "
-                "p = pathlib.Path(sys.argv[1]) / 'generated' / 'schema.py'; "
-                "p.parent.mkdir(parents=True, exist_ok=True); "
-                "p.write_text('SCHEMA = 1\\n', encoding='utf-8')"
-            ),
-            "{artifact_dir}",
-        ],
-    }
-    data_edge = {
-        "producer_ref": {"kind": "prerequisite_action", "name": "codegen"},
-        "consumer_ref": {"kind": "check", "name": "tach"},
-        "dependency_kind": "data",
-        "requires_pass": True,
-        "execution_phase": "pre_execution",
-        "output_ref": {"kind": "file", "path": "generated/schema.py"},
-        "source_binding_ref": "git",
-        "declaration_ref": {
-            "path": "ci-selection.toml",
-            "sha256": selection._digest(root / "ci-selection.toml"),
-            "section": "prerequisite_actions.codegen",
-        },
-        "resolution": "resolved",
-        "unresolved_reason": None,
-    }
-    wt_with_data_dep = {
-        **wt_plan,
-        "selection": {
-            **wt_plan["selection"],
-            "prerequisites": ["codegen"],
-        },
-        "prerequisite_actions": {"codegen": real_producer_action},
-        "dependency_contract": plan_contract.graph_contract(
-            [data_edge], required_semantics=["data_dependency"]
+    orig_sel_bytes = (root / "ci-selection.toml").read_bytes()
+    orig_sel_toml = orig_sel_bytes.decode("utf-8")
+    codegen_argv = [
+        sys.executable,
+        "-c",
+        (
+            "import pathlib, sys; "
+            "p = pathlib.Path(sys.argv[1]) / 'generated' / 'schema.py'; "
+            "p.parent.mkdir(parents=True, exist_ok=True); "
+            "p.write_text('SCHEMA = 1\\n', encoding='utf-8')"
         ),
-    }
+        "{artifact_dir}",
+    ]
+    (root / "ci-selection.toml").write_text(
+        orig_sel_toml
+        + "\n[prerequisite_actions.codegen]\n"
+        + 'type = "command"\n'
+        + f"argv = {json.dumps(codegen_argv)}\n"
+        + "[[dependency_edges]]\n"
+        + 'producer_ref = { kind = "prerequisite_action", name = "codegen" }\n'
+        + 'consumer_ref = { kind = "check", name = "tach" }\n'
+        + 'dependency_kind = "data"\n'
+        + "requires_pass = true\n"
+        + 'output_ref = { kind = "file", path = "generated/schema.py" }\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    wt_with_data_dep = _worktree_plan(root, base_b)
     (root / "unrelated.txt").write_text("decoy\n", encoding="utf-8")
     dep_unproven = execution.build_pre_execution_source_proof(
         wt_with_data_dep,
@@ -791,6 +779,7 @@ def test_pre_execution_multi_ref_per_ref_and_data_prerequisite_boundaries(tmp_pa
     assert bad_changed_artifact["reason"] == "source_content_mismatch"
 
     # Historical result executed WITHOUT data dependency (missing generated/schema.py overlay) -> refused:
+    (root / "ci-selection.toml").write_bytes(orig_sel_bytes)
     wt_rep = execution.execute(wt_plan, root=root, runner=_HostRunner())
     hist_without_dep = next(c for c in wt_rep["checks"] if c["name"] == "tach")[
         "native_result"
