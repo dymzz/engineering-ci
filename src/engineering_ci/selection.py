@@ -1337,6 +1337,7 @@ def run_tests(
     observe_source=None,
     extra_env=None,
     delivered_outputs=(),
+    _already_materialized=False,
 ):
     """Run selected targets with their native framework; return the native exit."""
     modules = tuple(modules)
@@ -1363,7 +1364,7 @@ def run_tests(
         if extra_env:
             environment.update({str(k): str(v) for k, v in extra_env.items()})
         materialized = bool(tree and framework == "pytest")
-        if materialized:
+        if materialized and not _already_materialized:
             try:
                 checkout, mat_env = cleanup.enter_context(
                     git_source.materialized_tree(
@@ -1382,7 +1383,11 @@ def run_tests(
             if extra_env:
                 environment.update({str(k): str(v) for k, v in extra_env.items()})
         base = checkout
-        source_kind = "materialized_git_tree" if materialized else "worktree"
+        source_kind = (
+            "materialized_git_tree"
+            if (materialized or _already_materialized)
+            else "worktree"
+        )
         if source_overlay is not None:
             try:
                 checkout = cleanup.enter_context(source_overlay(base))
@@ -1446,11 +1451,20 @@ def run_tests(
                 return 4
 
             report_directory = None
-            if checkout != root:
+            if checkout != root or (
+                _already_materialized and source_checkout is not None
+            ):
+                report_anchor = (
+                    Path(source_checkout).resolve()
+                    if _already_materialized and source_checkout is not None
+                    else root
+                )
                 if directory := environment.get("ECI_PYTEST_REPORT_DIRECTORY"):
-                    report_directory = (root / directory).resolve()
+                    report_directory = (report_anchor / directory).resolve()
                 elif managed:
-                    report_directory = root / ".artifacts" / "pytest" / uuid4().hex
+                    report_directory = (
+                        report_anchor / ".artifacts" / "pytest" / uuid4().hex
+                    )
 
             arguments = ["-q"]
             if full_suite and (checkout / "tests" / "_eci_pytest_scope.py").is_file():
@@ -1531,7 +1545,364 @@ def _print(value):
     sys.stdout.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def main(argv=None):
+def _ref_junit_path(junit_path: Path | None, idx: int, ref: dict) -> Path | None:
+    if junit_path is None:
+        return None
+    scope_seed = json.dumps(
+        {
+            "index": idx,
+            "ref": ref.get("remote_ref") or ref.get("local_ref"),
+            "raw_before": ref.get("raw_before"),
+            "raw_after": ref.get("raw_after"),
+            "before": ref.get("before"),
+            "after": ref.get("after"),
+            "tree": ref.get("tree"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    tag = hashlib.sha256(scope_seed).hexdigest()[:12]
+    resolved = Path(junit_path).resolve()
+    if resolved.suffix.lower() == ".xml":
+        target = resolved.with_name(f"{resolved.stem}-{idx:02d}-{tag}{resolved.suffix}")
+    else:
+        target = resolved / f"{idx:02d}-{tag}.xml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _run_multi_ref_selection(
+    root: Path,
+    changes: git_source.ChangeSet,
+    config_path: Path,
+    args,
+    *,
+    use_native_tach: bool,
+    plan_executor=None,
+) -> int:
+    """Execute each Ref in its own materialized Git Tree; never run aggregate on checkout."""
+    if not changes.references:
+        print(
+            "selection multi_ref_incomplete: no references to execute; refusing a pass",
+            file=sys.stderr,
+        )
+        return 3
+    resolved_root = root.resolve()
+    resolved_cfg = config_path.resolve()
+    config_rel = (
+        resolved_cfg.relative_to(resolved_root)
+        if resolved_cfg.is_relative_to(resolved_root)
+        else None
+    )
+    results: list[dict] = []
+    for idx, ref in enumerate(changes.references):
+        ref_name = ref.get("remote_ref") or ref.get("local_ref") or f"ref-{idx}"
+        ref_action = ref.get("ref_action") or "update"
+        ref_before = ref.get("before")
+        ref_after = ref.get("after")
+        ref_tree = ref.get("tree")
+        if ref_action == "delete":
+            results.append(
+                {
+                    "index": idx,
+                    "ref": ref_name,
+                    "ref_action": "delete",
+                    "before": ref_before,
+                    "after": ref_after,
+                    "tree": None,
+                    "status": "ref_deleted",
+                    "executed": False,
+                    "exit_code": None,
+                    "junit_path": None,
+                    "invocation_ref": None,
+                }
+            )
+            continue
+
+        ref_cs = git_source.ref_changeset(resolved_root, ref)
+        if not ref_cs.complete or not ref_cs.execution_tree:
+            reason = ref_cs.error or "ref_unexecutable"
+            print(
+                f"selection {ref_name} refused: {reason}",
+                file=sys.stderr,
+            )
+            results.append(
+                {
+                    "index": idx,
+                    "ref": ref_name,
+                    "ref_action": ref_action,
+                    "before": ref_before,
+                    "after": ref_after,
+                    "tree": ref_tree,
+                    "status": reason,
+                    "executed": False,
+                    "exit_code": 4,
+                    "junit_path": None,
+                    "invocation_ref": None,
+                }
+            )
+            continue
+
+        try:
+            with git_source.materialized_tree(
+                resolved_root, ref_cs.execution_tree, head=ref_cs.head_commit
+            ) as (mat_root, mat_env):
+                ref_cfg_path = (
+                    (mat_root / config_rel) if config_rel is not None else resolved_cfg
+                )
+                try:
+                    ref_cfg = load_config(ref_cfg_path)
+                except SelectionError as error:
+                    print(
+                        f"selection {ref_name} rejected: {error.code}",
+                        file=sys.stderr,
+                    )
+                    results.append(
+                        {
+                            "index": idx,
+                            "ref": ref_name,
+                            "ref_action": ref_action,
+                            "before": ref_before,
+                            "after": ref_after,
+                            "tree": ref_cs.execution_tree,
+                            "status": error.code,
+                            "executed": False,
+                            "exit_code": 4,
+                            "junit_path": None,
+                            "invocation_ref": None,
+                        }
+                    )
+                    continue
+
+                mat_cs = dc_replace(ref_cs, root=mat_root)
+                ref_sel = select(
+                    mat_cs,
+                    ref_cfg,
+                    root=mat_root,
+                    full=args.full,
+                    use_native_tach=use_native_tach,
+                )
+                ref_plan = plan(
+                    ref_sel,
+                    config=ref_cfg,
+                    config_path=ref_cfg_path,
+                    root=mat_root,
+                    use_native_tach=use_native_tach,
+                )
+                ref_tests = tuple(ref_plan["selection"]["tests"])
+                ref_prereqs = tuple(ref_plan["selection"].get("prerequisites") or ())
+                ref_edges = tuple(
+                    (ref_plan.get("dependency_contract") or {}).get("edges") or ()
+                )
+                if ref_sel.status in {"blocked", "unknown"}:
+                    print(
+                        f"selection {ref_name} {ref_sel.status}: refusing a pass",
+                        file=sys.stderr,
+                    )
+                    results.append(
+                        {
+                            "index": idx,
+                            "ref": ref_name,
+                            "ref_action": ref_action,
+                            "before": ref_before,
+                            "after": ref_after,
+                            "tree": ref_cs.execution_tree,
+                            "status": ref_sel.status,
+                            "executed": False,
+                            "exit_code": 3,
+                            "junit_path": None,
+                            "invocation_ref": None,
+                        }
+                    )
+                    continue
+                if not ref_tests and not ref_prereqs and not ref_edges:
+                    if ref_sel.status in {"no_changes", "no_tests"}:
+                        results.append(
+                            {
+                                "index": idx,
+                                "ref": ref_name,
+                                "ref_action": ref_action,
+                                "before": ref_before,
+                                "after": ref_after,
+                                "tree": ref_cs.execution_tree,
+                                "status": ref_sel.status,
+                                "executed": False,
+                                "exit_code": 0,
+                                "junit_path": None,
+                                "invocation_ref": None,
+                            }
+                        )
+                    else:
+                        print(
+                            f"selection {ref_name} {ref_sel.status}: no tests executed; refusing a pass",
+                            file=sys.stderr,
+                        )
+                        results.append(
+                            {
+                                "index": idx,
+                                "ref": ref_name,
+                                "ref_action": ref_action,
+                                "before": ref_before,
+                                "after": ref_after,
+                                "tree": ref_cs.execution_tree,
+                                "status": ref_sel.status,
+                                "executed": False,
+                                "exit_code": 3,
+                                "junit_path": None,
+                                "invocation_ref": None,
+                            }
+                        )
+                    continue
+
+                ref_junit = _ref_junit_path(args.junit, idx, ref)
+                if ref_prereqs or ref_edges:
+                    if plan_executor is None:
+                        print(
+                            f"selection {ref_name} refused: active DATA/PASS prerequisites require engineering-ci cli select or execute",
+                            file=sys.stderr,
+                        )
+                        results.append(
+                            {
+                                "index": idx,
+                                "ref": ref_name,
+                                "ref_action": ref_action,
+                                "before": ref_before,
+                                "after": ref_after,
+                                "tree": ref_cs.execution_tree,
+                                "status": "prerequisites_require_plan_executor",
+                                "executed": False,
+                                "exit_code": 4,
+                                "junit_path": None,
+                                "invocation_ref": None,
+                            }
+                        )
+                        continue
+                    report = plan_executor(
+                        ref_plan, root=mat_root, junit_path=ref_junit
+                    )
+                    rep_exit = report.get("exit_code")
+                    if type(rep_exit) is not int or (
+                        report.get("status") != "passed" and rep_exit == 0
+                    ):
+                        rep_exit = 1
+                    exec_id = report.get("execution_identity") or {}
+                    inv_ref = exec_id.get("execution_ref") or exec_id.get(
+                        "invocation_ref"
+                    )
+                    results.append(
+                        {
+                            "index": idx,
+                            "ref": ref_name,
+                            "ref_action": ref_action,
+                            "before": ref_before,
+                            "after": ref_after,
+                            "tree": ref_cs.execution_tree,
+                            "status": report.get("status") or ref_sel.status,
+                            "executed": True,
+                            "exit_code": rep_exit,
+                            "junit_path": (
+                                str(ref_junit)
+                                if ref_junit is not None and ref_junit.is_file()
+                                else None
+                            ),
+                            "invocation_ref": inv_ref,
+                        }
+                    )
+                    continue
+
+                if ref_sel.full_tests and ref_sel.escalated:
+                    print(
+                        f"selection {ref_name} escalated to full tests: {ref_sel.escalation_reason}",
+                        file=sys.stderr,
+                    )
+                ref_capture: dict = {}
+                ref_exit = run_tests(
+                    ref_tests,
+                    root=mat_root,
+                    framework=ref_cfg.framework,
+                    src_root=ref_cfg.src_root,
+                    expected_tree=ref_cs.execution_tree,
+                    junit_path=ref_junit,
+                    full_suite=ref_sel.full_tests,
+                    source_checkout=resolved_root,
+                    extra_env=mat_env,
+                    capture=ref_capture,
+                    _already_materialized=True,
+                )
+                if ref_capture.get("stdout"):
+                    sys.stdout.write(ref_capture["stdout"])
+                if ref_capture.get("stderr"):
+                    sys.stderr.write(ref_capture["stderr"])
+                results.append(
+                    {
+                        "index": idx,
+                        "ref": ref_name,
+                        "ref_action": ref_action,
+                        "before": ref_before,
+                        "after": ref_after,
+                        "tree": ref_cs.execution_tree,
+                        "status": "passed" if ref_exit == 0 else "failed",
+                        "executed": True,
+                        "exit_code": ref_exit,
+                        "junit_path": (
+                            str(ref_junit)
+                            if ref_junit is not None and ref_junit.is_file()
+                            else None
+                        ),
+                        "invocation_ref": ref_capture.get("pytest_report_directory"),
+                    }
+                )
+        except (git_source.GitSourceError, OSError) as error:
+            print(
+                f"selection {ref_name} refused: materialization_failed: {error}",
+                file=sys.stderr,
+            )
+            results.append(
+                {
+                    "index": idx,
+                    "ref": ref_name,
+                    "ref_action": ref_action,
+                    "before": ref_before,
+                    "after": ref_after,
+                    "tree": ref_cs.execution_tree,
+                    "status": "materialization_failed",
+                    "executed": False,
+                    "exit_code": 4,
+                    "junit_path": None,
+                    "invocation_ref": None,
+                }
+            )
+
+    print(
+        "multi_ref_summary: "
+        + json.dumps(results, sort_keys=True, separators=(",", ":")),
+        file=sys.stderr,
+    )
+    failures = [
+        item["exit_code"]
+        for item in results
+        if type(item.get("exit_code")) is int and item["exit_code"] != 0
+    ]
+    if failures:
+        return failures[0]
+    if not any(item.get("executed") for item in results):
+        if args.allow_empty and all(
+            item.get("status") in {"no_changes", "no_tests"} for item in results
+        ):
+            print(
+                "no applicable tests across refs; explicitly allowed without execution",
+                file=sys.stderr,
+            )
+            return 0
+        print(
+            "selection multi: no tests executed; refusing a pass",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
+def main(argv=None, *, plan_executor=None):
     parser = argparse.ArgumentParser(
         prog="engineering-ci select",
         description="Select tests impacted by a Git change set; output a reusable plan.",
@@ -1645,11 +2016,20 @@ def main(argv=None):
         )
     if getattr(changes, "source_refusal", None):
         parser.exit(4, f"source rejected: {changes.source_refusal}\n")
+    use_native_tach = bool(args.use_native_tach or args.validate_tach)
+    if args.run and args.mode == "multi":
+        return _run_multi_ref_selection(
+            root,
+            changes,
+            config_path,
+            args,
+            use_native_tach=use_native_tach,
+            plan_executor=plan_executor,
+        )
     try:
         config = preloaded_config or load_config(config_path)
     except SelectionError as error:
         parser.exit(1, f"selection rejected: {error.code}\n")
-    use_native_tach = bool(args.use_native_tach or args.validate_tach)
     selection = select(
         changes,
         config,
@@ -1690,6 +2070,30 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return 3
+        if config.dependency_edges or config.prerequisite_actions:
+            single_plan = plan(
+                selection,
+                config=config,
+                config_path=config_path,
+                root=root,
+                use_native_tach=use_native_tach,
+            )
+            if single_plan["selection"].get("prerequisites") or (
+                (single_plan.get("dependency_contract") or {}).get("edges")
+            ):
+                if plan_executor is None:
+                    print(
+                        "selection refused: active DATA/PASS prerequisites require engineering-ci cli select or execute",
+                        file=sys.stderr,
+                    )
+                    return 4
+                report = plan_executor(single_plan, root=root, junit_path=args.junit)
+                rep_exit = report.get("exit_code")
+                if type(rep_exit) is not int or (
+                    report.get("status") != "passed" and rep_exit == 0
+                ):
+                    return 1
+                return rep_exit
         if selection.full_tests and selection.escalated:
             print(
                 f"selection escalated to full tests: {selection.escalation_reason}",

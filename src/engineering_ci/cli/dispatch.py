@@ -576,7 +576,7 @@ def read_ci_plan_bundle(
         plan_sel = plan_payload.get("selection")
         if not isinstance(plan_git, Mapping) or not isinstance(plan_sel, Mapping):
             raise DispatchError("plan_bundle_plan_invalid")
-        if plan_mode == "selected" and plan_sel.get("decision_origin") == "explicit":
+        if plan_mode == "selected" and plan_sel.get("decision_origin") != "automatic":
             raise DispatchError("plan_bundle_automatic_selection_required")
         if (
             plan_git.get("snapshot") != app_candidate["snapshot"]

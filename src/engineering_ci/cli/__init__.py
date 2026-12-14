@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 from pathlib import Path
 
@@ -82,7 +83,12 @@ def main(argv=None):
     elif namespace.command == "policy":
         from ..security_policy import main as invoke
     elif namespace.command == "select":
-        from engineering_ci.selection import main as invoke
+        from engineering_ci.execution import execute as _execute_plan
+        from engineering_ci.selection import main as _select_main
+
+        if "plan_executor" in inspect.signature(_select_main).parameters:
+            return _select_main(args, plan_executor=_execute_plan)
+        return _select_main(args)
     elif namespace.command == "hygiene":
         from engineering_ci.hygiene import main as invoke
     elif namespace.command == "sources":

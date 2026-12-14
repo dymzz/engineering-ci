@@ -1865,13 +1865,18 @@ def test_group_a_native_tach_observes_git_tree_not_live_worktree_and_binds_file_
         use_native_tach=True,
         tach_runner=runner,
     )
-    incomplete_proof = planning_verification.verify_plan_projection(
-        incomplete, root=repo, tach_runner=runner
-    )
-    assert incomplete_proof["status"] == "unverifiable"
-    assert incomplete_proof["tach_graph_verification"]["reason"] == (
-        "comparison_scope_mismatch"
-    )
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="comparison_scope_mismatch",
+    ):
+        planning_verification.verify_plan_projection(
+            incomplete, root=repo, tach_runner=runner
+        )
+    with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+        plan_contract.validate(incomplete, root=repo, tach_runner=runner)
+    rejected_exec = execution.execute(incomplete, root=repo)
+    assert rejected_exec["status"] == "not_executed"
+    assert rejected_exec["reason"] == "comparison_scope_mismatch"
 
     # Independent single-Source verifier refuses a forged native graph that stays
     # internally digest-consistent but does not match Source re-observation.
@@ -2284,7 +2289,11 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
         for verify in verifiers:
             with pytest.raises(
                 planning_verification.PlanVerificationError,
-                match="tach_selection_mismatch",
+                match=(
+                    "decision_origin_unsupported"
+                    if origin == "unsupported"
+                    else "tach_selection_mismatch"
+                ),
             ):
                 verify(aggregate, root=repo, tach_runner=runner)
 
@@ -3782,3 +3791,958 @@ def test_a3_n01_tach_version_probe_facts_and_consumer_semantics(tmp_path):
                 root=repo,
                 tach_runner=_map_fail_runner(map_kind),
             )
+
+
+def test_f03_r8_single_source_strong_verification_index_unborn_origin_deleted(
+    tmp_path, monkeypatch
+):
+    """F03-R8: strong single-Source comparison, alternate/unborn index, origin/status & deleted scope."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "ECI Test")
+    _git(repo, "config", "user.email", "eci@example.invalid")
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text(
+        "", encoding="utf-8", newline="\n"
+    )
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "src" / "pkg" / "b.py").write_text(
+        "B = 1\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "src" / "pkg" / "obsolete.py").write_text(
+        "OLD = 1\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text(
+        "from pkg.a import A\ndef test_a():\n    assert A == 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "tests" / "test_b.py").write_text(
+        "from pkg.b import B\ndef test_b():\n    assert B == 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n'
+        '[[modules]]\npath = "pkg.a"\ndepends_on = []\n'
+        '[[modules]]\npath = "pkg.b"\ndepends_on = []\n'
+        '[[modules]]\npath = "pkg.obsolete"\ndepends_on = []\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "ci-hygiene.toml").write_text(
+        'schema_version = 1\nchecks = ["whitespace"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\n'
+        "checks = []\n"
+        "[module_tests]\n"
+        '"pkg.a" = ["tests.test_a"]\n'
+        '"pkg.b" = ["tests.test_b"]\n'
+        '"pkg.obsolete" = ["tests.test_a"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    base = _git(repo, "rev-parse", "HEAD").strip()
+
+    # 1. Two independently changed targets where test_b natively FAILS
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # comment\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "src" / "pkg" / "b.py").write_text(
+        "B = 999\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "change a and break b")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    head_tree = _git(repo, "rev-parse", f"{head}^{{tree}}").strip()
+
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    real_cs = selection.changeset(repo, base=base, head=head, mode="commit")
+    full_sel = selection.select(real_cs, cfg, root=repo)
+    full_plan = selection.plan(
+        full_sel, config=cfg, config_path=repo / "ci-selection.toml", root=repo
+    )
+    assert full_plan["selection"]["tests"] == ["tests.test_a", "tests.test_b"]
+    full_exec = execution.execute(full_plan, root=repo)
+    assert full_exec["status"] == "failed"
+    assert full_exec["exit_code"] == 1
+
+    # 2. Omitted-path counterexample: internally consistent shrunk Plan MUST be rejected
+    # before launching any native pytest invocation across validate, verify, Host, Dagger-ODB, Bundle
+    shrunk_cs = replace(real_cs, paths=("src/pkg/a.py",))
+    shrunk_sel = selection.select(shrunk_cs, cfg, root=repo)
+    shrunk_plan = selection.plan(
+        shrunk_sel, config=cfg, config_path=repo / "ci-selection.toml", root=repo
+    )
+    assert shrunk_plan["selection"]["tests"] == ["tests.test_a"]
+
+    pytest_launched = []
+    real_run_tests = selection.run_tests
+
+    def _spy_run_tests(*args, **kwargs):
+        pytest_launched.append(args)
+        return real_run_tests(*args, **kwargs)
+
+    monkeypatch.setattr(selection, "run_tests", _spy_run_tests)
+    with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+        plan_contract.validate(shrunk_plan, root=repo)
+    with pytest.raises(
+        planning_verification.PlanVerificationError, match="comparison_scope_mismatch"
+    ):
+        planning_verification.verify_plan_projection(shrunk_plan, root=repo)
+    # Dagger ODB path calls execution.validate_plan(scoped_plan, root=directory)
+    with pytest.raises(execution.ExecutionError, match="comparison_scope_mismatch"):
+        execution.validate_plan(shrunk_plan, root=repo)
+    # Non-ODB validate_plan(root=None) stays structural and does not crash
+    assert execution.validate_plan(shrunk_plan) is shrunk_plan
+
+    rejected_host = execution.execute(shrunk_plan, root=repo)
+    assert rejected_host["status"] == "not_executed"
+    assert rejected_host["reason"] == "comparison_scope_mismatch"
+    assert pytest_launched == []
+
+    # Bundle producer (compose_ci_plan) rejects shrunk ChangeSet directly
+    bundle_dir = tmp_path / "shrunk-bundle"
+    with pytest.raises(cli_dispatch.DispatchError, match="comparison_scope_mismatch"):
+        cli_dispatch.compose_ci_plan(
+            repo,
+            shrunk_cs,
+            event="pull_request",
+            requested_base=base,
+            requested_head=head,
+            bundle_dir=bundle_dir,
+            run_id="r8-run",
+            run_attempt="1",
+            use_native_tach=False,
+        )
+    # Bundle reader (read_ci_plan_bundle) also rejects a digest-pinned shrunk Plan on disk
+    valid_bundle = tmp_path / "shrunk-on-disk-bundle"
+    cli_dispatch.compose_ci_plan(
+        repo,
+        real_cs,
+        event="pull_request",
+        requested_base=base,
+        requested_head=head,
+        bundle_dir=valid_bundle,
+        run_id="r8-run",
+        run_attempt="1",
+        use_native_tach=False,
+    )
+    shrunk_raw = json.dumps(shrunk_plan, sort_keys=True, indent=2).encode("utf-8")
+    (valid_bundle / "plan.json").write_bytes(shrunk_raw)
+    sb_manifest_p = valid_bundle / "plan-bundle-manifest.json"
+    sb_manifest = json.loads(sb_manifest_p.read_text(encoding="utf-8"))
+    sb_manifest["plan_sha256"] = f"sha256:{hashlib.sha256(shrunk_raw).hexdigest()}"
+    sb_manifest["selection_summary"] = cli_dispatch._selection_summary_from_plan(
+        shrunk_plan
+    )
+    sb_manifest_p.write_text(json.dumps(sb_manifest, indent=2), encoding="utf-8")
+    with pytest.raises(cli_dispatch.DispatchError, match="comparison_scope_mismatch"):
+        cli_dispatch.read_ci_plan_bundle(
+            valid_bundle,
+            expected_event="pull_request",
+            expected_base_sha=base,
+            expected_head_sha=head,
+            expected_tree=head_tree,
+            verify_plan=True,
+            root=repo,
+        )
+    monkeypatch.setattr(selection, "run_tests", real_run_tests)
+
+    # 3. Origin & comparison_status downgrade attempts
+    forged_origin = json.loads(json.dumps(full_plan))
+    forged_origin["selection"]["decision_origin"] = "forged"
+    with pytest.raises(plan_contract.PlanError, match="decision_origin_unsupported"):
+        plan_contract.validate(forged_origin, root=repo)
+
+    # Shrunk plan cannot escape comparison check by deleting decision_origin or setting explicit
+    for mutated_origin in (None, "explicit"):
+        evade = json.loads(json.dumps(shrunk_plan))
+        if mutated_origin is None:
+            del evade["selection"]["decision_origin"]
+        else:
+            evade["selection"]["decision_origin"] = mutated_origin
+        with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+            plan_contract.validate(evade, root=repo)
+
+    # Shrunk non-escalated plan cannot escape by downgrading comparison_status to incomplete
+    evade_incomplete = json.loads(json.dumps(shrunk_plan))
+    evade_incomplete["git"]["comparison_status"] = "incomplete"
+    evade_incomplete["git"]["comparison_reason"] = "simulated"
+    with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+        plan_contract.validate(evade_incomplete, root=repo)
+    evade_exec = execution.execute(evade_incomplete, root=repo)
+    assert evade_exec["status"] == "not_executed"
+    assert evade_exec["reason"] == "comparison_scope_mismatch"
+
+    # Legitimate escalated incomplete plan stays unverifiable (not rejected)
+    esc_incomplete = json.loads(json.dumps(full_plan))
+    esc_incomplete["git"]["comparison_status"] = "incomplete"
+    esc_incomplete["git"]["comparison_reason"] = "baseline_unknown"
+    esc_incomplete["selection"]["escalated"] = True
+    esc_incomplete["selection"]["status"] = "escalated"
+    esc_proof = planning_verification.verify_plan_projection(esc_incomplete, root=repo)
+    assert esc_proof["status"] == "unverifiable"
+    assert esc_proof["reason"] == "changeset_incomplete"
+
+    # Legitimate explicit standalone selection with honest git comparison passes execution
+    explicit_sel = planning_scope.Selection(
+        changeset=real_cs,
+        tests=("tests.test_a",),
+        checks=(),
+        escalated=False,
+        status="targeted",
+        config_digest=None,
+    )
+    explicit_plan = selection.plan(
+        explicit_sel, config=cfg, config_path=repo / "ci-selection.toml", root=repo
+    )
+    assert explicit_plan["selection"]["decision_origin"] == "explicit"
+    explicit_proof = planning_verification.verify_plan_projection(
+        explicit_plan, root=repo
+    )
+    assert explicit_proof["status"] == "unverifiable"
+    assert explicit_proof["reason"] == "explicit_selection_unbound"
+    explicit_exec = execution.execute(explicit_plan, root=repo)
+    assert explicit_exec["status"] == "passed"
+
+    # Bundle reader rejects missing, explicit, or unknown origin on plan_mode="selected"
+    sel_bundle = tmp_path / "selected-bundle"
+    cli_dispatch.compose_ci_plan(
+        repo,
+        real_cs,
+        event="pull_request",
+        requested_base=base,
+        requested_head=head,
+        bundle_dir=sel_bundle,
+        run_id="r8-sel",
+        run_attempt="1",
+        use_native_tach=False,
+    )
+    manifest_p = sel_bundle / "plan-bundle-manifest.json"
+    plan_p = sel_bundle / "plan.json"
+    orig_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    orig_plan_obj = json.loads(plan_p.read_text(encoding="utf-8"))
+    assert orig_manifest["plan_mode"] == "selected"
+    for bad_origin in (None, "explicit", "unknown_origin"):
+        mutated = json.loads(json.dumps(orig_plan_obj))
+        if bad_origin is None:
+            del mutated["selection"]["decision_origin"]
+        else:
+            mutated["selection"]["decision_origin"] = bad_origin
+        raw_mut = json.dumps(mutated, sort_keys=True, indent=2).encode("utf-8")
+        plan_p.write_bytes(raw_mut)
+        mut_manifest = json.loads(json.dumps(orig_manifest))
+        mut_manifest["plan_sha256"] = f"sha256:{hashlib.sha256(raw_mut).hexdigest()}"
+        manifest_p.write_text(json.dumps(mut_manifest, indent=2), encoding="utf-8")
+        with pytest.raises(
+            cli_dispatch.DispatchError,
+            match="plan_bundle_automatic_selection_required|decision_origin_unsupported",
+        ):
+            cli_dispatch.read_ci_plan_bundle(sel_bundle, verify_plan=False)
+
+    # 4. Alternate Index: two valid distinct Index Trees on the same clean worktree
+    alt_repo = tmp_path / "alt_repo"
+    alt_repo.mkdir()
+    _git(alt_repo, "init", "-q", "-b", "main")
+    _git(alt_repo, "config", "user.name", "ECI Test")
+    _git(alt_repo, "config", "user.email", "eci@example.invalid")
+    _git(alt_repo, "config", "core.autocrlf", "false")
+    (alt_repo / ".gitignore").write_text(
+        "tests/test_alt.py\n", encoding="utf-8", newline="\n"
+    )
+    (alt_repo / "src" / "pkg").mkdir(parents=True)
+    (alt_repo / "src" / "pkg" / "__init__.py").write_text(
+        "", encoding="utf-8", newline="\n"
+    )
+    (alt_repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1\n", encoding="utf-8", newline="\n"
+    )
+    (alt_repo / "tests").mkdir(parents=True)
+    (alt_repo / "tests" / "test_a.py").write_text(
+        "from pkg.a import A\ndef test_a():\n    assert A == 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (alt_repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.a"\ndepends_on = []\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (alt_repo / "ci-hygiene.toml").write_text(
+        'schema_version = 1\nchecks = ["whitespace"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (alt_repo / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_a"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(alt_repo, "add", "-A")
+    _git(alt_repo, "commit", "-qm", "alt base")
+    alt_base = _git(alt_repo, "rev-parse", "HEAD").strip()
+
+    # Create ignored test_alt.py on disk; default index ignores it, alt index tracks it with -f
+    (alt_repo / "tests" / "test_alt.py").write_text(
+        "def test_alt():\n    assert True\n", encoding="utf-8", newline="\n"
+    )
+    alt_index = tmp_path / "alt.index"
+    alt_index.write_bytes((alt_repo / ".git" / "index").read_bytes())
+    alt_env = {**os.environ, "GIT_INDEX_FILE": str(alt_index)}
+    subprocess.run(
+        ["git", "add", "-f", "tests/test_alt.py"], cwd=alt_repo, env=alt_env, check=True
+    )
+
+    alt_cfg = selection.load_config(alt_repo / "ci-selection.toml")
+    default_cs = selection.changeset(alt_repo, base=alt_base, mode="index")
+    alt_cs = selection.changeset(
+        alt_repo, base=alt_base, mode="index", index_file=alt_index
+    )
+    assert default_cs.index_tree != alt_cs.index_tree
+    assert default_cs.paths == ()
+    assert alt_cs.paths == ("tests/test_alt.py",)
+
+    def _simple_tach_runner(argv, _cwd):
+        if "--version" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, f"tach {planning_scope.LOCKED_TACH_VERSION}\n", ""
+            )
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    default_plan = selection.plan(
+        selection.select(
+            default_cs,
+            alt_cfg,
+            root=alt_repo,
+            use_native_tach=True,
+            tach_runner=_simple_tach_runner,
+        ),
+        config=alt_cfg,
+        config_path=alt_repo / "ci-selection.toml",
+        root=alt_repo,
+        use_native_tach=True,
+        tach_runner=_simple_tach_runner,
+    )
+    alt_plan = selection.plan(
+        selection.select(
+            alt_cs,
+            alt_cfg,
+            root=alt_repo,
+            use_native_tach=True,
+            tach_runner=_simple_tach_runner,
+        ),
+        config=alt_cfg,
+        config_path=alt_repo / "ci-selection.toml",
+        root=alt_repo,
+        use_native_tach=True,
+        tach_runner=_simple_tach_runner,
+    )
+    assert (
+        planning_verification.verify_plan_projection(
+            default_plan, root=alt_repo, tach_runner=_simple_tach_runner
+        )["status"]
+        == "verified"
+    )
+    assert (
+        planning_verification.verify_plan_projection(
+            alt_plan, root=alt_repo, tach_runner=_simple_tach_runner
+        )["status"]
+        == "verified"
+    )
+    alt_exec = execution.execute(alt_plan, root=alt_repo)
+    assert alt_exec["status"] == "passed"
+
+    # Real contradiction on alternate index is rejected
+    bad_alt_cs = replace(alt_cs, paths=())
+    bad_alt_plan = selection.plan(
+        selection.select(bad_alt_cs, alt_cfg, root=alt_repo),
+        config=alt_cfg,
+        config_path=alt_repo / "ci-selection.toml",
+        root=alt_repo,
+    )
+    with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+        plan_contract.validate(bad_alt_plan, root=alt_repo)
+
+    # 5. Unborn Index: valid base_tree without commits verifies and executes; contradiction rejected
+    unborn_repo = tmp_path / "unborn_repo"
+    unborn_repo.mkdir()
+    _git(unborn_repo, "init", "-q", "-b", "main")
+    _git(unborn_repo, "config", "user.name", "ECI Test")
+    _git(unborn_repo, "config", "user.email", "eci@example.invalid")
+    _git(unborn_repo, "config", "core.autocrlf", "false")
+    (unborn_repo / "src" / "pkg").mkdir(parents=True)
+    (unborn_repo / "src" / "pkg" / "__init__.py").write_text(
+        "", encoding="utf-8", newline="\n"
+    )
+    (unborn_repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1\n", encoding="utf-8", newline="\n"
+    )
+    (unborn_repo / "tests").mkdir(parents=True)
+    (unborn_repo / "tests" / "test_a.py").write_text(
+        "from pkg.a import A\ndef test_a():\n    assert A == 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (unborn_repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.a"\ndepends_on = []\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (unborn_repo / "ci-hygiene.toml").write_text(
+        'schema_version = 1\nchecks = ["whitespace"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (unborn_repo / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_a"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(unborn_repo, "add", "-A")
+    unborn_cfg = selection.load_config(unborn_repo / "ci-selection.toml")
+    unborn_cs = selection.changeset(unborn_repo, base="HEAD", mode="index")
+    assert unborn_cs.baseline_status == "unborn"
+    assert unborn_cs.base_commit is None
+    assert unborn_cs.base_tree is not None
+    unborn_plan = selection.plan(
+        selection.select(
+            unborn_cs,
+            unborn_cfg,
+            root=unborn_repo,
+            use_native_tach=True,
+            tach_runner=_simple_tach_runner,
+        ),
+        config=unborn_cfg,
+        config_path=unborn_repo / "ci-selection.toml",
+        root=unborn_repo,
+        use_native_tach=True,
+        tach_runner=_simple_tach_runner,
+    )
+    assert (
+        planning_verification.verify_plan_projection(
+            unborn_plan, root=unborn_repo, tach_runner=_simple_tach_runner
+        )["status"]
+        == "verified"
+    )
+    assert execution.execute(unborn_plan, root=unborn_repo)["status"] == "passed"
+
+    bad_unborn_cs = replace(unborn_cs, paths=("src/pkg/a.py",))
+    bad_unborn_plan = selection.plan(
+        selection.select(bad_unborn_cs, unborn_cfg, root=unborn_repo),
+        config=unborn_cfg,
+        config_path=unborn_repo / "ci-selection.toml",
+        root=unborn_repo,
+    )
+    with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+        plan_contract.validate(bad_unborn_plan, root=unborn_repo)
+
+    # 6. Deletion scope: real deleted_paths contradiction raises; unknown deletion scope -> unverifiable
+    (repo / "src" / "pkg" / "b.py").write_text("B = 1\n", encoding="utf-8")
+    (repo / "src" / "pkg" / "obsolete.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "delete obsolete")
+    del_head = _git(repo, "rev-parse", "HEAD").strip()
+    del_cs = selection.changeset(repo, base=head, head=del_head, mode="commit")
+    assert del_cs.deleted_paths == ("src/pkg/obsolete.py",)
+    del_plan = selection.plan(
+        selection.select(
+            del_cs,
+            cfg,
+            root=repo,
+            use_native_tach=True,
+            tach_runner=_simple_tach_runner,
+        ),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        use_native_tach=True,
+        tach_runner=_simple_tach_runner,
+    )
+    assert (
+        planning_verification.verify_plan_projection(
+            del_plan, root=repo, tach_runner=_simple_tach_runner
+        )["status"]
+        == "verified"
+    )
+    # Contradicting resolved deleted_paths raises comparison_scope_mismatch
+    contradict_del = json.loads(json.dumps(del_plan))
+    contradict_del["git"]["deleted_paths"] = []
+    with pytest.raises(plan_contract.PlanError, match="comparison_scope_mismatch"):
+        plan_contract.validate(contradict_del, root=repo)
+    # Unknown deletion scope (deleted_scope_status="unknown", deleted_paths omitted) -> unverifiable
+    unknown_del = json.loads(json.dumps(del_plan))
+    unknown_del["git"]["deleted_scope_status"] = "unknown"
+    del unknown_del["git"]["deleted_paths"]
+    unknown_del_proof = planning_verification.verify_plan_projection(
+        unknown_del, root=repo
+    )
+    assert unknown_del_proof["status"] == "unverifiable"
+    assert unknown_del_proof["reason"] == "deleted_paths_unverifiable"
+
+
+def test_f03_r9_multi_ref_cli_per_ref_materialized_execution_and_prerequisites(
+    tmp_path,
+):
+    """F03-R9: direct select --mode multi --run executes each Ref in its own materialized Tree."""
+    cli_entry = ROOT / "src" / "engineering_ci" / "cli"
+
+    def _run_cli(args: list[str], *, stdin_text: str | None = None):
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(cli_entry), *args],
+            cwd=ROOT,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def _parse_summary(stderr: str) -> list[dict]:
+        for line in reversed(stderr.splitlines()):
+            if line.startswith("multi_ref_summary: "):
+                return json.loads(line.removeprefix("multi_ref_summary: "))
+        raise AssertionError(f"missing multi_ref_summary in stderr:\n{stderr}")
+
+    # 1. Two Refs, different Trees, same test_a.py: Ref A fails, Ref B passes, checkout on B
+    repo = tmp_path / "multi_repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "ECI Test")
+    _git(repo, "config", "user.email", "eci@example.invalid")
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "pkg" / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text(
+        "from pkg.a import A\ndef test_a():\n    assert A == 1\n", encoding="utf-8"
+    )
+    (repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.a"\ndepends_on = []\n',
+        encoding="utf-8",
+    )
+    (repo / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_a"]\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    base = _git(repo, "rev-parse", "HEAD").strip()
+
+    _git(repo, "checkout", "-qb", "ref_a", base)
+    (repo / "src" / "pkg" / "a.py").write_text("A = 999\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref a breaks test_a")
+    head_a = _git(repo, "rev-parse", "HEAD").strip()
+
+    _git(repo, "checkout", "-qb", "ref_b", base)
+    (repo / "src" / "pkg" / "a.py").write_text("A = 1  # passing\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref b passes test_a")
+    head_b = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Current checkout is ref_b (passing); both orders must fail and emit 2 separate JUnit XMLs
+    for idx_ord, refs_arg in enumerate(
+        (f"{base}:{head_a},{base}:{head_b}", f"{base}:{head_b},{base}:{head_a}")
+    ):
+        junit_target = tmp_path / f"junit_ord_{idx_ord}" / "report.xml"
+        proc = _run_cli(
+            [
+                "select",
+                "--root",
+                str(repo),
+                "--mode",
+                "multi",
+                "--refs",
+                refs_arg,
+                "--junit",
+                str(junit_target),
+                "--run",
+            ]
+        )
+        assert proc.returncode == 1, proc.stderr
+        summary = _parse_summary(proc.stderr)
+        assert len(summary) == 2
+        by_after = {item["after"]: item for item in summary}
+        assert by_after[head_a]["exit_code"] == 1
+        assert by_after[head_a]["executed"] is True
+        assert by_after[head_b]["exit_code"] == 0
+        assert by_after[head_b]["executed"] is True
+        assert by_after[head_a]["tree"] != by_after[head_b]["tree"]
+        assert by_after[head_a]["junit_path"] != by_after[head_b]["junit_path"]
+        assert Path(by_after[head_a]["junit_path"]).is_file()
+        assert Path(by_after[head_b]["junit_path"]).is_file()
+        assert 'failures="1"' in Path(by_after[head_a]["junit_path"]).read_text(
+            encoding="utf-8"
+        )
+        assert 'failures="0"' in Path(by_after[head_b]["junit_path"]).read_text(
+            encoding="utf-8"
+        )
+
+    # 2. Same target Tree, two different baselines: both preserved with distinct JUnit XMLs
+    junit_same = tmp_path / "junit_same_tree"
+    proc_same = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{base}:{head_b},{head_a}:{head_b}",
+            "--junit",
+            str(junit_same),
+            "--run",
+        ]
+    )
+    assert proc_same.returncode == 0, proc_same.stderr
+    same_summary = _parse_summary(proc_same.stderr)
+    assert len(same_summary) == 2
+    assert same_summary[0]["tree"] == same_summary[1]["tree"]
+    assert same_summary[0]["before"] != same_summary[1]["before"]
+    assert same_summary[0]["junit_path"] != same_summary[1]["junit_path"]
+
+    # 3. Delete-only, unexecutable ref, empty no_changes (--allow-empty), mixed delete + pass
+    zero = "0" * 40
+    proc_del = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--stdin",
+            "--allow-empty",
+            "--run",
+        ],
+        stdin_text=f"(delete) {zero} refs/heads/old {head_b}\n",
+    )
+    assert proc_del.returncode == 3
+
+    proc_bad = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{base}:{'f' * 40}",
+            "--allow-empty",
+            "--run",
+        ]
+    )
+    assert proc_bad.returncode == 4
+
+    proc_empty_refuse = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{head_b}:{head_b}",
+            "--run",
+        ]
+    )
+    assert proc_empty_refuse.returncode == 3
+
+    proc_empty_allow = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{head_b}:{head_b}",
+            "--allow-empty",
+            "--run",
+        ]
+    )
+    assert proc_empty_allow.returncode == 0
+
+    proc_mixed = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--stdin",
+            "--run",
+        ],
+        stdin_text=(
+            f"(delete) {zero} refs/heads/gone {base}\n"
+            f"refs/heads/ref_b {head_b} refs/heads/ref_b {base}\n"
+        ),
+    )
+    assert proc_mixed.returncode == 0, proc_mixed.stderr
+    mixed_summary = _parse_summary(proc_mixed.stderr)
+    assert mixed_summary[0]["status"] == "ref_deleted"
+    assert mixed_summary[0]["executed"] is False
+    assert mixed_summary[1]["executed"] is True
+    assert mixed_summary[1]["exit_code"] == 0
+
+    # 4. --json, --list, and single-ref --run remain intact
+    proc_json = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{base}:{head_a},{base}:{head_b}",
+            "--json",
+        ]
+    )
+    assert proc_json.returncode == 0
+    assert json.loads(proc_json.stdout)["git"]["snapshot"] == "multi"
+    proc_list = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{base}:{head_a},{base}:{head_b}",
+            "--list",
+        ]
+    )
+    assert proc_list.returncode == 0
+    assert "tests.test_a" in proc_list.stdout
+    proc_single = _run_cli(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "commit",
+            "--base",
+            base,
+            "--head",
+            head_b,
+            "--run",
+        ]
+    )
+    assert proc_single.returncode == 0
+
+    # 5. unittest framework also executes in each Ref's materialized Tree (not checkout)
+    ut_repo = tmp_path / "ut_repo"
+    ut_repo.mkdir()
+    _git(ut_repo, "init", "-q", "-b", "main")
+    _git(ut_repo, "config", "user.name", "ECI Test")
+    _git(ut_repo, "config", "user.email", "eci@example.invalid")
+    _git(ut_repo, "config", "core.autocrlf", "false")
+    (ut_repo / "src" / "pkg").mkdir(parents=True)
+    (ut_repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ut_repo / "src" / "pkg" / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (ut_repo / "tests").mkdir(parents=True)
+    (ut_repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (ut_repo / "tests" / "test_a.py").write_text(
+        "import unittest\nfrom pkg.a import A\n"
+        "class T(unittest.TestCase):\n    def test_a(self): self.assertEqual(A, 1)\n",
+        encoding="utf-8",
+    )
+    (ut_repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.a"\ndepends_on = []\n',
+        encoding="utf-8",
+    )
+    (ut_repo / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "unittest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_a"]\n',
+        encoding="utf-8",
+    )
+    _git(ut_repo, "add", "-A")
+    _git(ut_repo, "commit", "-qm", "ut base")
+    ut_base = _git(ut_repo, "rev-parse", "HEAD").strip()
+
+    _git(ut_repo, "checkout", "-qb", "ut_fail", ut_base)
+    (ut_repo / "src" / "pkg" / "a.py").write_text("A = 2\n", encoding="utf-8")
+    _git(ut_repo, "add", "-A")
+    _git(ut_repo, "commit", "-qm", "ut fail")
+    ut_fail = _git(ut_repo, "rev-parse", "HEAD").strip()
+
+    _git(ut_repo, "checkout", "-qb", "ut_pass", ut_base)
+    (ut_repo / "src" / "pkg" / "a.py").write_text("A = 1  # ok\n", encoding="utf-8")
+    _git(ut_repo, "add", "-A")
+    _git(ut_repo, "commit", "-qm", "ut pass")
+    ut_pass = _git(ut_repo, "rev-parse", "HEAD").strip()
+
+    proc_ut = _run_cli(
+        [
+            "select",
+            "--root",
+            str(ut_repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{ut_base}:{ut_fail},{ut_base}:{ut_pass}",
+            "--run",
+        ]
+    )
+    assert proc_ut.returncode == 1, proc_ut.stderr
+
+    # 6. Active DATA/PASS prerequisites execute via plan_executor and fail closed if omitted
+    dep_repo = tmp_path / "dep_repo"
+    dep_repo.mkdir()
+    _git(dep_repo, "init", "-q", "-b", "main")
+    _git(dep_repo, "config", "user.name", "ECI Test")
+    _git(dep_repo, "config", "user.email", "eci@example.invalid")
+    _git(dep_repo, "config", "core.autocrlf", "false")
+    (dep_repo / "src" / "pkg").mkdir(parents=True)
+    (dep_repo / "src" / "pkg" / "__init__.py").write_text(
+        "", encoding="utf-8", newline="\n"
+    )
+    (dep_repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1\n", encoding="utf-8", newline="\n"
+    )
+    (dep_repo / "tests").mkdir(parents=True)
+    (dep_repo / "tests" / "test_data.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "def test_generated_data():\n"
+        "    view = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR'])\n"
+        "    assert (view / 'generated' / 'out.txt').read_text(encoding='utf-8') == 'ok\\n'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (dep_repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.a"\ndepends_on = []\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (dep_repo / "ci-hygiene.toml").write_text(
+        'schema_version = 1\nchecks = ["whitespace"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    writer = (
+        "import os; from pathlib import Path; "
+        "p = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']) / 'generated' / 'out.txt'; "
+        "p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b'ok\\n')"
+    )
+    data_sha = hashlib.sha256(b"ok\n").hexdigest()
+    dep_cfg_ok = (
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_data"]\n'
+        "[prerequisite_actions.gen_data]\n"
+        'type = "command"\n'
+        f"argv = {json.dumps([sys.executable, '-c', writer])}\n"
+        "[[dependency_edges]]\n"
+        'producer_ref = { kind = "prerequisite_action", name = "gen_data" }\n'
+        'consumer_ref = { kind = "tests" }\n'
+        'dependency_kind = "data"\n'
+        "requires_pass = true\n"
+        f'output_ref = {{ kind = "file", path = "generated/out.txt", sha256 = "{data_sha}" }}\n'
+    )
+    (dep_repo / "ci-selection.toml").write_text(
+        dep_cfg_ok, encoding="utf-8", newline="\n"
+    )
+    _git(dep_repo, "add", "-A")
+    _git(dep_repo, "commit", "-qm", "dep base")
+    dep_base = _git(dep_repo, "rev-parse", "HEAD").strip()
+
+    _git(dep_repo, "checkout", "-qb", "dep_ok", dep_base)
+    (dep_repo / "src" / "pkg" / "a.py").write_text(
+        "A = 2\n", encoding="utf-8", newline="\n"
+    )
+    _git(dep_repo, "add", "-A")
+    _git(dep_repo, "commit", "-qm", "dep ok")
+    dep_ok = _git(dep_repo, "rev-parse", "HEAD").strip()
+
+    _git(dep_repo, "checkout", "-qb", "dep_fail", dep_base)
+    dep_cfg_fail = (
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_data"]\n'
+        "[prerequisite_actions.gate_fail]\n"
+        'type = "command"\n'
+        f"argv = {json.dumps([sys.executable, '-c', 'import sys; sys.exit(7)'])}\n"
+        "[[dependency_edges]]\n"
+        'producer_ref = { kind = "prerequisite_action", name = "gate_fail" }\n'
+        'consumer_ref = { kind = "tests" }\n'
+        'dependency_kind = "pre_execution_pass"\n'
+        "requires_pass = true\n"
+    )
+    (dep_repo / "ci-selection.toml").write_text(
+        dep_cfg_fail, encoding="utf-8", newline="\n"
+    )
+    (dep_repo / "src" / "pkg" / "a.py").write_text(
+        "A = 3\n", encoding="utf-8", newline="\n"
+    )
+    _git(dep_repo, "add", "-A")
+    _git(dep_repo, "commit", "-qm", "dep pass gate fails")
+    dep_fail = _git(dep_repo, "rev-parse", "HEAD").strip()
+
+    # Passing DATA prerequisite ref runs end-to-end through cli select --mode multi --run
+    proc_dep_ok = _run_cli(
+        [
+            "select",
+            "--root",
+            str(dep_repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{dep_base}:{dep_ok}",
+            "--run",
+        ]
+    )
+    assert proc_dep_ok.returncode == 0, proc_dep_ok.stderr
+    dep_ok_summary = _parse_summary(proc_dep_ok.stderr)
+    assert dep_ok_summary[0]["executed"] is True
+    assert dep_ok_summary[0]["invocation_ref"] is not None
+
+    # Failing PASS prerequisite ref blocks execution and fails CLI
+    proc_dep_fail = _run_cli(
+        [
+            "select",
+            "--root",
+            str(dep_repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{dep_base}:{dep_ok},{dep_base}:{dep_fail}",
+            "--run",
+        ]
+    )
+    assert proc_dep_fail.returncode != 0
+
+    # Calling selection.main directly without plan_executor refuses active prerequisites fail-closed
+    assert (
+        selection.main(
+            [
+                "--root",
+                str(dep_repo),
+                "--mode",
+                "multi",
+                "--refs",
+                f"{dep_base}:{dep_ok}",
+                "--run",
+            ]
+        )
+        == 4
+    )

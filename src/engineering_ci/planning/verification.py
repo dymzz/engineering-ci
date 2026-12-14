@@ -578,6 +578,13 @@ def verify_per_ref_source_handoff(
     expected = plan.get("expected_checks") or {}
     proj_per_ref = expected.get("per_ref") if isinstance(expected, dict) else None
     selection_block = plan.get("selection") or {}
+    if isinstance(selection_block, dict):
+        decision_origin = selection_block.get("decision_origin")
+        if decision_origin is not None and decision_origin not in {
+            "automatic",
+            "explicit",
+        }:
+            raise error_type("decision_origin_unsupported")
     sel_per_ref = (
         selection_block.get("per_ref") if isinstance(selection_block, dict) else None
     )
@@ -1879,6 +1886,12 @@ def _validate_consumer_fields(
         raise error_type("tests_dir_invalid")
     if chosen.get("status") == "blocked" and chosen.get("tests"):
         raise error_type("blocked_plan_has_test_targets")
+    decision_origin = chosen.get("decision_origin")
+    if decision_origin is not None and decision_origin not in {
+        "automatic",
+        "explicit",
+    }:
+        raise error_type("decision_origin_unsupported")
     for key in (
         "snapshot",
         "execution_tree",
@@ -1898,6 +1911,16 @@ def _validate_consumer_fields(
             raise error_type("git_invalid")
     if git.get("snapshot") is not None and git["snapshot"] not in GIT_SNAPSHOTS:
         raise error_type("git_snapshot_unsupported")
+    comp_status = git.get("comparison_status")
+    if comp_status is not None and comp_status not in {
+        "complete",
+        "incomplete",
+        "deleted",
+    }:
+        raise error_type("plan_git_comparison_status_unsupported")
+    del_scope_status = git.get("deleted_scope_status")
+    if del_scope_status is not None and del_scope_status not in {"resolved", "unknown"}:
+        raise error_type("git_deleted_paths_invalid")
     try:
         source_inventory.content_version(git)
     except ValueError as error:
@@ -2279,6 +2302,16 @@ def _observe_plan_comparison(
 ) -> git_source.ChangeSet | None:
     """Replay the snapshot with Git's own comparison and path identities."""
     snapshot = declared.snapshot
+    if snapshot == "index" and (
+        declared.base_tree is not None or declared.baseline_status == "unborn"
+    ):
+        return git_source.changeset(
+            declared.root,
+            base=declared.base_ref or "HEAD",
+            head="HEAD",
+            mode="index",
+            index_file=declared.index_file,
+        )
     base, head = declared.base_commit, declared.head_commit
     if not base or not head:
         return None
@@ -2294,8 +2327,56 @@ def _observe_plan_comparison(
         # A live observation belongs to the actual HEAD/index supplied by root.
         target = "HEAD" if snapshot in {"worktree", "index"} else head
         return git_source.changeset(
-            declared.root, base=base, head=target, mode=snapshot
+            declared.root,
+            base=base,
+            head=target,
+            mode=snapshot,
+            index_file=declared.index_file if snapshot == "index" else None,
         )
+    return None
+
+
+def _check_declared_comparison(
+    declared: git_source.ChangeSet,
+    comparison: git_source.ChangeSet | None,
+    *,
+    error_type: type[ValueError],
+    check_deleted_paths: bool = True,
+) -> str | None:
+    """Compare independently observed Git diff against declared Plan ChangeSet.
+
+    Raises ``error_type("comparison_scope_mismatch")`` when a complete actual
+    comparison on a tree-pinned snapshot (``commit``, ``push``, ``pr_merge``,
+    ``index``) contradicts declared identities, changed paths, or resolved
+    deleted paths. Mutable live ``worktree`` discrepancies return
+    ``"comparison_scope_mismatch"`` (keeping verification ``unverifiable`` while
+    allowing scoped worktree content-binding checks) because post-Plan working
+    tree activity (e.g. ``__pycache__`` or out-of-Plan edits) mutates live diff.
+    Returns an unavailability reason (never raising) when the comparison cannot
+    be observed or deletion scope was legitimately unknown.
+    """
+    if comparison is None or not comparison.complete:
+        return "comparison_scope_unreadable"
+    is_mutable_worktree = declared.snapshot == "worktree"
+    if (
+        comparison.base_commit != declared.base_commit
+        or comparison.base_tree != declared.base_tree
+        or comparison.head_commit != declared.head_commit
+        or comparison.execution_tree != declared.execution_tree
+        or set(comparison.paths) != set(declared.paths)
+    ):
+        if is_mutable_worktree:
+            return "comparison_scope_mismatch"
+        raise error_type("comparison_scope_mismatch")
+    if not check_deleted_paths:
+        return None
+    if declared.deleted_paths_resolved or declared.deleted_paths:
+        if set(comparison.deleted_paths) != set(declared.deleted_paths):
+            if is_mutable_worktree:
+                return "comparison_scope_mismatch"
+            raise error_type("comparison_scope_mismatch")
+    else:
+        return "deleted_paths_unverifiable"
     return None
 
 
@@ -2576,13 +2657,35 @@ def _verify_single_source_decision(
             )
         return decision("unverifiable", reason)
 
-    automatic = (
-        plan.get("schema_version") == PLAN_VERSION
-        and chosen.get("decision_origin") == "automatic"
-    )
+    is_v2 = plan.get("schema_version") == PLAN_VERSION
+    origin = chosen.get("decision_origin")
+    automatic = is_v2 and origin == "automatic"
+    declared: git_source.ChangeSet | None = None
+    comparison: git_source.ChangeSet | None = None
+    comp_unavailable: str | None = None
+
+    if is_v2 and root is not None:
+        declared = planning_view.read_changeset(plan, root, error_type=error_type)
+        if declared.complete:
+            comparison = _observe_plan_comparison(declared)
+            comp_unavailable = _check_declared_comparison(
+                declared,
+                comparison,
+                error_type=error_type,
+                check_deleted_paths=origin != "explicit",
+            )
+        elif (
+            origin != "explicit"
+            and (origin == "automatic" or git.get("comparison_status") == "incomplete")
+            and not chosen.get("escalated")
+            and not chosen.get("full_tests")
+            and chosen.get("status") in {"targeted", "no_changes", "no_tests"}
+        ):
+            raise error_type("comparison_scope_mismatch")
+
     if not automatic:
         has_targets = bool(chosen.get("tests"))
-        if chosen.get("decision_origin") == "explicit" and has_targets:
+        if origin == "explicit":
             return decision("unverifiable", "explicit_selection_unbound")
         if not claims_native:
             if has_targets and not chosen.get("full_tests"):
@@ -2590,7 +2693,8 @@ def _verify_single_source_decision(
             return decision("not_applicable", "no_automatic_replay_obligation")
         if root is None:
             return unavailable("root_unavailable")
-        declared = planning_view.read_changeset(plan, root, error_type=error_type)
+        if declared is None:
+            declared = planning_view.read_changeset(plan, root, error_type=error_type)
         observed = planning_scope.observe_tach_impact_graph(
             root,
             tach.get("path") or "tach.toml",
@@ -2612,21 +2716,12 @@ def _verify_single_source_decision(
 
     if root is None:
         return unavailable("root_unavailable")
-    declared = planning_view.read_changeset(plan, root, error_type=error_type)
+    assert declared is not None
     if not declared.complete:
         return unavailable("changeset_incomplete")
-    comparison = _observe_plan_comparison(declared)
-    if comparison is None or not comparison.complete:
-        return unavailable("comparison_scope_unreadable")
-    if (
-        comparison.base_commit != declared.base_commit
-        or comparison.head_commit != declared.head_commit
-        or comparison.execution_tree != declared.execution_tree
-        or set(comparison.paths) != set(declared.paths)
-        or set(comparison.deleted_paths) != set(declared.deleted_paths)
-        or comparison.deleted_paths_resolved != declared.deleted_paths_resolved
-    ):
-        return unavailable("comparison_scope_mismatch")
+    if comp_unavailable is not None:
+        return unavailable(comp_unavailable)
+    assert comparison is not None
 
     with ExitStack() as resources:
         source = Path(root)
