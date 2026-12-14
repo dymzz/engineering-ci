@@ -1988,10 +1988,53 @@ def test_p1_2_in_repo_policy_mismatch_blocks_ref_and_prevents_complete(repo):
     assert raised.value.code == "expected_per_ref_status_invalid"
 
 
+def _prepare_two_ref_push_plan(
+    path: Path,
+    profile: dict,
+    ref_mutations: list[tuple[str, object]],
+    *,
+    config_rel: str = "ci-selection.toml",
+):
+    """Prepare a two-ref push repo, bind an EffectiveProfile, and produce a real Plan."""
+    config_path = path / config_rel
+    if config_rel != "ci-selection.toml":
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            (path / "ci-selection.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (path / "ci-selection.toml").unlink()
+    cfg = _attach_effective_profile_policy(config_path, profile)
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", f"prepare push profile at {config_rel}")
+    base = run(path, "rev-parse", "HEAD").strip()
+
+    updates = []
+    for ref_name, mutate in ref_mutations:
+        run(path, "checkout", "-q", base)
+        mutate(path)
+        run(path, "add", "-A")
+        run(path, "commit", "-q", "-m", ref_name)
+        head_commit = run(path, "rev-parse", "HEAD").strip()
+        updates.append((ref_name, head_commit, ref_name, base))
+
+    run(path, "checkout", "-q", base)
+    multi = selection.changeset_multi(path, updates)
+    sel = selection.select(multi, cfg, root=path)
+    p = selection.plan(
+        sel,
+        config=cfg,
+        config_path=config_path,
+        root=path,
+        effective_profile=profile,
+    )
+    return p, config_path
+
+
 def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(
     repo, tmp_path, git_tree_export
 ):
-    path, base = repo
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -1999,48 +2042,31 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(
         targets=["refs/heads/alpha", "refs/heads/beta"],
         declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
     )
-    cfg = _attach_effective_profile_policy(path, profile)
-    run(path, "add", "ci-selection.toml")
-    run(path, "commit", "-q", "-m", "attach effective profile")
-    base = run(path, "rev-parse", "HEAD").strip()
 
-    (path / "src/pkg/sub.py").write_text("VALUE = 301\n", encoding="utf-8")
-    (path / "tests/test_alpha.py").write_text(
-        "def test_alpha():\n    assert True\n", encoding="utf-8"
-    )
-    (path / "tach.toml").write_text(
-        (path / "tach.toml").read_text(encoding="utf-8")
-        + '\n[[modules]]\npath = "pkg.alpha"\ndepends_on = []\n',
-        encoding="utf-8",
-    )
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "alpha")
-    alpha_commit = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_alpha(repo_path: Path) -> None:
+        (repo_path / "src/pkg/sub.py").write_text("VALUE = 301\n", encoding="utf-8")
+        (repo_path / "tests/test_alpha.py").write_text(
+            "def test_alpha():\n    assert True\n", encoding="utf-8"
+        )
+        (repo_path / "tach.toml").write_text(
+            (repo_path / "tach.toml").read_text(encoding="utf-8")
+            + '\n[[modules]]\npath = "pkg.alpha"\ndepends_on = []\n',
+            encoding="utf-8",
+        )
 
-    run(path, "checkout", "-q", base)
-    (path / "docs/beta.md").write_text("# beta\n", encoding="utf-8")
-    (path / "tests/test_beta.py").write_text(
-        "def test_beta():\n    assert True\n", encoding="utf-8"
-    )
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "beta")
-    beta_commit = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_beta(repo_path: Path) -> None:
+        (repo_path / "docs/beta.md").write_text("# beta\n", encoding="utf-8")
+        (repo_path / "tests/test_beta.py").write_text(
+            "def test_beta():\n    assert True\n", encoding="utf-8"
+        )
 
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, _config_path = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/alpha", alpha_commit, "refs/heads/alpha", base),
-            ("refs/heads/beta", beta_commit, "refs/heads/beta", base),
+            ("refs/heads/alpha", _mutate_alpha),
+            ("refs/heads/beta", _mutate_beta),
         ],
-    )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=path / "ci-selection.toml",
-        root=path,
-        effective_profile=profile,
     )
     plan_contract.validate(p)
 
@@ -2359,15 +2385,7 @@ def test_p1_1_config_identity_rejects_unbacked_in_memory_policy(repo, tmp_path):
 
 
 def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
-    path, base = repo
-    nested_dir = path / ".ci"
-    nested_dir.mkdir()
-    nested_cfg = nested_dir / "ci-selection.toml"
-    nested_cfg.write_text(
-        (path / "ci-selection.toml").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    (path / "ci-selection.toml").unlink()
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -2397,41 +2415,28 @@ def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
             "unittest",
         ],
     )
-    cfg = _attach_effective_profile_policy(nested_cfg, profile)
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "move selection config to .ci")
-    base = run(path, "rev-parse", "HEAD").strip()
 
-    (path / "src/pkg/sub.py").write_text("VALUE = 501\n", encoding="utf-8")
-    (path / "tests/test_nested_one.py").write_text(
-        "def test_nested_one():\n    assert True\n", encoding="utf-8"
-    )
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "nested-ref-one")
-    commit_one = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_one(repo_path: Path) -> None:
+        (repo_path / "src/pkg/sub.py").write_text("VALUE = 501\n", encoding="utf-8")
+        (repo_path / "tests/test_nested_one.py").write_text(
+            "def test_nested_one():\n    assert True\n", encoding="utf-8"
+        )
 
-    run(path, "checkout", "-q", base)
-    (path / "docs/nested_two.md").write_text("# nested two\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "nested-ref-two")
-    commit_two = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_two(repo_path: Path) -> None:
+        (repo_path / "docs/nested_two.md").write_text(
+            "# nested two\n", encoding="utf-8"
+        )
 
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, nested_cfg = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/nested-one", commit_one, "refs/heads/nested-one", base),
-            ("refs/heads/nested-two", commit_two, "refs/heads/nested-two", base),
+            ("refs/heads/nested-one", _mutate_one),
+            ("refs/heads/nested-two", _mutate_two),
         ],
+        config_rel=".ci/ci-selection.toml",
     )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=nested_cfg,
-        root=path,
-        effective_profile=profile,
-    )
+    nested_dir = nested_cfg.parent
     assert p["inputs"]["config"]["policy_scope"] == "repo_target_tree"
     assert Path(p["inputs"]["config"]["path"]) == nested_cfg.resolve()
     assert Path(p["git"]["repo_root"]) == path.resolve()
@@ -2464,15 +2469,7 @@ def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
 def test_p1_inaccessible_odb_or_missing_target_object_requires_materialized_handoff_or_refuses(
     repo, tmp_path, git_tree_export
 ):
-    path, base = repo
-    nested_dir = path / ".ci"
-    nested_dir.mkdir()
-    nested_cfg = nested_dir / "ci-selection.toml"
-    nested_cfg.write_text(
-        (path / "ci-selection.toml").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    (path / "ci-selection.toml").unlink()
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -2480,37 +2477,21 @@ def test_p1_inaccessible_odb_or_missing_target_object_requires_materialized_hand
         targets=["refs/heads/obj-one", "refs/heads/obj-two"],
         declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
     )
-    cfg = _attach_effective_profile_policy(nested_cfg, profile)
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "nested cfg for inaccessible ODB test")
-    base = run(path, "rev-parse", "HEAD").strip()
 
-    (path / "src/pkg/sub.py").write_text("VALUE = 601\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "obj-one")
-    commit_one = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_one(repo_path: Path) -> None:
+        (repo_path / "src/pkg/sub.py").write_text("VALUE = 601\n", encoding="utf-8")
 
-    run(path, "checkout", "-q", base)
-    (path / "docs/obj_two.md").write_text("# obj two\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "obj-two")
-    commit_two = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_two(repo_path: Path) -> None:
+        (repo_path / "docs/obj_two.md").write_text("# obj two\n", encoding="utf-8")
 
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, _nested_cfg = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/obj-one", commit_one, "refs/heads/obj-one", base),
-            ("refs/heads/obj-two", commit_two, "refs/heads/obj-two", base),
+            ("refs/heads/obj-one", _mutate_one),
+            ("refs/heads/obj-two", _mutate_two),
         ],
-    )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=nested_cfg,
-        root=path,
-        effective_profile=profile,
+        config_rel=".ci/ci-selection.toml",
     )
     tree_one = p["git"]["references"][0]["tree"]
     tree_two = p["git"]["references"][1]["tree"]

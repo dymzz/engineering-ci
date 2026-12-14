@@ -3448,3 +3448,337 @@ def test_group_a_real_locked_tach_0353_on_git_tree_vs_live_worktree(tmp_path):
         sel.impact_graph.file_graph_digest
     )
     plan_contract.validate(plan_payload, root=repo, tach_executable=tach_cmd)
+
+
+def test_a3_n01_tach_version_probe_facts_and_consumer_semantics(tmp_path):
+    """A3-N01: version probe preserves argv/exit/stderr/version without breaking verifier semantics."""
+    repo = tmp_path / "repo"
+    base = _init_git_repo(repo)
+    (repo / "src" / "pkg" / "core.py").write_text("VALUE = 99\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "update core for a3-n01")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    tree = _git(repo, "rev-parse", f"{head}^{{tree}}").strip()
+
+    expected_version_argv = (*planning_scope.LOCKED_TACH_ARGV, "--version")
+    expected_map_argv = tuple(
+        native_checks.tach_map_argv(planning_scope.LOCKED_TACH_ARGV, "tach.toml") or ()
+    )
+    valid_map_bytes = json.dumps({"src/pkg/core.py": ["src/pkg/app.py"]}).encode(
+        "utf-8"
+    )
+    lock_tail = "error: Could not acquire lock\n"
+    long_lock_stderr = (b"x" * 1200) + lock_tail.encode("utf-8")
+
+    # 1. Real nonexistent executable (real subprocess launch, no runner double)
+    missing_bin = "definitely-missing-tach-binary-a3n01"
+    obs_missing = planning_scope.observe_tach_impact_graph(
+        repo,
+        "tach.toml",
+        tree=tree,
+        use_native_cli=True,
+        tach_executable=missing_bin,
+    )
+    assert obs_missing.status == "native_tach_failed"
+    assert obs_missing.native_tach_status == "unavailable"
+    assert obs_missing.reason == "tach_cli_unavailable"
+    assert obs_missing.tool_version is None
+    assert obs_missing.native_argv == (missing_bin, "--version")
+    assert obs_missing.native_exit_code is None
+    assert obs_missing.native_stdout_sha256 is None
+    assert obs_missing.native_stderr
+
+    # 2-5. Controlled probe failure modes: each invokes probe once and never starts Map
+    def _make_probe_failure_runner(mode: str, calls: list[list[str]]):
+        def _runner(argv: list[str], cwd: Path):
+            calls.append(list(argv))
+            if mode == "oserror":
+                raise OSError("exec format error: simulated launch failure")
+            if mode == "rc2":
+                return subprocess.CompletedProcess(
+                    argv, 2, stdout=b"", stderr=long_lock_stderr
+                )
+            if mode == "unparseable":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=b"tach dev-snapshot\n",
+                    stderr=b"note: no semver\n",
+                )
+            if mode == "wrong_version":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="tach 0.34.0\n", stderr=""
+                )
+            raise AssertionError(f"unexpected mode: {mode}")
+
+        return _runner
+
+    probe_cases = [
+        ("oserror", "unavailable", "tach_cli_error", None, None, "exec format error"),
+        ("rc2", "unavailable", "tach_version_probe_exit_2", None, 2, lock_tail),
+        (
+            "unparseable",
+            "version_mismatch",
+            "tach_version_unparseable",
+            None,
+            0,
+            "note: no semver\n",
+        ),
+        (
+            "wrong_version",
+            "version_mismatch",
+            "tach_version_mismatch",
+            "0.34.0",
+            0,
+            None,
+        ),
+    ]
+    for (
+        mode,
+        exp_native_status,
+        exp_reason,
+        exp_ver,
+        exp_rc,
+        exp_err_sub,
+    ) in probe_cases:
+        calls: list[list[str]] = []
+        obs = planning_scope.observe_tach_impact_graph(
+            repo,
+            "tach.toml",
+            tree=tree,
+            use_native_cli=True,
+            runner=_make_probe_failure_runner(mode, calls),
+        )
+        assert calls == [list(expected_version_argv)]
+        assert obs.status == "native_tach_failed"
+        assert obs.native_tach_status == exp_native_status
+        assert obs.reason == exp_reason
+        assert obs.tool_version == exp_ver
+        assert obs.native_argv == expected_version_argv
+        assert obs.native_exit_code == exp_rc
+        assert obs.native_stdout_sha256 is None
+        if exp_err_sub is None:
+            assert obs.native_stderr is None
+        else:
+            assert obs.native_stderr is not None
+            assert len(obs.native_stderr) <= 1024
+            assert exp_err_sub in obs.native_stderr
+            if mode == "rc2":
+                assert len(obs.native_stderr) == 1024
+                assert obs.native_stderr.endswith(lock_tail)
+
+    # 6. Locked version success (bytes payload): exactly 1 probe + 1 Map, Map facts preserved
+    good_calls: list[list[str]] = []
+
+    def _good_runner(argv: list[str], cwd: Path):
+        good_calls.append(list(argv))
+        if "--version" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=f"tach {planning_scope.LOCKED_TACH_VERSION}\n".encode(),
+                stderr=b"",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout=valid_map_bytes, stderr=b"")
+
+    obs_ok = planning_scope.observe_tach_impact_graph(
+        repo, "tach.toml", tree=tree, use_native_cli=True, runner=_good_runner
+    )
+    assert good_calls == [list(expected_version_argv), list(expected_map_argv)]
+    assert obs_ok.status == "native_tach"
+    assert obs_ok.native_tach_status == "observed"
+    assert obs_ok.tool_version == planning_scope.LOCKED_TACH_VERSION
+    assert obs_ok.native_argv == expected_map_argv
+    assert obs_ok.native_exit_code == 0
+    assert obs_ok.native_stdout_sha256 is not None
+    assert obs_ok.file_graph_digest is not None
+
+    # 7. Plan failure projection preserves exact probe stage facts without running Map
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    cs = selection.changeset(repo, base=base, head=head, mode="commit")
+    plan_fail_calls: list[list[str]] = []
+    sel_fail = selection.select(
+        cs,
+        cfg,
+        root=repo,
+        use_native_tach=True,
+        tach_runner=_make_probe_failure_runner("rc2", plan_fail_calls),
+    )
+    failed_plan = selection.plan(
+        sel_fail,
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        use_native_tach=True,
+        tach_runner=_make_probe_failure_runner("rc2", plan_fail_calls),
+    )
+    assert plan_fail_calls == [list(expected_version_argv)]
+    tach_in_fail = failed_plan["inputs"]["tach"]
+    assert tach_in_fail["graph_status"] == "native_tach_failed"
+    assert tach_in_fail["native_tach_status"] == "unavailable"
+    assert tach_in_fail["reason"] == "tach_version_probe_exit_2"
+    assert tach_in_fail["tool_version"] is None
+    assert tach_in_fail["native_argv"] == list(expected_version_argv)
+    assert tach_in_fail["native_exit_code"] == 2
+    assert tach_in_fail["native_stderr"].endswith(lock_tail)
+
+    # 8. Consumer verification on a genuine valid native Plan + CI Plan Bundle
+    bundle_dir = tmp_path / "ci-plan-bundle"
+    good_calls.clear()
+    composed = cli_dispatch.compose_ci_plan(
+        repo,
+        cs,
+        event="pull_request",
+        requested_base=base,
+        requested_head=head,
+        bundle_dir=bundle_dir,
+        run_id="a3-n01-run",
+        run_attempt="1",
+        use_native_tach=True,
+        tach_runner=_good_runner,
+    )
+    valid_plan = composed["plan"]
+    assert valid_plan is not None
+    assert valid_plan["inputs"]["tach"]["graph_status"] == "native_tach"
+
+    # 8a. Locked runner verifies both verify_plan_projection and read_ci_plan_bundle
+    good_calls.clear()
+    ver_ok = planning_verification.verify_plan_projection(
+        valid_plan, root=repo, tach_runner=_good_runner
+    )
+    assert good_calls == [list(expected_version_argv), list(expected_map_argv)]
+    assert ver_ok["status"] == "verified"
+    assert ver_ok["tach_graph_verification"] == {"status": "verified", "reason": None}
+
+    good_calls.clear()
+    bundle_ok = cli_dispatch.read_ci_plan_bundle(
+        bundle_dir,
+        expected_event="pull_request",
+        expected_base_sha=base,
+        expected_head_sha=head,
+        expected_tree=tree,
+        expected_run_id="a3-n01-run",
+        expected_run_attempt="1",
+        verify_plan=True,
+        root=repo,
+        tach_runner=_good_runner,
+    )
+    assert good_calls == [list(expected_version_argv), list(expected_map_argv)]
+    assert bundle_ok["plan_verification"]["status"] == "verified"
+    assert bundle_ok["plan_verification"]["tach_graph_verification"] == {
+        "status": "verified",
+        "reason": None,
+    }
+
+    # 8b. All probe failures project to unverifiable (never tach_graph_observation_mismatch)
+    ver_missing = planning_verification.verify_plan_projection(
+        valid_plan, root=repo, tach_executable=missing_bin
+    )
+    assert ver_missing["status"] == "unverifiable"
+    assert ver_missing["reason"] == "tach_cli_unavailable"
+    assert ver_missing["tach_graph_verification"] == {
+        "status": "unverifiable",
+        "reason": "tach_cli_unavailable",
+    }
+    bundle_missing = cli_dispatch.read_ci_plan_bundle(
+        bundle_dir,
+        expected_event="pull_request",
+        expected_base_sha=base,
+        expected_head_sha=head,
+        expected_tree=tree,
+        verify_plan=True,
+        root=repo,
+        tach_executable=missing_bin,
+    )
+    assert bundle_missing["plan_verification"]["status"] == "unverifiable"
+    assert bundle_missing["plan_verification"]["reason"] == "tach_cli_unavailable"
+    assert bundle_missing["plan_verification"]["tach_graph_verification"] == {
+        "status": "unverifiable",
+        "reason": "tach_cli_unavailable",
+    }
+
+    for mode, _exp_ns, exp_reason, _exp_ver, _exp_rc, _exp_err in probe_cases:
+        v_calls: list[list[str]] = []
+        ver_probe = planning_verification.verify_plan_projection(
+            valid_plan,
+            root=repo,
+            tach_runner=_make_probe_failure_runner(mode, v_calls),
+        )
+        assert v_calls == [list(expected_version_argv)]
+        assert ver_probe["status"] == "unverifiable"
+        assert ver_probe["reason"] == exp_reason
+        assert ver_probe["tach_graph_verification"] == {
+            "status": "unverifiable",
+            "reason": exp_reason,
+        }
+
+        b_calls: list[list[str]] = []
+        bundle_probe = cli_dispatch.read_ci_plan_bundle(
+            bundle_dir,
+            expected_event="pull_request",
+            expected_base_sha=base,
+            expected_head_sha=head,
+            expected_tree=tree,
+            verify_plan=True,
+            root=repo,
+            tach_runner=_make_probe_failure_runner(mode, b_calls),
+        )
+        assert b_calls == [list(expected_version_argv)]
+        assert bundle_probe["plan_verification"]["status"] == "unverifiable"
+        assert bundle_probe["plan_verification"]["reason"] == exp_reason
+        assert bundle_probe["plan_verification"]["tach_graph_verification"] == {
+            "status": "unverifiable",
+            "reason": exp_reason,
+        }
+
+    # 8c. Actual Map failures and graph mismatches MUST STILL raise fail-closed errors
+    def _map_fail_runner(map_kind: str):
+        def _runner(argv: list[str], cwd: Path):
+            if "--version" in argv:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=f"tach {planning_scope.LOCKED_TACH_VERSION}\n",
+                    stderr="",
+                )
+            if map_kind == "exit1":
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout=b"", stderr=b"map failed"
+                )
+            if map_kind == "invalid_json":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b"{not-json", stderr=b""
+                )
+            if map_kind == "different_graph":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"src/pkg/core.py": []}).encode("utf-8"),
+                    stderr=b"",
+                )
+            raise AssertionError(map_kind)
+
+        return _runner
+
+    for map_kind, expected_exc in (
+        ("exit1", "tach_graph_observation_mismatch"),
+        ("invalid_json", "tach_graph_observation_mismatch"),
+        ("different_graph", "tach_graph_digest_mismatch"),
+    ):
+        with pytest.raises(
+            planning_verification.PlanVerificationError, match=expected_exc
+        ):
+            planning_verification.verify_plan_projection(
+                valid_plan, root=repo, tach_runner=_map_fail_runner(map_kind)
+            )
+        with pytest.raises(cli_dispatch.DispatchError, match=expected_exc):
+            cli_dispatch.read_ci_plan_bundle(
+                bundle_dir,
+                expected_event="pull_request",
+                expected_base_sha=base,
+                expected_head_sha=head,
+                expected_tree=tree,
+                verify_plan=True,
+                root=repo,
+                tach_runner=_map_fail_runner(map_kind),
+            )

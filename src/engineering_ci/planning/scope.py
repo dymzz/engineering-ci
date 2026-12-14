@@ -859,34 +859,114 @@ LOCKED_TACH_VERSION = native_checks.LOCKED_TACH_VERSION
 LOCKED_TACH_ARGV = native_checks.LOCKED_TACH_ARGV
 
 
+@dataclass(frozen=True, slots=True)
+class _TachVersionProbe:
+    version: str | None
+    native_status: str
+    reason: str | None
+    argv: tuple[str, ...]
+    exit_code: int | None = None
+    stderr: str | None = None
+
+
+def _decode_process_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _trim_process_stderr(raw: Any, *, limit: int = 1024) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw[-limit:].decode("utf-8", errors="replace") or None
+    return str(raw)[-limit:] or None
+
+
 def _probe_tach_version(
     cmd_prefix: Sequence[str],
     cwd: Path,
     runner: Callable[..., Any] | None,
-) -> str | None:
-    version_argv = [*cmd_prefix, "--version"]
+) -> _TachVersionProbe:
+    version_argv = (*cmd_prefix, "--version")
     try:
         if runner is not None:
-            res = runner(version_argv, cwd)
+            res = runner(list(version_argv), cwd)
         else:
             res = subprocess.run(
-                version_argv,
+                list(version_argv),
                 cwd=cwd,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 check=False,
             )
-    except OSError:
-        return None
-    if getattr(res, "returncode", None) != 0:
-        return None
-    raw_out = (
-        (getattr(res, "stdout", "") or "") + " " + (getattr(res, "stderr", "") or "")
-    )
+    except FileNotFoundError as error:
+        return _TachVersionProbe(
+            version=None,
+            native_status="unavailable",
+            reason="tach_cli_unavailable",
+            argv=version_argv,
+            exit_code=None,
+            stderr=str(error)[:1024] or None,
+        )
+    except OSError as error:
+        return _TachVersionProbe(
+            version=None,
+            native_status="unavailable",
+            reason="tach_cli_error",
+            argv=version_argv,
+            exit_code=None,
+            stderr=str(error)[:1024] or None,
+        )
+    raw_exit = getattr(res, "returncode", None)
+    exit_code = raw_exit if type(raw_exit) is int else None
+    raw_stdout = getattr(res, "stdout", None)
+    raw_stderr = getattr(res, "stderr", None)
+    stderr = _trim_process_stderr(raw_stderr)
+    if exit_code != 0:
+        probe_reason = (
+            f"tach_version_probe_exit_{exit_code}"
+            if exit_code is not None
+            else "tach_cli_error"
+        )
+        return _TachVersionProbe(
+            version=None,
+            native_status="unavailable",
+            reason=probe_reason,
+            argv=version_argv,
+            exit_code=exit_code,
+            stderr=stderr,
+        )
+    raw_out = _decode_process_text(raw_stdout) + " " + _decode_process_text(raw_stderr)
     match = _TACH_VERSION_RE.search(raw_out)
-    return match.group(1) if match else None
+    if match is None:
+        return _TachVersionProbe(
+            version=None,
+            native_status="version_mismatch",
+            reason="tach_version_unparseable",
+            argv=version_argv,
+            exit_code=0,
+            stderr=stderr,
+        )
+    version = match.group(1)
+    if version != LOCKED_TACH_VERSION:
+        return _TachVersionProbe(
+            version=version,
+            native_status="version_mismatch",
+            reason="tach_version_mismatch",
+            argv=version_argv,
+            exit_code=0,
+            stderr=stderr,
+        )
+    return _TachVersionProbe(
+        version=version,
+        native_status="observed",
+        reason=None,
+        argv=version_argv,
+        exit_code=0,
+        stderr=stderr,
+    )
 
 
 def observe_tach_impact_graph(
@@ -1017,12 +1097,17 @@ def observe_tach_impact_graph(
                 status = "native_tach_failed"
                 native_status = "config_path_unsupported"
                 return
-            tool_version = _probe_tach_version(cmd_prefix, run_cwd, runner)
-            if tool_version != LOCKED_TACH_VERSION:
+            probe = _probe_tach_version(cmd_prefix, run_cwd, runner)
+            if probe.native_status != "observed":
                 status = "native_tach_failed"
-                native_status = "version_mismatch"
-                reason = "tach_version_mismatch"
+                native_status = probe.native_status
+                reason = probe.reason
+                tool_version = probe.version
+                native_argv = probe.argv
+                native_exit_code = probe.exit_code
+                native_stderr = probe.stderr
                 return
+            tool_version = probe.version
             argv = native_checks.tach_map_argv(cmd_prefix, rel)
             if argv is None:
                 status = "native_tach_failed"
@@ -1040,16 +1125,17 @@ def observe_tach_impact_graph(
                         capture_output=True,
                         check=False,
                     )
-            except FileNotFoundError:
+            except FileNotFoundError as error:
                 status = "native_tach_failed"
                 native_status = "unavailable"
                 reason = "tach_cli_unavailable"
+                native_stderr = str(error)[:1024] or None
                 return
             except OSError as error:
                 status = "native_tach_failed"
                 native_status = "failed"
                 reason = "tach_cli_error"
-                native_stderr = str(error)[:1024]
+                native_stderr = str(error)[:1024] or None
                 return
             native_exit_code = getattr(res, "returncode", None)
             raw_stdout = getattr(res, "stdout", b"") or b""
@@ -1060,13 +1146,7 @@ def observe_tach_impact_graph(
             native_stdout_sha256 = (
                 "sha256:" + hashlib.sha256(raw_stdout_bytes).hexdigest()
             )
-            raw_stderr = getattr(res, "stderr", b"") or b""
-            if isinstance(raw_stderr, bytes):
-                native_stderr = (
-                    raw_stderr[-1024:].decode("utf-8", errors="replace") or None
-                )
-            else:
-                native_stderr = str(raw_stderr)[-1024:] or None
+            native_stderr = _trim_process_stderr(getattr(res, "stderr", b""))
             if native_exit_code == 0:
                 try:
                     raw_stdout_text = raw_stdout_bytes.decode("utf-8")
