@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -1337,6 +1338,8 @@ def run_tests(
     observe_source=None,
     extra_env=None,
     delivered_outputs=(),
+    report_root=None,
+    report_directory=None,
     _already_materialized=False,
 ):
     """Run selected targets with their native framework; return the native exit."""
@@ -1450,27 +1453,45 @@ def run_tests(
                 print(f"execution refused: {error.code}", file=sys.stderr)
                 return 4
 
-            report_directory = None
-            if checkout != root or (
-                _already_materialized and source_checkout is not None
+            resolved_report_dir = (
+                Path(report_directory).resolve()
+                if report_directory is not None
+                else None
+            )
+            if resolved_report_dir is None and (
+                checkout != root
+                or report_root is not None
+                or (_already_materialized and source_checkout is not None)
             ):
                 report_anchor = (
-                    Path(source_checkout).resolve()
-                    if _already_materialized and source_checkout is not None
-                    else root
+                    Path(report_root).resolve()
+                    if report_root is not None
+                    else (
+                        Path(source_checkout).resolve()
+                        if _already_materialized and source_checkout is not None
+                        else root
+                    )
                 )
                 if directory := environment.get("ECI_PYTEST_REPORT_DIRECTORY"):
-                    report_directory = (report_anchor / directory).resolve()
-                elif managed:
-                    report_directory = (
+                    resolved_report_dir = (report_anchor / directory).resolve()
+                elif (
+                    managed or (checkout / "tests" / "_eci_pytest_report.py").is_file()
+                ):
+                    resolved_report_dir = (
                         report_anchor / ".artifacts" / "pytest" / uuid4().hex
                     )
 
             arguments = ["-q"]
             if full_suite and (checkout / "tests" / "_eci_pytest_scope.py").is_file():
                 arguments.append("--full-suite")
-            if junit_path is not None:
-                arguments.append(f"--junitxml={Path(junit_path).resolve()}")
+            resolved_junit = (
+                Path(junit_path).resolve() if junit_path is not None else None
+            )
+            if resolved_junit is not None:
+                resolved_junit.parent.mkdir(parents=True, exist_ok=True)
+                if resolved_junit.exists():
+                    resolved_junit.unlink()
+                arguments.append(f"--junitxml={resolved_junit}")
             exit_code = run_pytest(
                 [*arguments, *native_targets],
                 python=executable,
@@ -1483,8 +1504,8 @@ def run_tests(
                 source_kind=source_kind,
                 targets=modules,
                 full_suite=full_suite,
-                junit_path=junit_path,
-                report_directory=report_directory,
+                junit_path=resolved_junit,
+                report_directory=resolved_report_dir,
             )
             if capture is not None:
                 capture["bound_targets"] = [
@@ -1502,13 +1523,25 @@ def run_tests(
                     }
                     for item in target_bindings
                 ]
+            launch_rec = capture.get("launch") if capture is not None else None
+            launch_refused = (
+                isinstance(launch_rec, dict) and launch_rec.get("status") == "refused"
+            )
             if (
                 capture is not None
-                and report_directory is not None
-                and f"dir={report_directory}" in capture.get("stdout", "")
-                and (report_directory / "summary.json").is_file()
+                and resolved_junit is not None
+                and resolved_junit.is_file()
+                and not launch_refused
             ):
-                capture["pytest_report_directory"] = str(report_directory)
+                capture["junit_written"] = str(resolved_junit)
+            if (
+                capture is not None
+                and resolved_report_dir is not None
+                and not launch_refused
+                and (resolved_report_dir / "summary.json").is_file()
+                and (resolved_report_dir / "metadata.json").is_file()
+            ):
+                capture["pytest_report_directory"] = str(resolved_report_dir)
         else:
             existing = environment.get("PYTHONPATH")
             source = str((checkout / src_root).resolve())
@@ -1545,9 +1578,7 @@ def _print(value):
     sys.stdout.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def _ref_junit_path(junit_path: Path | None, idx: int, ref: dict) -> Path | None:
-    if junit_path is None:
-        return None
+def _ref_scope_tag(idx: int, ref: dict) -> str:
     scope_seed = json.dumps(
         {
             "index": idx,
@@ -1561,7 +1592,13 @@ def _ref_junit_path(junit_path: Path | None, idx: int, ref: dict) -> Path | None
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    tag = hashlib.sha256(scope_seed).hexdigest()[:12]
+    return hashlib.sha256(scope_seed).hexdigest()[:12]
+
+
+def _ref_junit_path(junit_path: Path | None, idx: int, ref: dict) -> Path | None:
+    if junit_path is None:
+        return None
+    tag = _ref_scope_tag(idx, ref)
     resolved = Path(junit_path).resolve()
     if resolved.suffix.lower() == ".xml":
         target = resolved.with_name(f"{resolved.stem}-{idx:02d}-{tag}{resolved.suffix}")
@@ -1569,6 +1606,122 @@ def _ref_junit_path(junit_path: Path | None, idx: int, ref: dict) -> Path | None
         target = resolved / f"{idx:02d}-{tag}.xml"
     target.parent.mkdir(parents=True, exist_ok=True)
     return target
+
+
+def _ref_report_directory(
+    report_root: Path, env_report_dir: str | None, idx: int, ref: dict
+) -> Path | None:
+    if not env_report_dir:
+        return None
+    raw = Path(env_report_dir)
+    base_dir = raw.resolve() if raw.is_absolute() else (report_root / raw).resolve()
+    tag = _ref_scope_tag(idx, ref)
+    candidate = base_dir / f"ref-{idx:02d}-{tag}"
+    if candidate.exists():
+        candidate = base_dir / f"ref-{idx:02d}-{tag}-{uuid4().hex[:8]}"
+    return candidate
+
+
+def _resolve_target_ref_config_for_baseline(
+    root: Path,
+    after: str | None,
+    config_path: Path,
+) -> Config | None:
+    """Load Selection config from the target commit (or explicit external config)."""
+    resolved_root = root.resolve()
+    resolved_cfg = config_path.resolve()
+    if not resolved_cfg.is_relative_to(resolved_root):
+        try:
+            return load_config(resolved_cfg)
+        except SelectionError:
+            return None
+    if not after or git_source.is_zero_oid(after):
+        return None
+    head = git_source.resolve_commit(resolved_root, after)
+    if not head:
+        return None
+    rel_posix = resolved_cfg.relative_to(resolved_root).as_posix()
+    raw = git_source.run_git_bytes(resolved_root, "show", f"{head}:{rel_posix}")
+    if raw.returncode != 0:
+        return None
+    try:
+        return _parse_config_bytes(raw.stdout)
+    except SelectionError:
+        return None
+
+
+def _attach_per_ref_new_baselines(
+    root: Path,
+    refs: Sequence,
+    config_path: Path,
+    *,
+    explicit_baseline: str | None = None,
+) -> list[dict]:
+    """Attach each newly created Ref's own target-commit baseline before diffing."""
+    attached: list[dict] = []
+    for item in refs:
+        entry = git_source._normalize_push_ref(item, explicit_baseline)
+        before, after = entry.get("before"), entry.get("after")
+        if (
+            not explicit_baseline
+            and before
+            and git_source.is_zero_oid(before)
+            and after
+            and not git_source.is_zero_oid(after)
+        ):
+            target_cfg = _resolve_target_ref_config_for_baseline(
+                root, after, config_path
+            )
+            entry = {
+                **entry,
+                "new_ref_baseline": resolve_new_ref_baseline(
+                    target_cfg,
+                    remote_ref=entry.get("remote_ref"),
+                    local_ref=entry.get("local_ref"),
+                    explicit_baseline=None,
+                ),
+            }
+        attached.append(entry)
+    return attached
+
+
+def _multi_ref_entry(
+    *,
+    idx: int,
+    ref_name: str,
+    ref_action: str,
+    ref_before: str | None,
+    ref_after: str | None,
+    tree: str | None,
+    status: str,
+    executed: bool,
+    tests_executed: bool,
+    tests_status: str,
+    tests_exit_code: int | None,
+    prerequisites_executed: bool,
+    exit_code: int | None,
+    junit_path: str | None,
+    execution_ref: str | None,
+    pytest_report_directory: str | None,
+) -> dict:
+    return {
+        "index": idx,
+        "ref": ref_name,
+        "ref_action": ref_action,
+        "before": ref_before,
+        "after": ref_after,
+        "tree": tree,
+        "status": status,
+        "executed": executed,
+        "tests_executed": tests_executed,
+        "tests_status": tests_status,
+        "tests_exit_code": tests_exit_code,
+        "prerequisites_executed": prerequisites_executed,
+        "exit_code": exit_code,
+        "junit_path": junit_path,
+        "execution_ref": execution_ref,
+        "pytest_report_directory": pytest_report_directory,
+    }
 
 
 def _run_multi_ref_selection(
@@ -1594,6 +1747,7 @@ def _run_multi_ref_selection(
         if resolved_cfg.is_relative_to(resolved_root)
         else None
     )
+    env_report_dir = os.environ.get("ECI_PYTEST_REPORT_DIRECTORY")
     results: list[dict] = []
     for idx, ref in enumerate(changes.references):
         ref_name = ref.get("remote_ref") or ref.get("local_ref") or f"ref-{idx}"
@@ -1603,19 +1757,24 @@ def _run_multi_ref_selection(
         ref_tree = ref.get("tree")
         if ref_action == "delete":
             results.append(
-                {
-                    "index": idx,
-                    "ref": ref_name,
-                    "ref_action": "delete",
-                    "before": ref_before,
-                    "after": ref_after,
-                    "tree": None,
-                    "status": "ref_deleted",
-                    "executed": False,
-                    "exit_code": None,
-                    "junit_path": None,
-                    "invocation_ref": None,
-                }
+                _multi_ref_entry(
+                    idx=idx,
+                    ref_name=ref_name,
+                    ref_action="delete",
+                    ref_before=ref_before,
+                    ref_after=ref_after,
+                    tree=None,
+                    status="ref_deleted",
+                    executed=False,
+                    tests_executed=False,
+                    tests_status="not_executed",
+                    tests_exit_code=None,
+                    prerequisites_executed=False,
+                    exit_code=None,
+                    junit_path=None,
+                    execution_ref=None,
+                    pytest_report_directory=None,
+                )
             )
             continue
 
@@ -1627,19 +1786,24 @@ def _run_multi_ref_selection(
                 file=sys.stderr,
             )
             results.append(
-                {
-                    "index": idx,
-                    "ref": ref_name,
-                    "ref_action": ref_action,
-                    "before": ref_before,
-                    "after": ref_after,
-                    "tree": ref_tree,
-                    "status": reason,
-                    "executed": False,
-                    "exit_code": 4,
-                    "junit_path": None,
-                    "invocation_ref": None,
-                }
+                _multi_ref_entry(
+                    idx=idx,
+                    ref_name=ref_name,
+                    ref_action=ref_action,
+                    ref_before=ref_before,
+                    ref_after=ref_after,
+                    tree=ref_tree,
+                    status=reason,
+                    executed=False,
+                    tests_executed=False,
+                    tests_status="not_executed",
+                    tests_exit_code=None,
+                    prerequisites_executed=False,
+                    exit_code=4,
+                    junit_path=None,
+                    execution_ref=None,
+                    pytest_report_directory=None,
+                )
             )
             continue
 
@@ -1658,19 +1822,24 @@ def _run_multi_ref_selection(
                         file=sys.stderr,
                     )
                     results.append(
-                        {
-                            "index": idx,
-                            "ref": ref_name,
-                            "ref_action": ref_action,
-                            "before": ref_before,
-                            "after": ref_after,
-                            "tree": ref_cs.execution_tree,
-                            "status": error.code,
-                            "executed": False,
-                            "exit_code": 4,
-                            "junit_path": None,
-                            "invocation_ref": None,
-                        }
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=error.code,
+                            executed=False,
+                            tests_executed=False,
+                            tests_status="not_executed",
+                            tests_exit_code=None,
+                            prerequisites_executed=False,
+                            exit_code=4,
+                            junit_path=None,
+                            execution_ref=None,
+                            pytest_report_directory=None,
+                        )
                     )
                     continue
 
@@ -1681,6 +1850,7 @@ def _run_multi_ref_selection(
                     root=mat_root,
                     full=args.full,
                     use_native_tach=use_native_tach,
+                    _preview_dependencies=False,
                 )
                 ref_plan = plan(
                     ref_sel,
@@ -1700,37 +1870,47 @@ def _run_multi_ref_selection(
                         file=sys.stderr,
                     )
                     results.append(
-                        {
-                            "index": idx,
-                            "ref": ref_name,
-                            "ref_action": ref_action,
-                            "before": ref_before,
-                            "after": ref_after,
-                            "tree": ref_cs.execution_tree,
-                            "status": ref_sel.status,
-                            "executed": False,
-                            "exit_code": 3,
-                            "junit_path": None,
-                            "invocation_ref": None,
-                        }
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=ref_sel.status,
+                            executed=False,
+                            tests_executed=False,
+                            tests_status="not_executed",
+                            tests_exit_code=None,
+                            prerequisites_executed=False,
+                            exit_code=3,
+                            junit_path=None,
+                            execution_ref=None,
+                            pytest_report_directory=None,
+                        )
                     )
                     continue
                 if not ref_tests and not ref_prereqs and not ref_edges:
                     if ref_sel.status in {"no_changes", "no_tests"}:
                         results.append(
-                            {
-                                "index": idx,
-                                "ref": ref_name,
-                                "ref_action": ref_action,
-                                "before": ref_before,
-                                "after": ref_after,
-                                "tree": ref_cs.execution_tree,
-                                "status": ref_sel.status,
-                                "executed": False,
-                                "exit_code": 0,
-                                "junit_path": None,
-                                "invocation_ref": None,
-                            }
+                            _multi_ref_entry(
+                                idx=idx,
+                                ref_name=ref_name,
+                                ref_action=ref_action,
+                                ref_before=ref_before,
+                                ref_after=ref_after,
+                                tree=ref_cs.execution_tree,
+                                status=ref_sel.status,
+                                executed=False,
+                                tests_executed=False,
+                                tests_status="not_executed",
+                                tests_exit_code=None,
+                                prerequisites_executed=False,
+                                exit_code=0,
+                                junit_path=None,
+                                execution_ref=None,
+                                pytest_report_directory=None,
+                            )
                         )
                     else:
                         print(
@@ -1738,23 +1918,31 @@ def _run_multi_ref_selection(
                             file=sys.stderr,
                         )
                         results.append(
-                            {
-                                "index": idx,
-                                "ref": ref_name,
-                                "ref_action": ref_action,
-                                "before": ref_before,
-                                "after": ref_after,
-                                "tree": ref_cs.execution_tree,
-                                "status": ref_sel.status,
-                                "executed": False,
-                                "exit_code": 3,
-                                "junit_path": None,
-                                "invocation_ref": None,
-                            }
+                            _multi_ref_entry(
+                                idx=idx,
+                                ref_name=ref_name,
+                                ref_action=ref_action,
+                                ref_before=ref_before,
+                                ref_after=ref_after,
+                                tree=ref_cs.execution_tree,
+                                status=ref_sel.status,
+                                executed=False,
+                                tests_executed=False,
+                                tests_status="not_executed",
+                                tests_exit_code=None,
+                                prerequisites_executed=False,
+                                exit_code=3,
+                                junit_path=None,
+                                execution_ref=None,
+                                pytest_report_directory=None,
+                            )
                         )
                     continue
 
                 ref_junit = _ref_junit_path(args.junit, idx, ref)
+                ref_report_dir = _ref_report_directory(
+                    resolved_root, env_report_dir, idx, ref
+                )
                 if ref_prereqs or ref_edges:
                     if plan_executor is None:
                         print(
@@ -1762,51 +1950,109 @@ def _run_multi_ref_selection(
                             file=sys.stderr,
                         )
                         results.append(
-                            {
-                                "index": idx,
-                                "ref": ref_name,
-                                "ref_action": ref_action,
-                                "before": ref_before,
-                                "after": ref_after,
-                                "tree": ref_cs.execution_tree,
-                                "status": "prerequisites_require_plan_executor",
-                                "executed": False,
-                                "exit_code": 4,
-                                "junit_path": None,
-                                "invocation_ref": None,
-                            }
+                            _multi_ref_entry(
+                                idx=idx,
+                                ref_name=ref_name,
+                                ref_action=ref_action,
+                                ref_before=ref_before,
+                                ref_after=ref_after,
+                                tree=ref_cs.execution_tree,
+                                status="prerequisites_require_plan_executor",
+                                executed=False,
+                                tests_executed=False,
+                                tests_status="not_executed",
+                                tests_exit_code=None,
+                                prerequisites_executed=False,
+                                exit_code=4,
+                                junit_path=None,
+                                execution_ref=None,
+                                pytest_report_directory=None,
+                            )
                         )
                         continue
-                    report = plan_executor(
-                        ref_plan, root=mat_root, junit_path=ref_junit
+                    exec_kwargs = {"root": mat_root, "junit_path": ref_junit}
+                    exec_params = inspect.signature(plan_executor).parameters
+                    if "report_root" in exec_params:
+                        exec_kwargs["report_root"] = resolved_root
+                    if "pytest_report_directory" in exec_params:
+                        exec_kwargs["pytest_report_directory"] = ref_report_dir
+                    report = plan_executor(ref_plan, **exec_kwargs)
+                    prereqs_list = report.get("prerequisites") or []
+                    prerequisites_executed = any(
+                        isinstance(item, dict)
+                        and item.get("status") not in {None, "not_executed"}
+                        for item in prereqs_list
+                    )
+                    checks_executed = any(
+                        isinstance(item, dict)
+                        and item.get("status") not in {None, "not_executed"}
+                        for item in (report.get("checks") or [])
+                    )
+                    tests_block = (
+                        report.get("tests")
+                        if isinstance(report.get("tests"), dict)
+                        else {}
+                    )
+                    tests_status = str(tests_block.get("status") or "not_executed")
+                    tests_executed = bool(
+                        tests_status != "not_executed"
+                        and not tests_block.get("source_refusal")
+                        and not tests_block.get("tool_refusal")
+                    )
+                    tests_obs = (
+                        tests_block.get("observation")
+                        if isinstance(tests_block.get("observation"), dict)
+                        else {}
+                    )
+                    tests_exit_code = (
+                        tests_block.get("exit_code") if tests_executed else None
+                    )
+                    executed = bool(
+                        tests_executed or prerequisites_executed or checks_executed
                     )
                     rep_exit = report.get("exit_code")
                     if type(rep_exit) is not int or (
                         report.get("status") != "passed" and rep_exit == 0
                     ):
-                        rep_exit = 1
-                    exec_id = report.get("execution_identity") or {}
-                    inv_ref = exec_id.get("execution_ref") or exec_id.get(
-                        "invocation_ref"
+                        rep_exit = 4 if not executed else 1
+                    exec_id = (
+                        report.get("execution_identity")
+                        if isinstance(report.get("execution_identity"), dict)
+                        else {}
+                    )
+                    execution_ref = exec_id.get("execution_ref") if executed else None
+                    entry_status = (
+                        report.get("status") or ref_sel.status
+                        if executed
+                        else (report.get("reason") or "not_executed")
                     )
                     results.append(
-                        {
-                            "index": idx,
-                            "ref": ref_name,
-                            "ref_action": ref_action,
-                            "before": ref_before,
-                            "after": ref_after,
-                            "tree": ref_cs.execution_tree,
-                            "status": report.get("status") or ref_sel.status,
-                            "executed": True,
-                            "exit_code": rep_exit,
-                            "junit_path": (
-                                str(ref_junit)
-                                if ref_junit is not None and ref_junit.is_file()
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=entry_status,
+                            executed=executed,
+                            tests_executed=tests_executed,
+                            tests_status=tests_status,
+                            tests_exit_code=tests_exit_code,
+                            prerequisites_executed=prerequisites_executed,
+                            exit_code=rep_exit,
+                            junit_path=(
+                                tests_obs.get("junit_written")
+                                if tests_executed
                                 else None
                             ),
-                            "invocation_ref": inv_ref,
-                        }
+                            execution_ref=execution_ref,
+                            pytest_report_directory=(
+                                tests_obs.get("pytest_report_directory")
+                                if tests_executed
+                                else None
+                            ),
+                        )
                     )
                     continue
 
@@ -1825,6 +2071,8 @@ def _run_multi_ref_selection(
                     junit_path=ref_junit,
                     full_suite=ref_sel.full_tests,
                     source_checkout=resolved_root,
+                    report_root=resolved_root,
+                    report_directory=ref_report_dir,
                     extra_env=mat_env,
                     capture=ref_capture,
                     _already_materialized=True,
@@ -1833,44 +2081,115 @@ def _run_multi_ref_selection(
                     sys.stdout.write(ref_capture["stdout"])
                 if ref_capture.get("stderr"):
                     sys.stderr.write(ref_capture["stderr"])
-                results.append(
-                    {
-                        "index": idx,
-                        "ref": ref_name,
-                        "ref_action": ref_action,
-                        "before": ref_before,
-                        "after": ref_after,
-                        "tree": ref_cs.execution_tree,
-                        "status": "passed" if ref_exit == 0 else "failed",
-                        "executed": True,
-                        "exit_code": ref_exit,
-                        "junit_path": (
-                            str(ref_junit)
-                            if ref_junit is not None and ref_junit.is_file()
-                            else None
-                        ),
-                        "invocation_ref": ref_capture.get("pytest_report_directory"),
-                    }
+                refusal = ref_capture.get("source_refusal") or ref_capture.get(
+                    "tool_refusal"
                 )
+                launch = (
+                    ref_capture.get("launch")
+                    if isinstance(ref_capture.get("launch"), dict)
+                    else None
+                )
+                if refusal:
+                    results.append(
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=str(refusal),
+                            executed=False,
+                            tests_executed=False,
+                            tests_status="not_executed",
+                            tests_exit_code=None,
+                            prerequisites_executed=False,
+                            exit_code=ref_exit if ref_exit != 0 else 4,
+                            junit_path=None,
+                            execution_ref=None,
+                            pytest_report_directory=None,
+                        )
+                    )
+                elif launch is not None and launch.get("status") != "completed":
+                    l_status = (
+                        "not_executed"
+                        if launch.get("status") == "refused"
+                        else "unknown"
+                    )
+                    results.append(
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=str(launch.get("reason") or l_status),
+                            executed=False,
+                            tests_executed=False,
+                            tests_status=l_status,
+                            tests_exit_code=None,
+                            prerequisites_executed=False,
+                            exit_code=ref_exit if ref_exit != 0 else 4,
+                            junit_path=None,
+                            execution_ref=None,
+                            pytest_report_directory=None,
+                        )
+                    )
+                else:
+                    native_exit = (
+                        launch.get("native_exit_code")
+                        if launch is not None
+                        and type(launch.get("native_exit_code")) is int
+                        else ref_exit
+                    )
+                    t_status = "passed" if native_exit == 0 else "failed"
+                    results.append(
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=t_status,
+                            executed=True,
+                            tests_executed=True,
+                            tests_status=t_status,
+                            tests_exit_code=native_exit,
+                            prerequisites_executed=False,
+                            exit_code=native_exit,
+                            junit_path=ref_capture.get("junit_written"),
+                            execution_ref=None,
+                            pytest_report_directory=ref_capture.get(
+                                "pytest_report_directory"
+                            ),
+                        )
+                    )
         except (git_source.GitSourceError, OSError) as error:
             print(
                 f"selection {ref_name} refused: materialization_failed: {error}",
                 file=sys.stderr,
             )
             results.append(
-                {
-                    "index": idx,
-                    "ref": ref_name,
-                    "ref_action": ref_action,
-                    "before": ref_before,
-                    "after": ref_after,
-                    "tree": ref_cs.execution_tree,
-                    "status": "materialization_failed",
-                    "executed": False,
-                    "exit_code": 4,
-                    "junit_path": None,
-                    "invocation_ref": None,
-                }
+                _multi_ref_entry(
+                    idx=idx,
+                    ref_name=ref_name,
+                    ref_action=ref_action,
+                    ref_before=ref_before,
+                    ref_after=ref_after,
+                    tree=ref_cs.execution_tree,
+                    status="materialization_failed",
+                    executed=False,
+                    tests_executed=False,
+                    tests_status="not_executed",
+                    tests_exit_code=None,
+                    prerequisites_executed=False,
+                    exit_code=4,
+                    junit_path=None,
+                    execution_ref=None,
+                    pytest_report_directory=None,
+                )
             )
 
     print(
@@ -1972,12 +2291,6 @@ def main(argv=None, *, plan_executor=None):
         parser.error("--validate-tach requires --json")
     root = args.root.resolve()
     config_path = args.config if args.config.is_absolute() else root / args.config
-    preloaded_config = None
-    if args.mode in {"push", "multi"} and config_path.is_file():
-        try:
-            preloaded_config = load_config(config_path)
-        except SelectionError as error:
-            parser.exit(1, f"selection rejected: {error.code}\n")
     if args.index_file is not None and args.mode != "index":
         parser.exit(2, "--index-file requires --mode index\n")
     if args.mode == "multi":
@@ -1996,13 +2309,31 @@ def main(argv=None, *, plan_executor=None):
                     raise ValueError
         except (ValueError, SelectionError):
             parser.exit(2, "multi mode requires --refs before:after,... or --stdin\n")
-        changes = changeset_multi(
+        attached_refs = _attach_per_ref_new_baselines(
             root,
             refs,
+            config_path,
+            explicit_baseline=args.new_ref_baseline,
+        )
+        changes = changeset_multi(
+            root,
+            attached_refs,
             new_ref_baseline=args.new_ref_baseline,
-            config=preloaded_config,
+            config=None,
         )
     else:
+        push_target_cfg = None
+        if (
+            args.mode == "push"
+            and not args.new_ref_baseline
+            and args.before
+            and git_source.is_zero_oid(args.before)
+            and args.after
+            and not git_source.is_zero_oid(args.after)
+        ):
+            push_target_cfg = _resolve_target_ref_config_for_baseline(
+                root, args.after, config_path
+            )
         changes = changeset(
             root,
             base=args.base,
@@ -2012,7 +2343,7 @@ def main(argv=None, *, plan_executor=None):
             after=args.after,
             index_file=args.index_file,
             new_ref_baseline=args.new_ref_baseline,
-            config=preloaded_config,
+            config=push_target_cfg,
         )
     if getattr(changes, "source_refusal", None):
         parser.exit(4, f"source rejected: {changes.source_refusal}\n")
@@ -2027,15 +2358,20 @@ def main(argv=None, *, plan_executor=None):
             plan_executor=plan_executor,
         )
     try:
-        config = preloaded_config or load_config(config_path)
+        config = load_config(config_path)
     except SelectionError as error:
         parser.exit(1, f"selection rejected: {error.code}\n")
+    will_build_plan = bool(
+        args.json
+        or (args.run and (config.dependency_edges or config.prerequisite_actions))
+    )
     selection = select(
         changes,
         config,
         root=root,
         full=args.full,
         use_native_tach=use_native_tach,
+        _preview_dependencies=not will_build_plan,
     )
     if args.json:
         try:
@@ -2087,7 +2423,10 @@ def main(argv=None, *, plan_executor=None):
                         file=sys.stderr,
                     )
                     return 4
-                report = plan_executor(single_plan, root=root, junit_path=args.junit)
+                exec_kwargs = {"root": root, "junit_path": args.junit}
+                if "report_root" in inspect.signature(plan_executor).parameters:
+                    exec_kwargs["report_root"] = root
+                report = plan_executor(single_plan, **exec_kwargs)
                 rep_exit = report.get("exit_code")
                 if type(rep_exit) is not int or (
                     report.get("status") != "passed" and rep_exit == 0

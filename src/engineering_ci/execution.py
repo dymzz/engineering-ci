@@ -6574,6 +6574,8 @@ def _execute_with_dependencies(
     workflow_source_authority=None,
     produced_artifacts_dir=None,
     edge_index=None,
+    report_root=None,
+    pytest_report_directory=None,
 ):
     chosen = plan["selection"]
     tests = tuple(chosen["tests"])
@@ -6903,7 +6905,13 @@ def _execute_with_dependencies(
                 index_file=plan["git"].get("index_file"),
                 junit_path=junit_path,
                 full_suite=bool(chosen.get("full_tests")),
-                source_checkout=root.resolve(),
+                source_checkout=(
+                    Path(report_root).resolve()
+                    if report_root is not None
+                    else root.resolve()
+                ),
+                report_root=report_root,
+                report_directory=pytest_report_directory,
                 observe_source=functools.partial(
                     _observe_test_source,
                     plan,
@@ -7275,6 +7283,8 @@ def execute(
     run_ref=None,
     attempt_ref=None,
     check_names=None,
+    report_root=None,
+    pytest_report_directory=None,
 ):
     """Execute a Plan with optional independently verified Workflow/Shell Source claims.
 
@@ -7400,6 +7410,8 @@ def execute(
             workflow_source_authority=workflow_source_authority,
             produced_artifacts_dir=produced_artifacts_dir,
             edge_index=edge_index,
+            report_root=report_root,
+            pytest_report_directory=pytest_report_directory,
         )
         return _finalize_report(report, plan=plan, root=root)
 
@@ -7496,7 +7508,13 @@ def execute(
             index_file=plan["git"].get("index_file"),
             junit_path=junit_path,
             full_suite=bool(chosen.get("full_tests")),
-            source_checkout=root.resolve(),
+            source_checkout=(
+                Path(report_root).resolve()
+                if report_root is not None
+                else root.resolve()
+            ),
+            report_root=report_root,
+            report_directory=pytest_report_directory,
             observe_source=functools.partial(
                 _observe_test_source, plan, git_root=root.resolve()
             ),

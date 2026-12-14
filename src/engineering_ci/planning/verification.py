@@ -580,10 +580,10 @@ def verify_per_ref_source_handoff(
     selection_block = plan.get("selection") or {}
     if isinstance(selection_block, dict):
         decision_origin = selection_block.get("decision_origin")
-        if decision_origin is not None and decision_origin not in {
-            "automatic",
-            "explicit",
-        }:
+        if decision_origin is not None and (
+            not isinstance(decision_origin, str)
+            or decision_origin not in {"automatic", "explicit"}
+        ):
             raise error_type("decision_origin_unsupported")
     sel_per_ref = (
         selection_block.get("per_ref") if isinstance(selection_block, dict) else None
@@ -1887,10 +1887,10 @@ def _validate_consumer_fields(
     if chosen.get("status") == "blocked" and chosen.get("tests"):
         raise error_type("blocked_plan_has_test_targets")
     decision_origin = chosen.get("decision_origin")
-    if decision_origin is not None and decision_origin not in {
-        "automatic",
-        "explicit",
-    }:
+    if decision_origin is not None and (
+        not isinstance(decision_origin, str)
+        or decision_origin not in {"automatic", "explicit"}
+    ):
         raise error_type("decision_origin_unsupported")
     for key in (
         "snapshot",
@@ -1912,14 +1912,16 @@ def _validate_consumer_fields(
     if git.get("snapshot") is not None and git["snapshot"] not in GIT_SNAPSHOTS:
         raise error_type("git_snapshot_unsupported")
     comp_status = git.get("comparison_status")
-    if comp_status is not None and comp_status not in {
-        "complete",
-        "incomplete",
-        "deleted",
-    }:
+    if comp_status is not None and (
+        not isinstance(comp_status, str)
+        or comp_status not in {"complete", "incomplete", "deleted"}
+    ):
         raise error_type("plan_git_comparison_status_unsupported")
     del_scope_status = git.get("deleted_scope_status")
-    if del_scope_status is not None and del_scope_status not in {"resolved", "unknown"}:
+    if del_scope_status is not None and (
+        not isinstance(del_scope_status, str)
+        or del_scope_status not in {"resolved", "unknown"}
+    ):
         raise error_type("git_deleted_paths_invalid")
     try:
         source_inventory.content_version(git)
@@ -2626,6 +2628,67 @@ def _verify_observed_graph(tach, observed, *, error_type):
     return None
 
 
+def _verify_escalated_inventory(
+    plan: Mapping[str, Any],
+    chosen: Mapping[str, Any],
+    declared: git_source.ChangeSet,
+    root: Path | str,
+    *,
+    error_type: type[ValueError],
+) -> None:
+    """Verify an incomplete escalated/full Plan covers the real full test inventory."""
+    if chosen.get("status") == "blocked":
+        return
+    inputs = plan.get("inputs") or {}
+    cfg_input = inputs.get("config")
+    if not isinstance(cfg_input, Mapping):
+        return
+    with ExitStack() as resources:
+        source = Path(root)
+        tree_members = None
+        if tree := declared.execution_tree:
+            if git_source.resolve_git_dir(root) is None:
+                return
+            tree_members = planning_scope.observe_tree_members(root, tree)
+            if tree_members is None or tree_members.status != "complete":
+                return
+            try:
+                source, _ = resources.enter_context(
+                    git_source.materialized_tree(root, tree)
+                )
+            except (git_source.GitSourceError, OSError):
+                return
+        config_bound = _replay_bound_config(
+            cfg_input,
+            selection_config_mod.bind_config,
+            source,
+            root,
+            error_type=error_type,
+        )
+        if config_bound is None:
+            return
+        cfg = config_bound.model
+        validate_consumer_config(chosen, cfg, error_type=error_type)
+        replayed = planning_scope.select(
+            declared,
+            cfg,
+            root=source,
+            full=bool(chosen.get("full_tests")),
+            tree_observation=tree_members,
+            _preview_dependencies=False,
+        )
+        declared_tests = tuple(chosen.get("tests") or ())
+        if replayed.tests != declared_tests:
+            raise error_type("tach_selection_mismatch")
+        if replayed.tests and (
+            replayed.status != chosen.get("status")
+            or replayed.escalated != bool(chosen.get("escalated"))
+        ):
+            raise error_type("tach_selection_mismatch")
+        if not set(cfg.prerequisites).issubset(set(chosen.get("prerequisites") or ())):
+            raise error_type("dependency_activation_mismatch")
+
+
 def _verify_single_source_decision(
     plan: Mapping[str, Any],
     *,
@@ -2666,22 +2729,43 @@ def _verify_single_source_decision(
 
     if is_v2 and root is not None:
         declared = planning_view.read_changeset(plan, root, error_type=error_type)
-        if declared.complete:
-            comparison = _observe_plan_comparison(declared)
+        # Always attempt independent Git comparison regardless of self-declared
+        # comparison_status / comparison_reason / baseline_status / escalated flags.
+        comparison = _observe_plan_comparison(declared)
+        narrowed = (
+            not chosen.get("escalated")
+            and not chosen.get("full_tests")
+            and chosen.get("status") in {"targeted", "no_changes", "no_tests"}
+        )
+        if comparison is not None and comparison.complete:
             comp_unavailable = _check_declared_comparison(
                 declared,
                 comparison,
                 error_type=error_type,
                 check_deleted_paths=origin != "explicit",
             )
-        elif (
-            origin != "explicit"
-            and git.get("comparison_status") == "incomplete"
-            and not chosen.get("escalated")
-            and not chosen.get("full_tests")
-            and chosen.get("status") in {"targeted", "no_changes", "no_tests"}
-        ):
-            raise error_type("comparison_scope_mismatch")
+            if not declared.complete and origin != "explicit":
+                if narrowed:
+                    raise error_type("comparison_scope_mismatch")
+                if chosen.get("escalated") or chosen.get("full_tests"):
+                    _verify_escalated_inventory(
+                        plan, chosen, declared, root, error_type=error_type
+                    )
+        elif declared.complete:
+            comp_unavailable = "comparison_scope_unreadable"
+        elif origin != "explicit":
+            suspicious_incomplete = (
+                git.get("comparison_status") != "complete"
+                or bool(git.get("comparison_reason"))
+                or git.get("baseline_status") == "unknown"
+                or bool(chosen.get("tests"))
+            )
+            if narrowed and suspicious_incomplete:
+                raise error_type("comparison_scope_mismatch")
+            if chosen.get("escalated") or chosen.get("full_tests"):
+                _verify_escalated_inventory(
+                    plan, chosen, declared, root, error_type=error_type
+                )
 
     if not automatic:
         has_targets = bool(chosen.get("tests"))
