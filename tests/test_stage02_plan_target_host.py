@@ -495,7 +495,9 @@ def test_m4_v04_verify_profile_authority_anti_cycle_vs_independent_approval():
     )
 
 
-def test_m4_v04_odb_handoff_without_selection_config_never_claims_verified(tmp_path):
+def test_m4_v04_odb_handoff_without_selection_config_never_claims_verified(
+    tmp_path, monkeypatch
+):
     repo = tmp_path / "repo"
     base = _init_git_repo(repo)
     (repo / "src" / "pkg" / "core.py").write_text("VALUE = 2\n", encoding="utf-8")
@@ -511,28 +513,524 @@ def test_m4_v04_odb_handoff_without_selection_config_never_claims_verified(tmp_p
     plan_payload = selection.plan(
         sel, config=cfg, config_path=repo / "ci-selection.toml", root=repo
     )
+
+    def _resign_snapshot(candidate: dict) -> None:
+        snap = candidate["selection"]["per_ref"][0]["source_snapshot_ref"]
+        body = {k: v for k, v in snap.items() if k != "snapshot_digest"}
+        snap["snapshot_digest"] = planning_scope._canon_digest(body)
+        candidate["expected_checks"]["per_ref"][0]["source_snapshot_ref"] = json.loads(
+            json.dumps(snap)
+        )
+
+    # Counterexample A: replace source_tree_id with a valid-length wrong digest.
+    wrong_tree_id = json.loads(json.dumps(plan_payload))
+    wrong_tree_id["selection"]["per_ref"][0]["source_snapshot_ref"][
+        "source_tree_id"
+    ] = "0" * 64
+    _resign_snapshot(wrong_tree_id)
+
+    # Counterexample B: append a non-existent test module to tests_modules.
+    wrong_inventory = json.loads(json.dumps(plan_payload))
+    bad_modules = list(
+        wrong_inventory["selection"]["per_ref"][0]["source_snapshot_ref"][
+            "tests_modules"
+        ]
+    )
+    bad_modules.append("tests.test_phantom_missing")
+    wrong_inventory["selection"]["per_ref"][0]["source_snapshot_ref"][
+        "tests_modules"
+    ] = bad_modules
+    wrong_inventory["selection"]["per_ref"][0]["source_snapshot_ref"][
+        "tests_digest"
+    ] = planning_scope._canon_digest(bad_modules)
+    _resign_snapshot(wrong_inventory)
+
     # Leave the ODB readable while removing both sources of the effective model.
-    stripped = json.loads(json.dumps(plan_payload))
-    stripped["inputs"]["config"].pop("normalized", None)
     config_file = repo / "ci-selection.toml"
     raw_config = config_file.read_bytes()
     config_file.unlink()
     assert _git(repo, "cat-file", "-t", f"{head}^{{tree}}").strip() == "tree"
-    handoff = planning_verification.verify_per_ref_source_handoff(stripped, root=repo)
-    assert handoff["status"] == "unknown"
-    assert handoff["reason"] == "selection_config_unverifiable"
-    assert handoff["axes"]["config_binding"] == "unverifiable"
-    assert handoff["axes"]["projection_replay"] == "unverifiable"
 
-    # Full plan verifies cleanly with explicit axes and complete inventory_status.
+    calls = {"tree_members": 0, "materialize": 0, "tach_map": 0, "compare": 0}
+    orig_observe_tree = planning_scope.observe_tree_members
+    orig_materialize = git_source.materialized_tree
+    orig_observe_tach = planning_scope.observe_tach_impact_graph
+    orig_compare = planning_verification._observe_ref_comparison
+
+    def spy_observe_tree(*args, **kwargs):
+        calls["tree_members"] += 1
+        return orig_observe_tree(*args, **kwargs)
+
+    def spy_materialize(*args, **kwargs):
+        calls["materialize"] += 1
+        return orig_materialize(*args, **kwargs)
+
+    def spy_observe_tach(*args, **kwargs):
+        calls["tach_map"] += 1
+        return orig_observe_tach(*args, **kwargs)
+
+    def spy_compare(*args, **kwargs):
+        calls["compare"] += 1
+        return orig_compare(*args, **kwargs)
+
+    monkeypatch.setattr(planning_scope, "observe_tree_members", spy_observe_tree)
+    monkeypatch.setattr(git_source, "materialized_tree", spy_materialize)
+    monkeypatch.setattr(planning_scope, "observe_tach_impact_graph", spy_observe_tach)
+    monkeypatch.setattr(planning_verification, "_observe_ref_comparison", spy_compare)
+
+    for source_plan in (plan_payload, wrong_tree_id, wrong_inventory):
+        stripped = json.loads(json.dumps(source_plan))
+        stripped["inputs"]["config"].pop("normalized", None)
+        handoff = planning_verification.verify_per_ref_source_handoff(
+            stripped, root=repo
+        )
+        assert handoff["status"] == "unknown"
+        assert handoff["reason"] == "selection_config_unverifiable"
+        assert handoff["origin"] == "git_odb"
+        assert handoff["internal_snapshot_status"] == "consistent"
+        assert handoff["axes"]["tree_membership"] == "unverified"
+        assert handoff["axes"]["content_binding"] == "unverified"
+        assert handoff["axes"]["inventory_status"] == "unverified"
+        assert handoff["axes"]["config_binding"] == "unverifiable"
+        assert handoff["axes"]["git_comparison"] == "unverifiable"
+        assert handoff["axes"]["projection_replay"] == "unverifiable"
+        # For a pytest-targeted ref without sel_cfg, verify_plan_projection's
+        # _validate_per_ref already rejects at recompute_ref_projection because
+        # target input_refs cannot be reconstructed without Selection config.
+        with pytest.raises(
+            planning_verification.PlanVerificationError,
+            match="expected_per_ref_input_mismatch",
+        ):
+            planning_verification.verify_plan_projection(stripped, root=repo)
+
+    # A non-delete ref with no changed paths (allow-empty commit) passes
+    # _validate_per_ref even without sel_cfg, so BOTH verify_per_ref_source_handoff
+    # and verify_plan_projection reach the missing-config ODB handoff branch for
+    # the genuine plan and Counterexamples A & B.
+    config_file.write_bytes(raw_config)
+    _git(repo, "commit", "--allow-empty", "-qm", "empty non-delete ref")
+    empty_diff_head = _git(repo, "rev-parse", "HEAD").strip()
+    empty_diff_cs = selection.changeset_multi(
+        repo,
+        [("refs/heads/empty-diff", empty_diff_head, "refs/heads/empty-diff", head)],
+    )
+    empty_diff_plan = selection.plan(
+        selection.select(empty_diff_cs, cfg, root=repo),
+        config=cfg,
+        config_path=config_file,
+        root=repo,
+    )
+    empty_diff_wrong_tree = json.loads(json.dumps(empty_diff_plan))
+    empty_diff_wrong_tree["selection"]["per_ref"][0]["source_snapshot_ref"][
+        "source_tree_id"
+    ] = "0" * 64
+    _resign_snapshot(empty_diff_wrong_tree)
+    empty_diff_wrong_inv = json.loads(json.dumps(empty_diff_plan))
+    empty_diff_bad_mods = list(
+        empty_diff_wrong_inv["selection"]["per_ref"][0]["source_snapshot_ref"][
+            "tests_modules"
+        ]
+    )
+    empty_diff_bad_mods.append("tests.test_phantom_missing")
+    empty_diff_wrong_inv["selection"]["per_ref"][0]["source_snapshot_ref"][
+        "tests_modules"
+    ] = empty_diff_bad_mods
+    empty_diff_wrong_inv["selection"]["per_ref"][0]["source_snapshot_ref"][
+        "tests_digest"
+    ] = planning_scope._canon_digest(empty_diff_bad_mods)
+    _resign_snapshot(empty_diff_wrong_inv)
+
+    config_file.unlink()
+    calls = {"tree_members": 0, "materialize": 0, "tach_map": 0, "compare": 0}
+    for source_plan in (empty_diff_plan, empty_diff_wrong_tree, empty_diff_wrong_inv):
+        stripped = json.loads(json.dumps(source_plan))
+        stripped["inputs"]["config"].pop("normalized", None)
+        handoff = planning_verification.verify_per_ref_source_handoff(
+            stripped, root=repo
+        )
+        projected = planning_verification.verify_plan_projection(stripped, root=repo)
+        assert projected["status"] == "unknown"
+        assert projected["reason"] == "selection_config_unverifiable"
+        assert projected["per_ref_handoff"] == handoff
+        assert handoff["status"] == "unknown"
+        assert handoff["reason"] == "selection_config_unverifiable"
+        assert handoff["origin"] == "git_odb"
+        assert handoff["internal_snapshot_status"] == "consistent"
+        assert handoff["axes"]["tree_membership"] == "unverified"
+        assert handoff["axes"]["content_binding"] == "unverified"
+        assert handoff["axes"]["inventory_status"] == "unverified"
+        assert handoff["axes"]["config_binding"] == "unverifiable"
+        assert handoff["axes"]["git_comparison"] == "unverifiable"
+        assert handoff["axes"]["projection_replay"] == "unverifiable"
+
+    # Missing-config ODB path must not trigger tree scans, materialization, Tach or Git comparison.
+    assert calls == {"tree_members": 0, "materialize": 0, "tach_map": 0, "compare": 0}
+
+    # Restoring config replays cleanly for the genuine plan and rejects both counterexamples.
     config_file.write_bytes(raw_config)
     full_handoff = planning_verification.verify_per_ref_source_handoff(
         plan_payload, root=repo
     )
+    full_projected = planning_verification.verify_plan_projection(
+        plan_payload, root=repo
+    )
     assert full_handoff["status"] == "verified"
-    assert full_handoff["axes"]["projection_replay"] == "verified"
+    assert full_projected["status"] == "verified"
+    for axis in (
+        "tree_membership",
+        "content_binding",
+        "config_binding",
+        "inventory_status",
+        "git_comparison",
+        "projection_replay",
+    ):
+        assert full_handoff["axes"][axis] == "verified"
+        assert full_projected["per_ref_handoff"]["axes"][axis] == "verified"
     snap = plan_payload["selection"]["per_ref"][0]["source_snapshot_ref"]
     assert snap["inventory_status"] == "complete"
+
+    for bad_plan in (wrong_tree_id, wrong_inventory):
+        with pytest.raises(planning_verification.PlanVerificationError):
+            planning_verification.verify_per_ref_source_handoff(bad_plan, root=repo)
+        with pytest.raises(planning_verification.PlanVerificationError):
+            planning_verification.verify_plan_projection(bad_plan, root=repo)
+
+
+def test_h01_multi_ref_proof_axes_profile_delete_empty_mixed_and_bundle(
+    tmp_path, git_tree_export, monkeypatch
+):
+    repo = tmp_path / "repo"
+    base = _init_git_repo(repo)
+    profile = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/main",
+        targets=["refs/heads/main", "refs/heads/old"],
+        declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
+    )
+    profile_path = repo / "ci-effective-profile.json"
+    profile_bytes = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    profile_path.write_bytes(profile_bytes)
+    _git(repo, "add", "ci-effective-profile.json")
+    _git(repo, "commit", "-qm", "add profile")
+    profile_base = _git(repo, "rev-parse", "HEAD").strip()
+
+    (repo / "src" / "pkg" / "core.py").write_text("VALUE = 3\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "update core")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    cfg_path = repo / "ci-selection.toml"
+    raw_cfg = cfg_path.read_bytes()
+    cfg = selection.load_config(cfg_path)
+    no_odb = tmp_path / "no-odb"
+    no_odb.mkdir()
+
+    # H01.2: Effective Profile unavailable on disk -> git_comparison verified, projection_replay unverifiable.
+    prof_cs = selection.changeset_multi(
+        repo, [("refs/heads/main", head, "refs/heads/main", profile_base)]
+    )
+    prof_plan = selection.plan(
+        selection.select(prof_cs, cfg, root=repo),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+        effective_profile_path=profile_path,
+    )
+    profile_path.unlink()
+    prof_handoff = planning_verification.verify_per_ref_source_handoff(
+        prof_plan, root=repo
+    )
+    prof_proj = planning_verification.verify_plan_projection(prof_plan, root=repo)
+    assert prof_proj["status"] == "unknown"
+    assert prof_proj["reason"] == "effective_profile_unavailable"
+    for res in (prof_handoff, prof_proj["per_ref_handoff"]):
+        assert res["status"] == "unknown"
+        assert res["reason"] == "effective_profile_unavailable"
+        assert res["axes"]["tree_membership"] == "verified"
+        assert res["axes"]["content_binding"] == "verified"
+        assert res["axes"]["config_binding"] == "verified"
+        assert res["axes"]["inventory_status"] == "verified"
+        assert res["axes"]["git_comparison"] == "verified"
+        assert res["axes"]["projection_replay"] == "unverifiable"
+    profile_path.write_bytes(profile_bytes)
+    prof_restored = planning_verification.verify_plan_projection(prof_plan, root=repo)
+    assert prof_restored["status"] == "verified"
+    assert prof_restored["per_ref_handoff"]["axes"]["projection_replay"] == "verified"
+
+    # H01.3 / H01.4 / H01.6: delete-only under ODB (with/without config), non-ODB, and CI Bundle reader.
+    delete_cs = selection.changeset_multi(
+        repo, [("refs/heads/old", "0" * 40, "refs/heads/old", head)]
+    )
+    delete_plan = selection.plan(
+        selection.select(delete_cs, cfg, root=repo),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+    )
+
+    calls = {"tree_members": 0, "materialize": 0, "tach_map": 0, "compare": 0}
+    orig_observe_tree = planning_scope.observe_tree_members
+    orig_materialize = git_source.materialized_tree
+    orig_observe_tach = planning_scope.observe_tach_impact_graph
+    orig_compare = planning_verification._observe_ref_comparison
+
+    def spy_tree(*args, **kwargs):
+        calls["tree_members"] += 1
+        return orig_observe_tree(*args, **kwargs)
+
+    def spy_mat(*args, **kwargs):
+        calls["materialize"] += 1
+        return orig_materialize(*args, **kwargs)
+
+    def spy_tach(*args, **kwargs):
+        calls["tach_map"] += 1
+        return orig_observe_tach(*args, **kwargs)
+
+    def spy_cmp(*args, **kwargs):
+        calls["compare"] += 1
+        return orig_compare(*args, **kwargs)
+
+    monkeypatch.setattr(planning_scope, "observe_tree_members", spy_tree)
+    monkeypatch.setattr(git_source, "materialized_tree", spy_mat)
+    monkeypatch.setattr(planning_scope, "observe_tach_impact_graph", spy_tach)
+    monkeypatch.setattr(planning_verification, "_observe_ref_comparison", spy_cmp)
+
+    # ODB delete-only with config: 4 source axes ref_deleted, real git_comparison & projection_replay verified.
+    del_odb_handoff = planning_verification.verify_per_ref_source_handoff(
+        delete_plan, root=repo
+    )
+    assert calls["compare"] == 1
+    calls["compare"] = 0
+    del_odb_proj = planning_verification.verify_plan_projection(delete_plan, root=repo)
+    assert calls == {"tree_members": 0, "materialize": 0, "tach_map": 0, "compare": 1}
+    assert del_odb_proj["status"] == "verified"
+    assert del_odb_proj["per_ref_handoff"] == del_odb_handoff
+    for axis in (
+        "tree_membership",
+        "content_binding",
+        "config_binding",
+        "inventory_status",
+    ):
+        assert del_odb_handoff["axes"][axis] == "ref_deleted"
+    assert del_odb_handoff["axes"]["git_comparison"] == "verified"
+    assert del_odb_handoff["axes"]["projection_replay"] == "verified"
+
+    # ODB delete-only without config: runs real Git comparison once, aggregate replay stays unverifiable.
+    stripped_delete = json.loads(json.dumps(delete_plan))
+    stripped_delete["inputs"]["config"].pop("normalized", None)
+    cfg_path.unlink()
+    calls["compare"] = 0
+    del_nocfg_handoff = planning_verification.verify_per_ref_source_handoff(
+        stripped_delete, root=repo
+    )
+    assert calls["compare"] == 1
+    calls["compare"] = 0
+    del_nocfg_proj = planning_verification.verify_plan_projection(
+        stripped_delete, root=repo
+    )
+    assert calls == {"tree_members": 0, "materialize": 0, "tach_map": 0, "compare": 1}
+    assert del_nocfg_proj["status"] == "unknown"
+    assert del_nocfg_proj["reason"] == "selection_config_unverifiable"
+    assert del_nocfg_proj["per_ref_handoff"] == del_nocfg_handoff
+    assert del_nocfg_handoff["status"] == "unknown"
+    assert del_nocfg_handoff["reason"] == "selection_config_unverifiable"
+    for axis in (
+        "tree_membership",
+        "content_binding",
+        "config_binding",
+        "inventory_status",
+    ):
+        assert del_nocfg_handoff["axes"][axis] == "ref_deleted"
+    assert del_nocfg_handoff["axes"]["git_comparison"] == "verified"
+    assert del_nocfg_handoff["axes"]["projection_replay"] == "unverifiable"
+
+    # Tampering raw_after on ODB delete-only without config is caught by _observe_ref_comparison.
+    forged_del = json.loads(json.dumps(stripped_delete))
+    forged_del["git"]["references"][0]["raw_after"] = head
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="expected_per_ref_comparison_mismatch",
+    ):
+        planning_verification.verify_per_ref_source_handoff(forged_del, root=repo)
+
+    # Non-ODB delete-only without config remains unknown (monotone with ODB without config).
+    del_non_odb_nocfg_handoff = planning_verification.verify_per_ref_source_handoff(
+        stripped_delete, root=no_odb
+    )
+    del_non_odb_nocfg_proj = planning_verification.verify_plan_projection(
+        stripped_delete, root=no_odb
+    )
+    assert del_non_odb_nocfg_proj["status"] == "unknown"
+    assert del_non_odb_nocfg_proj["reason"] == "selection_config_unverifiable"
+    assert del_non_odb_nocfg_proj["per_ref_handoff"] == del_non_odb_nocfg_handoff
+    assert del_non_odb_nocfg_handoff["origin"] == "ref_deleted_only"
+    assert del_non_odb_nocfg_handoff["axes"]["git_comparison"] == "unverifiable"
+    assert del_non_odb_nocfg_handoff["axes"]["projection_replay"] == "unverifiable"
+
+    cfg_path.write_bytes(raw_cfg)
+
+    # Non-ODB delete-only with config: source handoff preserves ref_deleted_only; plan projection degrades via L2759.
+    del_non_odb_handoff = planning_verification.verify_per_ref_source_handoff(
+        delete_plan, root=no_odb
+    )
+    del_non_odb_proj = planning_verification.verify_plan_projection(
+        delete_plan, root=no_odb
+    )
+    assert del_non_odb_handoff["status"] == "verified"
+    assert del_non_odb_handoff["origin"] == "ref_deleted_only"
+    assert del_non_odb_handoff["internal_snapshot_status"] == "consistent"
+    for axis in (
+        "tree_membership",
+        "content_binding",
+        "config_binding",
+        "inventory_status",
+    ):
+        assert del_non_odb_handoff["axes"][axis] == "ref_deleted"
+    assert del_non_odb_handoff["axes"]["git_comparison"] == "unverifiable"
+    assert del_non_odb_handoff["axes"]["projection_replay"] == "unverifiable"
+    assert del_non_odb_proj["status"] == "unverifiable"
+    assert del_non_odb_proj["reason"] == "per_ref_comparison_unverifiable"
+    assert del_non_odb_proj["per_ref_handoff"] == del_non_odb_handoff
+
+    # CI Bundle reader comparison on the delete-only multi-ref Plan (ODB vs non-ODB).
+    bundle_dir = tmp_path / "delete-bundle"
+    cli_dispatch.compose_ci_plan(
+        repo,
+        delete_cs,
+        event="push",
+        bundle_dir=bundle_dir,
+        run_id="193",
+        run_attempt="1",
+    )
+    bundle_odb = cli_dispatch.read_ci_plan_bundle(bundle_dir, root=repo)
+    assert bundle_odb["plan_verification"]["status"] == "verified"
+    assert (
+        bundle_odb["plan_verification"]["per_ref_handoff"]["axes"]["tree_membership"]
+        == "ref_deleted"
+    )
+    assert (
+        bundle_odb["plan_verification"]["per_ref_handoff"]["axes"]["git_comparison"]
+        == "verified"
+    )
+    bundle_non_odb = cli_dispatch.read_ci_plan_bundle(bundle_dir, root=no_odb)
+    assert bundle_non_odb["plan_verification"]["status"] == "unverifiable"
+    assert (
+        bundle_non_odb["plan_verification"]["reason"]
+        == "per_ref_comparison_unverifiable"
+    )
+    assert bundle_non_odb["plan_verification"]["per_ref_handoff"] == del_non_odb_handoff
+
+    # H01.5: Empty multi-ref obeys git_source multi_ref_incomplete contract.
+    empty_cs = selection.changeset_multi(repo, [])
+    assert empty_cs.complete is False
+    assert empty_cs.error == "multi_ref_incomplete"
+    empty_producer_plan = selection.plan(
+        selection.select(empty_cs, cfg, root=repo),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+    )
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="expected_per_ref_source_unverifiable",
+    ):
+        planning_verification.verify_per_ref_source_handoff(
+            empty_producer_plan, root=repo
+        )
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="expected_per_ref_mismatch",
+    ):
+        planning_verification.verify_plan_projection(empty_producer_plan, root=repo)
+
+    forged_empty = json.loads(json.dumps(empty_producer_plan))
+    forged_empty["git"]["references"] = []
+    forged_empty["selection"]["per_ref"] = []
+    forged_empty["expected_checks"]["per_ref"] = []
+    for target_root in (repo, no_odb):
+        empty_handoff = planning_verification.verify_per_ref_source_handoff(
+            forged_empty, root=target_root
+        )
+        empty_proj = planning_verification.verify_plan_projection(
+            forged_empty, root=target_root
+        )
+        assert empty_handoff["status"] == "unknown"
+        assert empty_handoff["reason"] == "multi_ref_incomplete"
+        assert empty_handoff["origin"] is None
+        assert empty_handoff["internal_snapshot_status"] == "not_applicable"
+        for axis in (
+            "tree_membership",
+            "content_binding",
+            "config_binding",
+            "inventory_status",
+            "git_comparison",
+            "projection_replay",
+        ):
+            assert empty_handoff["axes"][axis] == "unverifiable"
+        assert empty_proj["status"] == "unknown"
+        assert empty_proj["reason"] == "multi_ref_incomplete"
+        assert empty_proj["per_ref_handoff"] == empty_handoff
+
+    # Mixed delete + non-delete ref & materialized Source partial proof preservation.
+    mixed_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/main", head, "refs/heads/main", base),
+            ("refs/heads/old", "0" * 40, "refs/heads/old", head),
+        ],
+    )
+    mixed_plan = selection.plan(
+        selection.select(mixed_cs, cfg, root=repo),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+    )
+    mixed_odb = planning_verification.verify_plan_projection(mixed_plan, root=repo)
+    assert mixed_odb["status"] == "verified"
+    assert mixed_odb["per_ref_handoff"]["axes"]["tree_membership"] == "verified"
+    assert mixed_odb["per_ref_handoff"]["axes"]["git_comparison"] == "verified"
+
+    mixed_nocfg = json.loads(json.dumps(mixed_plan))
+    mixed_nocfg["inputs"]["config"].pop("normalized", None)
+    cfg_path.unlink()
+    mixed_nocfg_handoff = planning_verification.verify_per_ref_source_handoff(
+        mixed_nocfg, root=repo
+    )
+    cfg_path.write_bytes(raw_cfg)
+    assert mixed_nocfg_handoff["status"] == "unknown"
+    assert mixed_nocfg_handoff["reason"] == "selection_config_unverifiable"
+    assert mixed_nocfg_handoff["verified_refs"] == [1]
+    assert len(mixed_nocfg_handoff["missing_refs"]) == 1
+    assert mixed_nocfg_handoff["axes"]["tree_membership"] == "unverified"
+    assert mixed_nocfg_handoff["axes"]["content_binding"] == "unverified"
+    assert mixed_nocfg_handoff["axes"]["inventory_status"] == "unverified"
+
+    mat_tree = mixed_cs.references[0]["tree"]
+    mat_dir = git_tree_export(repo, mat_tree, tmp_path / "mat_mixed", autocrlf="false")
+    mixed_mat_handoff = planning_verification.verify_per_ref_source_handoff(
+        mixed_plan, root=no_odb, materialized_sources={mat_tree: mat_dir}
+    )
+    mixed_mat_proj = planning_verification.verify_plan_projection(
+        mixed_plan, root=no_odb, materialized_sources={mat_tree: mat_dir}
+    )
+    assert mixed_mat_handoff["status"] == "verified"
+    assert mixed_mat_handoff["origin"] == "materialized_source_tree"
+    assert mixed_mat_handoff["verified_refs"] == [0, 1]
+    for axis in (
+        "tree_membership",
+        "content_binding",
+        "config_binding",
+        "inventory_status",
+    ):
+        assert mixed_mat_handoff["axes"][axis] == "verified"
+    assert mixed_mat_handoff["axes"]["git_comparison"] == "unverifiable"
+    assert mixed_mat_handoff["axes"]["projection_replay"] == "declared_changes"
+    assert mixed_mat_proj["status"] == "unverifiable"
+    assert mixed_mat_proj["reason"] == "per_ref_comparison_unverifiable"
+    assert mixed_mat_proj["per_ref_handoff"] == mixed_mat_handoff
 
 
 # ---------------------------------------------------------------------------

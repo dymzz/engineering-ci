@@ -473,6 +473,16 @@ def _replay_odb_ref_selections(
                 effective_profile_changed=profile_changed,
             )
             _verify_decision_projection(plan, cfg, decision, error_type=error_type)
+    has_non_delete = any(
+        isinstance(ref, Mapping) and ref.get("ref_action") != "delete" for ref in refs
+    )
+    source_axis = "verified" if has_non_delete else "ref_deleted"
+    if comparison is None:
+        projection_replay = "declared_changes"
+    elif reason is None:
+        projection_replay = "verified"
+    else:
+        projection_replay = "unverifiable"
     return (
         entries,
         scopes,
@@ -484,20 +494,63 @@ def _replay_odb_ref_selections(
             "verified_refs": list(range(len(refs))),
             "missing_refs": [],
             "axes": {
-                "tree_membership": "verified",
-                "content_binding": "verified",
-                "config_binding": "verified",
-                "inventory_status": "verified",
+                "tree_membership": source_axis,
+                "content_binding": source_axis,
+                "config_binding": source_axis,
+                "inventory_status": source_axis,
                 "git_comparison": "verified"
                 if comparison is not None
                 else "unverifiable",
-                "projection_replay": "verified"
-                if comparison is not None
-                else "declared_changes",
+                "projection_replay": projection_replay,
                 "authority_status": authority_axis,
             },
         },
     )
+
+
+def _non_odb_handoff_result(
+    *,
+    non_delete_count: int,
+    verified_refs: list[int],
+    authority_axis: Any,
+    has_selection_config: bool,
+) -> dict[str, Any]:
+    if non_delete_count == 0:
+        result: dict[str, Any] = {
+            "status": "verified" if has_selection_config else "unknown",
+            "origin": "ref_deleted_only",
+            "internal_snapshot_status": "consistent",
+            "verified_refs": verified_refs,
+            "missing_refs": [],
+            "axes": {
+                "tree_membership": "ref_deleted",
+                "content_binding": "ref_deleted",
+                "config_binding": "ref_deleted",
+                "inventory_status": "ref_deleted",
+                "git_comparison": "unverifiable",
+                "projection_replay": "unverifiable",
+                "authority_status": authority_axis,
+            },
+        }
+        if not has_selection_config:
+            result["reason"] = "selection_config_unverifiable"
+        return result
+    return {
+        "status": "verified",
+        "origin": "materialized_source_tree",
+        "internal_snapshot_status": "consistent",
+        "verified_refs": verified_refs,
+        "missing_refs": [],
+        "axes": {
+            "tree_membership": "verified",
+            "content_binding": "verified",
+            "config_binding": "verified",
+            "inventory_status": "verified",
+            "git_comparison": "unverifiable",
+            "projection_replay": "declared_changes",
+            "authority_status": authority_axis,
+        },
+    }
 
 
 def verify_per_ref_source_handoff(
@@ -512,15 +565,16 @@ def verify_per_ref_source_handoff(
 ) -> dict[str, Any]:
     """Assess non-ODB vs ODB per-Ref Source-bound verification with explicit axes.
 
-    Never claims ``status == "verified"`` when ODB is readable but Selection
-    configuration is absent/unreconstructible for non-delete refs.
+    Never claims ``status == "verified"`` or observed Source/replay axes when
+    required Selection configuration, Git comparison, or Ref inputs are absent.
     """
     if not isinstance(plan, dict):
         raise error_type("expected_checks_invalid")
     git = plan.get("git") or {}
     if not isinstance(git, dict) or git.get("snapshot") != "multi":
         return {"status": "not_applicable", "reason": "not_multi_ref"}
-    refs = git.get("references") or []
+    raw_refs = git.get("references")
+    refs = raw_refs if isinstance(raw_refs, list) else []
     expected = plan.get("expected_checks") or {}
     proj_per_ref = expected.get("per_ref") if isinstance(expected, dict) else None
     selection_block = plan.get("selection") or {}
@@ -534,6 +588,29 @@ def verify_per_ref_source_handoff(
         or len(sel_per_ref) != len(refs)
     ):
         raise error_type("expected_per_ref_source_unverifiable")
+    authority_axis = (
+        expected.get("authority_status", "not_applicable")
+        if isinstance(expected, dict)
+        else "not_applicable"
+    )
+    if not refs:
+        return {
+            "status": "unknown",
+            "reason": "multi_ref_incomplete",
+            "origin": None,
+            "internal_snapshot_status": "not_applicable",
+            "verified_refs": [],
+            "missing_refs": [],
+            "axes": {
+                "tree_membership": "unverifiable",
+                "content_binding": "unverifiable",
+                "config_binding": "unverifiable",
+                "inventory_status": "unverifiable",
+                "git_comparison": "unverifiable",
+                "projection_replay": "unverifiable",
+                "authority_status": authority_axis,
+            },
+        }
     inputs_block = plan.get("inputs") or {}
     sel_cfg, _tach_graph, _all_tests = (
         _cached_selection
@@ -545,11 +622,6 @@ def verify_per_ref_source_handoff(
     )
     sources_config, sources_identity = _sources_for_validation(
         plan, error_type=error_type
-    )
-    authority_axis = (
-        expected.get("authority_status", "not_applicable")
-        if isinstance(expected, dict)
-        else "not_applicable"
     )
     odb_root = _resolve_per_ref_odb_root(plan, root)
     non_delete_refs = [
@@ -570,7 +642,21 @@ def verify_per_ref_source_handoff(
                 )
             except planning_scope.SelectionError:
                 raise error_type("expected_per_ref_source_unverifiable") from None
-        if non_delete_refs and sel_cfg is None:
+        if sel_cfg is not None:
+            _, _, handoff = _replay_odb_ref_selections(
+                plan,
+                odb_root,
+                sel_cfg,
+                hygiene_config=hygiene_config,
+                sources_config=sources_config,
+                sources_identity=sources_identity,
+                authority_axis=authority_axis,
+                tach_executable=tach_executable,
+                tach_runner=tach_runner,
+                error_type=error_type,
+            )
+            return handoff
+        if non_delete_refs:
             return {
                 "status": "unknown",
                 "reason": "selection_config_unverifiable",
@@ -591,42 +677,32 @@ def verify_per_ref_source_handoff(
                     if not (isinstance(ref, dict) and ref.get("ref_action") == "delete")
                 ],
                 "axes": {
-                    "tree_membership": "verified",
-                    "content_binding": "verified",
+                    "tree_membership": "unverified",
+                    "content_binding": "unverified",
                     "config_binding": "unverifiable",
-                    "inventory_status": "verified",
+                    "inventory_status": "unverified",
                     "git_comparison": "unverifiable",
                     "projection_replay": "unverifiable",
                     "authority_status": authority_axis,
                 },
             }
-        if sel_cfg is not None and refs:
-            _, _, handoff = _replay_odb_ref_selections(
-                plan,
-                odb_root,
-                sel_cfg,
-                hygiene_config=hygiene_config,
-                sources_config=sources_config,
-                sources_identity=sources_identity,
-                authority_axis=authority_axis,
-                tach_executable=tach_executable,
-                tach_runner=tach_runner,
-                error_type=error_type,
-            )
-            return handoff
+        comparison = _observe_ref_comparison(plan, odb_root, error_type=error_type)
         return {
-            "status": "verified",
+            "status": "unknown",
+            "reason": "selection_config_unverifiable",
             "origin": "git_odb",
             "internal_snapshot_status": "consistent",
             "verified_refs": list(range(len(refs))),
             "missing_refs": [],
             "axes": {
-                "tree_membership": "verified",
-                "content_binding": "verified",
-                "config_binding": "verified",
-                "inventory_status": "verified",
-                "git_comparison": "not_applicable",
-                "projection_replay": "verified",
+                "tree_membership": "ref_deleted",
+                "content_binding": "ref_deleted",
+                "config_binding": "ref_deleted",
+                "inventory_status": "ref_deleted",
+                "git_comparison": "verified"
+                if comparison is not None
+                else "unverifiable",
+                "projection_replay": "unverifiable",
                 "authority_status": authority_axis,
             },
         }
@@ -706,28 +782,12 @@ def verify_per_ref_source_handoff(
                 "authority_status": authority_axis,
             },
         }
-    return {
-        "status": "verified",
-        "origin": (
-            "ref_deleted_only" if non_delete_count == 0 else "materialized_source_tree"
-        ),
-        "internal_snapshot_status": "consistent",
-        "verified_refs": verified_refs,
-        "missing_refs": [],
-        "axes": {
-            "tree_membership": "ref_deleted" if non_delete_count == 0 else "verified",
-            "content_binding": "ref_deleted" if non_delete_count == 0 else "verified",
-            "config_binding": "ref_deleted" if non_delete_count == 0 else "verified",
-            "inventory_status": "ref_deleted" if non_delete_count == 0 else "verified",
-            "git_comparison": "not_applicable"
-            if non_delete_count == 0
-            else "unverifiable",
-            "projection_replay": "verified"
-            if non_delete_count == 0
-            else "declared_changes",
-            "authority_status": authority_axis,
-        },
-    }
+    return _non_odb_handoff_result(
+        non_delete_count=non_delete_count,
+        verified_refs=verified_refs,
+        authority_axis=authority_axis,
+        has_selection_config=(sel_cfg is not None),
+    )
 
 
 def _validate_profile_check_mappings(
@@ -973,38 +1033,12 @@ def _validate_per_ref(
                 recomputed_scopes.append(scope_list)
                 ref_selections_by_idx[idx] = sel_entry
             if _handoff_sink is not None and git.get("snapshot") == "multi":
-                _handoff_sink["result"] = {
-                    "status": "verified",
-                    "origin": (
-                        "ref_deleted_only"
-                        if non_delete_count == 0
-                        else "materialized_source_tree"
-                    ),
-                    "internal_snapshot_status": "consistent",
-                    "verified_refs": list(range(len(refs))),
-                    "missing_refs": [],
-                    "axes": {
-                        "tree_membership": (
-                            "ref_deleted" if non_delete_count == 0 else "verified"
-                        ),
-                        "content_binding": (
-                            "ref_deleted" if non_delete_count == 0 else "verified"
-                        ),
-                        "config_binding": (
-                            "ref_deleted" if non_delete_count == 0 else "verified"
-                        ),
-                        "inventory_status": (
-                            "ref_deleted" if non_delete_count == 0 else "verified"
-                        ),
-                        "git_comparison": "not_applicable"
-                        if non_delete_count == 0
-                        else "unverifiable",
-                        "projection_replay": "verified"
-                        if non_delete_count == 0
-                        else "declared_changes",
-                        "authority_status": authority_axis,
-                    },
-                }
+                _handoff_sink["result"] = _non_odb_handoff_result(
+                    non_delete_count=non_delete_count,
+                    verified_refs=list(range(len(refs))),
+                    authority_axis=authority_axis,
+                    has_selection_config=True,
+                )
 
     for idx, (plan_ref, proj_ref) in enumerate(zip(refs, per_ref, strict=True)):
         if not isinstance(proj_ref, dict):

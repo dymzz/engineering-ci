@@ -1,5 +1,17 @@
 # #193 原生影响图与 Plan 复验
 
+## 复审 6324585222
+
+H01 及关联组件证明修订（H01.1–H01.6）涉及 #184 的 IP05.C3，基线为 `9c3bc6a46347d66310ec53d9aac9aae7505c10e8`。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6324585222)
+
+- **H01.1**：ODB 可达但缺 `sel_cfg` 且含非删除 Ref 时，`verify_per_ref_source_handoff` 不再把未观察的 `tree_membership`、`content_binding`、`inventory_status` 标为 `verified`，改为 `unverified`；保留 `status="unknown"`、`reason="selection_config_unverifiable"` 与 `internal_snapshot_status="consistent"`，不新增 Tree 扫描、物化或 Tach 调用。反例 A（错误 `source_tree_id`）与反例 B（`tests_modules` 注入不存在测试）在无文件变更的非删除 Ref 上两入口均返 `unknown` + 3 轴 `unverified`；含 pytest 选定目标的 Ref 在 `verify_plan_projection` 的 `_validate_per_ref`（`recompute_ref_projection`）已因缺少 Selection 配置而以 `expected_per_ref_input_mismatch` 拒绝。恢复配置后正例通过、两反例均被拒绝。
+- **H01.2**：`_replay_odb_ref_selections` 在 Git 比较成功但 `Effective Profile` 不可取得（`effective_profile_unavailable`）跳过聚合回放时，`projection_replay` 改为 `unverifiable`（保留真实的 `git_comparison="verified"` 与 4 个 Source 轴）。
+- **H01.3 / H01.4 / H01.6**：全删除 Ref 在 ODB 有/无配置与非 ODB 路径统一将 4 个 Source 轴表达为 `ref_deleted`。ODB delete-only 无配置时运行一次既有 `_observe_ref_comparison` 得出真实 `git_comparison`（篡改 `raw_after` 拒绝）并保持 `status="unknown"` / `projection_replay="unverifiable"`。抽取 `_non_odb_handoff_result` 统一 `verify_per_ref_source_handoff` 与 `_validate_per_ref` 的非 ODB 投影；非 ODB delete-only 设 `git_comparison="unverifiable"` 与 `projection_replay="unverifiable"`，有配置时保留 `origin="ref_deleted_only"` 部分证明并由 `verify_plan_projection` 降级为 `unverifiable`（`per_ref_comparison_unverifiable`），无配置时两入口均返回 `unknown`（`selection_config_unverifiable`）。已对照 `cli_dispatch.read_ci_plan_bundle` 在 ODB 与非 ODB 下的返回值。
+- **H01.5**：空 `refs == []` 遵循 `git_source.py` 的 `multi_ref_incomplete` 合同：真实 Producer 省略 `per_ref` 继续在验证边界拒绝，显式构造的空 `per_ref=[]` 在 ODB 与非 ODB 下均返回 `status="unknown"`、`reason="multi_ref_incomplete"` 及 6 轴 `unverifiable`，不再冒充 `ref_deleted_only` 或 `verified`。
+
+本轮按约定不新增大型 ZIP 原件。Windows 定向 pytest（`test_stage02_plan_target_host.py`、`test_expected_checks.py`、`test_plan_contract.py`）252 项通过、0 项跳过，锁定 Ruff 检查与格式检查通过。既有 F03-R6/R5、F01-R3、F04-R2 原件继续复用；93 个历史定位与独立 A0–A5 对账按既定路径并行推进，托管 selected Job 仍由 #187 承接。[#184](https://github.com/dymzz/engineering-ci/issues/184) · [#187](https://github.com/dymzz/engineering-ci/issues/187)
+
+
 ## 复审 6323801045
 
 F03-R6 涉及 #184 的 IP05.C1/C3。基线 `2a9d3c69dcc253a94df24200fbbed843c141f54a` 的两个验证入口都允许 `decision_origin` 取消聚合复验。现在，只要实际 Git 比较可用，共享的 `_replay_odb_ref_selections` 就会根据各 Ref 重算聚合决策，并通过 `_verify_decision_projection` 校验测试、Check 范围、依赖边和前置动作。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6323801045) · [原件 ZIP](review-6323801045.zip)
