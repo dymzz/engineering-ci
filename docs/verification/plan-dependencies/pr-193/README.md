@@ -1,5 +1,16 @@
 # #193 原生影响图与 Plan 复验
 
+## 复审 6323801045
+
+F03-R6 涉及 #184 的 IP05.C1/C3。基线 `2a9d3c69dcc253a94df24200fbbed843c141f54a` 的两个验证入口都允许 `decision_origin` 取消聚合复验。现在，只要实际 Git 比较可用，共享的 `_replay_odb_ref_selections` 就会根据各 Ref 重算聚合决策，并通过 `_verify_decision_projection` 校验测试、Check 范围、依赖边和前置动作。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6323801045) · [原件 ZIP](review-6323801045.zip)
+
+复用上轮两条真实 Git 引用，分别对两个验证入口试验 `automatic`、字段缺省、`explicit` 和未支持值。完整输入 8 次均通过，遗漏目标、遗漏前置或收缩 Check 的 24 次均被拒绝。修复前有 15 次错误返回 `verified`。旧版的完整 Plan 验证在其中 3 次收缩 Check 的对照中已通过 Expected 层拒绝。每次的前后结果见包内 `comparison.tsv`，原始返回值见 `before.json`、`after.json`。
+
+缺省字段时，创建、删除和强制更新照常验证。未知基线保持 `unknown`，仅物化目标时内容验证通过、整体决策为 `unverifiable`。单 Source 显式选择由既有回归覆盖。Windows 定向 pytest 共 43 项通过、0 项跳过，Ruff 与格式检查通过。生产源码新增 3 行、删除 1 行，测试新增 24 行、删除 12 行。
+
+上轮 ZIP 的 516 项摘要和受检 Git 差分均已重验。其余已核销事项沿用既有原件。托管 selected Job 的接线仍由 #187 承接。[#184](https://github.com/dymzz/engineering-ci/issues/184) · [原验收证据](review-6319885967.zip)
+
+
 ## 复审 6319885967
 
 在固定基线 `7c056708bdf94327b0d149713ec79fa22b49d6f1` 上实测三个反例，受检差分、命令、原生报告与逐项对账随本次提交。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6319885967) · [原件 ZIP](review-6319885967.zip)

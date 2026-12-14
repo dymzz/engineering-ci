@@ -449,7 +449,9 @@ def _replay_odb_ref_selections(
         raise error_type("expected_per_ref_selection_mismatch")
 
     reason = "per_ref_comparison_unverifiable" if comparison is None else None
-    if comparison is not None and chosen.get("decision_origin") == "automatic":
+    # Multi-ref targets always derive from the Ref decisions, even in Plans
+    # written before decision_origin was recorded.
+    if comparison is not None:
         profile_changed = _replay_profile_changed(
             inputs.get("effective_profile"), root, comparison, error_type=error_type
         )

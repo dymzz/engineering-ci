@@ -1733,6 +1733,10 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
     with pytest.raises(planning_verification.PlanVerificationError):
         planning_verification.validate_plan(tampered, root=repo, tach_runner=runner)
 
+    verifiers = (
+        planning_verification.verify_per_ref_source_handoff,
+        planning_verification.verify_plan_projection,
+    )
     # A producer can generate a coherent decision from an incomplete declaration.
     # Read the actual before/after records instead of endorsing that decision.
     for field, omitted in (
@@ -1760,24 +1764,32 @@ def test_group_a_multi_ref_distinct_trees_independent_odb_and_materialized_repla
             use_native_tach=True,
             tach_runner=runner,
         )
-        for verify in (
-            planning_verification.verify_per_ref_source_handoff,
-            planning_verification.verify_plan_projection,
-        ):
+        for verify in verifiers:
             with pytest.raises(
                 planning_verification.PlanVerificationError,
                 match="expected_per_ref_comparison_mismatch",
             ):
                 verify(projected, root=repo, tach_runner=runner)
 
-    narrowed_aggregate = json.loads(json.dumps(plan_payload))
-    narrowed_aggregate["selection"]["tests"].remove("tests.test_extra")
-    with pytest.raises(
-        planning_verification.PlanVerificationError, match="tach_selection_mismatch"
-    ):
-        planning_verification.verify_plan_projection(
-            narrowed_aggregate, root=repo, tach_runner=runner
-        )
+    # Older Plans omit the origin. All multi-ref aggregates still have to match.
+    for origin in ("automatic", None, "explicit", "unsupported"):
+        aggregate = json.loads(json.dumps(plan_payload))
+        if origin is None:
+            del aggregate["selection"]["decision_origin"]
+            legacy = planning_verification.verify_plan_projection(
+                aggregate, root=repo, tach_runner=runner
+            )
+            assert legacy["status"] == "verified"
+        else:
+            aggregate["selection"]["decision_origin"] = origin
+        aggregate["selection"]["tests"].remove("tests.test_extra")
+        for verify in verifiers:
+            with pytest.raises(
+                planning_verification.PlanVerificationError,
+                match="tach_selection_mismatch",
+            ):
+                verify(aggregate, root=repo, tach_runner=runner)
+
     narrowed_paths = json.loads(json.dumps(plan_payload))
     narrowed_paths["git"]["changed_paths"].remove("src/pkg/extra.py")
     with pytest.raises(
