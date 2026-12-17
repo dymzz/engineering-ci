@@ -84,6 +84,11 @@ Git 路径身份原样保留：POSIX 上文件名中的反斜杠不是分隔符�
 `--full --full-reason self_verification_inputs`。分类器自身也对这组路径升级。回归测试执行真实守卫，
 再用各项均为 `false` 的分类器输出核对下游 checkout、安装和 Check 条件。
 
+非全量决策还要用独立 Git 差分核对 Applicability 和 Plan 的路径覆盖。只要覆盖一致，
+同时存在变化路径和 `not_applicable` 是合法的。路径缺失或原件无法读取时，决策步骤失败，
+由既有 Job 回退触发全量检查。Summary 记录回退原因，拒绝的原件留在
+`ci-applicability-diagnostics`，正式 Plan Artifact ID 仅在决策成功时发布。
+
 ## Workflow 接线
 
 `ci.yml` 新增 `change-applicability` Job，输出每个 Check 的布尔值；`python-ci`、

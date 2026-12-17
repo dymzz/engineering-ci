@@ -13,6 +13,7 @@ from textwrap import dedent
 import pytest
 
 from engineering_ci import ci_applicability, ci_check_inputs, selection
+from engineering_ci.cli import dispatch
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -405,6 +406,11 @@ def _job_block(workflow, job):
 
 def test_workflow_jobs_run_after_a_failed_decision_and_require_prior_steps():
     workflow = WORKFLOW.read_text(encoding="utf-8")
+    decision = _job_block(workflow, "change-applicability")
+    assert (
+        "name: ${{ steps.decide.outcome == 'success' && "
+        "'ci-applicability' || 'ci-applicability-diagnostics' }}"
+    ) in decision
     for job in ("python-ci", "sync-tool-tests", "version-metadata"):
         block = _job_block(workflow, job)
         assert "    if: ${{ !cancelled() }}" in block, job
@@ -453,37 +459,7 @@ def test_native_workflow_guard_and_classifier_outputs_are_independent(
     workflow = WORKFLOW.read_text(encoding="utf-8")
     decision = _job_block(workflow, "change-applicability")
     assert "force_full: ${{ steps.guard.outputs.force_full }}" in decision
-    guard = re.search(
-        r"^        id: guard\n[\s\S]*?^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)",
-        decision,
-        re.MULTILINE,
-    )
-    assert guard is not None
-    output = tmp_path / "github-output.txt"
-    bash = "bash"
-    if os.name == "nt":
-        git_exec = Path(_git(root, "--exec-path").stdout.strip())
-        bash = str(git_exec.parents[2] / "bin" / "bash.exe")
-    subprocess.run(
-        [bash, "-c", dedent(guard.group(1))],
-        cwd=root,
-        env={
-            **os.environ,
-            "EVENT_NAME": "pull_request",
-            "PR_BASE_SHA": _git(root, "rev-parse", "HEAD^").stdout.strip(),
-            "HEAD_SHA": _git(root, "rev-parse", "HEAD").stdout.strip(),
-            "PUSH_BEFORE_SHA": "",
-            "FULL_INPUT": "",
-            "COVERAGE_INPUT": "",
-            "RUNNER_TEMP": tmp_path.as_posix(),
-            "GITHUB_OUTPUT": output.as_posix(),
-        },
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    guard_outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    guard_outputs = _run_workflow_guard(root, tmp_path, decision)
     assert guard_outputs == {
         "force_full": force_full,
         "full_reason": "self_verification_inputs" if force_full == "true" else "",
@@ -511,6 +487,47 @@ def test_native_workflow_guard_and_classifier_outputs_are_independent(
                 decision_ok=True,
                 outputs=outputs,
             ) is (force_full == "true")
+
+
+def _workflow_step_run(decision, step_id):
+    match = re.search(
+        rf"^        id: {step_id}\n[\s\S]*?^        run: \|\n((?:^ {{10}}[^\n]*\n|^\n)+)",
+        decision,
+        re.MULTILINE,
+    )
+    assert match is not None
+    return dedent(match.group(1))
+
+
+def _workflow_bash(root):
+    if os.name == "nt":
+        git_exec = Path(_git(root, "--exec-path").stdout.strip())
+        return str(git_exec.parents[2] / "bin" / "bash.exe")
+    return "bash"
+
+
+def _run_workflow_guard(root, tmp_path, decision):
+    output = tmp_path / "guard-output.txt"
+    subprocess.run(
+        [_workflow_bash(root), "-c", _workflow_step_run(decision, "guard")],
+        cwd=root,
+        env={
+            **os.environ,
+            "EVENT_NAME": "pull_request",
+            "PR_BASE_SHA": _git(root, "rev-parse", "HEAD^").stdout.strip(),
+            "HEAD_SHA": _git(root, "rev-parse", "HEAD").stdout.strip(),
+            "PUSH_BEFORE_SHA": "",
+            "FULL_INPUT": "",
+            "COVERAGE_INPUT": "",
+            "RUNNER_TEMP": tmp_path.as_posix(),
+            "GITHUB_OUTPUT": output.as_posix(),
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
 
 def _evaluate_condition(condition, *, cancelled, setup_ok, decision_ok, outputs=None):
@@ -933,164 +950,135 @@ def test_cli_identifies_loaded_contract_and_historical_target_separately(tmp_pat
         )
 
 
-def test_r8_1_independent_workflow_guard_catches_faulty_candidate_diff_filtering(
-    tmp_path,
+@pytest.mark.parametrize(
+    ("path", "invalid_input", "mode", "check_count"),
+    [
+        pytest.param("guides/common-tasks.md", None, "no_work", 0, id="doc-only"),
+        pytest.param("src/pkg/core.py", None, "selected", 4, id="python"),
+        pytest.param(
+            "guides/common-tasks.md",
+            "applicability",
+            "no_work",
+            0,
+            id="app-path-missing",
+        ),
+        pytest.param("src/pkg/core.py", "plan", "selected", 4, id="plan-path-missing"),
+        pytest.param(
+            "src/pkg/core.py", "unreadable", "selected", 4, id="plan-unreadable"
+        ),
+    ],
+)
+def test_workflow_publishes_only_a_path_verified_decision(
+    tmp_path, path, invalid_input, mode, check_count
 ):
-    """R8.1: independent workflow guard protects git_source/decision deps AND catches
-    a faulty candidate ci-applicability/plan that drops real Git changed paths."""
     root = _repo(tmp_path / "repo")
-    _commit(root, "src/engineering_ci/release/version.py", "VERSION = 2\n")
+    _commit(
+        root,
+        "ci-selection.toml",
+        'schema_version = 1\nframework = "pytest"\nignored_prefixes = ["guides/"]\n'
+        '[module_tests]\n"pkg.core" = ["tests.test_core"]\n',
+    )
+    _commit(
+        root,
+        "tach.toml",
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.core"\ndepends_on = []\n',
+    )
+    _commit(root, "tests/test_core.py", "def test_core():\n    assert True\n")
+    _commit(root, path)
     workflow = WORKFLOW.read_text(encoding="utf-8")
     decision = _job_block(workflow, "change-applicability")
-    guard = re.search(
-        r"^        id: guard\n[\s\S]*?^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)",
-        decision,
-        re.MULTILINE,
+    guard = _run_workflow_guard(root, tmp_path, decision)
+    assert guard["force_full"] == "false"
+    assert (tmp_path / "applicability-changed-files.txt").read_bytes() == (
+        path.encode() + b"\0"
     )
-    decide_match = re.search(
-        r"^        id: decide\n[\s\S]*?^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)",
-        decision,
-        re.MULTILINE,
+
+    bundle_dir = tmp_path / "ci-plan-bundle"
+    app_file = tmp_path / "ci-applicability.json"
+    plan_file = bundle_dir / "plan.json"
+    candidate_out = tmp_path / "candidate-github-output.txt"
+    candidate_summary = tmp_path / "candidate-applicability-summary.md"
+    assert (
+        dispatch.ci_applicability_main(
+            [
+                "--root",
+                str(root),
+                "--event",
+                "pull_request",
+                "--base",
+                "HEAD^",
+                "--head",
+                "HEAD",
+                "--output",
+                str(app_file),
+                "--plan-bundle-dir",
+                str(bundle_dir),
+                "--github-output",
+                str(candidate_out),
+                "--summary",
+                str(candidate_summary),
+            ]
+        )
+        == 0
     )
-    assert guard is not None and decide_match is not None
-    decide_script = dedent(decide_match.group(1))
-    py_block = re.search(r"<<'PY'\n([\s\S]*?)\nPY", decide_script)
-    assert py_block is not None
+    manifest = json.loads(
+        (bundle_dir / "plan-bundle-manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["plan_mode"] == mode
+    assert sum(manifest["checks"].values()) == check_count
 
-    bash = "bash"
-    if os.name == "nt":
-        git_exec = Path(_git(root, "--exec-path").stdout.strip())
-        bash = str(git_exec.parents[2] / "bin" / "bash.exe")
+    if invalid_input == "applicability":
+        report = json.loads(app_file.read_text(encoding="utf-8"))
+        report["layer_2_candidate"]["changed_paths"] = []
+        app_file.write_text(json.dumps(report), encoding="utf-8")
+    elif invalid_input == "plan":
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        plan["git"]["changed_paths"] = []
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    elif invalid_input == "unreadable":
+        plan_file.unlink()
 
-    guard_out = tmp_path / "guard-out.txt"
-    subprocess.run(
-        [bash, "-c", dedent(guard.group(1))],
+    # Run the Workflow's actual guarding and publishing statements in Bash.
+    _, producer, publish = _workflow_step_run(decision, "decide").partition(
+        'uv run --locked --no-sync "${args[@]}"\n'
+    )
+    assert producer
+    script = (
+        'set -euo pipefail\ncandidate_out="$RUNNER_TEMP/candidate-github-output.txt"\n'
+        'candidate_summary="$RUNNER_TEMP/candidate-applicability-summary.md"\n'
+        + publish.replace("python3 - ", '"$TEST_PYTHON" - ', 1)
+    )
+    output = tmp_path / "github-output.txt"
+    summary = tmp_path / "github-summary.md"
+    completed = subprocess.run(
+        [_workflow_bash(root), "-c", script],
         cwd=root,
         env={
             **os.environ,
-            "EVENT_NAME": "pull_request",
-            "PR_BASE_SHA": _git(root, "rev-parse", "HEAD^").stdout.strip(),
-            "HEAD_SHA": _git(root, "rev-parse", "HEAD").stdout.strip(),
-            "PUSH_BEFORE_SHA": "",
-            "FULL_INPUT": "",
-            "COVERAGE_INPUT": "",
             "RUNNER_TEMP": tmp_path.as_posix(),
-            "GITHUB_OUTPUT": guard_out.as_posix(),
+            "GITHUB_OUTPUT": output.as_posix(),
+            "GITHUB_STEP_SUMMARY": summary.as_posix(),
+            "FORCE_FULL": guard["force_full"],
+            "TEST_PYTHON": Path(sys.executable).as_posix(),
         },
-        check=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
+        check=False,
     )
-    raw_file = tmp_path / "applicability-changed-files.txt"
-    assert raw_file.is_file()
-    guard_kv = dict(line.split("=", 1) for line in guard_out.read_text().splitlines())
-    assert guard_kv["force_full"] == "false"
-
-    # Faulty candidate dropped real changed path -> reports no_work / 0 paths
-    bad_app = tmp_path / "bad-app.json"
-    bad_app.write_text(
-        json.dumps(
-            {
-                "layer_2_candidate": {
-                    "status": "not_applicable",
-                    "changed_paths": [],
-                    "changed_path_count": 0,
-                    "changed_paths_truncated": False,
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    bad_plan = tmp_path / "bad-plan.json"
-    bad_plan.write_text(json.dumps({"git": {"changed_paths": []}}), encoding="utf-8")
-    cand_out = tmp_path / "cand-out.txt"
-    cand_out.write_text(
-        "lint=false\nformat_check=false\npyright_contracts=false\n"
-        "tests=false\nversion=false\nlock=false\n"
-        "candidate_status=not_applicable\nplan_mode=no_work\n",
-        encoding="utf-8",
-    )
-    gh_out_bad = tmp_path / "gh-out-bad.txt"
-    proc_bad = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            py_block.group(1),
-            str(raw_file),
-            str(bad_app),
-            str(bad_plan),
-            str(cand_out),
-            str(gh_out_bad),
-            "false",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    assert "independent_git_diff_mismatch" in proc_bad.stderr
-    bad_kv = dict(line.split("=", 1) for line in gh_out_bad.read_text().splitlines())
-    for key in (
-        "lint",
-        "format_check",
-        "pyright_contracts",
-        "tests",
-        "version",
-        "lock",
-    ):
-        assert bad_kv[key] == "true", (key, bad_kv)
-    assert bad_kv["candidate_status"] == "escalated"
-    assert bad_kv["plan_mode"] == "full"
-
-    # Honest non-decision change keeps selective outputs (not always-full)
-    good_app = tmp_path / "good-app.json"
-    good_app.write_text(
-        json.dumps(
-            {
-                "layer_2_candidate": {
-                    "status": "applicable",
-                    "changed_paths": ["src/engineering_ci/release/version.py"],
-                    "changed_path_count": 1,
-                    "changed_paths_truncated": False,
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    good_plan = tmp_path / "good-plan.json"
-    good_plan.write_text(
-        json.dumps(
-            {"git": {"changed_paths": ["src/engineering_ci/release/version.py"]}}
-        ),
-        encoding="utf-8",
-    )
-    good_cand = tmp_path / "good-cand.txt"
-    good_cand.write_text(
-        "lint=true\nformat_check=true\npyright_contracts=true\n"
-        "tests=true\nversion=false\nlock=false\n"
-        "candidate_status=applicable\nplan_mode=selected\n",
-        encoding="utf-8",
-    )
-    gh_out_good = tmp_path / "gh-out-good.txt"
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            py_block.group(1),
-            str(raw_file),
-            str(good_app),
-            str(good_plan),
-            str(good_cand),
-            str(gh_out_good),
-            "false",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    good_kv = dict(line.split("=", 1) for line in gh_out_good.read_text().splitlines())
-    assert good_kv["version"] == "false"
-    assert good_kv["lock"] == "false"
-    assert good_kv["plan_mode"] == "selected"
+    if invalid_input is None:
+        assert completed.returncode == 0, completed.stderr
+        assert output.read_bytes() == candidate_out.read_bytes()
+        assert summary.read_bytes() == candidate_summary.read_bytes()
+    else:
+        assert completed.returncode == 1, completed.stderr
+        reason = (
+            "independent_diff_check_failed"
+            if invalid_input == "unreadable"
+            else "independent_git_diff_mismatch"
+        )
+        assert reason in completed.stderr
+        assert summary.read_text(encoding="utf-8").splitlines() == [
+            f"Full CI fallback (`{reason}`). The candidate plan was rejected."
+        ]
+        assert not output.exists()

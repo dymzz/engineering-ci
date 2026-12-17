@@ -1741,7 +1741,10 @@ def test_ip02_c1_compose_and_read_ci_plan_bundle_and_tamper_refusal(tmp_path):
 
     # Verify ci.yml change-applicability exposes plan bundle outputs without --config.
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "plan_artifact_id: ${{ steps.plan_bundle.outputs.artifact-id }}" in workflow
+    assert (
+        "plan_artifact_id: ${{ steps.decide.outcome == 'success' && "
+        "steps.plan_bundle.outputs.artifact-id || '' }}"
+    ) in workflow
     assert "plan_sha256: ${{ steps.decide.outputs.plan_sha256 }}" in workflow
     assert "plan_mode: ${{ steps.decide.outputs.plan_mode }}" in workflow
     assert "--plan-bundle-dir" in workflow

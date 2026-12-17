@@ -1,5 +1,18 @@
 # #193 原生影响图与 Plan 复验
 
+## R8.1 · 独立差分与 Plan 发布
+
+针对 `dfd2e78` 上复现的纯文档误升级和 R6.2 的产物冲突，`ci.yml` 现在独立核对 Git 路径覆盖，校验成功后发布候选的输出、Summary 和 Plan Artifact ID。路径缺失或原件无法读取时，决策失败并触发现有全量回退，独立 Git 差分与拒绝的候选原件保存在 `ci-applicability-diagnostics`。[问题回执](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6400828831) · [适用性合同](../../../architecture/ci-applicability.md#自验证不可由候选策略取消)
+
+Windows 以标准 Python 入口定向执行 `test_ci_applicability.py` 和两个 Stage 02 CI Bundle 节点，Invocation `20261218T055502-66c9e77e`，原生退出 0，94 项全部通过，JUnit 和 ReportLog 已保存。路径回归使用真实 Git 差分、候选 CLI 和 Workflow 的 Bash 发布段。
+
+| 输入 | 结果 |
+| --- | --- |
+| 仅 `guides/` 文档 | 决策退出 0，`no_work`，0 项 Check；发布原 Summary 与原输出 |
+| 普通 Python 变更 | 决策退出 0，`selected`，4 项 Check；发布原 Summary 与原输出 |
+| Applicability 或 Plan 缺实际路径 | 决策退出 1，`independent_git_diff_mismatch`；Summary 记录全量回退 |
+| Plan 无法读取 | 决策退出 1，`independent_diff_check_failed`；Summary 记录全量回退 |
+
 ## 复审 6391121912
 
 本轮在基线 `025834452bb3b9e7439c0eb3d9920c325a3b36e3`（Tree `1524ddd7f217b385e580bab23cfdc779095caf11`）上，仅针对 `#193`（Stage 02 / `#184`）自身承接的 27 项累计修订（`R1`–`R8`）分三批内聚提交收口与原生验收，不触碰 `#195`、不合并 PR、不新增大型 ZIP、不代签其他 Issue 公共实现。[复审原文](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6391121912)

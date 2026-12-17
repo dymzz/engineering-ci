@@ -46,7 +46,7 @@ jobs:
       version: ${{ steps.decide.outputs.version }}
       lock: ${{ steps.decide.outputs.lock }}
       candidate_status: ${{ steps.decide.outputs.candidate_status }}
-      plan_artifact_id: ${{ steps.plan_bundle.outputs.artifact-id }}
+      plan_artifact_id: ${{ steps.decide.outcome == 'success' && steps.plan_bundle.outputs.artifact-id || '' }}
       plan_sha256: ${{ steps.decide.outputs.plan_sha256 }}
       plan_mode: ${{ steps.decide.outputs.plan_mode }}
     runs-on: ubuntu-24.04
@@ -152,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           candidate_out="$RUNNER_TEMP/candidate-github-output.txt"
-          : > "$candidate_out"
+          candidate_summary="$RUNNER_TEMP/candidate-applicability-summary.md"
           args=(
             python -m engineering_ci.cli ci-applicability
             --root .
@@ -162,7 +162,7 @@ jobs:
             --run-id "${GITHUB_RUN_ID:-}"
             --run-attempt "${GITHUB_RUN_ATTEMPT:-}"
             --github-output "$candidate_out"
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$candidate_summary"
           )
           if [[ "$EVENT_NAME" == "push" ]]; then
             args+=(--snapshot push --after "$HEAD_SHA")
@@ -185,62 +185,55 @@ jobs:
           # native map observations (uvx pin), not declared TOML alone.
           args+=(--use-native-tach)
           uv run --locked --no-sync "${args[@]}"
-          # R8.1 independent diff cross-check (stdlib only; never imports candidate code):
-          # if candidate git_source/applicability dropped any raw Git path from
-          # steps.guard, fail closed to full check outputs without trusting candidate code.
+          # Verify Git path coverage independently of Check applicability.
+          # A rejected decision uses the existing downstream full CI fallback.
           python3 - "$RUNNER_TEMP/applicability-changed-files.txt" \
             "$RUNNER_TEMP/ci-applicability.json" \
             "$RUNNER_TEMP/ci-plan-bundle/plan.json" \
-            "$candidate_out" \
-            "$GITHUB_OUTPUT" \
+            "$GITHUB_STEP_SUMMARY" \
             "$FORCE_FULL" <<'PY'
-          import json, pathlib, sys
-          raw_file, app_file, plan_file, cand_out, gh_out, force_full = sys.argv[1:7]
-          kv = {}
-          for line in pathlib.Path(cand_out).read_text(encoding="utf-8").splitlines():
-              if "=" in line:
-                  k, v = line.split("=", 1)
-                  kv[k] = v
-          mismatch = None
-          if force_full == "false":
-              raw_bytes = pathlib.Path(raw_file).read_bytes()
+          import json
+          import sys
+          from pathlib import Path
+
+          raw_file, app_file, plan_file, summary_file, force_full = sys.argv[1:]
+          if force_full != "false":
+              sys.exit(0)
+          try:
+              raw_bytes = Path(raw_file).read_bytes()
               raw_paths = {p.decode("utf-8", "surrogateescape") for p in raw_bytes.split(b"\0") if p}
-              if raw_paths:
-                  try:
-                      app = json.loads(pathlib.Path(app_file).read_text(encoding="utf-8"))
-                      cand_layer = app.get("layer_2_candidate") or {}
-                      app_paths = set(cand_layer.get("changed_paths") or ())
-                      truncated = bool(cand_layer.get("changed_paths_truncated"))
-                      count = cand_layer.get("changed_path_count")
-                      plan_doc = json.loads(pathlib.Path(plan_file).read_text(encoding="utf-8"))
-                      plan_paths = set((plan_doc.get("git") or {}).get("changed_paths") or ())
-                      if (
-                          cand_layer.get("status") == "not_applicable"
-                          or (not isinstance(count, int))
-                          or count < len(raw_paths)
-                          or (not truncated and not raw_paths.issubset(app_paths))
-                          or not raw_paths.issubset(plan_paths)
-                      ):
-                          mismatch = "independent_git_diff_mismatch"
-                  except Exception:
-                      mismatch = "independent_diff_check_failed"
-          if mismatch is not None:
-              for key in ("lint", "format_check", "pyright_contracts", "tests", "version", "lock"):
-                  kv[key] = "true"
-              kv["candidate_status"] = "escalated"
-              kv["plan_mode"] = "full"
-              print(f"independent CI guard escalated: {mismatch}", file=sys.stderr)
-          with pathlib.Path(gh_out).open("a", encoding="utf-8") as handle:
-              for k, v in kv.items():
-                  handle.write(f"{k}={v}\n")
+              if not raw_paths:
+                  sys.exit(0)
+              candidate = json.loads(Path(app_file).read_text(encoding="utf-8"))["layer_2_candidate"]
+              app_paths = set(candidate["changed_paths"])
+              truncated = candidate["changed_paths_truncated"]
+              count = candidate["changed_path_count"]
+              plan_paths = set(json.loads(Path(plan_file).read_text(encoding="utf-8"))["git"]["changed_paths"])
+              if (
+                  type(count) is int and count >= len(raw_paths)
+                  and (truncated is True or raw_paths <= app_paths)
+                  and raw_paths <= plan_paths
+              ):
+                  sys.exit(0)
+              reason = "independent_git_diff_mismatch"
+          except (KeyError, OSError, TypeError, ValueError):
+              reason = "independent_diff_check_failed"
+
+          message = f"Full CI fallback (`{reason}`). The candidate plan was rejected."
+          with Path(summary_file).open("a", encoding="utf-8") as handle:
+              handle.write(message + "\n")
+          sys.exit(message)
           PY
-      - name: Upload applicability decision
+          cat "$candidate_summary" >> "$GITHUB_STEP_SUMMARY"
+          cat "$candidate_out" >> "$GITHUB_OUTPUT"
+      - name: Upload applicability evidence
         id: plan_bundle
         if: ${{ always() && !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-applicability
+          name: ${{ steps.decide.outcome == 'success' && 'ci-applicability' || 'ci-applicability-diagnostics' }}
           path: |
+            ${{ runner.temp }}/applicability-changed-files.txt
             ${{ runner.temp }}/ci-applicability.json
             ${{ runner.temp }}/ci-plan-bundle
           if-no-files-found: ignore
