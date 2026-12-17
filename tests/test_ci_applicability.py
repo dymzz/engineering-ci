@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -216,6 +217,12 @@ def test_shared_toolchain_change_escalates_to_every_check(tmp_path, relative):
         "src/engineering_ci/ci_check_inputs.py",
         "src/engineering_ci/ci_applicability.py",
         "src/engineering_ci/cli/__init__.py",
+        "src/engineering_ci/cli/dispatch.py",
+        "src/engineering_ci/git_source.py",
+        "src/engineering_ci/source_inventory.py",
+        "src/engineering_ci/plan_contract.py",
+        "src/engineering_ci/expected_checks.py",
+        "src/engineering_ci/identity/wire.py",
         "src/engineering_ci/selection.py",
         "tests/test_ci_applicability.py",
     ],
@@ -924,3 +931,166 @@ def test_cli_identifies_loaded_contract_and_historical_target_separately(tmp_pat
             report["layer_2_candidate"]["head_commit"]
             == _git(root, "rev-parse", target).stdout.strip()
         )
+
+
+def test_r8_1_independent_workflow_guard_catches_faulty_candidate_diff_filtering(
+    tmp_path,
+):
+    """R8.1: independent workflow guard protects git_source/decision deps AND catches
+    a faulty candidate ci-applicability/plan that drops real Git changed paths."""
+    root = _repo(tmp_path / "repo")
+    _commit(root, "src/engineering_ci/release/version.py", "VERSION = 2\n")
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    decision = _job_block(workflow, "change-applicability")
+    guard = re.search(
+        r"^        id: guard\n[\s\S]*?^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)",
+        decision,
+        re.MULTILINE,
+    )
+    decide_match = re.search(
+        r"^        id: decide\n[\s\S]*?^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)",
+        decision,
+        re.MULTILINE,
+    )
+    assert guard is not None and decide_match is not None
+    decide_script = dedent(decide_match.group(1))
+    py_block = re.search(r"<<'PY'\n([\s\S]*?)\nPY", decide_script)
+    assert py_block is not None
+
+    bash = "bash"
+    if os.name == "nt":
+        git_exec = Path(_git(root, "--exec-path").stdout.strip())
+        bash = str(git_exec.parents[2] / "bin" / "bash.exe")
+
+    guard_out = tmp_path / "guard-out.txt"
+    subprocess.run(
+        [bash, "-c", dedent(guard.group(1))],
+        cwd=root,
+        env={
+            **os.environ,
+            "EVENT_NAME": "pull_request",
+            "PR_BASE_SHA": _git(root, "rev-parse", "HEAD^").stdout.strip(),
+            "HEAD_SHA": _git(root, "rev-parse", "HEAD").stdout.strip(),
+            "PUSH_BEFORE_SHA": "",
+            "FULL_INPUT": "",
+            "COVERAGE_INPUT": "",
+            "RUNNER_TEMP": tmp_path.as_posix(),
+            "GITHUB_OUTPUT": guard_out.as_posix(),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    raw_file = tmp_path / "applicability-changed-files.txt"
+    assert raw_file.is_file()
+    guard_kv = dict(line.split("=", 1) for line in guard_out.read_text().splitlines())
+    assert guard_kv["force_full"] == "false"
+
+    # Faulty candidate dropped real changed path -> reports no_work / 0 paths
+    bad_app = tmp_path / "bad-app.json"
+    bad_app.write_text(
+        json.dumps(
+            {
+                "layer_2_candidate": {
+                    "status": "not_applicable",
+                    "changed_paths": [],
+                    "changed_path_count": 0,
+                    "changed_paths_truncated": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_plan = tmp_path / "bad-plan.json"
+    bad_plan.write_text(json.dumps({"git": {"changed_paths": []}}), encoding="utf-8")
+    cand_out = tmp_path / "cand-out.txt"
+    cand_out.write_text(
+        "lint=false\nformat_check=false\npyright_contracts=false\n"
+        "tests=false\nversion=false\nlock=false\n"
+        "candidate_status=not_applicable\nplan_mode=no_work\n",
+        encoding="utf-8",
+    )
+    gh_out_bad = tmp_path / "gh-out-bad.txt"
+    proc_bad = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            py_block.group(1),
+            str(raw_file),
+            str(bad_app),
+            str(bad_plan),
+            str(cand_out),
+            str(gh_out_bad),
+            "false",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert "independent_git_diff_mismatch" in proc_bad.stderr
+    bad_kv = dict(line.split("=", 1) for line in gh_out_bad.read_text().splitlines())
+    for key in (
+        "lint",
+        "format_check",
+        "pyright_contracts",
+        "tests",
+        "version",
+        "lock",
+    ):
+        assert bad_kv[key] == "true", (key, bad_kv)
+    assert bad_kv["candidate_status"] == "escalated"
+    assert bad_kv["plan_mode"] == "full"
+
+    # Honest non-decision change keeps selective outputs (not always-full)
+    good_app = tmp_path / "good-app.json"
+    good_app.write_text(
+        json.dumps(
+            {
+                "layer_2_candidate": {
+                    "status": "applicable",
+                    "changed_paths": ["src/engineering_ci/release/version.py"],
+                    "changed_path_count": 1,
+                    "changed_paths_truncated": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    good_plan = tmp_path / "good-plan.json"
+    good_plan.write_text(
+        json.dumps(
+            {"git": {"changed_paths": ["src/engineering_ci/release/version.py"]}}
+        ),
+        encoding="utf-8",
+    )
+    good_cand = tmp_path / "good-cand.txt"
+    good_cand.write_text(
+        "lint=true\nformat_check=true\npyright_contracts=true\n"
+        "tests=true\nversion=false\nlock=false\n"
+        "candidate_status=applicable\nplan_mode=selected\n",
+        encoding="utf-8",
+    )
+    gh_out_good = tmp_path / "gh-out-good.txt"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            py_block.group(1),
+            str(raw_file),
+            str(good_app),
+            str(good_plan),
+            str(good_cand),
+            str(gh_out_good),
+            "false",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    good_kv = dict(line.split("=", 1) for line in gh_out_good.read_text().splitlines())
+    assert good_kv["version"] == "false"
+    assert good_kv["lock"] == "false"
+    assert good_kv["plan_mode"] == "selected"

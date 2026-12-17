@@ -1690,6 +1690,36 @@ def _attach_per_ref_new_baselines(
     return attached
 
 
+def _item_actually_executed(item: object) -> bool:
+    """Return True only when a check or prerequisite report proves actual execution.
+
+    Pre-execution config/binding failures set ``execution_started=False`` or
+    ``execution_kind="not_started"`` while still carrying ``status="failed"``
+    or ``"unknown"``; those are refusals/not-started facts, never executed work.
+    """
+    if not isinstance(item, dict):
+        return False
+    if "execution_started" in item:
+        return bool(item.get("execution_started"))
+    if item.get("execution_kind") == "not_started":
+        return False
+    status = item.get("status")
+    if status in {None, "not_executed", "not_applicable", "blocked"}:
+        return False
+    if status == "unknown":
+        if type(item.get("exit_code")) is int:
+            return True
+        if isinstance(item.get("native_result"), dict):
+            nr = item["native_result"]
+            return nr.get("status") not in {
+                None,
+                "not_executed",
+                "not_applicable",
+            } and (type(nr.get("native_exit_code")) is int or bool(nr.get("evidence")))
+        return False
+    return True
+
+
 def _project_ref_test_execution(
     *,
     tests_status: str,
@@ -1892,21 +1922,52 @@ def _run_multi_ref_selection(
                     continue
 
                 mat_cs = dc_replace(ref_cs, root=mat_root)
-                ref_sel = select(
-                    mat_cs,
-                    ref_cfg,
-                    root=mat_root,
-                    full=args.full,
-                    use_native_tach=use_native_tach,
-                    _preview_dependencies=False,
-                )
-                ref_plan = plan(
-                    ref_sel,
-                    config=ref_cfg,
-                    config_path=ref_cfg_path,
-                    root=mat_root,
-                    use_native_tach=use_native_tach,
-                )
+                try:
+                    ref_sel = select(
+                        mat_cs,
+                        ref_cfg,
+                        root=mat_root,
+                        full=args.full,
+                        use_native_tach=use_native_tach,
+                        _preview_dependencies=False,
+                    )
+                    ref_plan = plan(
+                        ref_sel,
+                        config=ref_cfg,
+                        config_path=ref_cfg_path,
+                        root=mat_root,
+                        effective_profile_path=args.effective_profile,
+                        use_native_tach=use_native_tach,
+                    )
+                except ValueError as error:
+                    err_code = getattr(error, "code", None)
+                    if not (isinstance(err_code, str) and err_code):
+                        raise
+                    print(
+                        f"selection {ref_name} rejected: {err_code}",
+                        file=sys.stderr,
+                    )
+                    results.append(
+                        _multi_ref_entry(
+                            idx=idx,
+                            ref_name=ref_name,
+                            ref_action=ref_action,
+                            ref_before=ref_before,
+                            ref_after=ref_after,
+                            tree=ref_cs.execution_tree,
+                            status=err_code,
+                            executed=False,
+                            tests_executed=False,
+                            tests_status="not_executed",
+                            tests_exit_code=None,
+                            prerequisites_executed=False,
+                            exit_code=4,
+                            junit_path=None,
+                            execution_ref=None,
+                            pytest_report_directory=None,
+                        )
+                    )
+                    continue
                 ref_tests = tuple(ref_plan["selection"]["tests"])
                 ref_prereqs = tuple(ref_plan["selection"].get("prerequisites") or ())
                 ref_edges = tuple(
@@ -1938,7 +1999,10 @@ def _run_multi_ref_selection(
                         )
                     )
                     continue
-                if not ref_tests and not ref_prereqs and not ref_edges:
+                use_plan_executor = bool(
+                    ref_prereqs or ref_edges or args.effective_profile is not None
+                )
+                if not ref_tests and not use_plan_executor:
                     if ref_sel.status in {"no_changes", "no_tests"}:
                         results.append(
                             _multi_ref_entry(
@@ -1991,7 +2055,7 @@ def _run_multi_ref_selection(
                 ref_report_dir = _ref_report_directory(
                     resolved_root, env_report_dir, idx, ref
                 )
-                if ref_prereqs or ref_edges:
+                if use_plan_executor:
                     if plan_executor is None:
                         print(
                             f"selection {ref_name} refused: active DATA/PASS prerequisites require engineering-ci cli select or execute",
@@ -2029,13 +2093,10 @@ def _run_multi_ref_selection(
                     report = plan_executor(ref_plan, **exec_kwargs)
                     prereqs_list = report.get("prerequisites") or []
                     prerequisites_executed = any(
-                        isinstance(item, dict)
-                        and item.get("status") not in {None, "not_executed"}
-                        for item in prereqs_list
+                        _item_actually_executed(item) for item in prereqs_list
                     )
                     checks_executed = any(
-                        isinstance(item, dict)
-                        and item.get("status") not in {None, "not_executed"}
+                        _item_actually_executed(item)
                         for item in (report.get("checks") or [])
                     )
                     raw_tests = report.get("tests")
@@ -2397,7 +2458,14 @@ def main(argv=None, *, plan_executor=None):
         parser.exit(1, f"selection rejected: {error.code}\n")
     will_build_plan = bool(
         args.json
-        or (args.run and (config.dependency_edges or config.prerequisite_actions))
+        or (
+            args.run
+            and (
+                config.dependency_edges
+                or config.prerequisite_actions
+                or args.effective_profile is not None
+            )
+        )
     )
     selection = select(
         changes,
@@ -2428,32 +2496,31 @@ def main(argv=None, *, plan_executor=None):
         print(" ".join(selection.tests))
         return 0
     if args.run:
-        if not selection.tests:
-            if selection.status in {"no_changes", "no_tests"} and args.allow_empty:
-                print(
-                    "no applicable tests; explicitly allowed without execution",
-                    file=sys.stderr,
+        if (
+            config.dependency_edges
+            or config.prerequisite_actions
+            or args.effective_profile is not None
+        ):
+            try:
+                single_plan = plan(
+                    selection,
+                    config=config,
+                    config_path=config_path,
+                    root=root,
+                    effective_profile_path=args.effective_profile,
+                    use_native_tach=use_native_tach,
                 )
-                return 0
-            print(
-                f"selection {selection.status}: no tests executed; refusing a pass",
-                file=sys.stderr,
+            except expected_checks.ExpectedError as error:
+                parser.exit(1, f"effective profile rejected: {error.code}\n")
+            has_active_plan_work = bool(
+                single_plan["selection"].get("prerequisites")
+                or (single_plan.get("dependency_contract") or {}).get("edges")
+                or args.effective_profile is not None
             )
-            return 3
-        if config.dependency_edges or config.prerequisite_actions:
-            single_plan = plan(
-                selection,
-                config=config,
-                config_path=config_path,
-                root=root,
-                use_native_tach=use_native_tach,
-            )
-            if single_plan["selection"].get("prerequisites") or (
-                (single_plan.get("dependency_contract") or {}).get("edges")
-            ):
+            if has_active_plan_work:
                 if plan_executor is None:
                     print(
-                        "selection refused: active DATA/PASS prerequisites require engineering-ci cli select or execute",
+                        "selection refused: active DATA/PASS prerequisites or --effective-profile require engineering-ci cli select or execute",
                         file=sys.stderr,
                     )
                     return 4
@@ -2470,6 +2537,18 @@ def main(argv=None, *, plan_executor=None):
                 ):
                     return 1
                 return rep_exit
+        if not selection.tests:
+            if selection.status in {"no_changes", "no_tests"} and args.allow_empty:
+                print(
+                    "no applicable tests; explicitly allowed without execution",
+                    file=sys.stderr,
+                )
+                return 0
+            print(
+                f"selection {selection.status}: no tests executed; refusing a pass",
+                file=sys.stderr,
+            )
+            return 3
         if selection.full_tests and selection.escalated:
             print(
                 f"selection escalated to full tests: {selection.escalation_reason}",

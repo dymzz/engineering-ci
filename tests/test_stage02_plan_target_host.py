@@ -3798,6 +3798,7 @@ def _init_dual_module_ab_repo(
     repo: Path,
     *,
     include_obsolete: bool = False,
+    extra_top_toml: str = "",
     extra_selection_toml: str = "",
 ) -> tuple[str, str, str]:
     """Initialize a real Git repo with independent pkg.a/pkg.b where head breaks test_b."""
@@ -3848,6 +3849,7 @@ def _init_dual_module_ab_repo(
         'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
         'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\n'
         "checks = []\n"
+        f"{extra_top_toml}"
         "[module_tests]\n"
         '"pkg.a" = ["tests.test_a"]\n'
         '"pkg.b" = ["tests.test_b"]\n'
@@ -6463,3 +6465,513 @@ def test_f03_r9_r2_report_ownership_source_checkout_and_unknown_launch(
     assert ref_summary[1]["tests_executed"] is False
     assert ref_summary[1]["executed"] is True
     assert ref_summary[1]["junit_path"] is None
+
+
+def test_r7_1_single_cli_native_completion_refuses_premature_exit0(tmp_path):
+    """R7.1: single `select --run` MUST observe launch.json completion just like multi;
+    a premature process exit 0 before pytest launch cannot spoof success."""
+    repo = tmp_path / "r7-1-repo"
+    base, head, _ = _init_dual_module_ab_repo(repo)
+    # Fix b.py on a passing branch so normal single --run exits 0
+    _git(repo, "checkout", "-qb", "pass_branch", base)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # ok\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "passing change")
+    pass_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Normal single --run on passing change exits 0; failing change exits 1
+    assert (
+        selection.main(
+            [
+                "--root",
+                str(repo),
+                "--mode",
+                "commit",
+                "--base",
+                base,
+                "--head",
+                pass_head,
+                "--run",
+            ]
+        )
+        == 0
+    )
+    _git(repo, "checkout", "-q", head)
+    assert (
+        selection.main(
+            [
+                "--root",
+                str(repo),
+                "--mode",
+                "commit",
+                "--base",
+                base,
+                "--head",
+                head,
+                "--run",
+            ]
+        )
+        == 1
+    )
+    _git(repo, "checkout", "-q", pass_head)
+
+    # Premature exit 0 via sitecustomize before launcher writes launch.json:
+    # BOTH single --run and multi --run MUST refuse with exit 4 (never 0!).
+    early_exit_dir = tmp_path / "early_exit_site"
+    early_exit_dir.mkdir()
+    (early_exit_dir / "sitecustomize.py").write_text(
+        "import os, sys\n"
+        "if os.environ.get('ECI_FORCE_PREMATURE_EXIT0') == '1' and any('pytest_tool.py' in a for a in sys.argv):\n"
+        "    os._exit(0)\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(early_exit_dir),
+            str(ROOT / "src"),
+            *([existing_pp] if existing_pp else []),
+        ]
+    )
+    env["ECI_FORCE_PREMATURE_EXIT0"] = "1"
+    single_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "engineering_ci.cli",
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "commit",
+            "--base",
+            base,
+            "--head",
+            pass_head,
+            "--run",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert single_proc.returncode == 4, (single_proc.stdout, single_proc.stderr)
+    assert "pytest completion unverified" in single_proc.stderr
+
+    multi_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "engineering_ci.cli",
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{base}:{pass_head}",
+            "--run",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert multi_proc.returncode == 4, (multi_proc.stdout, multi_proc.stderr)
+
+
+def test_r7_2_r7_3_r5_1_multi_ref_executed_isolation_effective_profile_and_committed_domain(
+    tmp_path, capsys
+):
+    """R7.2, R7.3, R5.1: pre-execution refused checks do not mark Ref executed, bad
+    Hygiene/Sources on Ref B stays isolated while peers A/C run, --effective-profile is
+    honored (never silently dropped) on --run, and committed DATA/PASS Plans do not
+    early-exit 0 under --allow-empty."""
+    pass_toml = (
+        "[prerequisite_actions.prep_docs]\n"
+        'type = "command"\n'
+        f"argv = {json.dumps([sys.executable, '-c', 'import sys; sys.exit(0)'])}\n"
+        "[[dependency_edges]]\n"
+        'producer_ref = { kind = "prerequisite_action", name = "prep_docs" }\n'
+        'consumer_ref = { kind = "check", name = "whitespace" }\n'
+        'dependency_kind = "pre_execution_pass"\n'
+        "requires_pass = true\n"
+    )
+    repo = tmp_path / "r7-2-repo"
+    base, _, _ = _init_dual_module_ab_repo(
+        repo,
+        extra_top_toml='ignored_files = ["README.md"]\n',
+        extra_selection_toml=pass_toml,
+    )
+
+    # Branch A (valid passing a.py)
+    _git(repo, "checkout", "-qb", "ref_a", base)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # ref_a\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref_a")
+    head_a = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Branch B1 (corrupted ci-hygiene.toml -> domain failure isolated per Ref!)
+    _git(repo, "checkout", "-qb", "ref_b_hyg", base)
+    (repo / "ci-hygiene.toml").write_text(
+        "not = [valid toml\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # ref_b_hyg\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref_b_hyg")
+    head_b_hyg = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Branch C (valid passing a.py)
+    _git(repo, "checkout", "-qb", "ref_c", base)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # ref_c\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref_c")
+    head_c = _git(repo, "rev-parse", "HEAD").strip()
+
+    def _parse_summary(err: str) -> list[dict]:
+        for line in reversed(err.splitlines()):
+            if line.startswith("multi_ref_summary: "):
+                return json.loads(line.split("multi_ref_summary: ", 1)[1])
+        raise AssertionError(f"missing multi_ref_summary in {err!r}")
+
+    # R7.2a: A-B-C and C-B-A orderings isolate Ref B hygiene failure while peers A/C pass
+    for order_refs in (
+        f"{base}:{head_a},{base}:{head_b_hyg},{base}:{head_c}",
+        f"{base}:{head_c},{base}:{head_b_hyg},{base}:{head_a}",
+    ):
+        capsys.readouterr()
+        rc = cli.main(
+            [
+                "select",
+                "--root",
+                str(repo),
+                "--mode",
+                "multi",
+                "--refs",
+                order_refs,
+                "--run",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc != 0
+        summary = _parse_summary(err)
+        assert len(summary) == 3
+        assert summary[0]["executed"] is True and summary[0]["exit_code"] == 0
+        assert summary[1]["executed"] is False and summary[1]["tests_executed"] is False
+        assert summary[1]["exit_code"] == 4
+        assert summary[2]["executed"] is True and summary[2]["exit_code"] == 0
+
+    # R7.2b: Pre-execution failed check (execution_started=False, status="failed")
+    # MUST NOT count as checks_executed=True -> executed stays False (or None on unknown tests)!
+    assert (
+        selection._item_actually_executed(
+            {
+                "name": "source",
+                "status": "failed",
+                "reason": "sources_config_invalid",
+                "execution_started": False,
+                "execution_kind": "not_started",
+            }
+        )
+        is False
+    )
+    assert (
+        selection._item_actually_executed(
+            {
+                "name": "whitespace",
+                "status": "passed",
+                "exit_code": 0,
+                "execution_started": True,
+            }
+        )
+        is True
+    )
+
+    # R5.1: Docs-only change (0 tests selected!) WITH active DATA/PASS edge on whitespace:
+    # single `--run --allow-empty` MUST dispatch plan_executor instead of early-exiting 0!
+    _git(repo, "checkout", "-qb", "docs_only", base)
+    (repo / "README.md").write_text("docs change\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "docs only change")
+    head_docs = _git(repo, "rev-parse", "HEAD").strip()
+
+    dispatched: list[dict] = []
+
+    def _sentinel_exec(plan_doc, **kwargs):
+        dispatched.append(plan_doc)
+        return {"status": "failed", "exit_code": 7}
+
+    rc_docs = selection.main(
+        [
+            "--root",
+            str(repo),
+            "--mode",
+            "commit",
+            "--base",
+            base,
+            "--head",
+            head_docs,
+            "--run",
+            "--allow-empty",
+        ],
+        plan_executor=_sentinel_exec,
+    )
+    assert rc_docs == 7
+    assert len(dispatched) == 1
+    assert dispatched[0]["selection"]["tests"] == []
+    assert dispatched[0]["selection"]["prerequisites"] == ["prep_docs"]
+
+    # R7.3: --effective-profile on single --run and multi --run is honored (not silently ignored):
+    # passing an invalid EffectiveProfile MUST reject (non-zero), never silently succeed!
+    bad_profile = tmp_path / "bad-profile.json"
+    bad_profile.write_text('{"schema_version": 999}\n', encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_single:
+        selection.main(
+            [
+                "--root",
+                str(repo),
+                "--mode",
+                "commit",
+                "--base",
+                base,
+                "--head",
+                head_a,
+                "--effective-profile",
+                str(bad_profile),
+                "--run",
+            ],
+            plan_executor=execution.execute,
+        )
+    assert exc_single.value.code == 1
+
+    capsys.readouterr()
+    rc_multi_prof = cli.main(
+        [
+            "select",
+            "--root",
+            str(repo),
+            "--mode",
+            "multi",
+            "--refs",
+            f"{base}:{head_a}",
+            "--effective-profile",
+            str(bad_profile),
+            "--run",
+        ]
+    )
+    multi_prof_err = capsys.readouterr().err
+    assert rc_multi_prof == 4
+    mp_summary = _parse_summary(multi_prof_err)
+    assert mp_summary[0]["executed"] is False
+    assert mp_summary[0]["exit_code"] == 4
+
+
+def test_r7_4_r7_5_ip12_malformed_tool_metadata_preserves_siblings_and_single_witness_validation(
+    monkeypatch,
+):
+    """R7.4: malformed metadata or asset mismatch on a known access_id preserves raw
+    native facts and legal sibling NativeResults while failing closed on satisfaction.
+    R7.5: evaluate_expected_satisfaction validates each result and expected once."""
+    docs_def = check_contract.definition_for("docs")
+    source = check_contract.source_ref(
+        "commit",
+        declared_target_tree="a" * 40,
+        actual_execution_source="a" * 40,
+        verified_scope=["README.md"],
+        scope_kind="check_input_closure",
+        binding_status="content_digest",
+        content_digest="c" * 64,
+    )
+    rule = check_contract.rule_ref(
+        "engineering-ci.hygiene", 1, path="ci-hygiene.toml", digest="b" * 64
+    )
+
+    # R7.4a: docs check with valid sibling inventory + malformed links metadata (bad artifact_sha256)
+    item_bad_links = {
+        "name": "docs",
+        "status": "passed",
+        "exit_code": 0,
+        "executable": "lychee",
+        "access_id": "lychee/docs",
+        "artifact_sha256": "not-a-valid-sha256",
+        "stdout": "ok",
+        "stderr": "",
+        "inventory": {
+            "tool": "git",
+            "executable": "git",
+            "exit_code": 0,
+            "access_id": "git/ls-files",
+            "stdout": "README.md\n",
+            "stderr": "",
+        },
+    }
+    res_pair_a = execution._native_results(
+        docs_def,
+        item_bad_links,
+        name="docs",
+        source=source,
+        rule=rule,
+        baseline=None,
+        origin="host",
+        run_instance="r7-4-a",
+        index=0,
+    )
+    assert len(res_pair_a) == 2
+    inv_res, links_res = res_pair_a
+    assert inv_res["tool"] is not None  # legal sibling preserved!
+    assert links_res["tool"] is None  # malformed tool never substituted
+    assert links_res["native_exit_code"] == 0  # raw native exit preserved!
+    assert (
+        links_res["evidence"]["tool_resolution_error"] == "tool_artifact_sha256_invalid"
+    )
+    assert (
+        links_res["evidence"]["observed_tool_metadata"]["artifact_sha256"]
+        == "not-a-valid-sha256"
+    )
+    # Satisfaction MUST fail closed because links witness has tool=None
+    sat_a = check_contract.evaluate_check_satisfaction(docs_def, res_pair_a)
+    assert sat_a["status"] == "unsatisfied"
+
+    # R7.4b: reverse direction — known inventory access with mismatched tool_id, valid sibling links!
+    item_bad_inv = {
+        "name": "docs",
+        "status": "passed",
+        "exit_code": 0,
+        "executable": "lychee",
+        "access_id": "lychee/docs",
+        "stdout": "ok",
+        "stderr": "",
+        "inventory": {
+            "tool": "git",
+            "executable": "git",
+            "exit_code": 0,
+            "access_id": "git/ls-files",
+            "tool_id": "wrong-inventory-tool",
+            "tool_id_source": "eci_pinned_asset",
+            "stdout": "README.md\n",
+            "stderr": "",
+        },
+    }
+    res_pair_b = execution._native_results(
+        docs_def,
+        item_bad_inv,
+        name="docs",
+        source=source,
+        rule=rule,
+        baseline=None,
+        origin="host",
+        run_instance="r7-4-b",
+        index=0,
+    )
+    assert len(res_pair_b) == 2
+    inv_bad, links_ok = res_pair_b
+    assert inv_bad["tool"] is None
+    assert inv_bad["native_exit_code"] == 0
+    assert inv_bad["evidence"]["tool_resolution_error"] == "result_tool_mismatch"
+    assert links_ok["tool"] is not None  # legal sibling preserved!
+    sat_b = check_contract.evaluate_check_satisfaction(docs_def, res_pair_b)
+    assert sat_b["status"] == "unsatisfied"
+
+    # Strict direct native_result & validate_result remain strict on bad ToolRef
+    with pytest.raises(check_contract.CheckContractError):
+        check_contract.native_result(
+            docs_def,
+            source=source,
+            status="passed",
+            native_exit_code=0,
+            result_origin="host",
+            result_instance="strict-test",
+            rule_ref=rule,
+            tool={
+                "access_id": "git/ls-files",
+                "tool_id": "wrong-inventory-tool",
+                "tool_id_source": "eci_pinned_asset",
+                "authority": "eci_local_entry",
+            },
+            evidence={"stdout": "x"},
+        )
+
+    # R7.5: evaluate_expected_satisfaction validates each result ONCE and expected ONCE
+    good_item = {
+        "name": "docs",
+        "status": "passed",
+        "exit_code": 0,
+        "executable": "lychee",
+        "access_id": "lychee/docs",
+        "stdout": "ok",
+        "stderr": "",
+        "inventory": {
+            "tool": "git",
+            "executable": "git",
+            "exit_code": 0,
+            "access_id": "git/ls-files",
+            "stdout": "README.md\n",
+            "stderr": "",
+        },
+    }
+    good_pair = execution._native_results(
+        docs_def,
+        good_item,
+        name="docs",
+        source=source,
+        rule=rule,
+        baseline=None,
+        origin="host",
+        run_instance="r7-5",
+        index=0,
+    )
+    expected_inst = {
+        "check_id": docs_def.check_id,
+        "definition_version": docs_def.definition_version,
+        "rule_ref": rule,
+        "source_ref": source,
+    }
+    val_res_calls = 0
+    val_exp_calls = 0
+    digest_calls = 0
+    real_val_res = check_contract.validate_result
+    real_val_exp = check_contract.validate_expected_instance
+    real_digest = check_contract._digest
+
+    def _spy_val_res(r):
+        nonlocal val_res_calls
+        val_res_calls += 1
+        return real_val_res(r)
+
+    def _spy_val_exp(e):
+        nonlocal val_exp_calls
+        val_exp_calls += 1
+        return real_val_exp(e)
+
+    def _spy_digest(p):
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_digest(p)
+
+    monkeypatch.setattr(check_contract, "validate_result", _spy_val_res)
+    monkeypatch.setattr(check_contract, "validate_expected_instance", _spy_val_exp)
+    monkeypatch.setattr(check_contract, "_digest", _spy_digest)
+    sat_good = check_contract.evaluate_expected_satisfaction(good_pair, expected_inst)
+    assert sat_good["status"] == "satisfied"
+    assert val_res_calls == 2  # exactly 1 per result (was 8 before R7.5!)
+    assert val_exp_calls == 1  # exactly 1 per expected (was 4 before R7.5!)
+    assert digest_calls == 4  # exactly 2 per result (content_id + result_id; was 16!)
+
+    # Independent subsequent call with mutated result STILL rejects strictly
+    tampered_pair = [good_pair[0], {**good_pair[1], "status": "failed"}]
+    with pytest.raises(check_contract.CheckContractError):
+        check_contract.evaluate_expected_satisfaction(tampered_pair, expected_inst)

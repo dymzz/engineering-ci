@@ -5789,6 +5789,18 @@ def _inventory_result(
     if resolved_inv.reason is not None:
         evidence["tool_resolution_error"] = resolved_inv.reason
         evidence["observed_access_id"] = inventory.get("access_id")
+        evidence["observed_tool_metadata"] = {
+            k: inv_observed.get(k)
+            for k in (
+                "access_id",
+                "tool_id",
+                "tool_id_source",
+                "tool_version",
+                "artifact_sha256",
+                "executable",
+            )
+            if k in inv_observed and inv_observed.get(k) is not None
+        }
     observation = inventory.get("observation")
     if isinstance(observation, dict):
         evidence["observation"] = observation
@@ -5914,6 +5926,18 @@ def _native_results(
                 **(links_evidence or {}),
                 "tool_resolution_error": resolved_links.reason,
                 "observed_access_id": links_observed.get("access_id"),
+                "observed_tool_metadata": {
+                    k: links_observed.get(k)
+                    for k in (
+                        "access_id",
+                        "tool_id",
+                        "tool_id_source",
+                        "tool_version",
+                        "artifact_sha256",
+                        "executable",
+                    )
+                    if k in links_observed and links_observed.get(k) is not None
+                },
             }
         links_result = check_contract.native_result(
             definition,
@@ -5966,6 +5990,18 @@ def _native_results(
             **(evidence_payload or {}),
             "tool_resolution_error": resolved_tool.reason,
             "observed_access_id": item.get("access_id"),
+            "observed_tool_metadata": {
+                k: observed_tool.get(k)
+                for k in (
+                    "access_id",
+                    "tool_id",
+                    "tool_id_source",
+                    "tool_version",
+                    "artifact_sha256",
+                    "executable",
+                )
+                if k in observed_tool and observed_tool.get(k) is not None
+            },
         }
     native = check_contract.native_result(
         definition,

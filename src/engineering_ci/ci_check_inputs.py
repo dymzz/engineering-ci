@@ -153,14 +153,18 @@ TOOLCHAIN_PREFIXES = (
 # paths so a candidate's own classification rules cannot drop them.
 SELF_VERIFICATION_FILES = (
     ".github/workflows/ci.yml",
+    "src/engineering_ci/_io.py",
+    "src/engineering_ci/_paths.py",
     "src/engineering_ci/ci_applicability.py",
     "src/engineering_ci/ci_check_inputs.py",
     "src/engineering_ci/cli/__init__.py",
     "src/engineering_ci/cli/dispatch.py",
-    "src/engineering_ci/identity/schemas/ci_plan_bundle_manifest.v1.schema.json",
-    "src/engineering_ci/identity/wire_types/ci_plan_bundle_manifest_v1_schema.py",
+    "src/engineering_ci/expected_checks.py",
+    "src/engineering_ci/git_source.py",
     "src/engineering_ci/native_checks.py",
+    "src/engineering_ci/plan_contract.py",
     "src/engineering_ci/selection.py",
+    "src/engineering_ci/source_inventory.py",
     "tests/test_ci_applicability.py",
     "tests/test_stage02_plan_target_host.py",
 )
@@ -168,6 +172,7 @@ SELF_VERIFICATION_PREFIXES = (
     "src/engineering_ci/planning/",
     "src/engineering_ci/dependency/",
     "src/engineering_ci/configuration/",
+    "src/engineering_ci/identity/",
     ".dagger/src/engineering_ci_module/",
 )
 

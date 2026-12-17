@@ -14,7 +14,6 @@ import sysconfig
 import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from importlib import metadata
 from pathlib import Path
 from typing import NamedTuple
@@ -568,14 +567,15 @@ def run_pytest(
     junit_path=None,
     report_directory=None,
 ):
-    """Capture launcher readiness separately from the native pytest exit."""
+    """Capture launcher readiness separately from the native pytest exit.
+
+    Always writes and observes ``launch.json`` (even when ``capture is None``)
+    so premature process exit 0 before pytest launch cannot spoof success on
+    direct single-Ref CLI runs.
+    """
     capturing = capture is not None
-    with (
-        tempfile.TemporaryDirectory(prefix="eci-pytest-")
-        if capturing
-        else nullcontext()
-    ) as directory:
-        path = Path(directory) / "launch.json" if directory is not None else None
+    with tempfile.TemporaryDirectory(prefix="eci-pytest-") as directory:
+        path = Path(directory) / "launch.json"
         invocation = bind_actual_invocation(
             arguments,
             python=python,
@@ -617,8 +617,6 @@ def run_pytest(
                     },
                 )
             return 4
-        if capture is None:
-            return result.returncode
         try:
             with path.open("rb") as stream:
                 raw = stream.read(MAX_LAUNCH_RECORD_BYTES + 1).decode("utf-8")
@@ -628,24 +626,31 @@ def run_pytest(
             launch = observe_launch(None, result.returncode, read_error=str(exc))
         else:
             launch = observe_launch(raw, result.returncode)
-    capture.update(
-        {
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "argv": command,
-            "executable": command[0],
-            "execution_source": str(invocation.cwd),
-            "launch": launch,
-            **launch_tool_identity(launch),
-        }
-    )
+    if capture is not None:
+        capture.update(
+            {
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "argv": command,
+                "executable": command[0],
+                "execution_source": str(invocation.cwd),
+                "launch": launch,
+                **launch_tool_identity(launch),
+            }
+        )
     if launch["status"] == "refused":
-        capture["tool_refusal"] = launch["reason"]
+        if capture is not None:
+            capture["tool_refusal"] = launch["reason"]
         print(launch["reason"], file=sys.stderr)
         return 4
-    return (
-        result.returncode if launch["status"] == "completed" else result.returncode or 4
-    )
+    if launch["status"] == "completed":
+        return launch["native_exit_code"]
+    if capture is None:
+        print(
+            f"pytest completion unverified: {launch.get('reason') or 'unknown'}",
+            file=sys.stderr,
+        )
+    return result.returncode or 4
 
 
 if __name__ == "__main__":

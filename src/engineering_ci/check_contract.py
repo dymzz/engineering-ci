@@ -179,6 +179,8 @@ class ObservedToolResolution:
         "unknown_access",
         "invalid_access",
         "ambiguous",
+        "invalid_tool_metadata",
+        "tool_mismatch",
     ]
     reason: str | None = None
 
@@ -764,15 +766,32 @@ def resolve_observed_tool(
             tool=None,
             status="not_executed",
         )
-    resolved_ref = tool_ref(
-        alternative.access_id,
-        tool_id=observed.get("tool_id"),
-        tool_id_source=observed.get("tool_id_source"),
-        version=observed.get("tool_version"),
-        artifact_sha256=observed.get("artifact_sha256"),
-        authority=alternative.authority,
-        executable=executable,
-    )
+    try:
+        resolved_ref = tool_ref(
+            alternative.access_id,
+            tool_id=observed.get("tool_id"),
+            tool_id_source=observed.get("tool_id_source"),
+            version=observed.get("tool_version"),
+            artifact_sha256=observed.get("artifact_sha256"),
+            authority=alternative.authority,
+            executable=executable,
+        )
+    except CheckContractError as err:
+        return ObservedToolResolution(
+            access_id=alternative.access_id,
+            tool=None,
+            status="invalid_tool_metadata",
+            reason=err.code,
+        )
+    try:
+        _select_declared_tool(definition, resolved_ref)
+    except CheckContractError as err:
+        return ObservedToolResolution(
+            access_id=alternative.access_id,
+            tool=None,
+            status="tool_mismatch",
+            reason=err.code,
+        )
     return ObservedToolResolution(
         access_id=alternative.access_id,
         tool=resolved_ref,
@@ -1454,18 +1473,15 @@ def validate_expected_instance(expected):
     return expected
 
 
-def result_matches_expected(result, expected):
-    """Candidate identity matching only, not Check coverage or Required PASS.
-
-    For a check that natively reads old→new inputs, an assertion lacking the
-    actual comparison baseline is too ambiguous even for safe association.
-    The #66 Expected/Assessment consumer owns complete scope and satisfaction.
-    """
-    validate_result(result)
-    if not isinstance(expected, dict):
-        raise CheckContractError("expected_invalid")
+def _result_matches_expected_validated(result, expected, *, definition=None):
     check = result["check"]
-    builtin = _registered_definition(check["check_id"], check["definition_version"])
+    builtin = (
+        definition
+        if definition is not None
+        and definition.check_id == check["check_id"]
+        and definition.definition_version == check["definition_version"]
+        else _registered_definition(check["check_id"], check["definition_version"])
+    )
     if builtin.requires_baseline and expected.get("baseline_ref") is None:
         return False
     if (
@@ -1488,6 +1504,19 @@ def result_matches_expected(result, expected):
         if key in expected and expected[key] != actual:
             return False
     return True
+
+
+def result_matches_expected(result, expected):
+    """Candidate identity matching only, not Check coverage or Required PASS.
+
+    For a check that natively reads old→new inputs, an assertion lacking the
+    actual comparison baseline is too ambiguous even for safe association.
+    The #66 Expected/Assessment consumer owns complete scope and satisfaction.
+    """
+    validate_result(result)
+    if not isinstance(expected, dict):
+        raise CheckContractError("expected_invalid")
+    return _result_matches_expected_validated(result, expected)
 
 
 def _expected_decision_base(check_id, definition_version, observed, *, expected_scope):
@@ -1558,7 +1587,9 @@ def _witness_sort_key(result):
     return (0 if result["status"] == "passed" else 1, result["result_id"])
 
 
-def _single_result_expected_failure(result, expected, *, eligible_statuses):
+def _single_result_expected_failure(
+    result, expected, *, eligible_statuses, _validated=False
+):
     """Pure local Expected check for one Native Result (no ToolRequirement DAG).
 
     Callers evaluating tool-bound Checks must use evaluate_check_satisfaction()
@@ -1567,7 +1598,12 @@ def _single_result_expected_failure(result, expected, *, eligible_statuses):
     ``eligible_statuses`` separates local non-blocking settlement (may include
     ``advisory``) from the default passed-only PASS contract used by #63/#61.
     """
-    if not result_matches_expected(result, expected):
+    matches = (
+        _result_matches_expected_validated(result, expected)
+        if _validated
+        else result_matches_expected(result, expected)
+    )
+    if not matches:
         return "native_result_mismatched"
     status = result["status"]
     if status not in eligible_statuses:
@@ -1603,21 +1639,24 @@ def result_covers_expected(result, expected, *, eligible_statuses=None):
     definition = _registered_definition(
         result["check"]["check_id"], result["check"]["definition_version"]
     )
-    if not result_matches_expected(result, expected):
+    if not _result_matches_expected_validated(result, expected, definition=definition):
         return False
     # Tool-bound Checks (single-requirement and multi-requirement alike) share
     # evaluate_check_satisfaction() so Tool Observations, prerequisite chains,
     # and coverage_by_requirement have one authoritative enforcement path.
     if definition.tool_requirements:
-        decision = evaluate_check_satisfaction(
+        decision = _evaluate_check_satisfaction_validated(
             definition,
             [result],
             expected=expected,
-            eligible_statuses=statuses,
+            statuses=statuses,
+            expected_already_matched=True,
         )
         return decision["status"] == "satisfied"
     return (
-        _single_result_expected_failure(result, expected, eligible_statuses=statuses)
+        _single_result_expected_failure(
+            result, expected, eligible_statuses=statuses, _validated=True
+        )
         is None
     )
 
@@ -1665,7 +1704,7 @@ def _evaluate_toolless_expected(definition, observed, expected, *, eligible_stat
     passed_failure = None
     for item in sorted(observed, key=_witness_sort_key):
         failure = _single_result_expected_failure(
-            item, expected, eligible_statuses=eligible_statuses
+            item, expected, eligible_statuses=eligible_statuses, _validated=True
         )
         if failure is None:
             return {
@@ -1722,7 +1761,8 @@ def evaluate_expected_satisfaction(results, expected, *, eligible_statuses=None)
         expected["check_id"], expected["definition_version"]
     )
     if observed and any(
-        not result_matches_expected(item, expected) for item in observed
+        not _result_matches_expected_validated(item, expected, definition=definition)
+        for item in observed
     ):
         return {
             **_expected_decision_base(
@@ -1743,8 +1783,12 @@ def evaluate_expected_satisfaction(results, expected, *, eligible_statuses=None)
         return _evaluate_toolless_expected(
             definition, observed, expected, eligible_statuses=statuses
         )
-    return evaluate_check_satisfaction(
-        definition, observed, expected=expected, eligible_statuses=statuses
+    return _evaluate_check_satisfaction_validated(
+        definition,
+        observed,
+        expected=expected,
+        statuses=statuses,
+        expected_already_matched=True,
     )
 
 
@@ -1881,24 +1925,45 @@ def evaluate_check_satisfaction(
             or expected["definition_version"] != definition.definition_version
         ):
             raise CheckContractError("satisfaction_expected_definition_mismatch")
-        if observed and any(
-            not result_matches_expected(item, expected) for item in observed
-        ):
-            return {
-                **_expected_decision_base(
-                    definition.check_id,
-                    definition.definition_version,
-                    observed,
-                    expected_scope=True,
-                ),
-                "status": "unsatisfied",
-                "reason": "native_result_mismatched",
-                "requirements": [],
-                "selected_result_ids": [],
-                "expected_failures": [],
-                "expected_failures_complete": True,
-                "failure_reasons": ["native_result_mismatched"],
-            }
+    return _evaluate_check_satisfaction_validated(
+        definition, observed, expected=expected, statuses=statuses
+    )
+
+
+def _evaluate_check_satisfaction_validated(
+    definition,
+    observed,
+    *,
+    expected=None,
+    statuses=PASS_WITNESS_STATUSES,
+    expected_already_matched=False,
+):
+    if (
+        expected is not None
+        and not expected_already_matched
+        and observed
+        and any(
+            not _result_matches_expected_validated(
+                item, expected, definition=definition
+            )
+            for item in observed
+        )
+    ):
+        return {
+            **_expected_decision_base(
+                definition.check_id,
+                definition.definition_version,
+                observed,
+                expected_scope=True,
+            ),
+            "status": "unsatisfied",
+            "reason": "native_result_mismatched",
+            "requirements": [],
+            "selected_result_ids": [],
+            "expected_failures": [],
+            "expected_failures_complete": True,
+            "failure_reasons": ["native_result_mismatched"],
+        }
 
     decision = _expected_decision_base(
         definition.check_id,

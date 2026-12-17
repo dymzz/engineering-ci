@@ -113,16 +113,17 @@ jobs:
           if [[ "$full" == "false" ]]; then
             while IFS= read -r -d '' path; do
               case "$path" in
-                .github/workflows/ci.yml|src/engineering_ci/ci_applicability.py|\
+                .github/workflows/ci.yml|src/engineering_ci/_io.py|\
+                src/engineering_ci/_paths.py|src/engineering_ci/ci_applicability.py|\
                 src/engineering_ci/ci_check_inputs.py|src/engineering_ci/cli/__init__.py|\
-                src/engineering_ci/cli/dispatch.py|\
-                src/engineering_ci/identity/schemas/ci_plan_bundle_manifest.v1.schema.json|\
-                src/engineering_ci/identity/wire_types/ci_plan_bundle_manifest_v1_schema.py|\
-                src/engineering_ci/native_checks.py|\
-                src/engineering_ci/selection.py|tests/test_ci_applicability.py|\
+                src/engineering_ci/cli/dispatch.py|src/engineering_ci/expected_checks.py|\
+                src/engineering_ci/git_source.py|src/engineering_ci/native_checks.py|\
+                src/engineering_ci/plan_contract.py|src/engineering_ci/selection.py|\
+                src/engineering_ci/source_inventory.py|tests/test_ci_applicability.py|\
                 tests/test_stage02_plan_target_host.py|\
                 src/engineering_ci/planning/*|src/engineering_ci/dependency/*|\
-                src/engineering_ci/configuration/*|.dagger/src/engineering_ci_module/*)
+                src/engineering_ci/configuration/*|src/engineering_ci/identity/*|\
+                .dagger/src/engineering_ci_module/*)
                   force_full "self_verification_inputs"
                   break
                   ;;
@@ -148,6 +149,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          candidate_out="$RUNNER_TEMP/candidate-github-output.txt"
+          : > "$candidate_out"
           args=(
             python -m engineering_ci.cli ci-applicability
             --root .
@@ -156,7 +159,7 @@ jobs:
             --plan-bundle-dir "$RUNNER_TEMP/ci-plan-bundle"
             --run-id "${GITHUB_RUN_ID:-}"
             --run-attempt "${GITHUB_RUN_ATTEMPT:-}"
-            --github-output "$GITHUB_OUTPUT"
+            --github-output "$candidate_out"
             --summary "$GITHUB_STEP_SUMMARY"
           )
           if [[ "$EVENT_NAME" == "push" ]]; then
@@ -180,6 +183,55 @@ jobs:
           # native map observations (uvx pin), not declared TOML alone.
           args+=(--use-native-tach)
           uv run --locked --no-sync "${args[@]}"
+          # R8.1 independent diff cross-check (stdlib only; never imports candidate code):
+          # if candidate git_source/applicability dropped any raw Git path from
+          # steps.guard, fail closed to full check outputs without trusting candidate code.
+          python3 - "$RUNNER_TEMP/applicability-changed-files.txt" \
+            "$RUNNER_TEMP/ci-applicability.json" \
+            "$RUNNER_TEMP/ci-plan-bundle/plan.json" \
+            "$candidate_out" \
+            "$GITHUB_OUTPUT" \
+            "$FORCE_FULL" <<'PY'
+          import json, pathlib, sys
+          raw_file, app_file, plan_file, cand_out, gh_out, force_full = sys.argv[1:7]
+          kv = {}
+          for line in pathlib.Path(cand_out).read_text(encoding="utf-8").splitlines():
+              if "=" in line:
+                  k, v = line.split("=", 1)
+                  kv[k] = v
+          mismatch = None
+          if force_full == "false":
+              raw_bytes = pathlib.Path(raw_file).read_bytes()
+              raw_paths = {p.decode("utf-8", "surrogateescape") for p in raw_bytes.split(b"\0") if p}
+              if raw_paths:
+                  try:
+                      app = json.loads(pathlib.Path(app_file).read_text(encoding="utf-8"))
+                      cand_layer = app.get("layer_2_candidate") or {}
+                      app_paths = set(cand_layer.get("changed_paths") or ())
+                      truncated = bool(cand_layer.get("changed_paths_truncated"))
+                      count = cand_layer.get("changed_path_count")
+                      plan_doc = json.loads(pathlib.Path(plan_file).read_text(encoding="utf-8"))
+                      plan_paths = set((plan_doc.get("git") or {}).get("changed_paths") or ())
+                      if (
+                          cand_layer.get("status") == "not_applicable"
+                          or (not isinstance(count, int))
+                          or count < len(raw_paths)
+                          or (not truncated and not raw_paths.issubset(app_paths))
+                          or not raw_paths.issubset(plan_paths)
+                      ):
+                          mismatch = "independent_git_diff_mismatch"
+                  except Exception:
+                      mismatch = "independent_diff_check_failed"
+          if mismatch is not None:
+              for key in ("lint", "format_check", "pyright_contracts", "tests", "version", "lock"):
+                  kv[key] = "true"
+              kv["candidate_status"] = "escalated"
+              kv["plan_mode"] = "full"
+              print(f"independent CI guard escalated: {mismatch}", file=sys.stderr)
+          with pathlib.Path(gh_out).open("a", encoding="utf-8") as handle:
+              for k, v in kv.items():
+                  handle.write(f"{k}={v}\n")
+          PY
       - name: Upload applicability decision
         id: plan_bundle
         if: ${{ always() && !cancelled() }}
