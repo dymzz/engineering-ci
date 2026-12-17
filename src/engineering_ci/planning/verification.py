@@ -2623,6 +2623,12 @@ def _observe_plan_comparison(
         )
     base, head = declared.base_commit, declared.head_commit
     if snapshot == "push":
+        ref_label = (
+            declared.head_ref
+            if isinstance(declared.head_ref, str)
+            and declared.head_ref.startswith("refs/")
+            else None
+        )
         is_delete = declared.ref_action == "delete" or bool(
             declared.raw_after and git_source.is_zero_oid(declared.raw_after)
         )
@@ -2633,6 +2639,8 @@ def _observe_plan_comparison(
                 mode="push",
                 before=declared.raw_before or base,
                 after=declared.raw_after or ("0" * 40),
+                local_ref=ref_label,
+                remote_ref=ref_label,
             )
         if not head:
             return None
@@ -2647,13 +2655,21 @@ def _observe_plan_comparison(
                 base=base,
                 mode="push",
                 before=declared.raw_before or ("0" * 40),
-                after=head,
+                after=declared.raw_after or head,
+                local_ref=ref_label,
+                remote_ref=ref_label,
                 new_ref_baseline=base,
             )
         if not base:
             return None
         return git_source.changeset(
-            declared.root, base=base, mode="push", before=base, after=head
+            declared.root,
+            base=base,
+            mode="push",
+            before=declared.raw_before or base,
+            after=declared.raw_after or head,
+            local_ref=ref_label,
+            remote_ref=ref_label,
         )
     if not base or not head:
         return None

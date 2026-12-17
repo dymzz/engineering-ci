@@ -2655,15 +2655,29 @@ def test_verify_report_round5_native_pytest_subset_handoff_binding_and_unit_disq
     assert subset_src["declared_report_plan_ref"] is None
 
     # Include both pytest tests and multiple checks in a valid shared Plan to confirm partial check_names subsets never trigger targets/checks mismatch.
+    subset_fw = shared_plan["selection"].get("framework", "unittest")
+    updated_scope = [
+        {**entry, "status": "targeted", "inputs": ["tests/test_alpha.py"]}
+        if entry.get("name") == subset_fw
+        else dict(entry)
+        for entry in (shared_plan.get("check_scope") or [])
+    ]
     full_subset_plan = {
         **shared_plan,
+        **({"check_scope": updated_scope} if "check_scope" in shared_plan else {}),
         "selection": {
             **shared_plan["selection"],
-            "framework": shared_plan["selection"].get("framework", "unittest"),
+            "framework": subset_fw,
             "tests": ["tests/test_alpha.py"],
             "checks": ["whitespace", "forwarding"],
+            **(
+                {"check_scope": updated_scope}
+                if "check_scope" in shared_plan["selection"]
+                else {}
+            ),
         },
     }
+    full_subset_plan.pop("expected_checks", None)
     full_subset_plan_bytes = hooks.canonical_event_bytes(full_subset_plan)
     (subset_bundle / "plan.json").write_bytes(full_subset_plan_bytes)
     (subset_bundle / "report.json").write_bytes(

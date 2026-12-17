@@ -2242,7 +2242,7 @@ def workflow_config_digests_from_tree(
         if workflow_checks is not None
         else ""
     )
-    obs = tree_observation or observe_tree_members(repo_root, tree)
+    obs = tree_observation
     members_by_path: dict[str, git_source.GitMember] = {}
     if obs is not None and obs.status == "complete":
         for member in obs.members:
@@ -2297,6 +2297,25 @@ def workflow_config_digests_from_tree(
                 }
                 continue
             if member.mode == "120000" or member.kind != "blob":
+                digests[rel_path] = {
+                    "path": rel_path,
+                    "status": "unverified",
+                    "reason": "workflow_config_unreadable",
+                }
+                continue
+        else:
+            entry_probe = git_source.run_git_text(
+                repo_root, "ls-tree", "-z", tree, "--", p_norm
+            )
+            if entry_probe.returncode != 0 or not entry_probe.stdout:
+                digests[rel_path] = {
+                    "path": rel_path,
+                    "status": "missing",
+                    "reason": "workflow_config_missing",
+                }
+                continue
+            header = entry_probe.stdout.split("\0", 1)[0].split("\t", 1)[0].split()
+            if len(header) < 2 or header[0] == "120000" or header[1] != "blob":
                 digests[rel_path] = {
                     "path": rel_path,
                     "status": "unverified",
