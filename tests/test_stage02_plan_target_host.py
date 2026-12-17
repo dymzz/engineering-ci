@@ -16,7 +16,6 @@ Covers all eight Stage 02 sub-packages and anti-review calibrations:
 from __future__ import annotations
 
 import ast
-import graphlib
 import hashlib
 import importlib.util
 import json
@@ -117,78 +116,243 @@ def _init_git_repo(repo: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_k01_zero_top_level_or_lazy_cycle_imports():
-    """Verify AST-level K01 physical cut across all lower planning/contract files."""
-    checked_files = [
-        SRC / "hygiene.py",
-        SRC / "expected_checks.py",
-        SRC / "plan_contract.py",
-        SRC / "configuration" / "selection.py",
-        SRC / "dependency" / "contract.py",
-        SRC / "planning" / "__init__.py",
-        SRC / "planning" / "view.py",
-        SRC / "planning" / "scope.py",
-        SRC / "planning" / "projection.py",
-        SRC / "planning" / "verification.py",
-    ]
-    forbidden: list[tuple[str, int, str]] = []
-    for path in checked_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _build_ast_import_graph(src_pkg_dir: Path) -> dict[str, set[str]]:
+    """Build complete top-level + lazy AST import graph for all modules under src_pkg_dir."""
+    pkg_name = src_pkg_dir.name
+    mod_files: dict[str, Path] = {}
+    for py_file in sorted(src_pkg_dir.rglob("*.py")):
+        rel = py_file.relative_to(src_pkg_dir)
+        parts = list(rel.with_suffix("").parts)
+        if parts[-1] == "__init__":
+            mod = ".".join([pkg_name, *parts[:-1]])
+        else:
+            mod = ".".join([pkg_name, *parts])
+        mod_files[mod] = py_file
+
+    known = set(mod_files)
+    graph: dict[str, set[str]] = {mod: set() for mod in known}
+
+    def _record(candidate: str, current: str) -> None:
+        parts = candidate.split(".")
+        for end in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:end])
+            if prefix in known:
+                if prefix != current:
+                    graph[current].add(prefix)
+                return
+
+    for mod, py_file in mod_files.items():
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        is_pkg = py_file.name == "__init__.py"
+        pkg_parts = mod.split(".") if is_pkg else mod.split(".")[:-1]
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if (
-                        alias.name == "engineering_ci.selection"
-                        or alias.name.endswith(".selection")
-                    ) and "configuration.selection" not in alias.name:
-                        forbidden.append((path.name, node.lineno, alias.name))
-                    if (
-                        path.name == "plan_contract.py"
-                        and "expected_checks" in alias.name
-                    ):
-                        forbidden.append((path.name, node.lineno, alias.name))
+                    _record(alias.name, mod)
             elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
+                if node.level > 0:
+                    up = node.level - 1
+                    base = pkg_parts[: len(pkg_parts) - up] if up else list(pkg_parts)
+                    target_base = ".".join(
+                        [*base, *([node.module] if node.module else [])]
+                    )
+                else:
+                    target_base = node.module or ""
+                if not target_base.startswith(pkg_name):
+                    continue
+                matched_alias = False
                 for alias in node.names:
-                    if alias.name == "selection" and "configuration" not in mod:
-                        forbidden.append(
-                            (path.name, node.lineno, f"from {mod} import {alias.name}")
-                        )
-                    if mod.endswith("selection") and "configuration" not in mod:
-                        forbidden.append(
-                            (path.name, node.lineno, f"from {mod} import {alias.name}")
-                        )
-                    if path.name == "plan_contract.py" and (
-                        alias.name == "expected_checks" or "expected_checks" in mod
-                    ):
-                        forbidden.append(
-                            (path.name, node.lineno, f"from {mod} import {alias.name}")
-                        )
-    assert forbidden == [], f"K01 forbidden cycle imports found: {forbidden}"
+                    if alias.name == "*":
+                        continue
+                    full = f"{target_base}.{alias.name}"
+                    if full in known:
+                        if full != mod:
+                            graph[mod].add(full)
+                        matched_alias = True
+                if not matched_alias:
+                    _record(target_base, mod)
+    return graph
 
-    # Verify the K01 subgraph declared in tach.toml is strictly acyclic.
-    tach_data = tomllib.loads((ROOT / "tach.toml").read_text(encoding="utf-8"))
-    k01_nodes = {
+
+def _transitive_reachable(graph: dict[str, set[str]], start: str) -> set[str]:
+    seen: set[str] = set()
+    stack = list(graph.get(start, ()))
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        stack.extend(graph.get(cur, ()))
+    return seen
+
+
+def _assert_k01_transitive_isolation(src_pkg_dir: Path, tach_data: dict) -> list[str]:
+    """Check K01 transitive isolation across the FULL tach.toml and AST import graphs."""
+    k01_lower = {
         "engineering_ci.hygiene",
         "engineering_ci.expected_checks",
         "engineering_ci.plan_contract",
-        "engineering_ci.selection",
         "engineering_ci.configuration.selection",
         "engineering_ci.dependency.contract",
+        "engineering_ci.planning",
         "engineering_ci.planning.view",
         "engineering_ci.planning.scope",
         "engineering_ci.planning.projection",
         "engineering_ci.planning.verification",
     }
-    deps = {
-        mod["path"]: [d for d in mod.get("depends_on", []) if d in k01_nodes]
-        for mod in tach_data["modules"]
-        if mod["path"] in k01_nodes
+    k01_all = k01_lower | {"engineering_ci.selection"}
+    tach_graph: dict[str, set[str]] = {
+        mod["path"]: set(mod.get("depends_on", ())) for mod in tach_data["modules"]
     }
-    assert set(deps) == k01_nodes
-    # Raises CycleError if any cycle remains.
-    ordered = list(graphlib.TopologicalSorter(deps).static_order())
-    assert len(ordered) == len(k01_nodes)
+    ast_graph = _build_ast_import_graph(src_pkg_dir)
+    violations: list[str] = []
+    for label, graph in (("tach.toml", tach_graph), ("ast", ast_graph)):
+        for node in sorted(k01_lower):
+            if node not in graph:
+                violations.append(f"{label}: missing K01 node {node}")
+                continue
+            reached = _transitive_reachable(graph, node)
+            if "engineering_ci.selection" in reached:
+                violations.append(
+                    f"{label}: transitive reverse path {node} ->* engineering_ci.selection"
+                )
+        if "engineering_ci.expected_checks" in _transitive_reachable(
+            graph, "engineering_ci.plan_contract"
+        ):
+            violations.append(
+                f"{label}: transitive forbidden path plan_contract ->* expected_checks"
+            )
+        for node in sorted(k01_all):
+            if node in _transitive_reachable(graph, node):
+                violations.append(f"{label}: transitive cycle involving {node}")
+    return violations
+
+
+def test_k01_zero_top_level_or_lazy_cycle_imports(tmp_path):
+    """R8.2 / K01: Verify full-graph transitive AST + tach.toml isolation and native Tach
+    0.35.3 behavior on direct lazy reverse imports, undeclared/declared indirect helper
+    cycles, and legitimate non-cycle helpers."""
+    tach_text = (ROOT / "tach.toml").read_text(encoding="utf-8")
+    tach_data = tomllib.loads(tach_text)
+    assert _assert_k01_transitive_isolation(SRC, tach_data) == []
+
+    # Verify locked native Tach passes on the actual repository
+    tach_bin = shutil.which("tach") or str(
+        Path(sys.executable).parent / ("tach.exe" if os.name == "nt" else "tach")
+    )
+    assert Path(tach_bin).exists(), f"locked tach executable missing at {tach_bin}"
+    native_ok = subprocess.run(
+        [tach_bin, "check", "--exact"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert native_ok.returncode == 0, native_ok.stdout + native_ok.stderr
+
+    # Isolated copy probes: direct lazy, undeclared indirect, declared indirect, good helper
+    probe = tmp_path / "k01-probe"
+    shutil.copytree(ROOT / "src", probe / "src")
+    (probe / "tests").mkdir()
+    (probe / ".dagger" / "src").mkdir(parents=True)
+    shutil.copy2(ROOT / "pyproject.toml", probe / "pyproject.toml")
+    (probe / "tach.toml").write_text(tach_text, encoding="utf-8")
+    scope_file = probe / "src" / "engineering_ci" / "planning" / "scope.py"
+    orig_scope = scope_file.read_text(encoding="utf-8")
+
+    # 1. Direct lazy reverse import -> rejected by BOTH native Tach and transitive guard
+    scope_file.write_text(
+        orig_scope
+        + "\ndef _lazy_cycle():\n    from engineering_ci import selection\n    return selection\n",
+        encoding="utf-8",
+    )
+    r_lazy = subprocess.run(
+        [tach_bin, "check", "--exact"],
+        cwd=probe,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_lazy.returncode != 0
+    assert any(
+        "ast: transitive reverse path engineering_ci.planning.scope" in v
+        for v in _assert_k01_transitive_isolation(
+            probe / "src" / "engineering_ci", tach_data
+        )
+    )
+
+    # 2. Undeclared indirect helper (planning.scope -> _probe_helper -> selection)
+    helper_file = probe / "src" / "engineering_ci" / "_probe_helper.py"
+    helper_file.write_text("from engineering_ci import selection\n", encoding="utf-8")
+    scope_file.write_text(
+        orig_scope + "\nfrom engineering_ci import _probe_helper\n", encoding="utf-8"
+    )
+    r_undec = subprocess.run(
+        [tach_bin, "check", "--exact"],
+        cwd=probe,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (
+        r_undec.returncode != 0
+    )  # locked Tach 0.35.3 natively rejects undeclared helper
+    assert _assert_k01_transitive_isolation(probe / "src" / "engineering_ci", tach_data)
+
+    # 3. Declared indirect cycle in tach.toml -> Tach passes without global forbid_circular,
+    #    and transitive K01 guard MUST reject BOTH tach.toml and AST paths!
+    declared_cycle_text = (
+        tach_text.replace(
+            'path = "engineering_ci.planning.scope"\ndepends_on = [',
+            'path = "engineering_ci.planning.scope"\ndepends_on = ["engineering_ci._probe_helper", ',
+        )
+        + '\n[[modules]]\npath = "engineering_ci._probe_helper"\ndepends_on = ["engineering_ci.selection"]\n'
+    )
+    (probe / "tach.toml").write_text(declared_cycle_text, encoding="utf-8")
+    r_dec = subprocess.run(
+        [tach_bin, "check", "--exact"],
+        cwd=probe,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (
+        r_dec.returncode == 0
+    )  # confirms Tach 0.35.3 gap without repo-wide forbid_circular
+    dec_violations = _assert_k01_transitive_isolation(
+        probe / "src" / "engineering_ci", tomllib.loads(declared_cycle_text)
+    )
+    assert any("tach.toml: transitive reverse path" in v for v in dec_violations)
+    assert any("ast: transitive reverse path" in v for v in dec_violations)
+
+    # 4. Legitimate non-cycle helper (planning.scope -> _probe_helper -> planning.view)
+    #    passes BOTH native Tach AND transitive guard without manual K01 list edits!
+    helper_file.write_text(
+        "from engineering_ci.planning import view\n", encoding="utf-8"
+    )
+    good_helper_text = (
+        tach_text.replace(
+            'path = "engineering_ci.planning.scope"\ndepends_on = [',
+            'path = "engineering_ci.planning.scope"\ndepends_on = ["engineering_ci._probe_helper", ',
+        )
+        + '\n[[modules]]\npath = "engineering_ci._probe_helper"\ndepends_on = ["engineering_ci.planning.view"]\n'
+    )
+    (probe / "tach.toml").write_text(good_helper_text, encoding="utf-8")
+    r_good = subprocess.run(
+        [tach_bin, "check", "--exact"],
+        cwd=probe,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_good.returncode == 0, r_good.stdout + r_good.stderr
+    assert (
+        _assert_k01_transitive_isolation(
+            probe / "src" / "engineering_ci", tomllib.loads(good_helper_text)
+        )
+        == []
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -332,34 +496,94 @@ def test_ip01_bind_actual_invocation_and_x02_implementation_closure(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# M4-V03: Hypothesis Property Matrix over PlanView Scope Presence Rules
+# M4-V03 / R8.4: Independent Hypothesis Property Matrix over PlanView Contract
 # ---------------------------------------------------------------------------
 
-_SCOPE_ENTRY = st.fixed_dictionaries(
+# Explicit independent contract status literals (NOT imported from production constants!)
+_ORACLE_VALID_STATUSES = (
+    "selected",
+    "targeted",
+    "escalated",
+    "not_applicable",
+    "no_tests",
+    "no_changes",
+    "unknown",
+)
+_ORACLE_ACTIVE_STATUSES = frozenset({"selected", "unknown"})
+_ORACLE_FW_CONFLICT_STATUSES = frozenset({"not_applicable", "no_tests", "no_changes"})
+
+_VALID_SCOPE_ENTRY = st.fixed_dictionaries(
     {
-        "name": st.sampled_from(["docs", "whitespace", "tach", "pytest"]),
-        "status": st.sampled_from(sorted(plan_contract.CHECK_SCOPE_STATUSES)),
+        "name": st.sampled_from(["docs", "whitespace", "tach"]),
+        "status": st.sampled_from(_ORACLE_VALID_STATUSES),
     }
 )
-_SCOPE_LIST = st.lists(_SCOPE_ENTRY, max_size=3, unique_by=lambda item: item["name"])
+_VALID_SCOPE_LIST = st.lists(
+    _VALID_SCOPE_ENTRY, max_size=3, unique_by=lambda item: item["name"]
+)
 _CHECK_NAMES = st.lists(
     st.sampled_from(["docs", "whitespace", "tach"]), max_size=3, unique=True
 )
 
 
-@settings(max_examples=80, deadline=None)
+@settings(max_examples=200, deadline=None)
 @given(
     schema_version=st.sampled_from([1, 2]),
-    has_top=st.booleans(),
-    top_scope=_SCOPE_LIST,
-    has_nested=st.booleans(),
-    nested_scope=_SCOPE_LIST,
+    framework=st.sampled_from(["pytest", "unittest"]),
+    tests=st.sampled_from([(), ("tests/test_a.py",)]),
+    sel_status=st.sampled_from([None, "targeted", "blocked"]),
+    scope_mode=st.sampled_from(
+        ["top_only", "nested_only", "both_equal", "both_differ", "none"]
+    ),
+    primary_scope=_VALID_SCOPE_LIST,
+    fw_entry_status=st.sampled_from(
+        [None, "selected", "unknown", "targeted", "not_applicable", "no_tests"]
+    ),
+    other_scope=_VALID_SCOPE_LIST,
+    inject_bad=st.sampled_from(
+        ["none", "none", "none", "duplicate", "unsupported_status"]
+    ),
     legacy_checks=_CHECK_NAMES,
+    expected_count=st.integers(min_value=0, max_value=2),
 )
 def test_m4_v03_plan_view_scope_presence_property_matrix(
-    schema_version, has_top, top_scope, has_nested, nested_scope, legacy_checks
+    schema_version,
+    framework,
+    tests,
+    sel_status,
+    scope_mode,
+    primary_scope,
+    fw_entry_status,
+    other_scope,
+    inject_bad,
+    legacy_checks,
+    expected_count,
 ):
-    sel: dict = {"tests": [], "framework": "pytest", "prerequisites": []}
+    """R8.4: Independent explicit-status Hypothesis oracle covering non-empty/empty
+    tests, pytest/unittest, declared_checks, eligible_checks, framework run-once
+    exclusion, duplicate/invalid/blocked+tests/framework-conflict errors, legacy
+    fallback, and required_instances."""
+    top_items = [dict(item) for item in primary_scope]
+    if fw_entry_status is not None:
+        top_items.append({"name": framework, "status": fw_entry_status})
+    if inject_bad == "duplicate" and top_items:
+        top_items.append(dict(top_items[0]))
+    elif inject_bad == "unsupported_status":
+        top_items.append({"name": "lint", "status": "invented_status"})
+
+    has_top = scope_mode in {"top_only", "both_equal", "both_differ"}
+    has_nested = scope_mode in {"nested_only", "both_equal", "both_differ"}
+    top_scope = top_items if has_top else []
+    if scope_mode in {"both_equal", "nested_only"}:
+        nested_scope = [dict(item) for item in top_items]
+    elif scope_mode == "both_differ":
+        nested_scope = [dict(item) for item in other_scope]
+    else:
+        nested_scope = []
+
+    sel: dict = {"tests": list(tests), "framework": framework, "prerequisites": []}
+    if sel_status is not None:
+        sel["status"] = sel_status
     if legacy_checks:
         sel["checks"] = list(legacy_checks)
     if has_nested:
@@ -372,36 +596,237 @@ def test_m4_v03_plan_view_scope_presence_property_matrix(
     }
     if has_top:
         plan["check_scope"] = list(top_scope)
+    expected_entries = [
+        {"name": "docs", "instance_id": f"inst-{idx}"} for idx in range(expected_count)
+    ]
+    if expected_entries:
+        plan["expected_checks"] = {"checks": expected_entries}
 
-    if has_top and has_nested and top_scope != nested_scope:
+    def _oracle_list_error(items: list[dict]) -> str | None:
+        seen: set[str] = set()
+        for entry in items:
+            if entry["status"] not in _ORACLE_VALID_STATUSES:
+                return "check_scope_status_unsupported"
+            if entry["name"] in seen:
+                return "check_scope_duplicate"
+            seen.add(entry["name"])
+        return None
+
+    expected_error: str | None = None
+    if has_top:
+        expected_error = _oracle_list_error(top_scope)
+    if expected_error is None and has_nested:
+        expected_error = _oracle_list_error(nested_scope)
+    if expected_error is None and has_top and has_nested and top_scope != nested_scope:
+        expected_error = "check_scope_conflict"
+    if expected_error is None and sel_status == "blocked" and tests:
+        expected_error = "blocked_plan_has_test_targets"
+    if expected_error is None and tests and (has_top or has_nested):
+        chosen_scope = top_scope if has_top else nested_scope
+        if any(
+            item["name"] == framework and item["status"] in _ORACLE_FW_CONFLICT_STATUSES
+            for item in chosen_scope
+        ):
+            expected_error = "framework_scope_conflict"
+
+    if expected_error is not None:
         with pytest.raises(planning_view.PlanViewError) as exc_info:
             planning_view.read_plan_view(plan)
-        assert exc_info.value.code == "check_scope_conflict"
+        assert exc_info.value.code == expected_error
         return
 
     view = planning_view.read_plan_view(plan)
+    assert view.declared_checks == tuple(legacy_checks)
+    assert view.test_targets == tests
+    assert view.framework == framework
+    assert view.test_producer["name"] == framework
+    assert view.test_producer["targets"] == list(tests)
+    assert list(view.required_instances) == expected_entries
+
     if has_top:
-        assert view.scope_source == "top_level"
-        assert view.has_explicit_scope is True
-        expected_eligible = [
-            item for item in top_scope if item["status"] in {"selected", "unknown"}
-        ]
-        assert list(view.eligible_checks) == expected_eligible
+        expected_source = "top_level"
+        expected_explicit = True
+        raw_scope = top_scope
     elif has_nested:
-        assert view.scope_source == "nested_selection"
-        assert view.has_explicit_scope is True
-        expected_eligible = [
-            item for item in nested_scope if item["status"] in {"selected", "unknown"}
-        ]
-        assert list(view.eligible_checks) == expected_eligible
+        expected_source = "nested_selection"
+        expected_explicit = True
+        raw_scope = nested_scope
     elif legacy_checks:
-        assert view.scope_source == "legacy_checks"
-        assert view.has_explicit_scope is False
-        assert all(item["status"] == "unknown" for item in view.eligible_checks)
-        assert [item["name"] for item in view.eligible_checks] == legacy_checks
+        expected_source = "legacy_checks"
+        expected_explicit = False
+        raw_scope = [{"name": name, "status": "unknown"} for name in legacy_checks]
     else:
-        assert view.scope_source == "empty"
-        assert view.eligible_checks == ()
+        expected_source = "empty"
+        expected_explicit = False
+        raw_scope = []
+
+    assert view.scope_source == expected_source
+    assert view.has_explicit_scope is expected_explicit
+    assert list(view.check_scope) == raw_scope
+    oracle_active = [
+        item for item in raw_scope if item["status"] in _ORACLE_ACTIVE_STATUSES
+    ]
+    assert view.scoped_active_check_names == frozenset(
+        item["name"] for item in oracle_active
+    )
+    oracle_eligible = (
+        [item for item in oracle_active if item["name"] != framework]
+        if tests
+        else oracle_active
+    )
+    assert list(view.eligible_checks) == oracle_eligible
+    # Framework producer run-once invariant: when tests are scheduled, framework MUST NOT
+    # also appear in eligible non-test checks (prevents double test execution in Host!)
+    if tests:
+        assert all(item["name"] != framework for item in view.eligible_checks)
+
+
+def test_m4_v03_representative_consumers_enforce_framework_once_and_declared():
+    """R8.4: Representative Host consumer honors PlanView framework-once exclusion &
+    declared_checks, while strong plan_contract rejects conflicting scopes."""
+    plan_with_fw = {
+        "kind": plan_contract.PLAN_KIND,
+        "schema_version": 2,
+        "git": {"snapshot": "worktree", "changed_paths": ["src/a.py"]},
+        "check_scope": [
+            {"name": "pytest", "status": "selected", "inputs": ["tests/test_a.py"]},
+            {"name": "whitespace", "status": "selected", "inputs": ["src/a.py"]},
+        ],
+        "selection": {
+            "status": "targeted",
+            "tests": ["tests/test_a.py"],
+            "framework": "pytest",
+            "checks": ["whitespace"],
+            "prerequisites": [],
+        },
+    }
+    view = planning_view.read_plan_view(plan_with_fw)
+    assert view.declared_checks == ("whitespace",)
+    assert [c["name"] for c in view.eligible_checks] == ["whitespace"]
+    selected_host = execution._selected_checks(plan_with_fw)
+    assert [c["name"] for c in selected_host] == ["whitespace"]
+
+
+# ---------------------------------------------------------------------------
+# M5-V02 / R8.5: Hypothesis Property Matrix over Tool/Witness Structures
+# ---------------------------------------------------------------------------
+
+_ORACLE_RESULT_STATUSES = (
+    "passed",
+    "failed",
+    "advisory",
+    "not_applicable",
+    "not_executed",
+    "unknown",
+)
+_ORACLE_ORIGINS = ("host", "dagger", "actions", "direct_tool", "unknown")
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    status=st.sampled_from((*_ORACLE_RESULT_STATUSES, "bogus_status")),
+    origin=st.sampled_from((*_ORACLE_ORIGINS, "rogue_origin")),
+    exit_code=st.sampled_from([0, 1, None]),
+    has_evidence=st.booleans(),
+    tamper_digest=st.booleans(),
+    access_id=st.sampled_from(["git/ls-files", "unknown/access"]),
+    bad_metadata=st.booleans(),
+)
+def test_m5_v02_tool_witness_structure_property_matrix(
+    status,
+    origin,
+    exit_code,
+    has_evidence,
+    tamper_digest,
+    access_id,
+    bad_metadata,
+):
+    """R8.5 / M5-V02: Independent Hypothesis property oracle over valid and invalid
+    NativeResult validation and ObservedToolResolution contracts."""
+    definition = check_contract.definition_for("docs")
+    req = definition.tool_requirements[0]
+    raw_obs = {
+        "access_id": access_id,
+        "executable": "/usr/bin/git",
+        "exit_code": 0,
+        "tool_version": "2.45.0",
+        "artifact_sha256": "not-a-valid-sha" if bad_metadata else None,
+    }
+    resolved = check_contract.resolve_observed_tool(
+        definition, raw_obs, requirement=req
+    )
+    if access_id == "unknown/access":
+        assert resolved.status == "unknown_access"
+        assert resolved.tool is None
+    elif bad_metadata:
+        assert resolved.status == "invalid_tool_metadata"
+        assert resolved.tool is None
+    else:
+        assert resolved.status == "resolved"
+        assert resolved.tool is not None
+        assert resolved.tool["access_id"] == "git/ls-files"
+
+    source_ref = check_contract.source_ref(
+        snapshot="worktree",
+        declared_target_tree="a" * 40,
+        actual_execution_source=origin if origin in _ORACLE_ORIGINS else "host",
+        verified_scope=["README.md"],
+        scope_kind="check_input_closure",
+        binding_status="content_digest",
+        content_digest="b" * 64,
+    )
+    rule_ref = check_contract.rule_ref("engineering-ci.docs", version="1")
+    valid_tool = check_contract.tool_ref("git/ls-files", version="2.45.0")
+    evidence = {"probe": "ok"} if has_evidence else None
+    is_valid_shape = (
+        status in _ORACLE_RESULT_STATUSES
+        and origin in _ORACLE_ORIGINS
+        and origin != "direct_tool"  # direct_tool requires verified runtime tool_id
+        and not (status == "passed" and exit_code not in (None, 0))
+        and not (status == "failed" and exit_code == 0)
+        and not (status == "not_executed" and exit_code is not None)
+        and not (status == "not_applicable" and exit_code not in (None, 0))
+        and not (status == "not_applicable" and exit_code == 0 and not has_evidence)
+        and not (
+            status in {"passed", "failed", "advisory"}
+            and (exit_code is None or not has_evidence)
+        )
+    )
+    if not is_valid_shape:
+        with pytest.raises(check_contract.CheckContractError):
+            nr = check_contract.native_result(
+                definition,
+                source=source_ref,
+                status=status,
+                result_origin=origin,
+                result_instance="m5-v02-inst",
+                native_exit_code=exit_code,
+                rule_ref=rule_ref,
+                input_refs=[{"kind": "changed_path", "path": "README.md"}],
+                evidence=evidence,
+                tool=valid_tool,
+            )
+            check_contract.validate_result(nr)
+        return
+
+    nr = check_contract.native_result(
+        definition,
+        source=source_ref,
+        status=status,
+        result_origin=origin,
+        result_instance="m5-v02-inst",
+        native_exit_code=exit_code,
+        rule_ref=rule_ref,
+        input_refs=[{"kind": "changed_path", "path": "README.md"}],
+        evidence=evidence,
+        tool=valid_tool,
+    )
+    if tamper_digest:
+        tampered = {**nr, "result_id": "sha256:" + "0" * 64}
+        with pytest.raises(check_contract.CheckContractError):
+            check_contract.validate_result(tampered)
+    else:
+        assert check_contract.validate_result(nr) == nr
 
 
 # ---------------------------------------------------------------------------
@@ -3794,15 +4219,17 @@ def test_a3_n01_tach_version_probe_facts_and_consumer_semantics(tmp_path):
             )
 
 
-def _init_dual_module_ab_repo(
+def _init_dual_module_ab_base(
     repo: Path,
     *,
     include_obsolete: bool = False,
+    include_hygiene: bool = False,
     checks: tuple[str, ...] = (),
     extra_top_toml: str = "",
     extra_selection_toml: str = "",
-) -> tuple[str, str, str]:
-    """Initialize a real Git repo with independent pkg.a/pkg.b where head breaks test_b."""
+    commit_message: str = "base",
+) -> tuple[str, str]:
+    """Initialize the shared 7-blob pkg.a/pkg.b Git base repo without second commit."""
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "ECI Test")
@@ -3841,11 +4268,12 @@ def _init_dual_module_ab_repo(
     if include_obsolete:
         tach_text += '[[modules]]\npath = "pkg.obsolete"\ndepends_on = []\n'
     (repo / "tach.toml").write_text(tach_text, encoding="utf-8", newline="\n")
-    (repo / "ci-hygiene.toml").write_text(
-        'schema_version = 1\nchecks = ["whitespace"]\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    if include_hygiene:
+        (repo / "ci-hygiene.toml").write_text(
+            'schema_version = 1\nchecks = ["whitespace"]\n',
+            encoding="utf-8",
+            newline="\n",
+        )
     sel_text = (
         'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
         'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\n'
@@ -3861,8 +4289,29 @@ def _init_dual_module_ab_repo(
         sel_text += extra_selection_toml
     (repo / "ci-selection.toml").write_text(sel_text, encoding="utf-8", newline="\n")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", "base")
+    _git(repo, "commit", "-qm", commit_message)
     base = _git(repo, "rev-parse", "HEAD").strip()
+    return base, sel_text
+
+
+def _init_dual_module_ab_repo(
+    repo: Path,
+    *,
+    include_obsolete: bool = False,
+    checks: tuple[str, ...] = (),
+    extra_top_toml: str = "",
+    extra_selection_toml: str = "",
+) -> tuple[str, str, str]:
+    """Initialize a real Git repo with independent pkg.a/pkg.b where head breaks test_b."""
+    base, _ = _init_dual_module_ab_base(
+        repo,
+        include_obsolete=include_obsolete,
+        include_hygiene=True,
+        checks=checks,
+        extra_top_toml=extra_top_toml,
+        extra_selection_toml=extra_selection_toml,
+        commit_message="base",
+    )
 
     (repo / "src" / "pkg" / "a.py").write_text(
         "A = 1  # comment\n", encoding="utf-8", newline="\n"
@@ -5165,42 +5614,9 @@ def test_f03_r9_r1_r2_t02_per_ref_baseline_execution_facts_reports_and_single_ev
 
     # --- Part 1: F03-R9-R1 per-Ref baseline policy independent of checkout ---
     r1 = tmp_path / "r9_r1_repo"
-    r1.mkdir()
-    _git(r1, "init", "-q", "-b", "main")
-    _git(r1, "config", "user.name", "ECI Test")
-    _git(r1, "config", "user.email", "eci@example.invalid")
-    _git(r1, "config", "core.autocrlf", "false")
-    (r1 / "src" / "pkg").mkdir(parents=True)
-    (r1 / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8", newline="\n")
-    (r1 / "src" / "pkg" / "a.py").write_text("A = 1\n", encoding="utf-8", newline="\n")
-    (r1 / "src" / "pkg" / "b.py").write_text("B = 1\n", encoding="utf-8", newline="\n")
-    (r1 / "tests").mkdir(parents=True)
-    (r1 / "tests" / "test_a.py").write_text(
-        "from pkg.a import A\ndef test_a():\n    assert A == 1\n",
-        encoding="utf-8",
-        newline="\n",
+    base_a, base_sel = _init_dual_module_ab_base(
+        r1, include_hygiene=False, commit_message="base_a"
     )
-    (r1 / "tests" / "test_b.py").write_text(
-        "from pkg.b import B\ndef test_b():\n    assert B == 1\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (r1 / "tach.toml").write_text(
-        'source_roots = ["src"]\n'
-        '[[modules]]\npath = "pkg.a"\ndepends_on = []\n'
-        '[[modules]]\npath = "pkg.b"\ndepends_on = []\n',
-        encoding="utf-8",
-        newline="\n",
-    )
-    base_sel = (
-        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
-        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\nchecks = []\n'
-        '[module_tests]\n"pkg.a" = ["tests.test_a"]\n"pkg.b" = ["tests.test_b"]\n'
-    )
-    (r1 / "ci-selection.toml").write_text(base_sel, encoding="utf-8", newline="\n")
-    _git(r1, "add", "-A")
-    _git(r1, "commit", "-qm", "base_a")
-    base_a = _git(r1, "rev-parse", "HEAD").strip()
 
     # Create base_b distinct from base_a
     _git(r1, "checkout", "-qb", "base_b_branch", base_a)
@@ -7891,3 +8307,233 @@ def test_r4_r5_2_r6_1_target_intent_overlay_provenance_prereq_and_plan_view(tmp_
         with pytest.raises(planning_view.PlanViewError) as exc_info:
             planning_view.read_plan_view(bad_plan)
         assert exc_info.value.code == expected_code
+
+
+def test_r8_5_r8_6_r5_3_r6_2_r7_6_consumer_boundaries_and_static_helper(
+    tmp_path, monkeypatch
+):
+    """R8.6 (E24): missing/empty/invalid root fails closed with source_resolution_root_missing
+    while explicit cwd '.' passes root binding; R7.6: missing executable vs real exit 127;
+    R5.3: producer failure vs missing-output separation & shared DATA output + peer;
+    R6.2: CI Bundle exact pin & disk vs loaded module identity distinction;
+    R8.5 (§148): static helper module without manual [module_tests] registration."""
+    # --- E24: resolve_check_source_and_artifacts root handling ---
+    repo = tmp_path / "e24-repo"
+    base, head, _ = _init_dual_module_ab_repo(repo)
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    cs = selection.changeset(repo, base=base, head=head, mode="commit")
+    real_plan = selection.plan(
+        selection.select(cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+    )
+    no_root_plan = json.loads(json.dumps(real_plan))
+    no_root_plan["git"].pop("repo_root", None)
+    for bad_root in (None, "", "   ", tmp_path / "absent-dir", repo / "tach.toml"):
+        with pytest.raises(
+            execution.ExecutionError, match="source_resolution_root_missing"
+        ):
+            execution.build_source_resolution(no_root_plan, "whitespace", root=bad_root)
+    # Explicit cwd "." MUST succeed past root validation and emit a valid source_receipt_ref!
+    monkeypatch.chdir(repo)
+    res_cwd = execution.build_source_resolution(no_root_plan, "whitespace", root=".")
+    assert res_cwd["source_receipt_ref"]["name"] == "independent-source-resolution"
+
+    # --- R7.6: missing executable (execution_started=False) vs real exit 127 (started=True) ---
+    r76_extra = (
+        "[prerequisite_actions.missing_bin]\n"
+        'type = "command"\n'
+        'argv = ["definitely_missing_eci_binary_xyz_999"]\n'
+        "[prerequisite_actions.exit_127_bin]\n"
+        'type = "command"\n'
+        f"argv = {json.dumps([sys.executable, '-c', 'import sys; sys.exit(127)'])}\n"
+        "[[dependency_edges]]\n"
+        'producer_ref = { kind = "prerequisite_action", name = "missing_bin" }\n'
+        'consumer_ref = { kind = "tests" }\n'
+        'dependency_kind = "pre_execution_pass"\n'
+        "requires_pass = true\n"
+    )
+    r76_repo = tmp_path / "r76-repo"
+    b76, h76, _ = _init_dual_module_ab_repo(r76_repo, extra_selection_toml=r76_extra)
+    c76 = selection.load_config(r76_repo / "ci-selection.toml")
+    cs76 = selection.changeset(r76_repo, base=b76, head=h76, mode="commit")
+    p76 = selection.plan(
+        selection.select(cs76, c76, root=r76_repo),
+        config=c76,
+        config_path=r76_repo / "ci-selection.toml",
+        root=r76_repo,
+    )
+    rep_missing = execution.execute(p76, root=r76_repo)
+    p76_missing = next(
+        item for item in rep_missing["prerequisites"] if item["name"] == "missing_bin"
+    )
+    assert p76_missing["status"] == "not_executed"
+    assert p76_missing["reason"] == "executable_missing"
+    assert p76_missing["execution_started"] is False
+    assert p76_missing["exit_code"] is None
+    assert "missing executable" in (p76_missing.get("stderr") or "")
+    assert rep_missing["tests"]["status"] == "not_executed"
+    assert rep_missing["tests"].get("blocked_by")
+    assert rep_missing["status"] == "blocked"
+    # Now real exit 127 from real Python process (started=True, status="failed", exit=127)
+    r76_exit_repo = tmp_path / "r76-exit-repo"
+    exit_127_script = 'import sys; sys.stderr.write("real127"); sys.exit(127)'
+    b76e, h76e, _ = _init_dual_module_ab_repo(
+        r76_exit_repo,
+        extra_selection_toml=(
+            "[prerequisite_actions.exit_127_bin]\n"
+            'type = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', exit_127_script])}\n"
+            "[[dependency_edges]]\n"
+            'producer_ref = { kind = "prerequisite_action", name = "exit_127_bin" }\n'
+            'consumer_ref = { kind = "tests" }\n'
+            'dependency_kind = "pre_execution_pass"\n'
+            "requires_pass = true\n"
+        ),
+    )
+    c76e = selection.load_config(r76_exit_repo / "ci-selection.toml")
+    cs76e = selection.changeset(r76_exit_repo, base=b76e, head=h76e, mode="commit")
+    p76e = selection.plan(
+        selection.select(cs76e, c76e, root=r76_exit_repo),
+        config=c76e,
+        config_path=r76_exit_repo / "ci-selection.toml",
+        root=r76_exit_repo,
+    )
+    rep_real127 = execution.execute(p76e, root=r76_exit_repo)
+    p76_real = next(
+        item for item in rep_real127["prerequisites"] if item["name"] == "exit_127_bin"
+    )
+    assert p76_real["status"] == "failed"
+    assert p76_real["execution_started"] is True
+    assert p76_real["exit_code"] == 127
+    assert "real127" in (p76_real.get("stderr") or "")
+    assert rep_real127["tests"]["status"] == "not_executed"
+    assert rep_real127["tests"].get("blocked_by")
+    assert rep_real127["status"] == "failed"
+
+    # Also verify internal TypeError inside a 2-arg runner is NOT swallowed by retry
+    def _boom_runner(argv, root):
+        raise TypeError("internal runner bug")
+
+    with pytest.raises(TypeError, match="internal runner bug"):
+        execution._run_command(["echo", "hi"], r76_exit_repo, runner=_boom_runner)
+
+    # --- R5.3: producer exit 0 with missing DATA output vs producer exit 1 + peer isolation ---
+    r53_repo = tmp_path / "r53-repo"
+    b53, h53, _ = _init_dual_module_ab_repo(
+        r53_repo,
+        extra_selection_toml=(
+            "[prerequisite_actions.no_emit]\n"
+            'type = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', 'import sys; sys.exit(0)'])}\n"
+            "[[dependency_edges]]\n"
+            'producer_ref = { kind = "prerequisite_action", name = "no_emit" }\n'
+            'consumer_ref = { kind = "tests" }\n'
+            'dependency_kind = "data"\n'
+            "requires_pass = true\n"
+            'output_ref = { kind = "file", path = "tests/never_written.py" }\n'
+        ),
+    )
+    c53 = selection.load_config(r53_repo / "ci-selection.toml")
+    cs53 = selection.changeset(r53_repo, base=b53, head=h53, mode="commit")
+    p53 = selection.plan(
+        selection.select(cs53, c53, root=r53_repo),
+        config=c53,
+        config_path=r53_repo / "ci-selection.toml",
+        root=r53_repo,
+    )
+    rep53 = execution.execute(p53, root=r53_repo)
+    p53_rec = next(item for item in rep53["prerequisites"] if item["name"] == "no_emit")
+    # Producer exited 0 cleanly (started=True), yet missing DATA output blocked tests & left peer whitespace passed!
+    assert p53_rec["execution_started"] is True
+    assert p53_rec["exit_code"] == 0
+    assert p53_rec["status"] == "passed"
+    assert rep53["tests"]["status"] == "not_executed"
+    assert rep53["tests"].get("blocked_by")
+    assert rep53["status"] == "blocked"
+    assert rep53["checks"][0]["name"] == "whitespace"
+    assert rep53["checks"][0]["status"] == "passed"
+
+    # --- R6.2: Bundle reader exact pin & disk vs loaded module identity distinction ---
+    bundle_dir = tmp_path / "r62-bundle"
+    cli_dispatch.compose_ci_plan(repo, cs, event="push", bundle_dir=bundle_dir)
+    read_ok = cli_dispatch.read_ci_plan_bundle(bundle_dir, root=repo)
+    assert read_ok["plan"]["kind"] == plan_contract.PLAN_KIND
+    # Tampering pinned plan bytes on disk MUST be rejected by exact SHA-256 pin
+    plan_file = bundle_dir / cli_dispatch.PLAN_FILENAME
+    plan_file.write_text(plan_file.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(cli_dispatch.DispatchError):
+        cli_dispatch.read_ci_plan_bundle(bundle_dir, root=repo)
+
+    # --- R8.5 (§148): New static helper module WITHOUT manual [module_tests] mapping ---
+    helper_repo = tmp_path / "r85-static-helper"
+    helper_repo.mkdir()
+    _git(helper_repo, "init", "-q", "-b", "main")
+    _git(helper_repo, "config", "user.name", "ECI Test")
+    _git(helper_repo, "config", "user.email", "eci@example.invalid")
+    _git(helper_repo, "config", "core.autocrlf", "false")
+    (helper_repo / "src" / "pkg").mkdir(parents=True)
+    (helper_repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (helper_repo / "src" / "pkg" / "helper.py").write_text("H = 1\n", encoding="utf-8")
+    (helper_repo / "src" / "pkg" / "a.py").write_text(
+        "from pkg.helper import H\nA = H\n", encoding="utf-8"
+    )
+    (helper_repo / "src" / "pkg" / "b.py").write_text("B = 1\n", encoding="utf-8")
+    (helper_repo / "src" / "pkg" / "orphan.py").write_text("O = 1\n", encoding="utf-8")
+    (helper_repo / "tests").mkdir()
+    (helper_repo / "tests" / "test_a.py").write_text(
+        "from pkg.a import A\ndef test_a():\n    assert A >= 1\n", encoding="utf-8"
+    )
+    (helper_repo / "tests" / "test_b.py").write_text(
+        "from pkg.b import B\ndef test_b():\n    assert B == 1\n", encoding="utf-8"
+    )
+    (helper_repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n'
+        '[[modules]]\npath = "pkg.helper"\ndepends_on = []\n'
+        '[[modules]]\npath = "pkg.a"\ndepends_on = ["pkg.helper"]\n'
+        '[[modules]]\npath = "pkg.b"\ndepends_on = []\n',
+        encoding="utf-8",
+    )
+    # Note: pkg.helper is NOT manually registered in [module_tests]!
+    (helper_repo / "ci-selection.toml").write_text(
+        'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+        'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = false\nchecks = []\n'
+        '[module_tests]\n"pkg.a" = ["tests.test_a"]\n"pkg.b" = ["tests.test_b"]\n',
+        encoding="utf-8",
+    )
+    _git(helper_repo, "add", "-A")
+    _git(helper_repo, "commit", "-qm", "base")
+    h_base = _git(helper_repo, "rev-parse", "HEAD").strip()
+
+    # Touch ONLY pkg/helper.py -> locked native tach map follows pkg.helper -> pkg.a -> tests.test_a!
+    (helper_repo / "src" / "pkg" / "helper.py").write_text("H = 2\n", encoding="utf-8")
+    _git(helper_repo, "add", "-A")
+    _git(helper_repo, "commit", "-qm", "touch helper")
+    h_helper = _git(helper_repo, "rev-parse", "HEAD").strip()
+    h_cfg = selection.load_config(helper_repo / "ci-selection.toml")
+    cs_helper = selection.changeset(
+        helper_repo, base=h_base, head=h_helper, mode="commit"
+    )
+    sel_helper = selection.select(
+        cs_helper, h_cfg, root=helper_repo, use_native_tach=True
+    )
+    assert sel_helper.impact_graph is not None
+    assert sel_helper.impact_graph.status == "native_tach"
+    assert sel_helper.escalated is False
+    assert sel_helper.tests == ("tests.test_a",)
+
+    # Control: touching unmapped standalone pkg/orphan.py conservatively escalates!
+    _git(helper_repo, "checkout", "-qb", "orphan_branch", h_base)
+    (helper_repo / "src" / "pkg" / "orphan.py").write_text("O = 2\n", encoding="utf-8")
+    _git(helper_repo, "add", "-A")
+    _git(helper_repo, "commit", "-qm", "touch orphan")
+    h_orphan = _git(helper_repo, "rev-parse", "HEAD").strip()
+    cs_orphan = selection.changeset(
+        helper_repo, base=h_base, head=h_orphan, mode="commit"
+    )
+    sel_orphan = selection.select(
+        cs_orphan, h_cfg, root=helper_repo, use_native_tach=True
+    )
+    assert sel_orphan.escalated is True
+    assert set(sel_orphan.tests) == {"tests.test_a", "tests.test_b"}

@@ -3380,7 +3380,7 @@ def evaluate_scope(
             use_native_tach=use_native_tach,
         )
     )
-    if can_reuse and changes.execution_tree is None:
+    if can_reuse and selection_result is not None and changes.execution_tree is None:
         graph = selection_result.impact_graph
         if graph is not None:
             can_reuse = _live_observation_matches(graph, config, Path(root))
@@ -4348,13 +4348,14 @@ def verify_materialized_source_snapshot(
                 for item in ref_scope[1:]
                 if item.get("status") in {"selected", "unknown"}
             }
-            _, ref_effective_prereqs = dependency_contract.activate_edges(
+            _, raw_effective_prereqs = dependency_contract.activate_edges(
                 actual_sel_cfg.dependency_edges,
                 ref_sel.tests,
                 ref_active_checks,
                 ref_base_prereqs,
                 configured_prerequisites=actual_sel_cfg.prerequisites,
             )
+            ref_effective_prereqs = frozenset(raw_effective_prereqs)
         if (
             sel_entry.get("status") != ref_sel.status
             or sel_entry.get("tests") != list(ref_sel.tests)
@@ -4576,13 +4577,14 @@ def per_ref_selections_and_scopes(
                 for item in ref_scope[1:]
                 if item.get("status") in {"selected", "unknown"}
             }
-            _, ref_effective_prereqs = dependency_contract.activate_edges(
+            _, raw_effective_prereqs = dependency_contract.activate_edges(
                 config.dependency_edges,
                 ref_sel.tests,
                 ref_active_checks,
                 ref_base_prereqs,
                 configured_prerequisites=config.prerequisites,
             )
+            ref_effective_prereqs = frozenset(raw_effective_prereqs)
         source_label = (
             ref.get("source_ref")
             or ref.get("remote_ref")

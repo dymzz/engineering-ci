@@ -2119,7 +2119,9 @@ def _validate_expected_block(
     return expected
 
 
-def validate_consumer_config(chosen, config, *, error_type=PlanVerificationError):
+def validate_consumer_config(
+    chosen, config, *, error_type: type[ValueError] = PlanVerificationError
+):
     """Check the effective Plan projection against the supplied configuration."""
     defaults = {
         "framework": "unittest",
@@ -3369,7 +3371,7 @@ def _verify_partial_target_decision(
         hygiene_binding = policies.get("hygiene")
         sources_binding = policies.get("sources")
         policies_ready = policy_reason is None
-        declared_tests = tuple(chosen.get("tests") or ())
+        declared_tests: tuple[str, ...] = tuple(chosen.get("tests") or ())
         claims_escalated = bool(chosen.get("escalated") or chosen.get("full_tests"))
         if require_full_inventory or claims_escalated:
             replayed = planning_scope.select(
@@ -3611,7 +3613,7 @@ def _verify_single_source_decision(
         has_targets = bool(chosen.get("tests"))
         if origin == "explicit":
             return decision("unverifiable", "explicit_selection_unbound")
-        if not claims_native:
+        if not claims_native or not isinstance(tach, Mapping):
             if has_targets and not chosen.get("full_tests"):
                 return decision("unverifiable", "native_graph_not_bound")
             return decision("not_applicable", "no_automatic_replay_obligation")

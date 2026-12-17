@@ -3132,15 +3132,24 @@ def test_execute_pr_merge_refuses_feature_head(repo):
     run(path, "add", "-A")
     run(path, "commit", "-q", "-m", "feature")
     feature = run(path, "rev-parse", "HEAD").strip()
-    merged = selection.changeset(path, base=base, head=feature, mode="pr")
+    # Advance base on a disjoint file so base_tip, feature, and merge_tree are all distinct!
+    run(path, "checkout", "-q", base)
+    (path / "docs").mkdir(exist_ok=True)
+    (path / "docs/base_advance.md").write_text("# base advance\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "base advance")
+    base_tip = run(path, "rev-parse", "HEAD").strip()
+    run(path, "checkout", "-q", feature)
+    merged = selection.changeset(path, base=base_tip, head=feature, mode="pr")
     if not merged.complete or not merged.merge_tree:
         pytest.skip("git merge-tree unavailable")
-    if merged.merge_tree == selection._tree_of(path, "HEAD"):
-        pytest.skip("merge tree equals feature HEAD tree")
+    base_tree = selection._tree_of(path, base_tip)
+    feature_tree = selection._tree_of(path, feature)
+    assert len({base_tree, feature_tree, merged.merge_tree}) == 3
     value = plan(
         ["tests.test_pkg"],
         git={
-            "base_ref": base,
+            "base_ref": base_tip,
             "head_ref": feature,
             "base_commit": merged.base_commit,
             "head_commit": feature,

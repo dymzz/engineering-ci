@@ -2231,7 +2231,7 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
 def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
     repo, tmp_path, git_tree_export
 ):
-    path, base = repo
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -2239,37 +2239,21 @@ def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
         targets=["refs/heads/one", "refs/heads/two"],
         declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
     )
-    cfg = _attach_effective_profile_policy(path, profile)
-    run(path, "add", "ci-selection.toml")
-    run(path, "commit", "-q", "-m", "attach effective profile")
-    base = run(path, "rev-parse", "HEAD").strip()
-
-    (path / "src/pkg/sub.py").write_text("VALUE = 401\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "ref-one")
-    commit_1 = run(path, "rev-parse", "HEAD").strip()
-
-    run(path, "checkout", "-q", base)
-    (path / "docs/two.md").write_text("# two\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "ref-two")
-    commit_2 = run(path, "rev-parse", "HEAD").strip()
-
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, _ = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/one", commit_1, "refs/heads/one", base),
-            ("refs/heads/two", commit_2, "refs/heads/two", base),
+            (
+                "refs/heads/one",
+                lambda r: (r / "src/pkg/sub.py").write_text(
+                    "VALUE = 401\n", encoding="utf-8"
+                ),
+            ),
+            (
+                "refs/heads/two",
+                lambda r: (r / "docs/two.md").write_text("# two\n", encoding="utf-8"),
+            ),
         ],
-    )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=path / "ci-selection.toml",
-        root=path,
-        effective_profile=profile,
     )
     tree_1 = p["git"]["references"][0]["tree"]
     tree_2 = p["git"]["references"][1]["tree"]

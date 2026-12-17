@@ -210,7 +210,9 @@ def _records(raw: str) -> tuple[dict, list[dict]]:
         ) from exc
     if not isinstance(envelope, dict):
         raise AnalysisError("the analyzer envelope is not an object")
-    return envelope, [item for item in diagnostics if isinstance(item, dict)]
+    if any(not isinstance(item, dict) for item in diagnostics):
+        raise AnalysisError("the analyzer returned a non-object diagnostic record")
+    return envelope, diagnostics
 
 
 def invoke_arguments(
@@ -284,6 +286,21 @@ def analyse(
             f"the analyzer process exited {result.returncode}: "
             f"{_bounded(result.stderr.strip(), 400)}"
         )
+    observed_version = envelope.get("psscriptanalyzer_version")
+    if (
+        not isinstance(observed_version, str)
+        or observed_version != policy["pinned_version"]
+    ):
+        raise AnalysisError(
+            f"the analyzer reported unexpected PSScriptAnalyzer version "
+            f"{observed_version!r} (expected {policy['pinned_version']!r})"
+        )
+    files_scanned = envelope.get("files_scanned")
+    if type(files_scanned) is not int or files_scanned != len(scripts):
+        raise AnalysisError(
+            f"the analyzer reported files_scanned={files_scanned!r} "
+            f"for {len(scripts)} selected script(s)"
+        )
     diagnostics = [
         {
             "rule": str(item.get("rule") or ""),
@@ -299,14 +316,14 @@ def analyse(
         "schema_version": 1,
         "tool": "psscriptanalyzer",
         "pinned_version": policy["pinned_version"],
-        "observed_version": envelope.get("psscriptanalyzer_version"),
+        "observed_version": observed_version,
         "module_source": module_source,
         "policy": {
             key: value
             for key, value in policy.items()
             if key not in {"schema_version", "pinned_version"}
         },
-        "files_scanned": envelope.get("files_scanned", len(scripts)),
+        "files_scanned": files_scanned,
         "outcome": "findings" if diagnostics else "clean",
         "reason": "rule_violations_reported" if diagnostics else "no_rule_violations",
         "diagnostic_count": len(diagnostics),

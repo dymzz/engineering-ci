@@ -1405,15 +1405,37 @@ def _run_command(argv, root, *, runner=None, artifact_root=None):
         for arg in argv
     ]
     if runner is not None:
+        import inspect
+
         try:
-            return runner(list(rendered), root), rendered
-        except TypeError:
-            return runner(list(rendered), root, None), rendered
-    if artifact_root is None:
-        return hygiene._run(rendered, root), rendered
-    Path(artifact_root).mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
+            params = list(inspect.signature(runner).parameters.values())
+            positional = [
+                p
+                for p in params
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_varargs = any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+            )
+            wants_three = (
+                not has_varargs
+                and len(positional) >= 3
+                and all(p.default is inspect.Parameter.empty for p in positional[:3])
+            )
+        except (TypeError, ValueError):
+            wants_three = False
+        if wants_three:
+            return runner(list(rendered), root, None), rendered, True, None
+        return runner(list(rendered), root), rendered, True, None
+    env = None
+    if artifact_root is not None:
+        Path(artifact_root).mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
     try:
         completed = subprocess.run(
             [str(item) for item in rendered],
@@ -1429,11 +1451,13 @@ def _run_command(argv, root, *, runner=None, artifact_root=None):
         completed = subprocess.CompletedProcess(
             rendered, 127, "", f"missing executable: {rendered[0]}"
         )
+        return completed, rendered, False, "executable_missing"
     except OSError as error:
         completed = subprocess.CompletedProcess(
             rendered, 126, "", f"command execution failed: {error}"
         )
-    return completed, rendered
+        return completed, rendered, False, "command_spawn_failed"
+    return completed, rendered, True, None
 
 
 def verify_artifact_output(artifact_root, output_ref):
@@ -3103,14 +3127,27 @@ def run_prerequisite_action(
                 "status": "not_executed",
                 "reason": "prerequisite_parameters_missing",
             }
-        completed, rendered = _run_command(
+        completed, rendered, started, spawn_error = _run_command(
             argv, root, runner=runner, artifact_root=artifact_root
         )
+        if not started:
+            return {
+                "name": name,
+                "type": kind,
+                "status": "not_executed",
+                "reason": spawn_error or "command_spawn_failed",
+                "execution_started": False,
+                "exit_code": None,
+                "argv": list(rendered),
+                "stdout": getattr(completed, "stdout", "") or "",
+                "stderr": getattr(completed, "stderr", "") or "",
+            }
         if completed.returncode == 0:
             return {
                 "name": name,
                 "type": kind,
                 "status": "passed",
+                "execution_started": True,
                 "exit_code": 0,
                 "argv": list(rendered),
                 "stdout": getattr(completed, "stdout", "") or "",
@@ -3121,6 +3158,7 @@ def run_prerequisite_action(
             "type": kind,
             "status": "failed",
             "reason": "prerequisite_command_failed",
+            "execution_started": True,
             "exit_code": completed.returncode,
             "argv": list(rendered),
             "stdout": getattr(completed, "stdout", "") or "",
@@ -5248,8 +5286,11 @@ def build_source_resolution(
     if not check_name:
         raise ExecutionError("source_resolution_invalid")
     git = plan.get("git") or {}
-    resolved_root = Path(root if root is not None else git.get("repo_root") or "")
-    if not str(resolved_root) or not resolved_root.exists():
+    raw_root = root if root is not None else git.get("repo_root")
+    if raw_root is None or (isinstance(raw_root, str) and not raw_root.strip()):
+        raise ExecutionError("source_resolution_root_missing")
+    resolved_root = Path(raw_root)
+    if not resolved_root.exists() or not resolved_root.is_dir():
         raise ExecutionError("source_resolution_root_missing")
     matched_expected, expected_scope = _locate_expected_entry(
         plan.get("expected_checks"),

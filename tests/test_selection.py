@@ -2589,11 +2589,27 @@ def test_pr_merge_snapshot_records_merge_tree(repo):
     run(path, "add", "-A")
     run(path, "commit", "-q", "-m", "feature")
     feature = run(path, "rev-parse", "HEAD").strip()
-    merged = changes(path, base=base, head=feature, mode="pr")
+    run(path, "checkout", "-q", base)
+    (path / "docs").mkdir(exist_ok=True)
+    (path / "docs/base_side.md").write_text("# base side\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "base side")
+    base_tip = run(path, "rev-parse", "HEAD").strip()
+    merged = changes(path, base=base_tip, head=feature, mode="pr")
     if not merged.complete:
         pytest.skip("git merge-tree is unavailable")
     assert merged.snapshot == "pr_merge"
     assert merged.merge_tree
+    assert (
+        len(
+            {
+                run(path, "rev-parse", f"{base_tip}^{{tree}}").strip(),
+                run(path, "rev-parse", f"{feature}^{{tree}}").strip(),
+                merged.merge_tree,
+            }
+        )
+        == 3
+    )
     assert "src/pkg/sub.py" in merged.paths
 
 

@@ -217,6 +217,75 @@ def test_missing_git_context_is_a_failure(tmp_path):
     assert "attributes_unavailable" in codes(report)
 
 
+@pytest.mark.parametrize(
+    ("label", "stdout"),
+    [
+        ("empty_output", ""),
+        ("unterminated_nul", "data/acquired/a.bin\x00text\x00unset"),
+        ("missing_second_path", "data/acquired/a.bin\x00text\x00unset\x00"),
+        (
+            "duplicate_path",
+            "data/acquired/a.bin\x00text\x00unset\x00data/acquired/a.bin\x00text\x00unset\x00",
+        ),
+        (
+            "unexpected_path",
+            "data/acquired/a.bin\x00text\x00unset\x00data/acquired/other.bin\x00text\x00unset\x00",
+        ),
+        (
+            "wrong_attribute",
+            "data/acquired/a.bin\x00eol\x00unset\x00data/acquired/b.bin\x00text\x00unset\x00",
+        ),
+    ],
+)
+def test_d11_malformed_git_check_attr_output_fails_closed(tmp_path, label, stdout):
+    """R8.6 (D11): git check-attr response MUST form a 1:1 (path, 'text') bijection."""
+    a_bytes, b_bytes = b"alpha", b"beta"
+    root = make(
+        tmp_path / label,
+        entries=[
+            entry("data/acquired/a.bin", a_bytes),
+            entry("data/acquired/b.bin", b_bytes),
+        ],
+        extra=[
+            ("data/acquired/a.bin", a_bytes),
+            ("data/acquired/b.bin", b_bytes),
+        ],
+    )
+
+    def malformed_runner(argv, _root):
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    report = check(root, malformed_runner)
+    assert report.status == "failed", (label, report)
+    assert "attributes_invalid" in codes(report), (label, report.failures)
+
+
+def test_d11_real_native_git_check_attr_bijection_positive_and_negative(tmp_path):
+    """R8.6 (D11): Real native git check-attr passes with -text and fails without it."""
+    a_bytes, b_bytes = b"alpha", b"beta"
+    root = make(
+        tmp_path / "native-git",
+        entries=[
+            entry("data/acquired/a.bin", a_bytes),
+            entry("data/acquired/b.bin", b_bytes),
+        ],
+        extra=[
+            ("data/acquired/a.bin", a_bytes),
+            ("data/acquired/b.bin", b_bytes),
+        ],
+    )
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    # Without .gitattributes -text, real native git reports text=unspecified -> failed
+    cfg = sources.load_config(root / "ci-sources.toml")
+    bad_report = sources.reconcile(cfg, root=root)
+    assert bad_report.status == "failed"
+    assert "attributes" in codes(bad_report)
+    # With .gitattributes setting -text, real native git passes 1:1 bijection
+    (root / ".gitattributes").write_text("data/acquired/** -text\n", encoding="utf-8")
+    good_report = sources.reconcile(cfg, root=root)
+    assert good_report.status == "passed", good_report.failures
+
+
 def test_cli_emits_json_and_preserves_failure(tmp_path, capsys):
     root = make(tmp_path, entries=[entry("data/acquired/a.bin", b"x")])
     assert (
