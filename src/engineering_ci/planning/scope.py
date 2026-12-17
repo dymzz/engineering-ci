@@ -40,6 +40,7 @@ from ..configuration.selection import (
     normalize_config,
     parse_config_bytes,
 )
+from ..configuration.selection import bind_config as bind_selection_config
 from ..dependency import contract as dependency_contract
 from ..identity import time as identity_time
 from ..identity import wire as identity_wire
@@ -551,30 +552,42 @@ def bind_test_targets(
     for intent in intents:
         raw = intent.raw_target
         # When an overlay adds generated data/tests, existing repo-local files
-        # keep their base tree identity so an unrelated overlay file cannot
-        # hijack a dotted alias that was already bound in the base tree.
+        # and packages keep their base tree identity so an unrelated overlay
+        # file cannot hijack a dotted alias that was already bound in base.
         lookup_for_target = actual_lookup
+        fell_back_to_base = False
         if overlaid and base_lookup is not None:
-            literal, mapped, _ = pytest_target_candidates(raw)
-            if (
-                literal is not None
-                and mapped is not None
-                and base_lookup(mapped) == "file"
-                and base_lookup(literal) is None
-                and actual_lookup(literal) is not None
-            ):
-                lookup_for_target = base_lookup
+            literal, mapped, package = pytest_target_candidates(raw)
+            base_has_mapped = mapped is not None and base_lookup(mapped) == "file"
+            base_has_package = package is not None and (
+                base_lookup(f"{package}/__init__.py") == "file"
+                or base_lookup(package) == "directory"
+            )
+            if literal is not None and (base_has_mapped or base_has_package):
+                literal_hijack = (
+                    base_lookup(literal) is None and actual_lookup(literal) is not None
+                )
+                mapped_hijack = (
+                    base_has_package
+                    and not base_has_mapped
+                    and mapped is not None
+                    and actual_lookup(mapped) == "file"
+                )
+                if literal_hijack or mapped_hijack:
+                    lookup_for_target = base_lookup
+                    fell_back_to_base = True
         kind, resolved_path, _ = pytest_target_identity(raw, lookup_for_target)
         argument, is_module = _native_argument_from_identity(raw, kind, resolved_path)
-        gen_origin = intent.generated_origin or _generated_match_for_path(
-            pytest_target_source_path(argument) if not is_module else None,
-            delivered_outputs,
-        )
+        actual_rel = pytest_target_source_path(argument) if not is_module else None
+        if fell_back_to_base or not overlaid:
+            gen_origin = None
+        else:
+            gen_origin = _generated_match_for_path(actual_rel, delivered_outputs)
         if (bound_source or overlaid) and not is_module:
             relative = pytest_target_source_path(argument)
             check_lookup = (
                 base_lookup
-                if (not overlaid and base_lookup is not None)
+                if ((not overlaid or fell_back_to_base) and base_lookup is not None)
                 else actual_lookup
             )
             if relative is None or (
@@ -1877,6 +1890,7 @@ def aggregate_selection_from_per_ref(
     merged_prereqs = frozenset(
         str(p)
         for entry in per_ref_entries
+        if entry.get("status") != "blocked"
         for p in (entry.get("prerequisites") or ())
         if isinstance(p, str)
     )
@@ -1884,6 +1898,7 @@ def aggregate_selection_from_per_ref(
         frozenset(
             p
             for r in per_ref_selections
+            if r.status != "blocked"
             for p in (
                 r.prerequisites
                 if r.base_prerequisites is None
@@ -2171,6 +2186,216 @@ def _workflow_config_triggers(
     }
 
 
+def effective_profile_rel_path(
+    profile_or_path: Any, root: Path | str | None
+) -> str | None:
+    """Return the repo-relative logical path of an EffectiveProfile, or None."""
+    if root is None or profile_or_path is None:
+        return None
+    raw_path = (
+        profile_or_path.get("path")
+        if isinstance(profile_or_path, Mapping)
+        else profile_or_path
+    )
+    if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+        return None
+    text = str(raw_path)
+    p = Path(text)
+    if not p.is_absolute():
+        norm = _normalized(text)
+        return norm if source_inventory.is_valid_logical_member_path(norm) else None
+    try:
+        rel = p.resolve().relative_to(Path(root).resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+    norm = _normalized(rel)
+    return norm if source_inventory.is_valid_logical_member_path(norm) else None
+
+
+def workflow_config_digests_from_tree(
+    root: Path | str,
+    tree: str,
+    workflow_checks: Any = None,
+    *,
+    tree_observation: git_source.GitMembers | None = None,
+    admitted_external_configs: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Observe repo-owned workflow/shell/zizmor config bytes directly from a Git tree.
+
+    Event-external config paths (outside the repo root) are separated and
+    delegated to ``workflow_analysis.workflow_config_digests`` so external
+    authority admission and refusal guards remain unchanged.
+    """
+    repo_root = Path(root)
+    actionlint_config = (
+        str(getattr(workflow_checks, "actionlint_config", "") or "")
+        if workflow_checks is not None
+        else ""
+    )
+    shellcheck_config = (
+        str(getattr(workflow_checks, "shellcheck_config", "") or "")
+        if workflow_checks is not None
+        else ""
+    )
+    zizmor_config = (
+        str(getattr(workflow_checks, "zizmor_config", "") or "")
+        if workflow_checks is not None
+        else ""
+    )
+    obs = tree_observation or observe_tree_members(repo_root, tree)
+    members_by_path: dict[str, git_source.GitMember] = {}
+    if obs is not None and obs.status == "complete":
+        for member in obs.members:
+            decoded = member.path
+            if decoded is not None:
+                members_by_path[decoded] = member
+
+    candidates: set[str] = set()
+    if actionlint_config:
+        candidates.add(actionlint_config)
+    else:
+        for default_path in sorted(workflow_analysis.WORKFLOW_CONFIG_FILES):
+            if obs is not None and obs.status == "complete":
+                if default_path in members_by_path:
+                    candidates.add(default_path)
+            else:
+                probe = git_source.run_git_text(
+                    repo_root, "cat-file", "-e", f"{tree}:{default_path}"
+                )
+                if probe.returncode == 0:
+                    candidates.add(default_path)
+    if shellcheck_config:
+        candidates.add(shellcheck_config)
+    if zizmor_config:
+        candidates.add(zizmor_config)
+
+    digests: dict[str, dict[str, Any]] = {}
+    external_paths: set[str] = set()
+    for rel_path in sorted(candidates):
+        p_norm = rel_path.replace("\\", "/")
+        while p_norm.startswith("./"):
+            p_norm = p_norm[2:]
+        is_abs = (
+            Path(rel_path).is_absolute()
+            or p_norm.startswith("/")
+            or bool(re.match(r"^[A-Za-z]:", rel_path))
+        )
+        if (
+            is_abs
+            or ".." in PurePosixPath(p_norm).parts
+            or not source_inventory.is_valid_logical_member_path(p_norm)
+        ):
+            external_paths.add(rel_path)
+            continue
+        if obs is not None and obs.status == "complete":
+            member = members_by_path.get(p_norm)
+            if member is None:
+                digests[rel_path] = {
+                    "path": rel_path,
+                    "status": "missing",
+                    "reason": "workflow_config_missing",
+                }
+                continue
+            if member.mode == "120000" or member.kind != "blob":
+                digests[rel_path] = {
+                    "path": rel_path,
+                    "status": "unverified",
+                    "reason": "workflow_config_unreadable",
+                }
+                continue
+        res = git_source.run_git_bytes(repo_root, "show", f"{tree}:{p_norm}")
+        if res.returncode != 0:
+            digests[rel_path] = {
+                "path": rel_path,
+                "status": "missing",
+                "reason": "workflow_config_missing",
+            }
+            continue
+        if len(res.stdout) > MAX_CONFIG_BYTES:
+            digests[rel_path] = {
+                "path": rel_path,
+                "status": "unverified",
+                "reason": "workflow_config_unreadable",
+            }
+            continue
+        digests[rel_path] = {
+            "path": rel_path,
+            "status": "verified",
+            "policy_scope": "repo_target_tree",
+            "sha256": hashlib.sha256(res.stdout).hexdigest(),
+        }
+    if external_paths:
+        disk_digests = workflow_analysis.workflow_config_digests(
+            repo_root,
+            workflow_checks,
+            admitted_external_configs=admitted_external_configs,
+        )
+        for rel_path in sorted(external_paths):
+            if rel_path in disk_digests:
+                digests[rel_path] = disk_digests[rel_path]
+    return digests
+
+
+def effective_workflow_rule_refs_for_tree(
+    selection_rule_ref: dict[str, Any] | None,
+    selection_config: Any,
+    *,
+    root: Path | str | None = None,
+    tree: str | None = None,
+    file_digests: Mapping[str, Any] | None = None,
+    tree_observation: git_source.GitMembers | None = None,
+    admitted_external_configs: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compute effective workflow rule_refs bound to ``tree`` (when ODB available) or ``root``."""
+    if not isinstance(selection_rule_ref, dict) or selection_config is None:
+        return {}
+    effective_digests: dict[str, Any] | None = None
+    if tree and root is not None and git_source.resolve_git_dir(Path(root)) is not None:
+        effective_digests = workflow_config_digests_from_tree(
+            root,
+            tree,
+            getattr(selection_config, "workflow_checks", None),
+            tree_observation=tree_observation,
+            admitted_external_configs=admitted_external_configs,
+        )
+    elif file_digests is not None:
+        effective_digests = dict(file_digests)
+    return workflow_analysis.effective_workflow_rule_refs(
+        selection_rule_ref,
+        selection_config,
+        root=Path(root) if root is not None else None,
+        file_digests=effective_digests,
+        admitted_external_configs=admitted_external_configs,
+    )
+
+
+def _discover_tree_workflow_script_files(
+    obs: git_source.GitMembers,
+    wf_prefixes: tuple[str, ...],
+    sh_prefixes: tuple[str, ...],
+) -> tuple[list[str], dict[str, str], list[str], dict[str, str]]:
+    workflows: list[str] = []
+    wf_problems: dict[str, str] = {}
+    shells: list[str] = []
+    sh_problems: dict[str, str] = {}
+    for member in obs.members:
+        rel = member.path
+        if rel is None:
+            continue
+        is_symlink = member.mode == "120000" or member.kind != "blob"
+        if workflow_analysis.is_workflow_file(rel, wf_prefixes):
+            if is_symlink:
+                wf_problems[rel] = "workflow_target_unreadable"
+            else:
+                workflows.append(rel)
+        if workflow_analysis.is_shell_file(rel, sh_prefixes):
+            if is_symlink:
+                sh_problems[rel] = "workflow_target_unreadable"
+            else:
+                shells.append(rel)
+    return sorted(workflows), wf_problems, sorted(shells), sh_problems
+
+
 def workflow_script_check_scopes(
     changes: Any,
     config: Config,
@@ -2179,6 +2404,7 @@ def workflow_script_check_scopes(
     config_path=None,
     full: bool = False,
     effective_profile_changed: bool = False,
+    tree_observation: git_source.GitMembers | None = None,
 ) -> list[dict[str, Any]]:
     """Per-check applicability for actionlint, shellcheck, workflow_shellcheck and zizmor."""
     scopes: list[dict[str, Any]] = []
@@ -2221,17 +2447,55 @@ def workflow_script_check_scopes(
             )
             continue
         if repo_workflows is None:
-            cfg_problems = workflow_analysis.workflow_config_problems(
-                config, root=repo_root
-            )
             workflow_problems: dict[str, str] = {}
             shell_problems: dict[str, str] = {}
-            repo_workflows = workflow_analysis.discover_workflow_files(
-                repo_root, wf_prefixes, problems=workflow_problems
-            ) + list(workflow_problems)
-            repo_shells = workflow_analysis.discover_shell_files(
-                repo_root, sh_prefixes, problems=shell_problems
-            ) + list(shell_problems)
+            target_tree = getattr(changes, "execution_tree", None)
+            use_tree = bool(target_tree) and (
+                (tree_observation is not None and tree_observation.status == "complete")
+                or git_source.resolve_git_dir(repo_root) is not None
+            )
+            obs = (
+                tree_observation
+                if (
+                    tree_observation is not None
+                    and tree_observation.status == "complete"
+                )
+                else (
+                    observe_tree_members(repo_root, target_tree)
+                    if use_tree and isinstance(target_tree, str)
+                    else None
+                )
+            )
+            if (
+                use_tree
+                and isinstance(target_tree, str)
+                and obs is not None
+                and obs.status == "complete"
+            ):
+                tree_digests = workflow_config_digests_from_tree(
+                    repo_root,
+                    target_tree,
+                    wf_cfg,
+                    tree_observation=obs,
+                )
+                cfg_problems = workflow_analysis.workflow_config_problems(
+                    config, file_digests=tree_digests
+                )
+                wf_found, workflow_problems, sh_found, shell_problems = (
+                    _discover_tree_workflow_script_files(obs, wf_prefixes, sh_prefixes)
+                )
+                repo_workflows = wf_found + list(workflow_problems)
+                repo_shells = sh_found + list(shell_problems)
+            else:
+                cfg_problems = workflow_analysis.workflow_config_problems(
+                    config, root=repo_root
+                )
+                repo_workflows = workflow_analysis.discover_workflow_files(
+                    repo_root, wf_prefixes, problems=workflow_problems
+                ) + list(workflow_problems)
+                repo_shells = workflow_analysis.discover_shell_files(
+                    repo_root, sh_prefixes, problems=shell_problems
+                ) + list(shell_problems)
             triggers = _workflow_config_triggers(
                 changes,
                 config,
@@ -2428,6 +2692,7 @@ def non_test_check_scopes(
     config_path=None,
     full: bool = False,
     effective_profile_changed: bool = False,
+    tree_observation: git_source.GitMembers | None = None,
 ) -> list[dict[str, Any]]:
     if hygiene_config is None:
         hygiene_config, _ = resolve_hygiene_input(root, config)
@@ -2508,6 +2773,7 @@ def non_test_check_scopes(
             config_path=config_path,
             full=full,
             effective_profile_changed=effective_profile_changed,
+            tree_observation=tree_observation,
         )
     )
     return scopes
@@ -2524,6 +2790,7 @@ def check_scope(
     config_path=None,
     full: bool = False,
     effective_profile_changed: bool = False,
+    tree_observation: git_source.GitMembers | None = None,
 ) -> list[dict[str, Any]]:
     changes = selection_result.changeset
     is_delete = getattr(changes, "ref_action", None) == "delete"
@@ -2541,6 +2808,11 @@ def check_scope(
             "inputs": list(selection_result.tests),
             "reason": selection_result.escalation_reason,
         }
+    obs = tree_observation or (
+        selection_result.tree_observations[0]
+        if selection_result.tree_observations
+        else None
+    )
     return [
         test_entry,
         *non_test_check_scopes(
@@ -2553,6 +2825,7 @@ def check_scope(
             config_path=config_path,
             full=full,
             effective_profile_changed=effective_profile_changed,
+            tree_observation=obs,
         ),
     ]
 
@@ -2916,28 +3189,10 @@ def select(
         )
 
     ordered = impact.selected_tests if impact is not None else ()
-    selected = set(ordered)
     graph = impact.graph if impact is not None else None
-    if source_lookup is None:
-        base_prereqs = frozenset(
-            name
-            for name, tests in config.prerequisites.items()
-            if selected.intersection(tests)
-        )
-    else:
-        identities = {pytest_target_identity(test, source_lookup) for test in selected}
-        base_prereqs = frozenset(
-            name
-            for name, tests in config.prerequisites.items()
-            if any(
-                pytest_targets_overlap(
-                    chosen,
-                    pytest_target_identity(test, source_lookup, configured=True),
-                )
-                for test in tests
-                for chosen in identities
-            )
-        )
+    base_prereqs = match_base_prerequisites(
+        config, ordered, source_lookup=source_lookup
+    )
     prerequisites = set(base_prereqs)
     if _preview_dependencies and config.dependency_edges:
         active_checks = _active_check_names(changes, config, root_path)
@@ -2964,6 +3219,43 @@ def select(
     )
 
 
+def match_base_prerequisites(
+    config: Config,
+    selected_tests: Collection[str],
+    *,
+    escalated: bool = False,
+    full_tests: bool = False,
+    source_lookup: Callable[[str], str | None] | None = None,
+) -> frozenset[str]:
+    """Pure prerequisite matching shared by producer selection and independent replay."""
+    if not config.prerequisites:
+        return frozenset()
+    if escalated or full_tests:
+        return frozenset(config.prerequisites)
+    selected = set(selected_tests)
+    if not selected:
+        return frozenset()
+    if source_lookup is not None:
+        identities = {pytest_target_identity(test, source_lookup) for test in selected}
+        return frozenset(
+            name
+            for name, tests in config.prerequisites.items()
+            if any(
+                pytest_targets_overlap(
+                    chosen,
+                    pytest_target_identity(test, source_lookup, configured=True),
+                )
+                for test in tests
+                for chosen in identities
+            )
+        )
+    return frozenset(
+        name
+        for name, tests in config.prerequisites.items()
+        if selected.intersection(tests)
+    )
+
+
 def _selection_matches_inputs(
     candidate: Selection,
     *,
@@ -2985,15 +3277,32 @@ def _selection_matches_inputs(
         or candidate.config_digest != expected_cfg_digest
     ):
         return False
+    prev = candidate.changeset
     if (
-        candidate.changeset.snapshot != changes.snapshot
-        or candidate.changeset.tree != changes.tree
-        or candidate.changeset.execution_tree != changes.execution_tree
-        or candidate.changeset.ref_action != changes.ref_action
-        or candidate.changeset.paths != changes.paths
-        or candidate.changeset.deleted_paths != changes.deleted_paths
-        or candidate.changeset.complete != changes.complete
-        or candidate.changeset.error != changes.error
+        prev.snapshot != changes.snapshot
+        or prev.base_ref != changes.base_ref
+        or prev.head_ref != changes.head_ref
+        or prev.base_commit != changes.base_commit
+        or prev.base_tree != changes.base_tree
+        or prev.base_tip != changes.base_tip
+        or prev.head_commit != changes.head_commit
+        or prev.raw_before != changes.raw_before
+        or prev.raw_after != changes.raw_after
+        or prev.tree != changes.tree
+        or prev.index_tree != changes.index_tree
+        or prev.merge_tree != changes.merge_tree
+        or prev.execution_tree != changes.execution_tree
+        or prev.worktree_dirty != changes.worktree_dirty
+        or prev.ref_action != changes.ref_action
+        or prev.object_type != changes.object_type
+        or prev.force_push != changes.force_push
+        or prev.baseline_status != changes.baseline_status
+        or prev.paths != changes.paths
+        or prev.deleted_paths != changes.deleted_paths
+        or prev.deleted_paths_resolved != changes.deleted_paths_resolved
+        or prev.non_check_obligations != changes.non_check_obligations
+        or prev.complete != changes.complete
+        or prev.error != changes.error
     ):
         return False
     if bool(candidate.full_tests) != bool(full):
@@ -3114,6 +3423,8 @@ def evaluate_scope(
         config_path=config_path,
         full=sel.full_tests,
         effective_profile_changed=effective_profile_changed,
+        tree_observation=tree_observation
+        or (sel.tree_observations[0] if sel.tree_observations else None),
     )
     active_checks = frozenset(
         item["name"]
@@ -3697,11 +4008,68 @@ def verify_per_ref_source_snapshot(
         raise SelectionError("expected_per_ref_source_unverifiable")
 
 
+def _resolve_materialized_policy_path(
+    slot_input: Mapping[str, Any],
+    default_slot: str,
+    config_binding: Mapping[str, Any],
+) -> str | None:
+    policies = config_binding.get("policies")
+    if isinstance(policies, Mapping):
+        for rel_key, pol_info in policies.items():
+            if (
+                isinstance(rel_key, str)
+                and isinstance(pol_info, Mapping)
+                and pol_info.get("scope") == "repo_target_tree"
+                and (pol_info.get("slot") == default_slot or rel_key == default_slot)
+                and source_inventory.is_valid_logical_member_path(rel_key)
+            ):
+                return rel_key
+    ref = slot_input.get("effective_check_config_ref")
+    candidate = ref.get("path") if isinstance(ref, Mapping) else None
+    if not isinstance(candidate, str) or not candidate:
+        candidate = slot_input.get("path")
+    if isinstance(candidate, str):
+        norm = _normalized(candidate)
+        if source_inventory.is_valid_logical_member_path(norm):
+            return norm
+    return None
+
+
+def _declared_matches_materialized_bound(
+    slot_input: Mapping[str, Any], bound_identity: Mapping[str, Any]
+) -> bool:
+    declared = binding.DeclaredConfig.from_input(dict(slot_input))
+    if bound_identity.get("sha256") == declared.sha256:
+        return declared.matches_model(bound_identity)
+    # CRLF checkout vs LF Git-blob export (already verified against LF-normalized
+    # text SHA-256 above): still enforce exact parsed schema/scope/model equality.
+    if (
+        declared.schema_version is not None
+        and declared.schema_version != bound_identity.get("schema_version")
+    ):
+        return False
+    if (
+        declared.policy_scope is not None
+        and declared.policy_scope != bound_identity.get("policy_scope")
+    ):
+        return False
+    if declared.normalized is not None:
+        try:
+            return json.dumps(
+                declared.normalized, sort_keys=True, allow_nan=False
+            ) == json.dumps(
+                bound_identity.get("normalized"), sort_keys=True, allow_nan=False
+            )
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def verify_materialized_source_snapshot(
     sel_entry: Any,
     materialized_root: Path | str,
     *,
-    sel_cfg: Config,
+    sel_cfg: Config | None = None,
     full: bool = False,
     hygiene_config=None,
     sources_config=None,
@@ -3709,6 +4077,7 @@ def verify_materialized_source_snapshot(
     plan_ref=None,
     proj_ref=None,
     inputs=None,
+    effective_profile_changed: bool = False,
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -3777,7 +4146,75 @@ def verify_materialized_source_snapshot(
                 lf_sha = hashlib.sha256(lf_text.encode("utf-8")).hexdigest()
                 if lf_sha != expected_sha:
                     raise SelectionError("expected_per_ref_source_unverifiable")
-    mat_tach = mat_path / sel_cfg.tach
+    actual_sel_cfg: Config | None = sel_cfg
+    actual_hygiene_cfg = hygiene_config
+    actual_sources_cfg = sources_config
+    actual_sources_identity = sources_identity
+    if isinstance(inputs, Mapping) and config_binding.get("status") == "verified":
+        # Parse real TOML bytes from the materialized directory and verify that
+        # wire-carried normalized models actually match the observed file model
+        # (never trusting recomputed wire digests when the original locator is gone).
+        cfg_in = inputs.get("config")
+        if (
+            isinstance(cfg_in, Mapping)
+            and cfg_in.get("policy_scope") == "repo_target_tree"
+        ):
+            cfg_rel = _resolve_materialized_policy_path(
+                cfg_in, "ci-selection.toml", config_binding
+            )
+            if cfg_rel is None or not (mat_path / cfg_rel).is_file():
+                raise SelectionError("expected_per_ref_source_unverifiable")
+            try:
+                bound_sel = bind_selection_config(
+                    binding.ConfigLocation.resolve(cfg_rel, root=mat_path)
+                )
+            except SelectionError as error:
+                raise SelectionError("config_identity_file_mismatch") from error
+            if not _declared_matches_materialized_bound(cfg_in, bound_sel.identity):
+                raise SelectionError("config_identity_file_mismatch")
+            actual_sel_cfg = bound_sel.model
+        hyg_in = inputs.get("hygiene")
+        if (
+            isinstance(hyg_in, Mapping)
+            and hyg_in.get("policy_scope") == "repo_target_tree"
+        ):
+            hyg_rel = _resolve_materialized_policy_path(
+                hyg_in, "ci-hygiene.toml", config_binding
+            )
+            if hyg_rel is None or not (mat_path / hyg_rel).is_file():
+                raise SelectionError("expected_per_ref_source_unverifiable")
+            try:
+                bound_hyg = hygiene.bind_config(
+                    binding.ConfigLocation.resolve(hyg_rel, root=mat_path)
+                )
+            except hygiene.HygieneError as error:
+                raise SelectionError("config_identity_file_mismatch") from error
+            if not _declared_matches_materialized_bound(hyg_in, bound_hyg.identity):
+                raise SelectionError("config_identity_file_mismatch")
+            actual_hygiene_cfg = bound_hyg.model
+        src_in = inputs.get("sources")
+        if (
+            isinstance(src_in, Mapping)
+            and src_in.get("policy_scope") == "repo_target_tree"
+        ):
+            src_rel = _resolve_materialized_policy_path(
+                src_in, "ci-sources.toml", config_binding
+            )
+            if src_rel is None or not (mat_path / src_rel).is_file():
+                raise SelectionError("expected_per_ref_source_unverifiable")
+            try:
+                bound_src = sources.bind_config(
+                    binding.ConfigLocation.resolve(src_rel, root=mat_path)
+                )
+            except sources.SourcesError as error:
+                raise SelectionError("config_identity_file_mismatch") from error
+            if not _declared_matches_materialized_bound(src_in, bound_src.identity):
+                raise SelectionError("config_identity_file_mismatch")
+            actual_sources_cfg = bound_src.model
+            actual_sources_identity = bound_src.identity
+    if actual_sel_cfg is None:
+        raise SelectionError("expected_per_ref_source_unverifiable")
+    mat_tach = mat_path / actual_sel_cfg.tach
     tg_obs: ImpactGraphObservation | None = None
     if mat_tach.is_file():
         obs_tach = observe_bytes(mat_tach, ReadContract(max_bytes=MAX_CONFIG_BYTES))
@@ -3800,9 +4237,9 @@ def verify_materialized_source_snapshot(
         require_native = snap_tach_status in {"native_tach", "native_tach_failed"}
         tg_obs = observe_tach_impact_graph(
             mat_path,
-            sel_cfg.tach,
-            src_root=sel_cfg.src_root,
-            tests_dir=sel_cfg.tests_dir,
+            actual_sel_cfg.tach,
+            src_root=actual_sel_cfg.src_root,
+            tests_dir=actual_sel_cfg.tests_dir,
             use_native_cli=require_native,
             tach_executable=tach_executable,
             runner=tach_runner,
@@ -3830,8 +4267,10 @@ def verify_materialized_source_snapshot(
         snap.get("tach_sha256") is not None or snap.get("tach_graph_digest") is not None
     ):
         raise SelectionError("expected_per_ref_source_unverifiable")
-    lookup = pytest_source_lookup(mat_path) if sel_cfg.framework == "pytest" else None
-    mat_tests = list(test_modules(mat_path, sel_cfg.tests_dir, lookup))
+    lookup = (
+        pytest_source_lookup(mat_path) if actual_sel_cfg.framework == "pytest" else None
+    )
+    mat_tests = list(test_modules(mat_path, actual_sel_cfg.tests_dir, lookup))
     if mat_tests != list(snap.get("tests_modules") or ()):
         raise SelectionError("expected_per_ref_source_unverifiable")
     if plan_ref is not None:
@@ -3842,7 +4281,7 @@ def verify_materialized_source_snapshot(
         }
         ref_sel = select(
             ref_cs,
-            sel_cfg,
+            actual_sel_cfg,
             root=mat_path,
             full=full,
             tach_graph=tg_obs,
@@ -3869,6 +4308,8 @@ def verify_materialized_source_snapshot(
                 status="blocked",
                 tests=(),
                 checks=(),
+                prerequisites=frozenset(),
+                base_prerequisites=frozenset(),
                 escalated=True,
                 reasons={
                     **ref_sel.reasons,
@@ -3877,13 +4318,14 @@ def verify_materialized_source_snapshot(
             )
         ref_scope = check_scope(
             ref_sel,
-            sel_cfg,
+            actual_sel_cfg,
             mat_path,
-            hygiene_config=hygiene_config,
-            sources_config=sources_config,
-            sources_identity=sources_identity,
+            hygiene_config=actual_hygiene_cfg,
+            sources_config=actual_sources_cfg,
+            sources_identity=actual_sources_identity,
             config_path=(inputs or {}).get("config", {}).get("path"),
             full=ref_sel.full_tests,
+            effective_profile_changed=effective_profile_changed,
         )
         if not binding_ok:
             ref_scope = [
@@ -3894,11 +4336,34 @@ def verify_materialized_source_snapshot(
                 }
                 for item in ref_scope
             ]
+            ref_effective_prereqs: frozenset[str] = frozenset()
+        else:
+            ref_base_prereqs = (
+                ref_sel.prerequisites
+                if ref_sel.base_prerequisites is None
+                else ref_sel.base_prerequisites
+            )
+            ref_active_checks = {
+                item["name"]
+                for item in ref_scope[1:]
+                if item.get("status") in {"selected", "unknown"}
+            }
+            _, ref_effective_prereqs = dependency_contract.activate_edges(
+                actual_sel_cfg.dependency_edges,
+                ref_sel.tests,
+                ref_active_checks,
+                ref_base_prereqs,
+                configured_prerequisites=actual_sel_cfg.prerequisites,
+            )
         if (
             sel_entry.get("status") != ref_sel.status
             or sel_entry.get("tests") != list(ref_sel.tests)
             or sel_entry.get("checks") != list(ref_sel.checks)
             or sel_entry.get("check_scope") != ref_scope
+            or (
+                "prerequisites" in sel_entry
+                and sel_entry.get("prerequisites") != sorted(ref_effective_prereqs)
+            )
         ):
             raise SelectionError("expected_per_ref_source_unverifiable")
     return {
@@ -3929,6 +4394,7 @@ def per_ref_selections_and_scopes(
     tach_executable: str | Sequence[str] = "tach",
     tach_runner: Callable[..., Any] | None = None,
     per_ref_full: Sequence[bool] | None = None,
+    per_ref_profile_changed: Sequence[bool] | None = None,
     collect_selections: list[Selection] | None = None,
 ):
     """Run independent per-ref Selection and CheckScope once per Ref in a multi-ref push."""
@@ -3951,6 +4417,14 @@ def per_ref_selections_and_scopes(
             bool(per_ref_full[index])
             if (per_ref_full is not None and index < len(per_ref_full))
             else bool(full)
+        )
+        ref_profile_changed = (
+            bool(per_ref_profile_changed[index])
+            if (
+                per_ref_profile_changed is not None
+                and index < len(per_ref_profile_changed)
+            )
+            else False
         )
         if ref.get("ref_action") != "delete" and tree:
             ref_tree_obs = observed_trees.get(tree)
@@ -4061,6 +4535,8 @@ def per_ref_selections_and_scopes(
                 status="blocked",
                 tests=(),
                 checks=(),
+                prerequisites=frozenset(),
+                base_prerequisites=frozenset(),
                 escalated=True,
                 reasons={
                     **ref_sel.reasons,
@@ -4076,6 +4552,8 @@ def per_ref_selections_and_scopes(
             sources_identity=sources_identity,
             config_path=config_path,
             full=ref_sel.full_tests,
+            effective_profile_changed=ref_profile_changed,
+            tree_observation=ref_tree_obs,
         )
         if not binding_ok:
             ref_scope = [
@@ -4086,28 +4564,30 @@ def per_ref_selections_and_scopes(
                 }
                 for item in ref_scope
             ]
+            ref_effective_prereqs: frozenset[str] = frozenset()
+        else:
+            ref_base_prereqs = (
+                ref_sel.prerequisites
+                if ref_sel.base_prerequisites is None
+                else ref_sel.base_prerequisites
+            )
+            ref_active_checks = {
+                item["name"]
+                for item in ref_scope[1:]
+                if item.get("status") in {"selected", "unknown"}
+            }
+            _, ref_effective_prereqs = dependency_contract.activate_edges(
+                config.dependency_edges,
+                ref_sel.tests,
+                ref_active_checks,
+                ref_base_prereqs,
+                configured_prerequisites=config.prerequisites,
+            )
         source_label = (
             ref.get("source_ref")
             or ref.get("remote_ref")
             or ref.get("local_ref")
             or ref.get("after")
-        )
-        ref_base_prereqs = (
-            ref_sel.prerequisites
-            if ref_sel.base_prerequisites is None
-            else ref_sel.base_prerequisites
-        )
-        ref_active_checks = {
-            item["name"]
-            for item in ref_scope[1:]
-            if item.get("status") in {"selected", "unknown"}
-        }
-        _, ref_effective_prereqs = dependency_contract.activate_edges(
-            config.dependency_edges,
-            ref_sel.tests,
-            ref_active_checks,
-            ref_base_prereqs,
-            configured_prerequisites=config.prerequisites,
         )
         entry: dict[str, Any] = {
             "index": index,
@@ -4691,8 +5171,11 @@ __all__ = [
     "check_scope",
     "configured_pytest_target",
     "discovered_test_target",
+    "effective_profile_rel_path",
     "effective_tach_graph_digest",
+    "effective_workflow_rule_refs_for_tree",
     "evaluate_scope",
+    "match_base_prerequisites",
     "match_profile_event",
     "matching_tree_observation",
     "module_for",
@@ -4736,5 +5219,6 @@ __all__ = [
     "verify_per_ref_source_snapshot",
     "verify_profile_authority",
     "verify_protected_source_content",
+    "workflow_config_digests_from_tree",
     "workflow_script_check_scopes",
 ]

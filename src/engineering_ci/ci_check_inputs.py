@@ -161,6 +161,8 @@ SELF_VERIFICATION_FILES = (
     "src/engineering_ci/cli/dispatch.py",
     "src/engineering_ci/expected_checks.py",
     "src/engineering_ci/git_source.py",
+    "src/engineering_ci/identity/schemas/ci_plan_bundle_manifest.v1.schema.json",
+    "src/engineering_ci/identity/wire_types/ci_plan_bundle_manifest_v1_schema.py",
     "src/engineering_ci/native_checks.py",
     "src/engineering_ci/plan_contract.py",
     "src/engineering_ci/selection.py",

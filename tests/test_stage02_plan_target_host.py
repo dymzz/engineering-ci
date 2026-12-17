@@ -341,7 +341,7 @@ _SCOPE_ENTRY = st.fixed_dictionaries(
         "status": st.sampled_from(sorted(plan_contract.CHECK_SCOPE_STATUSES)),
     }
 )
-_SCOPE_LIST = st.lists(_SCOPE_ENTRY, max_size=3)
+_SCOPE_LIST = st.lists(_SCOPE_ENTRY, max_size=3, unique_by=lambda item: item["name"])
 _CHECK_NAMES = st.lists(
     st.sampled_from(["docs", "whitespace", "tach"]), max_size=3, unique=True
 )
@@ -3798,6 +3798,7 @@ def _init_dual_module_ab_repo(
     repo: Path,
     *,
     include_obsolete: bool = False,
+    checks: tuple[str, ...] = (),
     extra_top_toml: str = "",
     extra_selection_toml: str = "",
 ) -> tuple[str, str, str]:
@@ -3848,7 +3849,7 @@ def _init_dual_module_ab_repo(
     sel_text = (
         'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
         'tests_dir = "tests"\nsrc_root = "src"\nstrict_modules = true\n'
-        "checks = []\n"
+        f"checks = {json.dumps(list(checks))}\n"
         f"{extra_top_toml}"
         "[module_tests]\n"
         '"pkg.a" = ["tests.test_a"]\n'
@@ -6975,3 +6976,918 @@ def test_r7_4_r7_5_ip12_malformed_tool_metadata_preserves_siblings_and_single_wi
     tampered_pair = [good_pair[0], {**good_pair[1], "status": "failed"}]
     with pytest.raises(check_contract.CheckContractError):
         check_contract.evaluate_expected_satisfaction(tampered_pair, expected_inst)
+
+
+def test_r1_r2_raw_event_target_tree_rules_identity_reuse_profile_and_blocked_prereqs(
+    tmp_path, git_tree_export
+):
+    """R1.1, R1.2, R2.1, R2.2, R2.3: raw event vs comparison baseline + deleted_scope_status,
+    per-Ref target-tree workflow rules, complete comparison identity in _selection_matches_inputs,
+    per-Ref profile-only actionlint + Host omitted guard, and blocked Ref prerequisite clearing
+    + per-Ref config_binding axis distinction."""
+    repo = tmp_path / "r1-r2-repo"
+    _, _, _ = _init_dual_module_ab_repo(
+        repo,
+        checks=("actionlint",),
+        extra_top_toml='ignored_files = ["ci-effective-profile.json"]\n',
+        extra_selection_toml=(
+            "[prerequisites]\n"
+            'prep_a = ["tests.test_a"]\n'
+            "[prerequisite_actions.prep_a]\n"
+            'type = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', 'import sys; sys.exit(0)'])}\n"
+        ),
+    )
+    # Add baseline workflow, actionlint config, and repo-local EffectiveProfile
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "name: ci\non: [push]\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / ".github" / "actionlint.yaml").write_text(
+        "self-hosted-runner:\n  labels: [base-runner]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    prof_path = repo / "ci-effective-profile.json"
+    prof_v1 = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/ref_a",
+        targets=["refs/heads/ref_a", "refs/heads/ref_b", "refs/heads/ref_del"],
+        declared_checks=["whitespace", "actionlint"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_v1, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "add workflow, actionlint config, and profile")
+    wf_base = _git(repo, "rev-parse", "HEAD").strip()
+
+    # --- R1.1: raw event endpoints vs comparison baseline + deleted_scope_status ---
+    _git(repo, "checkout", "-qb", "create_branch", wf_base)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # created\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "create branch commit")
+    create_head = _git(repo, "rev-parse", "HEAD").strip()
+    cfg = selection.load_config(repo / "ci-selection.toml")
+
+    zero = "0" * 40
+    create_cs = selection.changeset(
+        repo,
+        base=zero,
+        mode="push",
+        before=zero,
+        after=create_head,
+        local_ref="refs/heads/create_branch",
+        remote_ref="refs/heads/create_branch",
+        new_ref_baseline=wf_base,
+    )
+    assert create_cs.raw_before == zero
+    assert create_cs.raw_after == create_head
+    assert create_cs.base_commit == wf_base
+    assert create_cs.ref_action == "create"
+    assert create_cs.baseline_status == "policy"
+    create_plan = selection.plan(
+        selection.select(create_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+    )
+    assert create_plan["git"]["raw_before"] == zero
+    assert create_plan["git"]["base_commit"] == wf_base
+    assert (
+        planning_verification.verify_plan_projection(create_plan, root=repo)["status"]
+        == "unverifiable"
+    )  # native_graph_not_bound, NOT rejected
+    # Forging ref_action or force_push on a push Plan MUST be rejected
+    forged_action = json.loads(json.dumps(create_plan))
+    forged_action["git"]["ref_action"] = "update"
+    forged_action["git"]["raw_before"] = wf_base
+    forged_action["git"]["baseline_status"] = "resolved"
+    forged_action["git"]["force_push"] = True
+    forged_action.pop("expected_checks", None)
+    with pytest.raises(
+        planning_verification.PlanVerificationError, match="comparison_scope_mismatch"
+    ):
+        planning_verification.verify_plan_projection(forged_action, root=repo)
+
+    # R1.1 deleted_scope_status: v2 Plan missing or invalid status NEVER infers resolved=True
+    for bad_del_git in (
+        {
+            "schema_version": 2,
+            "git": {
+                "snapshot": "commit",
+                "base_commit": wf_base,
+                "head_commit": create_head,
+                "changed_paths": [],
+                "deleted_paths": [],
+                "comparison_status": "complete",
+            },
+        },
+        {
+            "schema_version": 2,
+            "git": {
+                "snapshot": "commit",
+                "base_commit": wf_base,
+                "head_commit": create_head,
+                "changed_paths": [],
+                "deleted_paths": [],
+                "comparison_status": "complete",
+                "deleted_scope_status": "bogus",
+            },
+        },
+        {
+            "schema_version": 2,
+            "git": {
+                "snapshot": "commit",
+                "base_commit": wf_base,
+                "head_commit": create_head,
+                "changed_paths": [],
+                "deleted_paths": [],
+                "comparison_status": "complete",
+                "deleted_scope_status": "unknown",
+            },
+        },
+    ):
+        assert (
+            planning_view.read_changeset(bad_del_git, repo).deleted_paths_resolved
+            is False
+        )
+    assert (
+        planning_view.read_changeset(
+            {
+                "schema_version": 2,
+                "git": {
+                    "snapshot": "commit",
+                    "base_commit": wf_base,
+                    "head_commit": create_head,
+                    "changed_paths": [],
+                    "deleted_paths": [],
+                    "comparison_status": "complete",
+                    "deleted_scope_status": "resolved",
+                },
+            },
+            repo,
+        ).deleted_paths_resolved
+        is True
+    )
+    assert (
+        planning_view.read_changeset(
+            {
+                "schema_version": 1,
+                "git": {
+                    "snapshot": "commit",
+                    "base_commit": wf_base,
+                    "head_commit": create_head,
+                    "changed_paths": [],
+                    "deleted_paths": [],
+                },
+            },
+            repo,
+        ).deleted_paths_resolved
+        is True
+    )
+
+    # --- R2.1: same tree + same paths but DIFFERENT base_commit MUST NOT reuse selection ---
+    _git(repo, "checkout", "-q", wf_base)
+    _git(repo, "commit", "--allow-empty", "-qm", "empty-1")
+    empty_a = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "commit", "--allow-empty", "-qm", "empty-2")
+    empty_b = _git(repo, "rev-parse", "HEAD").strip()
+    cs_same_tree_1 = selection.changeset(
+        repo, base=wf_base, head=empty_b, mode="commit"
+    )
+    cs_same_tree_2 = selection.changeset(
+        repo, base=empty_a, head=empty_b, mode="commit"
+    )
+    assert cs_same_tree_1.tree == cs_same_tree_2.tree
+    assert cs_same_tree_1.paths == cs_same_tree_2.paths == ()
+    assert cs_same_tree_1.base_commit != cs_same_tree_2.base_commit
+    sel_1 = selection.select(cs_same_tree_1, cfg, root=repo)
+    assert planning_scope._selection_matches_inputs(
+        sel_1, changes=cs_same_tree_1, config=cfg, full=False
+    )
+    assert not planning_scope._selection_matches_inputs(
+        sel_1, changes=cs_same_tree_2, config=cfg, full=False
+    )
+    dec_2 = planning_scope.evaluate_scope(
+        cs_same_tree_2, cfg, repo, selection_result=sel_1
+    )
+    assert dec_2.selection.changeset.base_commit == empty_a
+
+    # --- R1.2 + R2.2: two Refs with DIFFERENT .github/actionlint.yaml bytes & profile-only on Ref A ---
+    _git(repo, "checkout", "-qb", "ref_a_branch", wf_base)
+    (repo / ".github" / "actionlint.yaml").write_text(
+        "self-hosted-runner:\n  labels: [ref-a-only]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / ".github" / "workflows" / "only_a.yml").write_text(
+        "name: only-a\non: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    prof_v2 = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/ref_a",
+        targets=["refs/heads/ref_a", "refs/heads/ref_b"],
+        declared_checks=["whitespace", "actionlint"],
+    )
+    prof_v2["profile_revision"] = "rev-2"
+    prof_path.write_text(
+        json.dumps(prof_v2, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref A actionlint config + extra workflow + profile")
+    ref_a_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Ref A2: profile-only change (NO workflow/config edit, ONLY ci-effective-profile.json!)
+    _git(repo, "checkout", "-qb", "ref_prof_only", wf_base)
+    prof_only_data = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/ref_a",
+        targets=["refs/heads/ref_a", "refs/heads/ref_b"],
+        declared_checks=["whitespace", "actionlint"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_only_data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "ci-effective-profile.json")
+    _git(repo, "commit", "-qm", "ref A profile-only change")
+    ref_prof_only_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    _git(repo, "checkout", "-qb", "ref_b_branch", wf_base)
+    (repo / ".github" / "actionlint.yaml").write_text(
+        "self-hosted-runner:\n  labels: [ref-b-only]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref B distinct actionlint config")
+    ref_b_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Ref B2: untouched workflow & untouched profile (only src/pkg/a.py)
+    _git(repo, "checkout", "-qb", "ref_b_code_only", wf_base)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # code only\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref B code only")
+    ref_b_code_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", wf_base)
+
+    # R1.2: Ref A and Ref B MUST bind DISTINCT actionlint rule_ref digests from their own target trees
+    ab_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/ref_a", ref_a_head, "refs/heads/ref_a", wf_base),
+            ("refs/heads/ref_b", ref_b_head, "refs/heads/ref_b", wf_base),
+        ],
+    )
+    ab_plan = selection.plan(
+        selection.select(ab_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path=prof_path,
+    )
+    ref_a_al_scope = next(
+        s
+        for s in ab_plan["selection"]["per_ref"][0]["check_scope"]
+        if s["name"] == "actionlint"
+    )
+    ref_b_al_scope = next(
+        s
+        for s in ab_plan["selection"]["per_ref"][1]["check_scope"]
+        if s["name"] == "actionlint"
+    )
+    # Ref A sees only_a.yml from Ref A's target tree even though checkout is at wf_base!
+    assert ".github/workflows/only_a.yml" in ref_a_al_scope["inputs"]
+    assert ".github/workflows/only_a.yml" not in ref_b_al_scope["inputs"]
+    ref_a_al_exp = next(
+        c
+        for c in ab_plan["expected_checks"]["per_ref"][0]["checks"]
+        if c["name"] == "actionlint"
+    )
+    ref_b_al_exp = next(
+        c
+        for c in ab_plan["expected_checks"]["per_ref"][1]["checks"]
+        if c["name"] == "actionlint"
+    )
+    assert ref_a_al_exp["rule_ref"]["sha256"] != ref_b_al_exp["rule_ref"]["sha256"]
+    assert (
+        planning_verification.verify_plan_projection(ab_plan, root=repo)["status"]
+        == "verified"
+    )
+
+    # Cross-Ref rule digest spoofing MUST fail independent verification!
+    spoof_rule = json.loads(json.dumps(ab_plan))
+    for item in spoof_rule["expected_checks"]["per_ref"][1]["checks"]:
+        if item["name"] == "actionlint":
+            item["rule_ref"] = dict(ref_a_al_exp["rule_ref"])
+    with pytest.raises(planning_verification.PlanVerificationError):
+        planning_verification.verify_plan_projection(spoof_rule, root=repo)
+
+    # R2.2: Profile-only on Ref A triggers Ref A actionlint WITHOUT broadcasting to Ref B!
+    prof_only_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/ref_a", ref_prof_only_head, "refs/heads/ref_a", wf_base),
+            ("refs/heads/ref_b", ref_b_code_head, "refs/heads/ref_b", wf_base),
+        ],
+    )
+    prof_only_plan = selection.plan(
+        selection.select(prof_only_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path=prof_path,
+    )
+    a_al = next(
+        s
+        for s in prof_only_plan["selection"]["per_ref"][0]["check_scope"]
+        if s["name"] == "actionlint"
+    )
+    b_al = next(
+        s
+        for s in prof_only_plan["selection"]["per_ref"][1]["check_scope"]
+        if s["name"] == "actionlint"
+    )
+    assert a_al["status"] == "selected"
+    assert ".github/workflows/ci.yml" in a_al["inputs"]
+    assert b_al["status"] == "not_applicable"
+    assert (
+        planning_verification.verify_plan_projection(prof_only_plan, root=repo)[
+            "status"
+        ]
+        == "verified"
+    )
+
+    # R2.2 Host omitted guard catches omitted actionlint on single-ref profile-only Plan!
+    single_prof_cs = selection.changeset(
+        repo,
+        base=wf_base,
+        before=wf_base,
+        after=ref_prof_only_head,
+        mode="push",
+        local_ref="refs/heads/ref_a",
+        remote_ref="refs/heads/ref_a",
+    )
+    single_prof_plan = selection.plan(
+        selection.select(single_prof_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path=prof_path,
+    )
+    omitted_prof = execution.omitted_workflow_script_checks(
+        single_prof_plan, [], root=repo
+    )
+    assert [item["name"] for item in omitted_prof] == ["actionlint"]
+    # Control: code-only Plan without profile change does NOT trigger false omitted actionlint
+    single_code_cs = selection.changeset(
+        repo,
+        base=wf_base,
+        before=wf_base,
+        after=ref_b_code_head,
+        mode="push",
+        local_ref="refs/heads/ref_b",
+        remote_ref="refs/heads/ref_b",
+    )
+    single_code_plan = selection.plan(
+        selection.select(single_code_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path=prof_path,
+    )
+    assert (
+        execution.omitted_workflow_script_checks(single_code_plan, [], root=repo) == []
+    )
+
+    # --- R2.3: A valid / B config-blocked / C deleted -> B clears stale prereq & axis="mismatch" ---
+    _git(repo, "checkout", "-qb", "ref_blocked_cfg", wf_base)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # blocked\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "ci-selection.toml").write_text(
+        (repo / "ci-selection.toml").read_text(encoding="utf-8") + "\n# drifted\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref B drifted config + a.py")
+    ref_blocked_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", wf_base)
+
+    abc_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/ref_a", ref_b_code_head, "refs/heads/ref_a", wf_base),
+            ("refs/heads/ref_b", ref_blocked_head, "refs/heads/ref_b", wf_base),
+            ("refs/heads/ref_del", zero, "refs/heads/ref_del", wf_base),
+        ],
+    )
+    abc_plan = selection.plan(
+        selection.select(abc_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+    )
+    assert abc_plan["selection"]["per_ref"][0]["status"] == "targeted"
+    assert abc_plan["selection"]["per_ref"][0]["prerequisites"] == ["prep_a"]
+    assert abc_plan["selection"]["per_ref"][1]["status"] == "blocked"
+    assert (
+        abc_plan["selection"]["per_ref"][1]["prerequisites"] == []
+    )  # NO stale base prereq!
+    assert abc_plan["selection"]["per_ref"][2]["status"] == "not_applicable"
+    assert abc_plan["selection"]["per_ref"][2]["prerequisites"] == []
+    abc_handoff = planning_verification.verify_per_ref_source_handoff(
+        abc_plan, root=repo
+    )
+    assert abc_handoff["per_ref_config_binding"] == [
+        "actual",
+        "mismatch",
+        "ref_deleted",
+    ]
+    assert abc_handoff["axes"]["config_binding"] == "mismatch"
+
+
+def test_r3_independent_policies_non_odb_model_tamper_and_aggregate_tach_graph(
+    tmp_path, git_tree_export
+):
+    """R3.1: missing unrelated policy never masks tampered peer policy or verifiable check_scope;
+    R3.2 (§225.2): non-ODB materialized replay catches wire normalized strict_modules tamper across
+    all four strong facades; R3.3 (§225.3): aggregate inputs.tach phantom+rehash is rejected."""
+    repo = tmp_path / "r3-repo"
+    _, _, _ = _init_dual_module_ab_repo(repo)
+    (repo / "ci-sources.toml").write_text(
+        'schema_version = 1\nmanifest = "sources/manifest.json"\nacquired_roots = ["sources"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "sources").mkdir()
+    (repo / "sources" / "manifest.json").write_text(
+        '{"schema_version": 1, "entries": []}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    prof_path = repo / "ci-effective-profile.json"
+    prof = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/main",
+        declared_checks=["whitespace", "source"],
+    )
+    prof_path.write_text(
+        json.dumps(prof, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "add sources and profile")
+    pol_base = _git(repo, "rev-parse", "HEAD").strip()
+
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 1  # r3\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "touch a.py")
+    pol_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    cfg_path = repo / "ci-selection.toml"
+    cfg = selection.load_config(cfg_path)
+    single_cs = selection.changeset(
+        repo,
+        base=pol_base,
+        before=pol_base,
+        after=pol_head,
+        mode="push",
+        local_ref="refs/heads/main",
+        remote_ref="refs/heads/main",
+    )
+    single_plan = selection.plan(
+        selection.select(single_cs, cfg, root=repo, use_native_tach=True),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+        effective_profile_path=prof_path,
+        use_native_tach=True,
+    )
+
+    # --- R3.1: missing hygiene MUST NOT mask tampered sources or tampered source check_scope ---
+    missing_hyg = json.loads(json.dumps(single_plan))
+    missing_hyg["inputs"]["hygiene"]["path"] = "missing-hygiene.toml"
+    missing_hyg["inputs"]["hygiene"]["effective_check_config_ref"]["path"] = (
+        "missing-hygiene.toml"
+    )
+    missing_hyg.pop("expected_checks", None)
+    # Valid control with only hygiene missing stays unverifiable
+    res_missing_hyg = planning_verification.verify_plan_projection(
+        missing_hyg, root=repo
+    )
+    assert res_missing_hyg["status"] == "unverifiable"
+    assert res_missing_hyg["reason"] == "decision_config_unavailable"
+
+    # Tamper sources scope while hygiene is missing -> MUST still reject!
+    bad_src_scope = json.loads(json.dumps(missing_hyg))
+    for item in bad_src_scope["check_scope"]:
+        if item["name"] == "source":
+            item["status"] = "selected"
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="decision_check_scope_mismatch",
+    ):
+        planning_verification.verify_plan_projection(bad_src_scope, root=repo)
+
+    # Tamper effective_profile while hygiene is missing -> MUST still reject!
+    bad_prof = json.loads(json.dumps(missing_hyg))
+    bad_prof["inputs"]["effective_profile"]["profile_sha256"] = "0" * 64
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_plan_projection(bad_prof, root=repo)
+
+    # Swapped order: missing sources MUST NOT mask tampered whitespace check_scope!
+    missing_src = json.loads(json.dumps(single_plan))
+    missing_src["inputs"]["sources"]["path"] = "missing-sources.toml"
+    missing_src["inputs"]["sources"]["effective_check_config_ref"]["path"] = (
+        "missing-sources.toml"
+    )
+    missing_src.pop("expected_checks", None)
+    assert (
+        planning_verification.verify_plan_projection(missing_src, root=repo)["status"]
+        == "unverifiable"
+    )
+    bad_ws_scope = json.loads(json.dumps(missing_src))
+    for item in bad_ws_scope["check_scope"]:
+        if item["name"] == "whitespace":
+            item["status"] = "not_applicable"
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="decision_check_scope_mismatch",
+    ):
+        planning_verification.verify_plan_projection(bad_ws_scope, root=repo)
+
+    # --- R3.2 (§225.2): Non-ODB wire normalized strict_modules=false + recomputed effective_config_ref ---
+    _git(repo, "checkout", "-qb", "r3_ref2", pol_base)
+    (repo / "src" / "pkg" / "b.py").write_text(
+        "B = 1  # r3_ref2\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "touch b.py")
+    pol_head_2 = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", pol_head)
+
+    multi_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/one", pol_head, "refs/heads/one", pol_base),
+            ("refs/heads/two", pol_head_2, "refs/heads/two", pol_base),
+        ],
+    )
+    multi_plan = selection.plan(
+        selection.select(multi_cs, cfg, root=repo),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+    )
+    tree_1 = multi_plan["git"]["references"][0]["tree"]
+    tree_2 = multi_plan["git"]["references"][1]["tree"]
+    mats = {
+        tree_1: git_tree_export(repo, tree_1, tmp_path / "r3_mat_1", autocrlf="false"),
+        tree_2: git_tree_export(repo, tree_2, tmp_path / "r3_mat_2", autocrlf="false"),
+    }
+    no_odb = tmp_path / "r3_no_odb"
+    no_odb.mkdir()
+    # Point repo_root to unavailable path so original disk locator cannot be read
+    detached = json.loads(json.dumps(multi_plan))
+    detached["git"]["repo_root"] = str(tmp_path / "nonexistent-original-checkout")
+    detached["inputs"]["config"]["path"] = "ci-selection.toml"
+    detached["inputs"]["hygiene"]["path"] = "ci-hygiene.toml"
+    detached["inputs"]["sources"]["path"] = "ci-sources.toml"
+
+    # Control: honest detached non-ODB verifies source handoff & keeps overall unverifiable
+    ok_handoff = planning_verification.verify_per_ref_source_handoff(
+        detached, root=no_odb, materialized_sources=mats
+    )
+    assert ok_handoff["origin"] == "materialized_source_tree"
+    assert ok_handoff["axes"]["config_binding"] == "verified"
+    ok_proj = planning_verification.verify_plan_projection(
+        detached, root=no_odb, materialized_sources=mats
+    )
+    assert ok_proj["status"] == "unverifiable"
+
+    # §225.2 Attack: flip strict_modules=false in wire normalized + recompute effective_config_ref!
+    from engineering_ci.configuration import selection as sel_cfg_mod
+
+    tampered_non_odb = json.loads(json.dumps(detached))
+    cfg_wire = tampered_non_odb["inputs"]["config"]
+    assert cfg_wire["normalized"]["strict_modules"] is True
+    cfg_wire["normalized"]["strict_modules"] = False
+    recomputed_ref = sel_cfg_mod._config_ref_digest(
+        cfg_wire["sha256"], cfg_wire["normalized"]
+    )
+    cfg_wire["effective_config_ref"]["sha256"] = f"sha256:{recomputed_ref}"
+
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="config_identity_file_mismatch",
+    ):
+        planning_verification.verify_per_ref_source_handoff(
+            tampered_non_odb, root=no_odb, materialized_sources=mats
+        )
+    with pytest.raises(plan_contract.PlanError, match="config_identity_file_mismatch"):
+        plan_contract.validate(tampered_non_odb, root=no_odb, materialized_sources=mats)
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="config_identity_file_mismatch",
+    ):
+        planning_verification.verify_plan_projection(
+            tampered_non_odb, root=no_odb, materialized_sources=mats
+        )
+    with pytest.raises(
+        expected_checks.ExpectedError, match="config_identity_file_mismatch"
+    ):
+        expected_checks.validate_projection(
+            tampered_non_odb["expected_checks"],
+            tampered_non_odb["git"],
+            tampered_non_odb["check_scope"],
+            plan=tampered_non_odb,
+            root=no_odb,
+            materialized_sources=mats,
+        )
+
+    # --- R3.3 (§225.3): Aggregate inputs.tach phantom module + rehashed digest rejected! ---
+    honest_odb = planning_verification.verify_plan_projection(multi_plan, root=repo)
+    assert honest_odb["status"] == "verified"
+    assert honest_odb["tach_graph_verification"]["status"] == "verified"
+
+    phantom_tach = json.loads(json.dumps(multi_plan))
+    phantom_tach["inputs"]["tach"]["modules"] = [
+        *phantom_tach["inputs"]["tach"]["modules"],
+        "pkg.phantom",
+    ]
+    phantom_tach["inputs"]["tach"]["reverse"]["pkg.phantom"] = []
+    phantom_tach["inputs"]["tach"]["graph_digest"] = planning_scope.tach_graph_digest(
+        phantom_tach["inputs"]["tach"]["modules"],
+        phantom_tach["inputs"]["tach"]["reverse"],
+    )
+    with pytest.raises(
+        planning_verification.PlanVerificationError, match="tach_graph_digest_mismatch"
+    ):
+        planning_verification.verify_per_ref_source_handoff(phantom_tach, root=repo)
+    with pytest.raises(plan_contract.PlanError, match="tach_graph_digest_mismatch"):
+        plan_contract.validate(phantom_tach, root=repo)
+    with pytest.raises(
+        planning_verification.PlanVerificationError, match="tach_graph_digest_mismatch"
+    ):
+        planning_verification.verify_plan_projection(phantom_tach, root=repo)
+
+
+def test_r4_r5_2_r6_1_target_intent_overlay_provenance_prereq_and_plan_view(tmp_path):
+    """R4.1: partial target decision accepts valid node/file/package/custom/typed-Directory
+    targets and rejects nonexistent targets even with unrelated DATA edges;
+    R4.2: Host overlay preserves typed Directory provenance and prevents base package hijack
+    with stale generated_origin cleared on fallback; R5.2: shared prerequisite matcher parity;
+    R6.1: PlanView rejects duplicate scope, unsupported status, and framework scope conflicts."""
+    # --- R4.1 + R4.2 on a real Git repo with package, custom file, and Directory producer ---
+    gen_script = (
+        "import os; from pathlib import Path; "
+        "root = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']); "
+        "(root / 'tests' / 'gen').mkdir(parents=True, exist_ok=True); "
+        "(root / 'tests' / 'gen' / 'test_dir_gen.py').write_text("
+        "'def test_from_dir():\\n    assert True\\n', encoding='utf-8')"
+    )
+    extra_toml = (
+        "[prerequisites]\n"
+        'base_p = ["tests/test_a.py::test_a"]\n'
+        "[prerequisite_actions.base_p]\n"
+        'type = "command"\n'
+        f"argv = {json.dumps([sys.executable, '-c', 'import sys; sys.exit(0)'])}\n"
+        "[prerequisite_actions.gen_dir]\n"
+        'type = "command"\n'
+        f"argv = {json.dumps([sys.executable, '-c', gen_script])}\n"
+        "[[dependency_edges]]\n"
+        'producer_ref = { kind = "prerequisite_action", name = "gen_dir" }\n'
+        'consumer_ref = { kind = "tests" }\n'
+        'dependency_kind = "data"\n'
+        "requires_pass = true\n"
+        'output_ref = { kind = "directory", path = "tests/gen" }\n'
+    )
+    repo = tmp_path / "r4-repo"
+    base, _, _ = _init_dual_module_ab_repo(repo, extra_selection_toml=extra_toml)
+    (repo / "tests" / "pkg").mkdir(parents=True)
+    (repo / "tests" / "pkg" / "__init__.py").write_text(
+        "", encoding="utf-8", newline="\n"
+    )
+    (repo / "tests" / "pkg" / "test_in_pkg.py").write_text(
+        "def test_in_pkg():\n    assert True\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "tests" / "custom_checks.py").write_text(
+        "def test_custom():\n    assert True\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "add package and custom test file")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    cfg = selection.load_config(repo / "ci-selection.toml")
+    cs = selection.changeset(repo, base=base, head=head, mode="commit")
+    base_plan = selection.plan(
+        selection.select(cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+    )
+
+    # Create shallow clone so _verify_partial_target_decision runs on targeted Plans
+    shallow = tmp_path / "r4-shallow"
+    _git(tmp_path, "clone", "--depth", "1", repo.as_uri(), str(shallow))
+
+    def _set_targeted_plan(
+        plan_doc: dict[str, object], target: str, prereqs: list[str]
+    ) -> None:
+        ordered = sorted(prereqs)
+        plan_doc["selection"]["tests"] = [target]
+        plan_doc["selection"]["status"] = "targeted"
+        plan_doc["selection"]["escalated"] = False
+        plan_doc["selection"]["full_tests"] = False
+        plan_doc["selection"]["prerequisites"] = ordered
+        plan_doc["check_scope"][0]["status"] = "targeted"
+        plan_doc["check_scope"][0]["inputs"] = [target]
+        dep = plan_doc["dependency_contract"]
+        dep["prerequisites"] = ordered
+        dep["required_actions"] = ordered
+        dep["prerequisite_actions"] = ordered
+        dep["edges"] = [
+            edge
+            for edge in dep["edges"]
+            if edge.get("producer_ref", {}).get("name") in ordered
+        ]
+        plan_doc["prerequisite_actions"] = {
+            name: val
+            for name, val in plan_doc["prerequisite_actions"].items()
+            if name in ordered
+        }
+        plan_doc.pop("expected_checks", None)
+
+    for valid_target in (
+        "tests/test_a.py",
+        "tests/test_a.py::test_a",
+        "tests/pkg",
+        "tests/custom_checks.py",
+        "tests/gen/test_dir_gen.py",
+    ):
+        cand = json.loads(json.dumps(base_plan))
+        expected_prereqs = ["gen_dir"]
+        if valid_target in {"tests/test_a.py", "tests/test_a.py::test_a"}:
+            expected_prereqs = ["base_p", "gen_dir"]
+        _set_targeted_plan(cand, valid_target, expected_prereqs)
+        proof = planning_verification.verify_plan_projection(cand, root=shallow)
+        assert proof["status"] == "unverifiable", (valid_target, proof)
+
+    # Nonexistent target MUST be rejected even when a DATA edge exists for docs (or tests)!
+    bad_target_plan = json.loads(json.dumps(base_plan))
+    _set_targeted_plan(bad_target_plan, "tests/never_existed.py", ["gen_dir"])
+    with pytest.raises(
+        planning_verification.PlanVerificationError, match="tach_selection_mismatch"
+    ):
+        planning_verification.verify_plan_projection(bad_target_plan, root=shallow)
+
+    # R4.2a: Real Host execution with typed Directory producer retains generated_origin
+    # on bound_targets AND in NativeResult.input_refs!
+    dir_plan = json.loads(json.dumps(base_plan))
+    _set_targeted_plan(dir_plan, "tests/gen/test_dir_gen.py", ["gen_dir"])
+    exec_rep = execution.execute(dir_plan, root=repo)
+    assert exec_rep["tests"]["status"] == "passed", exec_rep
+    bound_t = exec_rep["tests"]["observation"]["bound_targets"]
+    assert len(bound_t) == 1
+    assert bound_t[0]["generated_origin"]["kind"] == "directory"
+    assert bound_t[0]["generated_origin"]["path"] == "tests/gen"
+    assert bound_t[0]["generated_origin"]["producer_ref"] == {
+        "kind": "prerequisite_action",
+        "name": "gen_dir",
+    }
+    nr_inputs = exec_rep["tests"]["native_results"][0]["input_refs"]
+    bound_refs = [r for r in nr_inputs if r.get("kind") == "bound_test_target"]
+    assert len(bound_refs) == 1
+    assert bound_refs[0]["generated_origin"]["kind"] == "directory"
+
+    # R4.2b: Base package tests/pkg/__init__.py MUST NOT be hijacked by dotted overlay
+    # file `tests.pkg`, and stale generated_origin MUST be cleared on fallback to base!
+    base_members = {
+        "tests/pkg": "directory",
+        "tests/pkg/__init__.py": "file",
+        "tests/pkg/test_in_pkg.py": "file",
+    }
+    overlaid_members = {
+        **base_members,
+        "tests.pkg": "file",
+    }
+    stale_intent = planning_scope.TargetIntent(
+        raw_target="tests.pkg",
+        intent_kind="generated",
+        logical_path="tests.pkg",
+        node_id=None,
+        generated_origin={"kind": "file", "path": "tests.pkg"},
+    )
+    bound_pkg = planning_scope.bind_test_targets(
+        [stale_intent],
+        overlaid_members.get,
+        base_lookup=base_members.get,
+        bound_source=True,
+        overlaid=True,
+        delivered_outputs=[{"kind": "file", "path": "tests.pkg"}],
+    )
+    assert bound_pkg[0].kind == "directory"
+    assert bound_pkg[0].resolved_path == "tests/pkg"
+    assert bound_pkg[0].argument == "./tests/pkg"
+    assert bound_pkg[0].generated_origin is None  # cleared on fallback to base!
+
+    # --- R5.2: shared pure match_base_prerequisites parity ---
+    lookup = planning_scope.pytest_source_lookup(repo, None)
+    for tlist, esc, full_flag in (
+        (("tests/test_a.py",), False, False),
+        (("tests/test_a.py::test_a",), False, False),
+        (("tests/test_b.py",), False, False),
+        ((), False, False),
+        ((), True, False),
+        ((), False, True),
+    ):
+        assert planning_scope.match_base_prerequisites(
+            cfg, tlist, escalated=esc, full_tests=full_flag, source_lookup=lookup
+        ) == planning_verification._base_prerequisites_for_declared_tests(
+            cfg, tlist, escalated=esc, full_tests=full_flag, source=repo
+        )
+
+    # --- R6.1: PlanView rejects duplicate scope, unsupported status, blocked+tests,
+    # and contradictory non-active framework scope ---
+    for bad_plan, expected_code in (
+        (
+            {
+                "kind": plan_contract.PLAN_KIND,
+                "schema_version": 2,
+                "git": {"snapshot": "worktree", "changed_paths": []},
+                "check_scope": [
+                    {"name": "docs", "status": "selected"},
+                    {"name": "docs", "status": "not_applicable"},
+                ],
+                "selection": {"tests": [], "framework": "pytest", "prerequisites": []},
+            },
+            "check_scope_duplicate",
+        ),
+        (
+            {
+                "kind": plan_contract.PLAN_KIND,
+                "schema_version": 2,
+                "git": {"snapshot": "worktree", "changed_paths": []},
+                "check_scope": [{"name": "docs", "status": "invented_status"}],
+                "selection": {"tests": [], "framework": "pytest", "prerequisites": []},
+            },
+            "check_scope_status_unsupported",
+        ),
+        (
+            {
+                "kind": plan_contract.PLAN_KIND,
+                "schema_version": 2,
+                "git": {"snapshot": "worktree", "changed_paths": []},
+                "check_scope": [{"name": "pytest", "status": "not_applicable"}],
+                "selection": {
+                    "tests": ["tests.test_a"],
+                    "framework": "pytest",
+                    "prerequisites": [],
+                },
+            },
+            "framework_scope_conflict",
+        ),
+        (
+            {
+                "kind": plan_contract.PLAN_KIND,
+                "schema_version": 2,
+                "git": {"snapshot": "worktree", "changed_paths": []},
+                "selection": {
+                    "status": "blocked",
+                    "tests": ["tests.test_a"],
+                    "framework": "pytest",
+                    "prerequisites": [],
+                },
+            },
+            "blocked_plan_has_test_targets",
+        ),
+    ):
+        with pytest.raises(planning_view.PlanViewError) as exc_info:
+            planning_view.read_plan_view(bad_plan)
+        assert exc_info.value.code == expected_code

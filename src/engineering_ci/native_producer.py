@@ -168,6 +168,23 @@ def test_check(
             if (observation.get("launch") or {}).get("status") == "completed":
                 names.extend(("launch.json", "outer-exit-code.txt"))
             artifact_refs = [artifact_prefix + "/" + name for name in names]
+        bound_target_refs = [
+            {
+                "kind": "bound_test_target",
+                "raw": entry.get("raw"),
+                "argument": entry.get("argument"),
+                "is_module": bool(entry.get("is_module")),
+                "target_kind": entry.get("kind"),
+                "resolved_path": entry.get("resolved_path"),
+                **(
+                    {"generated_origin": entry["generated_origin"]}
+                    if entry.get("generated_origin") is not None
+                    else {}
+                ),
+            }
+            for entry in (observation.get("bound_targets") or ())
+            if isinstance(entry, dict)
+        ]
         result = check_contract.native_result(
             definition,
             source=source_ref if isinstance(source_ref, dict) else source,
@@ -184,9 +201,12 @@ def test_check(
                 executable=observation.get("executable"),
                 version=observation.get("tool_version"),
             ),
-            input_refs=binding.get(
-                "input_refs", [{"kind": "test_target", "path": t} for t in targets]
+            input_refs=list(
+                binding.get(
+                    "input_refs", [{"kind": "test_target", "path": t} for t in targets]
+                )
             )
+            + bound_target_refs
             + list(generated_inputs),
             artifact_refs=artifact_refs,
             evidence={

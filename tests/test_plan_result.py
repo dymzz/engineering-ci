@@ -5082,3 +5082,232 @@ def test_s82_dagger_repository_scan_executes_real_package_closure_filtered_and_u
     assert explicit_refusal["reason"] == "source_filter_excluded_scan_targets", (
         explicit_refusal
     )
+
+
+def test_r3_1_r4_2_dagger_no_work_verification_and_overlay_delivered_target_binding(
+    modules, monkeypatch, tmp_path
+):
+    """R3.1: Dagger no-work path verifies index/source_tree_id/config before returning
+    not_executed; R4.2: Dagger _run_pytest resolves overlay targets against the final
+    delivered view with typed generated_origin while preventing base package hijack."""
+    from engineering_ci import selection as real_selection
+
+    _, collector = modules
+
+    # --- R3.1: Forged no-work Plan with wrong source_tree_id MUST be refused ---
+    base_files = {
+        "ci-selection.toml": b'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\nchecks = []\n',
+        "src/pkg.py": b"X = 1\n",
+    }
+    base_disk = tmp_path / "nowork_base"
+    for rel, raw in base_files.items():
+        target = base_disk / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    real_id = real_selection.directory_content_id(base_disk, version=2)
+    no_work_plan = _v2_dagger_plan(
+        edges=[],
+        prerequisites=[],
+        actions={},
+        tests=(),
+        checks=(),
+    )
+    no_work_plan["check_scope"] = [
+        {"name": "pytest", "status": "no_changes", "inputs": []}
+    ]
+    no_work_plan["selection"]["check_scope"] = list(no_work_plan["check_scope"])
+    no_work_plan["git"] = {
+        "snapshot": "commit",
+        "execution_tree": "a" * 40,
+        "tree": "a" * 40,
+        "changed_paths": [],
+        "source_tree_id": "0" * 64,  # Forged!
+        "source_tree_id_version": 2,
+    }
+
+    class DummyModule:
+        pass
+
+    forged_res = asyncio.run(
+        collector.execute(
+            DummyModule(),
+            MemoryFile(json.dumps(no_work_plan)),
+            MemoryDirectory(base_files),
+            "3.14",
+            "ci-weaver.toml",
+        )
+    )
+    forged_report = json.loads(asyncio.run(forged_res.report()))
+    assert forged_report["status"] == "not_executed"
+    assert forged_report["exit_code"] == 4
+    assert forged_report["reason"] == "source_tree_mismatch"
+
+    # Control: honest verified no-work Plan returns not_executed / no_selected_tests (never PASS)
+    honest_no_work = json.loads(json.dumps(no_work_plan))
+    honest_no_work["git"]["source_tree_id"] = real_id
+    honest_res = asyncio.run(
+        collector.execute(
+            DummyModule(),
+            MemoryFile(json.dumps(honest_no_work)),
+            MemoryDirectory(base_files),
+            "3.14",
+            "ci-weaver.toml",
+        )
+    )
+    honest_report = json.loads(asyncio.run(honest_res.report()))
+    assert honest_report["status"] == "not_executed"
+    assert honest_report["reason"] == "no_selected_tests"
+
+    # --- R4.2: Dagger _run_pytest resolves overlay generated dir on delivered view
+    # and keeps base package tests/pkg unbound to dotted overlay file `tests.pkg` ---
+    class _FakeReturnType:
+        ANY = "ANY"
+
+    class _FakeExistsType:
+        REGULAR_TYPE = "REGULAR_TYPE"
+        DIRECTORY_TYPE = "DIRECTORY_TYPE"
+
+    class ProbeDir(MemoryDirectory):
+        async def glob(self, pattern):
+            return [k for k in self.files if k == pattern]
+
+        async def exists(
+            self, path, *, expected_type=None, do_not_follow_symlinks=False
+        ):
+            cur_files, cur_dirs = self._materialize()
+            if expected_type == _FakeExistsType.REGULAR_TYPE:
+                return path in cur_files
+            if expected_type == _FakeExistsType.DIRECTORY_TYPE:
+                return path in cur_dirs
+            return path in cur_files or path in cur_dirs
+
+    class FakePytestContainer:
+        def __init__(self, *, argv=None, files=None):
+            self.argv = argv or []
+            self.files = dict(files or {})
+
+        def with_new_file(self, path, contents):
+            return FakePytestContainer(
+                argv=self.argv, files={**self.files, path: contents}
+            )
+
+        def with_env_variable(self, name, value):
+            return self
+
+        def with_exec(self, command, **kwargs):
+            return FakePytestContainer(argv=list(command), files=self.files)
+
+        async def exit_code(self):
+            return 0
+
+        async def stdout(self):
+            if self.argv and "read-xml" in self.argv:
+                return json.dumps({"xml": "<testsuite tests='1'/>", "diagnostic": ""})
+            return "1 passed\n"
+
+        async def stderr(self):
+            return ""
+
+        def file(self, path):
+            if "launch" in path:
+                return MemoryFile(
+                    json.dumps(
+                        {
+                            "status": "completed",
+                            "native_exit_code": 0,
+                            "executable": "pytest",
+                            "tool_version": "9.0.3",
+                        }
+                    )
+                )
+            return MemoryFile("")
+
+    fake_dagger = types.ModuleType("dagger")
+    fake_dagger.Directory = object
+    fake_dagger.File = object
+    fake_dagger.Container = object
+    fake_dagger.Secret = object
+    fake_dagger.ReturnType = _FakeReturnType
+    fake_dagger.ExistsType = _FakeExistsType
+    fake_dagger.ExecError = RuntimeError
+    fake_dagger.dag = types.SimpleNamespace(directory=lambda: ProbeDir())
+    fake_dagger.object_type = lambda cls: cls
+    fake_dagger.field = lambda *a, **kw: None
+    fake_dagger.function = lambda fn=None, **kw: (
+        fn if fn is not None else (lambda inner: inner)
+    )
+    fake_dagger.check = lambda fn=None, **kw: (
+        fn if fn is not None else (lambda inner: inner)
+    )
+    fake_dagger.DefaultPath = lambda *a, **kw: object()
+    fake_dagger.Ignore = lambda *a, **kw: object()
+    fake_dagger.Doc = lambda *a, **kw: object()
+    monkeypatch.setitem(sys.modules, "dagger", fake_dagger)
+
+    pkg_dir = (
+        Path(__file__).resolve().parents[1]
+        / ".dagger"
+        / "src"
+        / "engineering_ci_module"
+    )
+    pkg_mod = types.ModuleType("engineering_ci_module")
+    pkg_mod.__path__ = [str(pkg_dir)]
+    monkeypatch.setitem(sys.modules, "engineering_ci_module", pkg_mod)
+    spec = importlib.util.spec_from_file_location(
+        "engineering_ci_module.main", pkg_dir / "main.py"
+    )
+    main_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, main_mod)
+    spec.loader.exec_module(main_mod)
+
+    engine = main_mod.EngineeringCi()
+    monkeypatch.setattr(
+        engine,
+        "_uv_container",
+        lambda *a, **kw: FakePytestContainer(),
+    )
+    base_dir = ProbeDir(
+        {
+            "tests/pkg/__init__.py": b"",
+            "tests/pkg/test_base.py": b"def test_b(): pass\n",
+        }
+    )
+    delivered_dir = ProbeDir(
+        {
+            **base_dir.files,
+            "tests/gen/test_dir_gen.py": b"def test_g(): pass\n",
+            "tests.pkg": b"hijack\n",
+        }
+    )
+    delivered_outputs = [
+        {
+            "kind": "directory",
+            "path": "tests/gen",
+            "producer_ref": {"kind": "prerequisite_action", "name": "gen_dir"},
+        },
+        {
+            "kind": "file",
+            "path": "tests.pkg",
+            "producer_ref": {"kind": "prerequisite_action", "name": "gen_alias"},
+        },
+    ]
+    res = asyncio.run(
+        engine._run_pytest(
+            delivered_dir,
+            "3.14",
+            "tests/gen/test_dir_gen.py",
+            _targets=["tests/gen/test_dir_gen.py", "tests.pkg"],
+            _bound_source=delivered_dir,
+            _target_source=base_dir,
+            _delivered_outputs=delivered_outputs,
+        )
+    )
+    inv = res.report["selection_invocation"]
+    bound_meta = inv["bound_targets"]
+    assert len(bound_meta) == 2
+    assert bound_meta[0]["resolved_path"] == "tests/gen/test_dir_gen.py"
+    assert bound_meta[0]["generated_origin"]["kind"] == "directory"
+    assert bound_meta[0]["generated_origin"]["path"] == "tests/gen"
+    assert bound_meta[1]["resolved_path"] == "tests/pkg"
+    assert bound_meta[1]["argument"] == "./tests/pkg"
+    assert "generated_origin" not in bound_meta[1]  # cleared on fallback to base!

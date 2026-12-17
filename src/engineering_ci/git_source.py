@@ -1106,6 +1106,8 @@ class ChangeSet:
     baseline_status: str | None = None
     non_check_obligations: tuple[str, ...] = ()
     base_tree: str | None = None
+    raw_before: str | None = None
+    raw_after: str | None = None
 
     @property
     def execution_tree(self) -> str | None:
@@ -1425,6 +1427,15 @@ def ref_changeset(root, ref):
         ref_complete = False
     raw_paths = ref.get("paths")
     raw_deleted = ref.get("deleted_paths")
+    del_scope_status = ref.get("deleted_scope_status")
+    if del_scope_status == "resolved":
+        deleted_resolved = isinstance(raw_deleted, (list, tuple))
+    elif del_scope_status == "unknown":
+        deleted_resolved = False
+    else:
+        deleted_resolved = "deleted_paths" in ref and isinstance(
+            raw_deleted, (list, tuple)
+        )
     return ChangeSet(
         root=root,
         base_ref=str(ref.get("raw_before") or ref.get("before") or ""),
@@ -1449,12 +1460,14 @@ def ref_changeset(root, ref):
         deleted_paths=()
         if not isinstance(raw_deleted, (list, tuple))
         else tuple(str(p) for p in raw_deleted),
-        deleted_paths_resolved="deleted_paths" in ref,
+        deleted_paths_resolved=deleted_resolved,
         ref_action=ref_action,
         object_type=ref.get("object_type"),
         force_push=bool(ref.get("force_push", False)),
         baseline_status=ref.get("baseline_status"),
         non_check_obligations=tuple(ref.get("non_check_obligations") or ()),
+        raw_before=ref.get("raw_before"),
+        raw_after=ref.get("raw_after"),
     )
 
 
@@ -1484,10 +1497,13 @@ def _push_changeset(
             complete=True,
             error=None,
             snapshot="push",
+            deleted_paths_resolved=True,
             ref_action="delete",
             object_type="delete",
             baseline_status="not_applicable",
             non_check_obligations=("ref_deletion",),
+            raw_before=before,
+            raw_after=after,
         )
     after_oid = rev_parse(root, after) if after else None
     if after_oid is None:
@@ -1504,6 +1520,8 @@ def _push_changeset(
             error="push_ref_unresolved",
             snapshot="push",
             baseline_status="unknown",
+            raw_before=before,
+            raw_after=after,
         )
     obj_type = object_type(root, after_oid) or "unknown"
     after_commit = resolve_commit(root, after_oid)
@@ -1522,6 +1540,8 @@ def _push_changeset(
             snapshot="push",
             object_type=obj_type,
             baseline_status="unknown",
+            raw_before=before,
+            raw_after=after,
         )
     target_tree = tree_of(root, after_commit)
     if before and is_zero_oid(before):
@@ -1541,6 +1561,8 @@ def _push_changeset(
                 ref_action="create",
                 object_type=obj_type,
                 baseline_status="unknown",
+                raw_before=before,
+                raw_after=after,
             )
         before_commit = resolve_commit(root, new_ref_baseline)
         if before_commit is None:
@@ -1559,6 +1581,8 @@ def _push_changeset(
                 ref_action="create",
                 object_type=obj_type,
                 baseline_status="unknown",
+                raw_before=before,
+                raw_after=after,
             )
         base_label = str(new_ref_baseline)
         ref_action = "create"
@@ -1582,6 +1606,8 @@ def _push_changeset(
                 ref_action="update",
                 object_type=obj_type,
                 baseline_status="old_object_unavailable",
+                raw_before=before,
+                raw_after=after,
             )
         ancestor = run_git_text(
             root, "merge-base", "--is-ancestor", before_commit, after_commit
@@ -1602,6 +1628,8 @@ def _push_changeset(
                 ref_action="update",
                 object_type=obj_type,
                 baseline_status="unknown",
+                raw_before=before,
+                raw_after=after,
             )
         force_push = ancestor.returncode == 1
         ref_action = "force_update" if force_push else "update"
@@ -1626,6 +1654,8 @@ def _push_changeset(
         object_type=obj_type,
         force_push=force_push,
         baseline_status=baseline_status,
+        raw_before=before,
+        raw_after=after,
     )
 
 
@@ -1916,11 +1946,15 @@ def changeset_multi(
                 "non_check_obligations": list(part.non_check_obligations),
                 "paths": list(part.paths),
                 "deleted_paths": list(part.deleted_paths),
+                "deleted_scope_status": part.deleted_scope_status,
                 "complete": part.complete,
                 "error": part.error,
             }
         )
     all_complete = all(part.complete for part in parts) and bool(parts)
+    all_deleted_resolved = all(part.deleted_paths_resolved for part in parts) and bool(
+        parts
+    )
     return ChangeSet(
         root=root,
         base_ref=",".join(str(entry["before"] or "") for entry in normalized_refs),
@@ -1935,7 +1969,7 @@ def changeset_multi(
         snapshot="multi",
         references=tuple(references),
         deleted_paths=tuple(deleted_paths),
-        deleted_paths_resolved=True,
+        deleted_paths_resolved=all_deleted_resolved,
         non_check_obligations=non_check,
     )
 

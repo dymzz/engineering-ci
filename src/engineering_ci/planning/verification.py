@@ -28,17 +28,7 @@ from . import view as planning_view
 
 PLAN_KIND = "engineering-ci-selection-plan"
 PLAN_VERSION = 2
-CHECK_SCOPE_STATUSES = frozenset(
-    {
-        "selected",
-        "unknown",
-        "not_applicable",
-        "targeted",
-        "escalated",
-        "no_tests",
-        "no_changes",
-    }
-)
+CHECK_SCOPE_STATUSES = planning_view.CHECK_SCOPE_STATUSES
 GIT_SNAPSHOTS = frozenset({"worktree", "index", "commit", "push", "pr_merge", "multi"})
 WORKFLOW_SCRIPT_CHECK_NAMES = planning_scope.WORKFLOW_SCRIPT_CHECK_NAMES
 
@@ -482,6 +472,108 @@ def _observe_ref_comparison(
     )
 
 
+def _summarize_per_ref_config_binding(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], str]:
+    """Return per-Ref config binding states (actual/unknown/mismatch/ref_deleted) and aggregate axis."""
+    per_ref_states: list[str] = []
+    for entry in entries:
+        binding_block = (
+            entry.get("config_source_binding") if isinstance(entry, Mapping) else None
+        )
+        raw_status = (
+            binding_block.get("status") if isinstance(binding_block, Mapping) else None
+        )
+        if raw_status in {"verified", "event_shared"}:
+            per_ref_states.append("actual")
+        elif raw_status == "mismatch":
+            per_ref_states.append("mismatch")
+        elif raw_status == "not_applicable":
+            per_ref_states.append("ref_deleted")
+        else:
+            per_ref_states.append("unknown")
+    if not per_ref_states or all(state == "ref_deleted" for state in per_ref_states):
+        return per_ref_states, "ref_deleted"
+    if any(state == "mismatch" for state in per_ref_states):
+        return per_ref_states, "mismatch"
+    if any(state == "unknown" for state in per_ref_states):
+        return per_ref_states, "unverifiable"
+    return per_ref_states, "verified"
+
+
+def _verify_multi_aggregate_tach_input(
+    tach: Any,
+    cfg: Any,
+    root: Path | str,
+    selections: Sequence[planning_scope.Selection],
+    *,
+    has_non_delete: bool,
+    error_type: type[ValueError],
+    handoff_sink: dict[str, Any] | None = None,
+) -> None:
+    """Verify multi-ref top-level inputs.tach against observed per-Ref or checkout graphs."""
+    if not has_non_delete or not isinstance(tach, Mapping):
+        return
+    graph_status = tach.get("graph_status")
+    if graph_status not in {"declared_toml", "native_tach"}:
+        return
+    observed_graphs: list[planning_scope.ImpactGraphObservation] = [
+        sel.impact_graph
+        for sel in selections
+        if sel.impact_graph is not None
+        and sel.impact_graph.status in {"declared_toml", "native_tach"}
+    ]
+    declared_digest = tach.get("graph_digest")
+    declared_file_digest = tach.get("file_graph_digest")
+
+    def _matches(graphs: Sequence[planning_scope.ImpactGraphObservation]) -> bool:
+        for obs in graphs:
+            if declared_digest is not None:
+                if obs.graph_digest != declared_digest:
+                    continue
+                if (
+                    declared_file_digest is not None
+                    and obs.file_graph_digest != declared_file_digest
+                ):
+                    continue
+                return True
+            if (
+                isinstance(tach.get("modules"), list)
+                and isinstance(tach.get("reverse"), Mapping)
+                and tuple(tach["modules"]) == obs.modules
+                and {str(k): list(v) for k, v in tach["reverse"].items()}
+                == {k: list(v) for k, v in obs.reverse.items()}
+            ):
+                return True
+        return False
+
+    if _matches(observed_graphs):
+        _record_verification(handoff_sink, "tach_graph_verification", "verified", None)
+        return
+    if not observed_graphs or graph_status == "declared_toml":
+        checkout_graph = planning_scope.observe_tach_impact_graph(
+            root,
+            cfg.tach,
+            src_root=cfg.src_root,
+            tree=None,
+            tests_dir=cfg.tests_dir,
+            use_native_cli=False,
+        )
+        if checkout_graph.status in {"declared_toml", "native_tach"}:
+            observed_graphs.append(checkout_graph)
+            if _matches([checkout_graph]):
+                _record_verification(
+                    handoff_sink, "tach_graph_verification", "verified", None
+                )
+                return
+    if not observed_graphs:
+        _record_verification(
+            handoff_sink, "tach_graph_verification", "unverifiable", "graph_unavailable"
+        )
+        return
+    raise error_type("tach_graph_digest_mismatch")
+
+
 def _replay_odb_ref_selections(
     plan,
     root,
@@ -494,6 +586,7 @@ def _replay_odb_ref_selections(
     tach_executable,
     tach_runner,
     error_type,
+    handoff_sink=None,
 ):
     obs = _observe_ref_comparison(plan, root, error_type=error_type)
     refs = list(obs.effective_refs)
@@ -501,27 +594,6 @@ def _replay_odb_ref_selections(
     inputs = plan.get("inputs") or {}
     recorded = chosen.get("per_ref")
     config_path = (inputs.get("config") or {}).get("path")
-    selections: list[planning_scope.Selection] = []
-    entries, scopes = planning_scope.per_ref_selections_and_scopes(
-        refs,
-        cfg,
-        root,
-        full=bool(chosen.get("full_tests")),
-        hygiene_config=hygiene_config,
-        sources_config=sources_config,
-        sources_identity=sources_identity,
-        config_path=config_path,
-        hygiene_config_path=(inputs.get("hygiene") or {}).get("path"),
-        sources_config_path=(inputs.get("sources") or {}).get("path"),
-        content_version=source_inventory.content_version(plan["git"]),
-        use_native_tach=_plan_uses_native_tach(plan, recorded),
-        tach_executable=tach_executable,
-        tach_runner=tach_runner,
-        per_ref_full=_per_ref_full_flags(recorded),
-        collect_selections=selections,
-    )
-    if recorded is not None and entries != recorded:
-        raise error_type("expected_per_ref_selection_mismatch")
 
     if obs.all_verified:
         effective_comparison = obs.observed
@@ -555,6 +627,57 @@ def _replay_odb_ref_selections(
         effective_comparison,
         error_type=error_type,
     )
+    prof_rel = (
+        planning_scope.effective_profile_rel_path(inputs.get("effective_profile"), root)
+        if profile_changed is not None
+        else None
+    )
+    per_ref_profile_changed = [
+        bool(
+            prof_rel is not None
+            and isinstance(ref, Mapping)
+            and ref.get("ref_action") != "delete"
+            and prof_rel in set(ref.get("paths") or ())
+        )
+        for ref in refs
+    ]
+
+    selections: list[planning_scope.Selection] = []
+    entries, scopes = planning_scope.per_ref_selections_and_scopes(
+        refs,
+        cfg,
+        root,
+        full=bool(chosen.get("full_tests")),
+        hygiene_config=hygiene_config,
+        sources_config=sources_config,
+        sources_identity=sources_identity,
+        config_path=config_path,
+        hygiene_config_path=(inputs.get("hygiene") or {}).get("path"),
+        sources_config_path=(inputs.get("sources") or {}).get("path"),
+        content_version=source_inventory.content_version(plan["git"]),
+        use_native_tach=_plan_uses_native_tach(plan, recorded),
+        tach_executable=tach_executable,
+        tach_runner=tach_runner,
+        per_ref_full=_per_ref_full_flags(recorded),
+        per_ref_profile_changed=per_ref_profile_changed,
+        collect_selections=selections,
+    )
+    if recorded is not None and entries != recorded:
+        raise error_type("expected_per_ref_selection_mismatch")
+
+    has_non_delete = any(
+        isinstance(ref, Mapping) and ref.get("ref_action") != "delete" for ref in refs
+    )
+    _verify_multi_aggregate_tach_input(
+        inputs.get("tach"),
+        cfg,
+        root,
+        selections,
+        has_non_delete=has_non_delete,
+        error_type=error_type,
+        handoff_sink=handoff_sink,
+    )
+
     if profile_changed is not None:
         if obs.all_verified or (
             isinstance(plan.get("dependency_contract"), Mapping)
@@ -600,10 +723,8 @@ def _replay_odb_ref_selections(
         reason = None
         projection_replay = "verified"
 
-    has_non_delete = any(
-        isinstance(ref, Mapping) and ref.get("ref_action") != "delete" for ref in refs
-    )
     source_axis = "verified" if has_non_delete else "ref_deleted"
+    per_ref_cfg_states, cfg_axis = _summarize_per_ref_config_binding(entries)
     return (
         entries,
         scopes,
@@ -614,10 +735,11 @@ def _replay_odb_ref_selections(
             "internal_snapshot_status": "consistent",
             "verified_refs": list(range(len(refs))),
             "missing_refs": [],
+            "per_ref_config_binding": per_ref_cfg_states,
             "axes": {
                 "tree_membership": source_axis,
                 "content_binding": source_axis,
-                "config_binding": source_axis,
+                "config_binding": cfg_axis,
                 "inventory_status": source_axis,
                 "git_comparison": "verified" if obs.all_verified else "unverifiable",
                 "projection_replay": projection_replay,
@@ -633,7 +755,13 @@ def _non_odb_handoff_result(
     verified_refs: list[int],
     authority_axis: Any,
     has_selection_config: bool,
+    sel_entries: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
+    per_ref_cfg_states, cfg_axis = (
+        _summarize_per_ref_config_binding(sel_entries)
+        if sel_entries
+        else ([], "ref_deleted" if non_delete_count == 0 else "verified")
+    )
     if non_delete_count == 0:
         result: dict[str, Any] = {
             "status": "verified" if has_selection_config else "unknown",
@@ -641,6 +769,7 @@ def _non_odb_handoff_result(
             "internal_snapshot_status": "consistent",
             "verified_refs": verified_refs,
             "missing_refs": [],
+            "per_ref_config_binding": per_ref_cfg_states,
             "axes": {
                 "tree_membership": "ref_deleted",
                 "content_binding": "ref_deleted",
@@ -660,10 +789,11 @@ def _non_odb_handoff_result(
         "internal_snapshot_status": "consistent",
         "verified_refs": verified_refs,
         "missing_refs": [],
+        "per_ref_config_binding": per_ref_cfg_states,
         "axes": {
             "tree_membership": "verified",
             "content_binding": "verified",
-            "config_binding": "verified",
+            "config_binding": cfg_axis,
             "inventory_status": "verified",
             "git_comparison": "unverifiable",
             "projection_replay": "declared_changes",
@@ -860,8 +990,18 @@ def verify_per_ref_source_handoff(
                 or idx
             )
             continue
-        if sel_cfg is None:
+        if sel_cfg is None and not (
+            isinstance(inputs_block.get("config"), Mapping)
+            and inputs_block["config"].get("policy_scope") == "repo_target_tree"
+        ):
             raise error_type("expected_per_ref_source_unverifiable")
+        mat_prof_rel = planning_scope.effective_profile_rel_path(
+            inputs_block.get("effective_profile"), mat_dir
+        )
+        mat_prof_changed = bool(
+            mat_prof_rel is not None
+            and mat_prof_rel in set(plan_ref.get("paths") or ())
+        )
         try:
             planning_scope.verify_materialized_source_snapshot(
                 sel_entry,
@@ -881,10 +1021,13 @@ def verify_per_ref_source_handoff(
                 plan_ref=plan_ref,
                 proj_ref=proj_ref,
                 inputs=inputs_block,
+                effective_profile_changed=mat_prof_changed,
                 tach_executable=tach_executable,
                 tach_runner=tach_runner,
             )
-        except planning_scope.SelectionError:
+        except planning_scope.SelectionError as error:
+            if error.code == "config_identity_file_mismatch":
+                raise error_type("config_identity_file_mismatch") from None
             raise error_type("expected_per_ref_source_unverifiable") from None
         verified_refs.append(idx)
 
@@ -911,6 +1054,7 @@ def verify_per_ref_source_handoff(
         verified_refs=verified_refs,
         authority_axis=authority_axis,
         has_selection_config=(sel_cfg is not None),
+        sel_entries=sel_per_ref,
     )
 
 
@@ -1073,6 +1217,7 @@ def _validate_per_ref(
                     tach_executable=tach_executable,
                     tach_runner=tach_runner,
                     error_type=error_type,
+                    handoff_sink=_handoff_sink,
                 )
             )
             if isinstance(selection_block, Mapping) and "per_ref" in selection_block:
@@ -1119,6 +1264,13 @@ def _validate_per_ref(
                         verified_mats.append(None)
                     elif mat_dir is not None:
                         non_delete_count += 1
+                        mat_prof_rel = planning_scope.effective_profile_rel_path(
+                            inputs_block.get("effective_profile"), mat_dir
+                        )
+                        mat_prof_changed = bool(
+                            mat_prof_rel is not None
+                            and mat_prof_rel in set(plan_ref.get("paths") or ())
+                        )
                         planning_scope.verify_materialized_source_snapshot(
                             sel_entry,
                             mat_dir,
@@ -1137,6 +1289,7 @@ def _validate_per_ref(
                             plan_ref=plan_ref,
                             proj_ref=proj_ref,
                             inputs=inputs_block,
+                            effective_profile_changed=mat_prof_changed,
                             tach_executable=tach_executable,
                             tach_runner=tach_runner,
                         )
@@ -1149,7 +1302,9 @@ def _validate_per_ref(
                             inputs=inputs_block,
                         )
                         raise error_type("expected_per_ref_source_unverifiable")
-                except planning_scope.SelectionError:
+                except planning_scope.SelectionError as error:
+                    if error.code == "config_identity_file_mismatch":
+                        raise error_type("config_identity_file_mismatch") from None
                     raise error_type("expected_per_ref_source_unverifiable") from None
                 scope_list = sel_entry.get("check_scope")
                 if not isinstance(scope_list, list):
@@ -1162,6 +1317,7 @@ def _validate_per_ref(
                     verified_refs=list(range(len(refs))),
                     authority_axis=authority_axis,
                     has_selection_config=True,
+                    sel_entries=sel_per_ref,
                 )
 
     for idx, (plan_ref, proj_ref) in enumerate(zip(refs, per_ref, strict=True)):
@@ -1257,8 +1413,13 @@ def _validate_per_ref(
                 for ref_item in item.get("input_refs", [])
                 if ref_item.get("kind") == "changed_path"
             }
-            if item.get("name") not in {"unittest", "pytest"} and not (
-                item_paths <= ref_paths
+            if (
+                item.get("name") not in {"unittest", "pytest"}
+                and not (
+                    item.get("name") in planning_scope.WORKFLOW_SCRIPT_CHECK_NAMES
+                    and recomputed_scopes is not None
+                )
+                and not (item_paths <= ref_paths)
             ):
                 raise error_type("expected_per_ref_input_mismatch")
             if ref_action == "delete" and (
@@ -1311,16 +1472,37 @@ def _validate_per_ref(
                 if isinstance(cfg_input, Mapping)
                 else None
             )
-            ref_wf_rules = planning_projection.resolve_workflow_rules(
-                ref_sel_rule,
-                sel_cfg,
-                root=ref_root,
-                file_digests=(
-                    cfg_input.get("workflow_config_digests")
-                    if isinstance(cfg_input, Mapping)
-                    else None
-                ),
+            ref_tree = (
+                plan_ref.get("tree")
+                if plan_ref.get("ref_action") != "delete"
+                and isinstance(plan_ref.get("tree"), str)
+                and plan_ref.get("tree")
+                else None
             )
+            if odb_root is not None and ref_tree is not None:
+                ref_wf_rules = planning_projection.resolve_workflow_rules(
+                    ref_sel_rule,
+                    sel_cfg,
+                    root=odb_root,
+                    tree=ref_tree,
+                )
+            elif odb_root is None and ref_root is not None and ref_tree is not None:
+                ref_wf_rules = planning_projection.resolve_workflow_rules(
+                    ref_sel_rule,
+                    sel_cfg,
+                    root=ref_root,
+                )
+            else:
+                ref_wf_rules = planning_projection.resolve_workflow_rules(
+                    ref_sel_rule,
+                    sel_cfg,
+                    root=ref_root,
+                    file_digests=(
+                        cfg_input.get("workflow_config_digests")
+                        if isinstance(cfg_input, Mapping)
+                        else None
+                    ),
+                )
             recomputed = planning_projection.recompute_ref_projection(
                 plan_ref,
                 scope_by_name=scope_by_name,
@@ -1971,6 +2153,12 @@ def _validate_consumer_fields(
                 raise error_type("check_scope_invalid")
             if any(item["status"] not in CHECK_SCOPE_STATUSES for item in scope):
                 raise error_type("check_scope_status_unsupported")
+            seen_scope_names: set[str] = set()
+            for item in scope:
+                item_name = item["name"]
+                if item_name in seen_scope_names:
+                    raise error_type("check_scope_duplicate")
+                seen_scope_names.add(item_name)
     if (
         "check_scope" in value
         and "check_scope" in chosen
@@ -2432,12 +2620,41 @@ def _observe_plan_comparison(
             index_file=declared.index_file,
         )
     base, head = declared.base_commit, declared.head_commit
-    if not base or not head:
-        return None
     if snapshot == "push":
+        is_delete = declared.ref_action == "delete" or bool(
+            declared.raw_after and git_source.is_zero_oid(declared.raw_after)
+        )
+        if is_delete:
+            return git_source.changeset(
+                declared.root,
+                base=base or "",
+                mode="push",
+                before=declared.raw_before or base,
+                after=declared.raw_after or ("0" * 40),
+            )
+        if not head:
+            return None
+        is_create = declared.ref_action == "create" or bool(
+            declared.raw_before and git_source.is_zero_oid(declared.raw_before)
+        )
+        if is_create:
+            if not base:
+                return None
+            return git_source.changeset(
+                declared.root,
+                base=base,
+                mode="push",
+                before=declared.raw_before or ("0" * 40),
+                after=head,
+                new_ref_baseline=base,
+            )
+        if not base:
+            return None
         return git_source.changeset(
             declared.root, base=base, mode="push", before=base, after=head
         )
+    if not base or not head:
+        return None
     if snapshot == "pr_merge" and declared.base_tip:
         return git_source.changeset(
             declared.root, base=declared.base_tip, head=head, mode="pr"
@@ -2486,6 +2703,23 @@ def _check_declared_comparison(
     ):
         if is_mutable_worktree:
             return "comparison_scope_mismatch"
+        raise error_type("comparison_scope_mismatch")
+    if declared.snapshot == "push" and (
+        (
+            declared.ref_action is not None
+            and comparison.ref_action != declared.ref_action
+        )
+        or (
+            declared.object_type is not None
+            and comparison.object_type != declared.object_type
+        )
+        or comparison.force_push != declared.force_push
+        or (
+            declared.baseline_status is not None
+            and comparison.baseline_status != declared.baseline_status
+        )
+        or set(comparison.non_check_obligations) != set(declared.non_check_obligations)
+    ):
         raise error_type("comparison_scope_mismatch")
     if not check_deleted_paths:
         return None
@@ -2606,41 +2840,19 @@ def _base_prerequisites_for_declared_tests(
     source: Path,
     tree_members: git_source.GitMembers | None = None,
 ) -> frozenset[str]:
-    if not cfg.prerequisites:
-        return frozenset()
-    if escalated or full_tests:
-        return frozenset(cfg.prerequisites)
-    selected = set(declared_tests)
-    if not selected:
-        return frozenset()
-    if cfg.framework == "pytest":
+    lookup = None
+    if cfg.framework == "pytest" and not (escalated or full_tests) and declared_tests:
         lookup = (
             planning_scope.pytest_source_lookup_from_members(tree_members)
             if tree_members is not None
             else planning_scope.pytest_source_lookup(source, None)
         )
-        if lookup is not None:
-            identities = {
-                planning_scope.pytest_target_identity(test, lookup) for test in selected
-            }
-            return frozenset(
-                name
-                for name, tests in cfg.prerequisites.items()
-                if any(
-                    planning_scope.pytest_targets_overlap(
-                        chosen_id,
-                        planning_scope.pytest_target_identity(
-                            test, lookup, configured=True
-                        ),
-                    )
-                    for test in tests
-                    for chosen_id in identities
-                )
-            )
-    return frozenset(
-        name
-        for name, tests in cfg.prerequisites.items()
-        if selected.intersection(tests)
+    return planning_scope.match_base_prerequisites(
+        cfg,
+        declared_tests,
+        escalated=escalated,
+        full_tests=full_tests,
+        source_lookup=lookup,
     )
 
 
@@ -2675,6 +2887,20 @@ def _verify_dependency_projection(
         raise error_type("dependency_activation_mismatch")
 
 
+_HYGIENE_CHECK_NAMES = frozenset(
+    {"whitespace", "forwarding", "docs", "vulture", "tach", "tach_external"}
+)
+
+
+class _ReplayPolicyState(NamedTuple):
+    policies: dict[str, Any]
+    profile_changed: bool | None
+    reason: str | None
+    hygiene_ready: bool
+    sources_ready: bool
+    profile_ready: bool
+
+
 def _verify_declared_obligations(
     plan: Mapping[str, Any],
     chosen: Mapping[str, Any],
@@ -2688,9 +2914,12 @@ def _verify_declared_obligations(
     selection_config_location: Any = None,
     profile_changed: bool | None = None,
     verify_check_scope: bool = False,
+    hygiene_ready: bool | None = None,
+    sources_ready: bool | None = None,
+    check_scope_allowed: bool | None = None,
     error_type: type[ValueError],
 ) -> None:
-    """Verify CheckScope (when inputs permit) and DATA/PASS dependency obligations."""
+    """Verify CheckScope (for every independently available policy family) and DATA/PASS edges."""
     declared_tests = tuple(chosen.get("tests") or ())
     declared_status = chosen.get("status")
     escalated = bool(chosen.get("escalated"))
@@ -2735,6 +2964,7 @@ def _verify_declared_obligations(
             sources_identity=sources_binding.identity if sources_binding else None,
             config_path=selection_config_location,
             effective_profile_changed=profile_changed,
+            tree_observation=tree_members,
         )
         if decision.check_scope != view.check_scope:
             raise error_type("decision_check_scope_mismatch")
@@ -2747,6 +2977,57 @@ def _verify_declared_obligations(
             error_type=error_type,
         )
         return
+    # Partial policy availability: still verify every check family whose own
+    # policy inputs were independently bound so an unrelated missing policy
+    # cannot mask a contradiction in check_scope.
+    can_partial_scope = (
+        check_scope_allowed
+        if check_scope_allowed is not None
+        else (changeset.complete and view.has_explicit_scope)
+    )
+    if (
+        can_partial_scope
+        and view.has_explicit_scope
+        and (hygiene_ready or sources_ready or profile_changed is not None)
+    ):
+        explicit_sel = planning_scope.Selection(
+            changeset=changeset,
+            tests=declared_tests,
+            checks=cfg.checks,
+            status=str(chosen.get("status") or ""),
+            escalated=escalated,
+            full_tests=full_tests,
+            escalation_reason=chosen.get("escalation_reason"),
+            prerequisites=base_prereqs,
+            base_prerequisites=base_prereqs,
+        )
+        partial_scope = planning_scope.check_scope(
+            explicit_sel,
+            cfg,
+            source,
+            hygiene_config=hygiene_binding.model if hygiene_binding else None,
+            sources_config=sources_binding.model if sources_binding else None,
+            sources_identity=sources_binding.identity if sources_binding else None,
+            config_path=selection_config_location,
+            full=full_tests,
+            effective_profile_changed=bool(profile_changed),
+            tree_observation=tree_members,
+        )
+        view_by_name = {item["name"]: item for item in view.check_scope}
+        for item in partial_scope:
+            name = item.get("name")
+            if name == cfg.framework:
+                check_it = True
+            elif name in _HYGIENE_CHECK_NAMES:
+                check_it = bool(hygiene_ready)
+            elif name == "source":
+                check_it = bool(sources_ready)
+            elif name in WORKFLOW_SCRIPT_CHECK_NAMES:
+                check_it = profile_changed is not None
+            else:
+                check_it = True
+            if check_it and view_by_name.get(name) != item:
+                raise error_type("decision_check_scope_mismatch")
     active_checks = frozenset(
         item["name"]
         for item in view.check_scope[1:]
@@ -2775,8 +3056,11 @@ def _bind_replay_policies(
     comparison: git_source.ChangeSet,
     *,
     error_type: type[ValueError],
-) -> tuple[dict[str, Any], bool | None, str | None]:
+) -> _ReplayPolicyState:
+    """Bind hygiene, sources and effective_profile independently without short-circuiting."""
     policies: dict[str, Any] = {}
+    slot_ready: dict[str, bool] = {"hygiene": True, "sources": True}
+    first_reason: str | None = None
     for slot, binder in (
         ("hygiene", hygiene.bind_config),
         ("sources", sources.bind_config),
@@ -2790,18 +3074,29 @@ def _bind_replay_policies(
                 error_type=error_type,
             )
             if policies[slot] is None:
-                return policies, None, "decision_config_unavailable"
+                slot_ready[slot] = False
+                if first_reason is None:
+                    first_reason = "decision_config_unavailable"
         elif (source / f"ci-{slot}.toml").exists():
-            return policies, None, "decision_config_unavailable"
+            slot_ready[slot] = False
+            if first_reason is None:
+                first_reason = "decision_config_unavailable"
     profile_changed = _replay_profile_changed(
         inputs.get("effective_profile"),
         source,
         comparison,
         error_type=error_type,
     )
-    if profile_changed is None:
-        return policies, None, "effective_profile_unavailable"
-    return policies, profile_changed, None
+    if profile_changed is None and first_reason is None:
+        first_reason = "effective_profile_unavailable"
+    return _ReplayPolicyState(
+        policies=policies,
+        profile_changed=profile_changed,
+        reason=first_reason,
+        hygiene_ready=slot_ready["hygiene"],
+        sources_ready=slot_ready["sources"],
+        profile_ready=profile_changed is not None,
+    )
 
 
 def _verify_replayed_decision(
@@ -2820,10 +3115,60 @@ def _verify_replayed_decision(
     inputs = plan["inputs"]
     cfg = selection_config.model
     validate_consumer_config(chosen, cfg, error_type=error_type)
-    policies, profile_changed, policy_reason = _bind_replay_policies(
-        inputs, source, comparison, error_type=error_type
+    pol_state = _bind_replay_policies(inputs, source, comparison, error_type=error_type)
+    policies = pol_state.policies
+    profile_changed = pol_state.profile_changed
+    policy_reason = pol_state.reason
+    hygiene_binding, sources_binding = policies.get("hygiene"), policies.get("sources")
+    tach = inputs.get("tach")
+    claims_native = (
+        isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
     )
     if policy_reason is not None:
+        # Even when an unrelated policy slot is unavailable, verify independent
+        # test selection (when graph/inputs allow), available CheckScope families,
+        # and dependency obligations before returning unverifiable.
+        if comparison.complete and chosen.get("status") != "blocked":
+            try:
+                replayed_sel = planning_scope.select(
+                    comparison,
+                    cfg,
+                    root=source,
+                    full=bool(chosen.get("full_tests")),
+                    use_native_tach=claims_native,
+                    tree_observation=tree_members,
+                    tach_executable=tach_executable,
+                    tach_runner=tach_runner,
+                    _preview_dependencies=False,
+                    _materialized_root=source
+                    if comparison.execution_tree is not None
+                    else None,
+                )
+            except planning_scope.SelectionError:
+                replayed_sel = None
+            if replayed_sel is not None:
+                graph_ok = True
+                if replayed_sel.impact_graph is not None:
+                    if not claims_native:
+                        graph_ok = False
+                    else:
+                        graph_reason = _verify_observed_graph(
+                            tach, replayed_sel.impact_graph, error_type=error_type
+                        )
+                        _record_verification(
+                            handoff_sink,
+                            "tach_graph_verification",
+                            "unverifiable" if graph_reason else "verified",
+                            graph_reason,
+                        )
+                        graph_ok = graph_reason is None
+                if graph_ok and (
+                    replayed_sel.tests != tuple(chosen.get("tests") or ())
+                    or replayed_sel.full_tests != bool(chosen.get("full_tests"))
+                    or replayed_sel.escalated != bool(chosen.get("escalated"))
+                    or replayed_sel.status != chosen.get("status")
+                ):
+                    raise error_type("tach_selection_mismatch")
         _verify_declared_obligations(
             plan,
             chosen,
@@ -2831,15 +3176,17 @@ def _verify_replayed_decision(
             cfg,
             source,
             tree_members=tree_members,
+            hygiene_binding=hygiene_binding,
+            sources_binding=sources_binding,
+            selection_config_location=selection_config.location.declared,
+            profile_changed=profile_changed,
             verify_check_scope=False,
+            hygiene_ready=pol_state.hygiene_ready,
+            sources_ready=pol_state.sources_ready,
+            check_scope_allowed=comparison.complete,
             error_type=error_type,
         )
         return policy_reason
-    hygiene_binding, sources_binding = policies.get("hygiene"), policies.get("sources")
-    tach = inputs.get("tach")
-    claims_native = (
-        isinstance(tach, Mapping) and tach.get("graph_status") == "native_tach"
-    )
     try:
         decision = planning_scope.evaluate_scope(
             comparison,
@@ -3013,9 +3360,12 @@ def _verify_partial_target_decision(
             return
         cfg = config_bound.model
         validate_consumer_config(chosen, cfg, error_type=error_type)
-        policies, profile_changed, policy_reason = _bind_replay_policies(
+        pol_state = _bind_replay_policies(
             inputs, source, declared, error_type=error_type
         )
+        policies = pol_state.policies
+        profile_changed = pol_state.profile_changed
+        policy_reason = pol_state.reason
         hygiene_binding = policies.get("hygiene")
         sources_binding = policies.get("sources")
         policies_ready = policy_reason is None
@@ -3055,15 +3405,63 @@ def _verify_partial_target_decision(
                         _preview_dependencies=False,
                     ).tests
                 )
-                generated_targets = {
-                    edge.get("output_ref")
-                    for edge in (plan.get("dependency_contract") or {}).get("edges", ())
-                    if isinstance(edge, Mapping)
-                    and edge.get("dependency_kind") == "data"
-                    and isinstance(edge.get("output_ref"), str)
-                }
-                if not generated_targets and not set(declared_tests).issubset(full_inv):
-                    raise error_type("tach_selection_mismatch")
+                test_data_outputs: list[str | Mapping[str, Any]] = []
+                for edge in (plan.get("dependency_contract") or {}).get("edges", ()):
+                    if (
+                        isinstance(edge, Mapping)
+                        and edge.get("dependency_kind") == "data"
+                        and edge.get("consumer_ref") == {"kind": "tests"}
+                    ):
+                        out_ref = edge.get("output_ref")
+                        if isinstance(out_ref, (str, Mapping)):
+                            test_data_outputs.append(out_ref)
+                lookup = (
+                    planning_scope.pytest_source_lookup_from_members(tree_members)
+                    if tree_members is not None
+                    else planning_scope.pytest_source_lookup(source, None)
+                )
+                if cfg.framework == "pytest":
+                    try:
+                        intents = planning_scope.resolve_target_intents(
+                            declared_tests,
+                            lookup=lookup,
+                            configured=True,
+                            declared_outputs=test_data_outputs,
+                        )
+                    except planning_scope.SelectionError:
+                        raise error_type("tach_selection_mismatch") from None
+                    for intent in intents:
+                        if intent.generated_origin is not None:
+                            continue
+                        if intent.raw_target in full_inv:
+                            continue
+                        if (
+                            intent.intent_kind in {"file", "directory", "node"}
+                            and intent.logical_path is not None
+                            and lookup(intent.logical_path) is not None
+                        ):
+                            continue
+                        raise error_type("tach_selection_mismatch")
+                else:
+                    for target in declared_tests:
+                        if target in full_inv:
+                            continue
+                        rel_file = target.replace(".", "/") + ".py"
+                        rel_pkg = target.replace(".", "/") + "/__init__.py"
+                        if lookup(rel_file) == "file" or lookup(rel_pkg) == "file":
+                            continue
+                        if (
+                            planning_scope._generated_match_for_path(
+                                rel_file, test_data_outputs
+                            )
+                            is not None
+                            or planning_scope._generated_match_for_path(
+                                rel_pkg, test_data_outputs
+                            )
+                            is not None
+                        ):
+                            continue
+                        raise error_type("tach_selection_mismatch")
         _verify_declared_obligations(
             plan,
             chosen,
@@ -3077,6 +3475,9 @@ def _verify_partial_target_decision(
             profile_changed=profile_changed,
             verify_check_scope=policies_ready
             and (declared.complete or require_full_inventory),
+            hygiene_ready=pol_state.hygiene_ready,
+            sources_ready=pol_state.sources_ready,
+            check_scope_allowed=(declared.complete or require_full_inventory),
             error_type=error_type,
         )
 

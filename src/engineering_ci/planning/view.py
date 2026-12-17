@@ -24,6 +24,17 @@ EXPECTED_V2 = 2
 EXPECTED_VERSIONS = frozenset({EXPECTED_VERSION, EXPECTED_V2})
 EXPECTED_KIND = "engineering-ci-expected-checks"
 EXPECTED_STATUSES = frozenset({"complete", "partial", "unknown"})
+CHECK_SCOPE_STATUSES = frozenset(
+    {
+        "selected",
+        "unknown",
+        "not_applicable",
+        "targeted",
+        "escalated",
+        "no_tests",
+        "no_changes",
+    }
+)
 
 _SHA256_REF_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -210,6 +221,7 @@ def _validate_scope_list(
     if not isinstance(raw, list):
         raise error_type("check_scope_invalid")
     items: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
     for item in raw:
         if (
             not isinstance(item, dict)
@@ -219,6 +231,12 @@ def _validate_scope_list(
             or not item["status"]
         ):
             raise error_type("check_scope_invalid")
+        if item["status"] not in CHECK_SCOPE_STATUSES:
+            raise error_type("check_scope_status_unsupported")
+        name = item["name"]
+        if name in seen_names:
+            raise error_type("check_scope_duplicate")
+        seen_names.add(name)
         items.append(dict(item))
     return items
 
@@ -301,6 +319,16 @@ def read_plan_view(
     )
     raw_framework = chosen.get("framework", "unittest")
     framework = raw_framework if isinstance(raw_framework, str) else "unittest"
+    if chosen.get("status") == "blocked" and tests:
+        raise error_type("blocked_plan_has_test_targets")
+    if tests and has_explicit_scope:
+        for item in scope_items:
+            if item.get("name") == framework and item.get("status") in {
+                "not_applicable",
+                "no_tests",
+                "no_changes",
+            }:
+                raise error_type("framework_scope_conflict")
 
     active_scope_items = [
         item for item in scope_items if item.get("status") in {"selected", "unknown"}
@@ -414,6 +442,10 @@ def project_changeset(
         "content_binding": content_binding,
         "source_tree_id": source_tree_id,
     }
+    if changeset.raw_before is not None:
+        payload["raw_before"] = changeset.raw_before
+    if changeset.raw_after is not None:
+        payload["raw_after"] = changeset.raw_after
     if source_tree_id_version is not None:
         payload["source_tree_id_version"] = source_tree_id_version
     return payload
@@ -471,6 +503,7 @@ def read_changeset(
             isinstance(ref, Mapping) and ref.get("complete") is True for ref in raw_refs
         )
     )
+    is_legacy_v1 = "git" in plan_or_git and plan_or_git.get("schema_version") == 1
     if comparison_status is not None:
         if comparison_status == "deleted":
             complete = ref_action == "delete" and reason_str is None
@@ -506,7 +539,6 @@ def read_changeset(
         # Only historical schema_version == 1 Plans (which pre-dated explicit
         # comparison_status) retain their original v1 baseline/paths contract
         # while still refusing explicit errors or unknown baselines.
-        is_legacy_v1 = "git" in plan_or_git and plan_or_git.get("schema_version") == 1
         complete = (
             is_legacy_v1
             and reason_str is None
@@ -534,10 +566,12 @@ def read_changeset(
         )
     elif deleted_scope_status == "unknown":
         deleted_resolved = False
-    else:
+    elif deleted_scope_status is None and is_legacy_v1:
         deleted_resolved = "deleted_paths" in git and isinstance(
             git.get("deleted_paths"), list
         )
+    else:
+        deleted_resolved = False
 
     raw_paths = git.get("changed_paths")
     paths = tuple(str(p) for p in raw_paths) if isinstance(raw_paths, list) else ()
@@ -598,6 +632,12 @@ def read_changeset(
         force_push=bool(git.get("force_push", False)),
         baseline_status=baseline_status,
         non_check_obligations=non_check,
+        raw_before=git.get("raw_before")
+        if isinstance(git.get("raw_before"), str)
+        else None,
+        raw_after=git.get("raw_after")
+        if isinstance(git.get("raw_after"), str)
+        else None,
     )
 
 

@@ -489,16 +489,10 @@ def plan(
     observed_graph = getattr(selection, "impact_graph", None)
     tach_obs: ImpactGraphObservation | None = None
 
-    profile_changed = False
-    if resolved_profile_path is not None:
-        try:
-            prof_rel = _normalized(
-                resolved_profile_path.relative_to(root.resolve()).as_posix()
-            )
-        except ValueError:
-            prof_rel = None
-        if prof_rel is not None and prof_rel in set(selection.changeset.paths):
-            profile_changed = True
+    prof_rel = planning_scope.effective_profile_rel_path(resolved_profile_path, root)
+    profile_changed = bool(
+        prof_rel is not None and prof_rel in set(selection.changeset.paths)
+    )
 
     per_ref_entries = ()
     per_ref_scopes = None
@@ -510,6 +504,14 @@ def plan(
             if len(prior_sels) == len(selection.changeset.references)
             else None
         )
+        per_ref_profile_changed = [
+            bool(
+                prof_rel is not None
+                and isinstance(ref, dict)
+                and prof_rel in set(ref.get("paths") or ())
+            )
+            for ref in selection.changeset.references
+        ]
         final_ref_sels: list[planning_scope.Selection] = []
         per_ref_entries, per_ref_scopes = per_ref_selections_and_scopes(
             selection.changeset.references,
@@ -536,6 +538,7 @@ def plan(
             tach_executable=tach_executable,
             tach_runner=tach_runner,
             per_ref_full=per_ref_full,
+            per_ref_profile_changed=per_ref_profile_changed,
             collect_selections=final_ref_sels,
         )
         final_selection = planning_scope.aggregate_selection_from_per_ref(
@@ -713,7 +716,17 @@ def plan(
         else None
     )
     consumer_config = planning_scope.plan_consumer_config(config)
-    wf_digests = workflow_analysis.workflow_config_digests(root, config.workflow_checks)
+    if not is_multi and exec_tree and git_source.resolve_git_dir(root) is not None:
+        wf_digests = planning_scope.workflow_config_digests_from_tree(
+            root,
+            exec_tree,
+            config.workflow_checks,
+            tree_observation=matching_obs,
+        )
+    else:
+        wf_digests = workflow_analysis.workflow_config_digests(
+            root, config.workflow_checks
+        )
     expected = expected_checks.derive_expected_checks(
         final_selection.changeset,
         scope,

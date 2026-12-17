@@ -176,7 +176,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.planning.projection"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.configuration.selection", "engineering_ci.hygiene", "engineering_ci.planning.scope", "engineering_ci.planning.view", "engineering_ci.source_inventory", "engineering_ci.workflow_analysis"]
+depends_on = ["engineering_ci.check_contract", "engineering_ci.configuration.selection", "engineering_ci.hygiene", "engineering_ci.planning.scope", "engineering_ci.planning.view", "engineering_ci.source_inventory"]
 
 [[modules]]
 path = "engineering_ci.planning.scope"

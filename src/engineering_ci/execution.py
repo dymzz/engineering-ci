@@ -1001,12 +1001,19 @@ def omitted_workflow_script_checks(
     changes = _changeset_from_plan(plan, root, extra_paths=extra_paths)
     config_path = cfg_input.get("path") if isinstance(cfg_input, dict) else None
     full = bool((plan.get("selection") or {}).get("full_tests"))
+    prof_rel = planning_scope.effective_profile_rel_path(
+        (plan.get("inputs") or {}).get("effective_profile"), root
+    )
+    effective_profile_changed = bool(
+        prof_rel is not None and prof_rel in set(changes.paths)
+    )
     scoped = selection.workflow_script_check_scopes(
         changes,
         config,
         root=root,
         config_path=config_path,
         full=full,
+        effective_profile_changed=effective_profile_changed,
     )
     selected_names = {
         item.get("name")
@@ -6918,9 +6925,27 @@ def _execute_with_dependencies(
                 test_options["source_overlay"] = functools.partial(
                     _test_consumer_view, artifacts=test_files
                 )
-                test_options["delivered_outputs"] = tuple(
-                    rel for _, rel, _ in test_files
-                )
+                typed_outputs = [
+                    {
+                        "kind": ref["input_kind"],
+                        "path": ref["path"],
+                        "producer_ref": ref["producer_ref"],
+                        **(
+                            {"sha256": ref["sha256"]}
+                            if ref.get("sha256") is not None
+                            else {}
+                        ),
+                    }
+                    for ref in generated_refs
+                    if isinstance(ref, dict)
+                    and ref.get("input_kind") in {"file", "directory"}
+                    and isinstance(ref.get("path"), str)
+                ]
+                seen_typed = {item["path"] for item in typed_outputs}
+                for _, rel, kind in test_files:
+                    if rel not in seen_typed:
+                        typed_outputs.append({"kind": kind or "file", "path": rel})
+                test_options["delivered_outputs"] = tuple(typed_outputs)
             test_expected_tree = (
                 expected_tree
                 if (

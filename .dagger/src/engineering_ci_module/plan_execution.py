@@ -512,6 +512,25 @@ async def _tests(
             module._run_pytest, "_target_source"
         ):
             pytest_scope["_target_source"] = target_source
+        if generated_inputs and _accepts_bound_source_kwarg(
+            module._run_pytest, "_delivered_outputs"
+        ):
+            pytest_scope["_delivered_outputs"] = [
+                {
+                    "kind": ref["input_kind"],
+                    "path": ref["path"],
+                    "producer_ref": ref["producer_ref"],
+                    **(
+                        {"sha256": ref["sha256"]}
+                        if ref.get("sha256") is not None
+                        else {}
+                    ),
+                }
+                for ref in generated_inputs
+                if isinstance(ref, dict)
+                and ref.get("input_kind") in {"file", "directory"}
+                and isinstance(ref.get("path"), str)
+            ]
         run_source = consumed_source if consumed_source is not None else source
         if consumed_source is not None and _accepts_bound_source_kwarg(
             module._run_pytest
@@ -1924,15 +1943,7 @@ async def execute(
             },
             artifacts,
         )
-    if not targets and not selected_checks and not prerequisites:
-        return make_result(
-            {
-                "status": "not_executed",
-                "reason": "no_selected_tests",
-                "plan_declaration_consistent": declaration_consistent,
-            },
-            artifacts,
-        )
+    no_work = not targets and not selected_checks and not prerequisites
     git = value.get("git") or {}
     source_tree_id = git.get("source_tree_id")
     execution_tree = git.get("execution_tree")
@@ -2006,8 +2017,7 @@ async def execute(
                 execution.validate_plan(scoped_plan, root=directory)
             config = (scoped_plan.get("inputs") or {}).get("config")
             if (
-                targets
-                and isinstance(config, dict)
+                isinstance(config, dict)
                 and config.get("policy_scope") == "repo_target_tree"
             ):
                 model, _, reason = execution._load_optional_selection_config(
@@ -2022,6 +2032,15 @@ async def execute(
                 )
         except execution.ExecutionError as error:
             return make_result(execution.plan_rejection(error), artifacts)
+        if no_work:
+            return make_result(
+                {
+                    "status": "not_executed",
+                    "reason": "no_selected_tests",
+                    "plan_declaration_consistent": declaration_consistent,
+                },
+                artifacts,
+            )
         report = {
             "kind": execution.REPORT_KIND,
             "schema_version": execution.SCHEMA_VERSION,

@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .. import check_contract, hygiene, source_inventory, workflow_analysis
+from .. import check_contract, hygiene, source_inventory
 from ..configuration import selection as selection_config_mod
 from . import scope as planning_scope
 from . import view as planning_view
@@ -103,6 +103,10 @@ def event_ref_for_changeset(changeset: Any) -> dict[str, Any]:
         event["baseline_status"] = changeset.baseline_status
     if getattr(changeset, "base_tree", None) is not None:
         event["base_tree"] = changeset.base_tree
+    if getattr(changeset, "raw_before", None) is not None:
+        event["raw_before"] = changeset.raw_before
+    if getattr(changeset, "raw_after", None) is not None:
+        event["raw_after"] = changeset.raw_after
     return event
 
 
@@ -204,9 +208,11 @@ def resolve_workflow_rules(
     sel_cfg: Any,
     *,
     root: Path | str | None = None,
+    tree: str | None = None,
     file_digests: Mapping[str, Any] | None = None,
     changeset: Any = None,
     config_path: Path | str | None = None,
+    admitted_external_configs: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if selection_check_rule is None or sel_cfg is None:
         return None
@@ -217,11 +223,21 @@ def resolve_workflow_rules(
         cfg_candidate = Path(config_path)
         if cfg_candidate.is_file():
             effective_root = cfg_candidate.parent
-    return workflow_analysis.effective_workflow_rule_refs(
+    effective_tree = tree
+    if (
+        effective_tree is None
+        and file_digests is None
+        and changeset is not None
+        and getattr(changeset, "snapshot", None) != "multi"
+    ):
+        effective_tree = getattr(changeset, "execution_tree", None)
+    return planning_scope.effective_workflow_rule_refs_for_tree(
         selection_check_rule,
         sel_cfg,
-        root=Path(effective_root) if effective_root is not None else None,
-        file_digests=dict(file_digests) if file_digests is not None else None,
+        root=effective_root,
+        tree=effective_tree,
+        file_digests=file_digests,
+        admitted_external_configs=admitted_external_configs,
     )
 
 
@@ -1021,46 +1037,69 @@ def derive_per_ref_projections(
     sources_identity: Any = None,
     selection_check_rule: Any = None,
     workflow_rule_by_check: Mapping[str, Any] | None = None,
+    selection_config: Any = None,
+    per_ref_workflow_rule_by_check: Sequence[Mapping[str, Any] | None] | None = None,
     authority_proven: bool = True,
 ) -> list[dict[str, Any]] | None:
     if changeset.snapshot != "multi" or not changeset.references:
         return None
-    return [
-        recompute_ref_projection(
-            ref,
-            scope_by_name=scope_by_name,
-            selection_rule=selection_rule,
-            hygiene_rule=hygiene_rule,
-            sources_rule=sources_rule,
-            consumer=consumer,
-            profile_ref=profile_ref,
-            profile_source=profile_source,
-            hygiene_config=hygiene_config,
-            code_prefixes=code_prefixes,
-            source_prefixes=source_prefixes,
-            weaver_prefixes=weaver_prefixes,
-            effective_profile=effective_profile,
-            root=changeset.root,
-            ref_scope=(
-                per_ref_scopes[idx]
-                if isinstance(per_ref_scopes, (list, tuple))
-                and idx < len(per_ref_scopes)
-                else None
-            ),
-            ref_selection=(
-                per_ref_selections[idx]
-                if isinstance(per_ref_selections, (list, tuple))
-                and idx < len(per_ref_selections)
-                else None
-            ),
-            sources_config=sources_config,
-            sources_identity=sources_identity,
-            selection_check_rule=selection_check_rule,
-            workflow_rule_by_check=workflow_rule_by_check,
-            authority_proven=authority_proven,
+    projections: list[dict[str, Any]] = []
+    for idx, ref in enumerate(changeset.references):
+        ref_wf_rules: Mapping[str, Any] | None = workflow_rule_by_check
+        if isinstance(per_ref_workflow_rule_by_check, (list, tuple)) and idx < len(
+            per_ref_workflow_rule_by_check
+        ):
+            ref_wf_rules = per_ref_workflow_rule_by_check[idx]
+        elif (
+            selection_check_rule is not None
+            and selection_config is not None
+            and isinstance(ref, Mapping)
+            and ref.get("ref_action") != "delete"
+            and isinstance(ref.get("tree"), str)
+            and ref.get("tree")
+        ):
+            ref_wf_rules = resolve_workflow_rules(
+                selection_check_rule,
+                selection_config,
+                root=changeset.root,
+                tree=ref["tree"],
+            )
+        projections.append(
+            recompute_ref_projection(
+                ref,
+                scope_by_name=scope_by_name,
+                selection_rule=selection_rule,
+                hygiene_rule=hygiene_rule,
+                sources_rule=sources_rule,
+                consumer=consumer,
+                profile_ref=profile_ref,
+                profile_source=profile_source,
+                hygiene_config=hygiene_config,
+                code_prefixes=code_prefixes,
+                source_prefixes=source_prefixes,
+                weaver_prefixes=weaver_prefixes,
+                effective_profile=effective_profile,
+                root=changeset.root,
+                ref_scope=(
+                    per_ref_scopes[idx]
+                    if isinstance(per_ref_scopes, (list, tuple))
+                    and idx < len(per_ref_scopes)
+                    else None
+                ),
+                ref_selection=(
+                    per_ref_selections[idx]
+                    if isinstance(per_ref_selections, (list, tuple))
+                    and idx < len(per_ref_selections)
+                    else None
+                ),
+                sources_config=sources_config,
+                sources_identity=sources_identity,
+                selection_check_rule=selection_check_rule,
+                workflow_rule_by_check=ref_wf_rules,
+                authority_proven=authority_proven,
+            )
         )
-        for idx, ref in enumerate(changeset.references)
-    ]
+    return projections
 
 
 def _derive_v2_from_profile(
@@ -1448,6 +1487,7 @@ def derive_expected_checks(
         sources_identity=sources_identity,
         selection_check_rule=selection_check_rule,
         workflow_rule_by_check=workflow_rule_by_check,
+        selection_config=effective_sel_cfg,
         authority_proven=authority_proven,
     )
     if effective_profile is not None:
