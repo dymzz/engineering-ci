@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "eci-schema:///ci_plan_bundle_manifest.v1.schema.json",
+  "title": "CiPlanBundleManifestV1Wire",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_version",
+    "event",
+    "run_id",
+    "run_attempt",
+    "plan_mode",
+    "plan_status",
+    "applicability_file",
+    "applicability_sha256",
+    "plan_file",
+    "plan_sha256",
+    "candidate",
+    "checks",
+    "job_mapping"
+  ],
+  "properties": {
+    "kind": {
+      "const": "engineering-ci-plan-bundle-manifest"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "event": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "run_id": {
+      "oneOf": [
+        {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run_attempt": {
+      "oneOf": [
+        {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "plan_mode": {
+      "type": "string",
+      "enum": ["full", "selected", "no_work"]
+    },
+    "plan_status": {
+      "type": "string",
+      "enum": [
+        "composed",
+        "unavailable_no_changeset",
+        "unavailable_no_config"
+      ]
+    },
+    "applicability_file": {
+      "$ref": "common.v1.schema.json#/$defs/bounded_text"
+    },
+    "applicability_sha256": {
+      "$ref": "common.v1.schema.json#/$defs/prefixed_sha256"
+    },
+    "plan_file": {
+      "oneOf": [
+        {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "plan_sha256": {
+      "oneOf": [
+        {
+          "$ref": "common.v1.schema.json#/$defs/prefixed_sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "candidate": {
+      "$ref": "#/$defs/candidate"
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "job_mapping": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/job_mapping_entry"
+      }
+    },
+    "selection_summary": {
+      "$ref": "#/$defs/selection_summary"
+    }
+  },
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "base_commit",
+        "head_commit",
+        "tree",
+        "identity_status",
+        "candidate_status",
+        "candidate_reason"
+      ],
+      "properties": {
+        "snapshot": {
+          "type": ["string", "null"]
+        },
+        "base_commit": {
+          "type": ["string", "null"]
+        },
+        "head_commit": {
+          "type": ["string", "null"]
+        },
+        "tree": {
+          "type": ["string", "null"]
+        },
+        "identity_status": {
+          "type": ["string", "null"]
+        },
+        "candidate_status": {
+          "type": ["string", "null"]
+        },
+        "candidate_reason": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "job_mapping_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job", "checks", "planned"],
+      "properties": {
+        "job": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        "checks": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text_array"
+        },
+        "planned": {
+          "type": "boolean"
+        },
+        "entry_point": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        "gate": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        }
+      }
+    },
+    "selection_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "escalated",
+        "full_tests",
+        "test_target_count",
+        "config_sha256",
+        "tach_sha256",
+        "tach_graph_status",
+        "tach_graph_digest"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "common.v1.schema.json#/$defs/bounded_text"
+        },
+        "escalated": {
+          "type": "boolean"
+        },
+        "full_tests": {
+          "type": "boolean"
+        },
+        "test_target_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "config_sha256": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tach_sha256": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tach_graph_status": {
+          "type": ["string", "null"]
+        },
+        "tach_graph_digest": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/prefixed_sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tach_file_graph_digest": {
+          "oneOf": [
+            {
+              "$ref": "common.v1.schema.json#/$defs/prefixed_sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tach_tool_version": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}

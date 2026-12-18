@@ -363,7 +363,26 @@ def _attributes(paths, root, runner):
                 }
             )
             continue
-        fields = result.stdout.split("\0")
+        raw_out = result.stdout
+        if chunk and not raw_out:
+            failures.append(
+                {
+                    "code": "attributes_invalid",
+                    "path": None,
+                    "detail": "empty git check-attr output",
+                }
+            )
+            continue
+        if raw_out and not raw_out.endswith("\0"):
+            failures.append(
+                {
+                    "code": "attributes_invalid",
+                    "path": None,
+                    "detail": "unterminated git check-attr output",
+                }
+            )
+            continue
+        fields = raw_out.split("\0")
         if fields and fields[-1] == "":
             fields.pop()
         if len(fields) % 3:
@@ -375,13 +394,51 @@ def _attributes(paths, root, runner):
                 }
             )
             continue
-        for path, _attribute, value in zip(
+        expected_paths = set(chunk)
+        seen_paths = set()
+        for path, attribute, value in zip(
             fields[::3], fields[1::3], fields[2::3], strict=True
         ):
+            if attribute != "text":
+                failures.append(
+                    {
+                        "code": "attributes_invalid",
+                        "path": path or None,
+                        "detail": f"unexpected attribute {attribute!r}",
+                    }
+                )
+                continue
+            if path not in expected_paths:
+                failures.append(
+                    {
+                        "code": "attributes_invalid",
+                        "path": path or None,
+                        "detail": "unexpected path in git check-attr output",
+                    }
+                )
+                continue
+            if path in seen_paths:
+                failures.append(
+                    {
+                        "code": "attributes_invalid",
+                        "path": path,
+                        "detail": "duplicate path in git check-attr output",
+                    }
+                )
+                continue
+            seen_paths.add(path)
             if value != "unset":
                 failures.append(
                     {"code": "attributes", "path": path, "detail": f"text={value}"}
                 )
+        for missing_path in sorted(expected_paths - seen_paths):
+            failures.append(
+                {
+                    "code": "attributes_invalid",
+                    "path": missing_path,
+                    "detail": "missing path in git check-attr output",
+                }
+            )
     return failures
 
 

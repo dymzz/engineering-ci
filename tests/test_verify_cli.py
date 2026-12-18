@@ -47,6 +47,20 @@ def _make_fake_popen(handler):
     return _FakePopen
 
 
+def _check_output_from_map(outputs):
+    """Accept subprocess kwargs; unit tests only assert the command tuple."""
+
+    def _check_output(cmd, **_kwargs):
+        return outputs[tuple(cmd)]
+
+    return _check_output
+
+
+def _force_unmanaged_lefthook(monkeypatch):
+    """Keep mocked verify tests off the managed-environment bind path."""
+    monkeypatch.setattr(verify, "_managed_verify_root", lambda: None)
+
+
 @pytest.mark.parametrize(
     ("exit_code", "end", "completed"),
     [(0, 50, 50), (1, 50, 50), (0, 20, None)],
@@ -58,12 +72,15 @@ def test_verify_preserves_native_output_and_completion(
     monkeypatch.setattr(verify, "time_ns", lambda: next(ticks))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     config = b'{"verify":{}}\n'
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
         ("lefthook", "dump", "--format", "json"): config,
     }
-    monkeypatch.setattr(verify.subprocess, "check_output", outputs.__getitem__)
+    monkeypatch.setattr(
+        verify.subprocess, "check_output", _check_output_from_map(outputs)
+    )
     native_outputs = {"stdout": b"raw \xff\r\n", "stderr": b"diagnostic\n"}
 
     def run_git(command, **kwargs):
@@ -101,11 +118,14 @@ def test_verify_preserves_native_output_and_completion(
 def test_interrupted_verify_has_no_completed_receipt(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
         ("lefthook", "dump", "--format", "json"): b'{"verify":{}}\n',
     }
-    monkeypatch.setattr(verify.subprocess, "check_output", outputs.__getitem__)
+    monkeypatch.setattr(
+        verify.subprocess, "check_output", _check_output_from_map(outputs)
+    )
 
     def run_git(command, **kwargs):
         assert command[0] == "git"
@@ -263,6 +283,13 @@ def test_managed_verify_refuses_foreign_lefthook(tmp_path, monkeypatch, paired_b
     monkeypatch.setattr(
         verify, "__file__", str(repo / "src/engineering_ci/cli/verify.py")
     )
+    # tmp_path may sit under a real worktree when host TEMP is unusable; keep
+    # managed binding scoped to the fake repo instead of the enclosing checkout.
+    monkeypatch.setattr(
+        verify.tool_environment.git_source,
+        "enclosing_git_checkout",
+        lambda _path: None,
+    )
 
     prefix = tmp_path / "selected"
     bin_dir = prefix / ("Scripts" if os.name == "nt" else "bin")
@@ -279,6 +306,8 @@ def test_managed_verify_refuses_foreign_lefthook(tmp_path, monkeypatch, paired_b
     foreign_lefthook.touch(mode=0o755)
     monkeypatch.setenv("PATH", str(foreign_bin))
     monkeypatch.setenv("ECI_BOUND_LEFTHOOK", str(foreign_lefthook))
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("ECI_PYTEST_SESSION_PYTHONPATH", raising=False)
     if paired_binding:
         monkeypatch.setenv("ECI_BOUND_PYTHON", str(interpreter))
     else:
@@ -318,11 +347,14 @@ def test_verify_uses_lock_without_an_exact_manifest_pin(tmp_path):
 def test_verify_rejects_config_without_verify_hook(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     outputs = {
         ("lefthook", "version"): b"2.2.2\n",
         ("lefthook", "dump", "--format", "json"): b'{"pre-commit":{}}\n',
     }
-    monkeypatch.setattr(verify.subprocess, "check_output", outputs.__getitem__)
+    monkeypatch.setattr(
+        verify.subprocess, "check_output", _check_output_from_map(outputs)
+    )
     monkeypatch.setattr(
         verify.subprocess,
         "run",
@@ -646,15 +678,17 @@ def test_verify_monotonic_stages_boundaries_and_clock_backward_jump(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
-        lambda cmd: (
+        lambda cmd, **_kwargs: (
             b"2.2.2\n"
             if cmd[1] == "version"
             else b'{"verify":{"parallel":false,"jobs":[{"name":"lint","run":"echo ok"}]}}\n'
         ),
     )
+    _force_unmanaged_lefthook(monkeypatch)
 
     def run_git(cmd, **kwargs):
         assert cmd[0] == "git"
@@ -705,6 +739,7 @@ def test_verify_seal_failure_records_status_without_timing_receipt(
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
@@ -915,6 +950,7 @@ def test_verify_output_open_and_spawn_failures_never_mark_native_started(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
@@ -972,6 +1008,7 @@ def test_verify_report_preparation_interrupt_preserves_observed_native_exit(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
@@ -1049,6 +1086,7 @@ def test_verify_unconfirmed_spawn_interrupt_reports_unknown_started(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
@@ -1088,6 +1126,7 @@ def test_verify_post_spawn_wait_failure_marks_native_started_and_wait_failed(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(verify, "time_ns", lambda: 777)
     monkeypatch.setattr(
         verify.subprocess,
@@ -1159,6 +1198,7 @@ def test_verify_post_spawn_interrupt_reaps_timeout_without_losing_interrupted_st
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(verify, "time_ns", lambda: 888)
     monkeypatch.setattr(
         verify.subprocess,
@@ -1218,16 +1258,18 @@ def test_verify_interrupt_preserves_observed_exit_before_and_after_terminate(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(verify, "time_ns", lambda: 999)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
-        lambda cmd: (
+        lambda cmd, **_kwargs: (
             b"2.2.2\n"
             if cmd[1] == "version"
             else b'{"verify":{"parallel":false,"jobs":[{"name":"lint","run":"echo ok"}]}}\n'
         ),
     )
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "run",
@@ -1416,6 +1458,7 @@ def test_verify_records_explicit_native_exit_fields_and_non_emission_child_refs(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",
@@ -1467,6 +1510,7 @@ def test_verify_consumes_its_core_artifact_and_checks_the_original_exit(
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(verify, "_lefthook_binary", lambda: "lefthook")
+    _force_unmanaged_lefthook(monkeypatch)
     monkeypatch.setattr(
         verify.subprocess,
         "check_output",

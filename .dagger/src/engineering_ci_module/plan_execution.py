@@ -38,19 +38,9 @@ def _native_failure(name, error):
 
 def _aggregate(report):
     """Summarize collected facts; source-wide refusals return before this."""
-    delivery = report.get("artifact_delivery")
-    if isinstance(delivery, dict):
-        for consumer in delivery.get("consumers", []):
-            consumer["failures"] = sorted(
-                consumer.get("failures", []),
-                key=lambda item: json.dumps(item, sort_keys=True),
-            )
-        delivery["consumers"] = sorted(
-            delivery.get("consumers", []),
-            key=lambda item: json.dumps(item, sort_keys=True),
-        )
-        if delivery.get("consumers") and delivery["consumers"][0].get("failures"):
-            delivery["reason"] = delivery["consumers"][0]["failures"][0].get("reason")
+    from engineering_ci.dependency import contract as dependency_contract
+
+    dependency_contract.normalize_artifact_delivery(report)
     tests = report.get("tests") or {}
     checks = report.get("checks") or []
     prerequisites = report.get("prerequisites") or []
@@ -392,6 +382,7 @@ async def _tests(
     """Use the existing pytest computation, or native unittest, exactly once."""
     from engineering_ci import execution as host_execution
     from engineering_ci import native_producer
+    from engineering_ci.planning.scope import pytest_source_path
 
     from . import native_results, tooling
 
@@ -498,11 +489,21 @@ async def _tests(
         return await refuse_tests(reason)
 
     invocation = None
+    src_root = pytest_source_path(
+        (plan or {}).get("selection", {}).get("src_root", "src")
+    )
+    if src_root is None:
+        return await refuse_tests("pytest_target_source_mismatch")
     if framework == "pytest":
         from engineering_ci import pytest_tool
         from engineering_ci.selection import SelectionError
 
         pytest_scope = {}
+        if plan is not None:
+            if _accepts_bound_source_kwarg(module._run_pytest, "_src_root"):
+                pytest_scope["_src_root"] = str(src_root)
+            elif str(src_root) != "src":
+                return await refuse_tests("pytest_target_source_mismatch")
         if (plan or {}).get("selection", {}).get("full_tests") is True and (
             _accepts_bound_source_kwarg(module._run_pytest, "_plan_full_suite")
         ):
@@ -511,6 +512,25 @@ async def _tests(
             module._run_pytest, "_target_source"
         ):
             pytest_scope["_target_source"] = target_source
+        if generated_inputs and _accepts_bound_source_kwarg(
+            module._run_pytest, "_delivered_outputs"
+        ):
+            pytest_scope["_delivered_outputs"] = [
+                {
+                    "kind": ref["input_kind"],
+                    "path": ref["path"],
+                    "producer_ref": ref["producer_ref"],
+                    **(
+                        {"sha256": ref["sha256"]}
+                        if ref.get("sha256") is not None
+                        else {}
+                    ),
+                }
+                for ref in generated_inputs
+                if isinstance(ref, dict)
+                and ref.get("input_kind") in {"file", "directory"}
+                and isinstance(ref.get("path"), str)
+            ]
         run_source = consumed_source if consumed_source is not None else source
         if consumed_source is not None and _accepts_bound_source_kwarg(
             module._run_pytest
@@ -550,6 +570,10 @@ async def _tests(
         else:
             mount_source = consumed_source if consumed_source is not None else source
             prepared = module._uv_container(mount_source, python_version)
+        if str(src_root) != "src":
+            prepared = prepared.with_env_variable(
+                "PYTHONPATH", f"/workspace/{src_root}:$PYTHONPATH", expand=True
+            )
         container = prepared.with_exec(
             ["uv", "run", "--no-sync", "python", "-m", "unittest", *targets],
             expect=dagger.ReturnType.ANY,
@@ -884,13 +908,9 @@ def _record_delivery_failure(report, consumer_ref, failures):
 
 
 def _consumer_ref_from_key(consumer_key):
-    if consumer_key == "tests":
-        return {"kind": "tests"}
-    if isinstance(consumer_key, tuple) and len(consumer_key) == 2:
-        return {"kind": consumer_key[0], "name": consumer_key[1]}
-    if isinstance(consumer_key, dict):
-        return dict(consumer_key)
-    return {"kind": str(consumer_key)}
+    from engineering_ci.dependency import contract as dependency_contract
+
+    return dependency_contract.consumer_ref_from_key(consumer_key)
 
 
 def _make_hygiene_runner(
@@ -898,10 +918,11 @@ def _make_hygiene_runner(
     consumer_source,
     loop,
     *,
+    consumed_source=None,
     exec_cache=None,
     allow_container_workflow_tools=True,
 ):
-    """Delegate missing Lychee / read-only Git / pinned workflow calls to Dagger containers."""
+    """Route supported native tool calls over the consumer's Dagger Source."""
     from engineering_ci import hygiene
 
     _readonly_git = {
@@ -928,6 +949,20 @@ def _make_hygiene_runner(
         argv_list = [str(item) for item in argv]
         tool = argv_list[0] if argv_list else ""
         tool_name = Path(tool).name if tool else ""
+        if argv_list in (["tach", "check"], ["tach", "check-external"]) and hasattr(
+            module, "_run_tach"
+        ):
+            outcome = asyncio.run_coroutine_threadsafe(
+                module._run_tach(
+                    consumer_source, argv_list[1], _bound_source=consumed_source
+                ),
+                loop,
+            ).result()
+            completed = subprocess.CompletedProcess(
+                argv_list, outcome["exit_code"], outcome["stdout"], outcome["stderr"]
+            )
+            completed.observation = outcome["observation"]
+            return completed
         if (
             (tool == "/usr/local/bin/lychee" or tool_name == "lychee")
             and shutil.which(tool) is None
@@ -1074,10 +1109,13 @@ def _host_adapter_plan(value, selected_host_checks, *, preserve_verified_git=Fal
     host_plan.setdefault("selection", {})
     host_plan["selection"] = dict(host_plan["selection"])
     host_plan["selection"]["tests"] = []
+    host_plan["selection"]["decision_origin"] = "explicit"
     # Narrowed internal host-check adapter drops non-host checks/tests so
     # inherited expected_checks/selection.check_scope no longer describe its set.
     host_plan["selection"].pop("check_scope", None)
     host_plan.pop("expected_checks", None)
+    if isinstance(host_plan.get("inputs"), dict):
+        host_plan["inputs"].pop("tach", None)
     host_plan["git"] = dict(host_plan.get("git") or {})
     if not preserve_verified_git and host_plan["git"].get("snapshot") != "index":
         # This is only the Host adapter's filesystem view. Preserve the
@@ -1106,6 +1144,7 @@ async def _execute_dag(
     python_version,
     weaver_config,
     exported_content_id,
+    edge_index=None,
 ):
     """Map v2 pre_execution_pass and data edges directly onto async Dagger work."""
     import tempfile
@@ -1116,12 +1155,15 @@ async def _execute_dag(
     from pathlib import Path
 
     from engineering_ci import execution, selection
+    from engineering_ci.dependency import contract as dependency_contract
 
     chosen = value.get("selection") or {}
     targets = chosen.get("tests") or []
     framework = chosen.get("framework", "unittest")
     actions = execution._prerequisite_actions(value, None)
-    incoming = execution.pre_execution_edges(value)
+    if edge_index is None:
+        edge_index = execution.pre_execution_edge_index(value)
+    incoming = edge_index.incoming_lists()
     weaver_checks = {"weaver_registry", "weaver_live", "weaver_terminal"}
     host_checks = [
         item for item in selected_checks if item.get("name") not in weaver_checks
@@ -1231,38 +1273,34 @@ async def _execute_dag(
             seen_paths = {}
             seen_consumer_objects = set()
 
-            def record_data_failure(producer_ref, edge_item, reason_code, extra=None):
+            def record_edge_failure(producer_ref, edge_item, reason_code, extra=None):
+                blocked, failure, _closure = dependency_contract.project_blocked_edge(
+                    producer_ref=producer_ref,
+                    consumer_ref=edge_item.get("consumer_ref"),
+                    output_ref=edge_item.get("output_ref"),
+                    reason=reason_code,
+                    data=edge_item.get("dependency_kind") == "data",
+                    extra=extra,
+                )
                 block_reasons.append(reason_code)
-                blocked_by.append({"producer_ref": producer_ref, "reason": reason_code})
-                failure = {
-                    "producer_ref": producer_ref,
-                    "output_ref": edge_item.get("output_ref"),
-                    "reason": reason_code,
-                }
-                if extra:
-                    failure.update(extra)
-                data_failures.append(failure)
+                blocked_by.append(blocked)
+                if failure is not None:
+                    data_failures.append(failure)
 
             for edge, producer_out in zip(edges, upstream, strict=True):
                 if isinstance(producer_out, BaseException):
                     if not isinstance(producer_out, Exception):
                         raise producer_out
                     reason = "pre_execution_prerequisite_not_executed"
-                    if edge.get("dependency_kind") == "data":
-                        record_data_failure(
-                            edge["producer_ref"],
-                            edge,
-                            reason,
-                            {
-                                "error_type": type(producer_out).__name__,
-                                "diagnostic": str(producer_out),
-                            },
-                        )
-                    else:
-                        block_reasons.append(reason)
-                        blocked_by.append(
-                            {"producer_ref": edge["producer_ref"], "reason": reason}
-                        )
+                    record_edge_failure(
+                        edge["producer_ref"],
+                        edge,
+                        reason,
+                        {
+                            "error_type": type(producer_out).__name__,
+                            "diagnostic": str(producer_out),
+                        },
+                    )
                     continue
                 producer_entry = (
                     producer_out[0] if isinstance(producer_out, tuple) else producer_out
@@ -1273,18 +1311,19 @@ async def _execute_dag(
                     and p_ref["kind"] != "prerequisite_action"
                 ):
                     reason = "data_check_producer_unsupported"
-                    record_data_failure(p_ref, edge, reason)
-                    closure_records.append(
-                        {
-                            "producer_ref": p_ref,
-                            "consumer_ref": edge["consumer_ref"],
-                            "output_ref": edge.get("output_ref"),
-                            "verified": False,
-                            "reason": reason,
-                            "sha256": None,
-                            "materialized_files": [],
-                        }
+                    blocked, failure, closure = (
+                        dependency_contract.project_blocked_edge(
+                            producer_ref=p_ref,
+                            consumer_ref=edge["consumer_ref"],
+                            output_ref=edge.get("output_ref"),
+                            reason=reason,
+                            data=True,
+                        )
                     )
+                    block_reasons.append(reason)
+                    blocked_by.append(blocked)
+                    data_failures.append(failure)
+                    closure_records.append(closure)
                     continue
                 producer_root = (
                     execution.producer_artifact_root(artifact_root, p_ref)
@@ -1303,21 +1342,16 @@ async def _execute_dag(
                         for obj in closure.get("materialized_objects") or ():
                             rel = obj["path"]
                             kind = obj["kind"]
-                            if rel in seen_paths and seen_paths[rel] != str(
-                                producer_root
-                            ):
-                                record_data_failure(
-                                    p_ref, edge, "data_artifact_conflict"
-                                )
-                                continue
-                            if any(
-                                execution._artifact_paths_overlap(rel, existing)
-                                and owner != str(producer_root)
-                                for existing, owner in seen_paths.items()
-                            ):
-                                record_data_failure(
-                                    p_ref, edge, "data_artifact_conflict"
-                                )
+                            conflict = dependency_contract.admit_artifact_path(
+                                seen_paths,
+                                rel,
+                                str(producer_root)
+                                if producer_root is not None
+                                else None,
+                                paths_overlap=execution._artifact_paths_overlap,
+                            )
+                            if conflict is not None:
+                                record_edge_failure(p_ref, edge, conflict)
                                 continue
                             (outcome,) = await asyncio.gather(
                                 ensure_materialized(producer_root, rel, kind),
@@ -1334,7 +1368,7 @@ async def _execute_dag(
                             reason = "dagger_workdir_import_failed"
                             closure["verified"] = False
                             closure["reason"] = reason
-                            record_data_failure(
+                            record_edge_failure(
                                 p_ref,
                                 edge,
                                 reason,
@@ -1352,13 +1386,7 @@ async def _execute_dag(
                                 delivered.append((producer_root, rel, kind, engine_obj))
                             produced_files.append((p_ref, rel, kind, engine_obj))
                 if not ok:
-                    if edge.get("dependency_kind") == "data":
-                        record_data_failure(p_ref, edge, reason)
-                    else:
-                        block_reasons.append(reason)
-                        blocked_by.append(
-                            {"producer_ref": edge["producer_ref"], "reason": reason}
-                        )
+                    record_edge_failure(p_ref, edge, reason)
             if data_failures:
                 _record_delivery_failure(
                     report, _consumer_ref_from_key(consumer_key), data_failures
@@ -1470,6 +1498,7 @@ async def _execute_dag(
                     module,
                     consumer_source,
                     loop,
+                    consumed_source=consumed_source,
                     exec_cache=script_exec_cache,
                     allow_container_workflow_tools=not bool(fs_files),
                 )
@@ -1547,8 +1576,10 @@ async def _execute_dag(
                         temporary.cleanup()
                 return entry, None, {}
             if kind == "tests":
-                block_reason, blocked_by, delivered = await resolve_incoming("tests")
-                gate = execution.target_test_gate(value)
+                block_reason, blocked_by, delivered = await resolve_incoming(("tests",))
+                gate = execution.target_test_gate(
+                    value, test_edges=incoming.get(("tests",), ())
+                )
                 if gate is not None:
                     requirement, coverage_scope = gate
                     payload = {
@@ -1863,7 +1894,15 @@ async def execute(
     artifacts = dag.directory()
     import tempfile
 
-    from engineering_ci import execution, native_producer, plan_contract, selection
+    from engineering_ci import (
+        execution,
+        git_source,
+        native_producer,
+        plan_contract,
+        selection,
+    )
+    from engineering_ci.planning import verification as planning_verification
+    from engineering_ci.planning import view as planning_view
 
     identity = native_producer.execution_identity(
         run_ref=run_ref, attempt_ref=attempt_ref
@@ -1885,26 +1924,16 @@ async def execute(
     declaration_consistent = (
         True if value["schema_version"] == plan_contract.PLAN_VERSION else None
     )
-    chosen = value.get("selection") or {}
-    targets = chosen.get("tests") or []
-    framework = chosen.get("framework", "unittest")
-    selected_checks = [
-        item
-        for item in value.get("check_scope", chosen.get("check_scope", []))
-        if item.get("status") in {"selected", "unknown"}
-    ]
-    if ("check_scope" not in value and "check_scope" not in chosen) and chosen.get(
-        "checks"
-    ):
-        selected_checks = [
-            {"name": name, "status": "unknown"} for name in chosen["checks"]
-        ]
+    plan_view = planning_view.read_plan_view(value, error_type=execution.ExecutionError)
+    targets = list(plan_view.test_targets)
+    framework = plan_view.framework
+    selected_checks = list(plan_view.eligible_checks)
     if targets:
         # A framework Check observes the existing tests producer.
         selected_checks = [
             item for item in selected_checks if item.get("name") != framework
         ]
-    prerequisites = list(chosen.get("prerequisites") or [])
+    prerequisites = list(plan_view.prerequisites)
     if value.get("git", {}).get("snapshot") == "multi":
         return make_result(
             {
@@ -1914,15 +1943,7 @@ async def execute(
             },
             artifacts,
         )
-    if not targets and not selected_checks and not prerequisites:
-        return make_result(
-            {
-                "status": "not_executed",
-                "reason": "no_selected_tests",
-                "plan_declaration_consistent": declaration_consistent,
-            },
-            artifacts,
-        )
+    no_work = not targets and not selected_checks and not prerequisites
     git = value.get("git") or {}
     source_tree_id = git.get("source_tree_id")
     execution_tree = git.get("execution_tree")
@@ -1990,6 +2011,36 @@ async def execute(
                 exported_content_id = selection.directory_content_id_for(directory, git)
             except (OSError, ValueError):
                 exported_content_id = None
+        scoped_plan = _plan_with_repo_relative_configs(value)
+        try:
+            if git_source.resolve_git_dir(directory) is not None:
+                execution.validate_plan(scoped_plan, root=directory)
+            config = (scoped_plan.get("inputs") or {}).get("config")
+            if (
+                isinstance(config, dict)
+                and config.get("policy_scope") == "repo_target_tree"
+            ):
+                model, _, reason = execution._load_optional_selection_config(
+                    scoped_plan, directory
+                )
+                if reason or model is None:
+                    raise execution.ExecutionError(
+                        reason or "selection_config_unavailable"
+                    )
+                planning_verification.validate_consumer_config(
+                    scoped_plan["selection"], model, error_type=execution.ExecutionError
+                )
+        except execution.ExecutionError as error:
+            return make_result(execution.plan_rejection(error), artifacts)
+        if no_work:
+            return make_result(
+                {
+                    "status": "not_executed",
+                    "reason": "no_selected_tests",
+                    "plan_declaration_consistent": declaration_consistent,
+                },
+                artifacts,
+            )
         report = {
             "kind": execution.REPORT_KIND,
             "schema_version": execution.SCHEMA_VERSION,
@@ -2030,7 +2081,8 @@ async def execute(
                 "directory": exported_directory,
             },
         }
-        if execution.pre_execution_edges(value):
+        edge_index = execution.pre_execution_edge_index(value)
+        if edge_index:
             report, artifacts, mutated = await _execute_dag(
                 module,
                 source,
@@ -2043,6 +2095,7 @@ async def execute(
                 python_version,
                 weaver_config,
                 exported_content_id,
+                edge_index=edge_index,
             )
             if mutated:
                 return make_result(report, artifacts)
@@ -2083,7 +2136,18 @@ async def execute(
                     check_plan,
                     root=directory,
                     execution_context="dagger_export",
-                    runner=_make_hygiene_runner(module, source, loop),
+                    runner=_make_hygiene_runner(
+                        module,
+                        source,
+                        loop,
+                        consumed_source=(
+                            _git_tree_members(source)
+                            if tree_verified and hasattr(module, "_bound_public_source")
+                            else module._bound_public_source(source)
+                            if hasattr(module, "_bound_public_source")
+                            else None
+                        ),
+                    ),
                     whitespace_runner=_make_index_whitespace_runner(
                         module, source, loop
                     ),

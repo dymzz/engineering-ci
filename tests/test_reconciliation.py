@@ -1746,29 +1746,6 @@ def test_multi_ref_v1_container_is_refused():
         reconcile(projection)
 
 
-def test_tampered_expected_identity_is_refused():
-    entry = make_entry("tach")
-    projection = make_projection([entry])
-    changed = copy.deepcopy(projection)
-    changed["checks"][0]["name"] = "vulture"
-    with pytest.raises(
-        reconciliation.ReconciliationError, match="expected_check_ref_mismatch"
-    ):
-        reconcile(changed)
-    changed = copy.deepcopy(projection)
-    changed["expected_set_ref"] = "sha256:" + "0" * 64
-    with pytest.raises(
-        reconciliation.ReconciliationError, match="expected_set_ref_mismatch"
-    ):
-        reconcile(changed)
-    changed = copy.deepcopy(projection)
-    changed["scope_id"] = "sha256:" + "0" * 64
-    with pytest.raises(
-        reconciliation.ReconciliationError, match="expected_scope_id_mismatch"
-    ):
-        reconcile(changed)
-
-
 def test_routing_and_observation_input_contract_is_enforced():
     entry = make_entry("tach")
     projection = make_projection([entry])

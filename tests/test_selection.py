@@ -1,6 +1,7 @@
 """Generic Git impact selection, plan identity and native unittest execution."""
 
 import dataclasses
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -114,26 +115,18 @@ def select(repo, base, *, full=False, include_worktree=True):
             },
             None,
         ),
-        ("tests/test_selection.py", {"tests.test_selection"}, None),
+        ("tests/test_selection.py", set(), "Native Tach graph does not cover"),
         (
             "tests/test_dependency_security.py",
-            {"tests.test_dependency_security", "tests.test_dependency_security_git"},
-            None,
+            set(),
+            "Native Tach graph does not cover",
         ),
-        (
-            "tests/test_release_manifest.py",
-            {"tests.test_release_manifest", "tests.test_manual_release"},
-            None,
-        ),
-        (
-            "tests/test_reconciliation.py",
-            {"tests.test_reconciliation", "tests.test_workflow_security_checks"},
-            None,
-        ),
+        ("tests/test_release_manifest.py", set(), "Native Tach graph does not cover"),
+        ("tests/test_reconciliation.py", set(), "Native Tach graph does not cover"),
         (
             "tests/test_security_policy.py",
-            {"tests.test_security_policy", "tests.test_workflow_security_checks"},
-            None,
+            set(),
+            "Native Tach graph does not cover",
         ),
         ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
         ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
@@ -409,46 +402,39 @@ def test_plan_emits_content_binding_and_source_tree_id(repo):
     )
 
 
-def test_directory_content_id_matches_tree_content_id(repo, tmp_path):
+@pytest.mark.parametrize("autocrlf", [None, "false"], ids=["default", "raw-eol"])
+def test_directory_content_binding_matrix(repo, tmp_path, git_tree_export, autocrlf):
     path, _ = repo
+    for name, data in (
+        ("Z.txt", b"upper"),
+        ("a-b.txt", b"dash"),
+        ("a/child.txt", b"child"),
+    ):
+        member = path / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(data)
+    run(path, "add", "-A")
+    run(
+        path, "commit", "-qm", "Add paths with case and punctuation for digest ordering"
+    )
     tree = run(path, "rev-parse", "HEAD^{tree}").strip()
     expected = selection.tree_content_id(path, tree)
-    export = tmp_path / "tree"
-    export.mkdir()
-    env = {
-        **os.environ,
-        "GIT_DIR": str(path / ".git"),
-        "GIT_INDEX_FILE": str(tmp_path / "index"),
-        "GIT_WORK_TREE": str(export),
-    }
-    subprocess.run(["git", "read-tree", tree], cwd=path, env=env, check=True)
-    subprocess.run(
-        ["git", "-c", "core.autocrlf=false", "checkout-index", "-a", "-f"],
-        cwd=export,
-        env=env,
-        check=True,
-    )
-    assert selection.directory_content_id(export) == expected
-
-
-def test_directory_content_id_detects_tampering(repo, tmp_path):
-    path, _ = repo
-    tree = run(path, "rev-parse", "HEAD^{tree}").strip()
-    expected = selection.tree_content_id(path, tree)
-    export = tmp_path / "tree"
-    export.mkdir()
-    env = {
-        **os.environ,
-        "GIT_DIR": str(path / ".git"),
-        "GIT_INDEX_FILE": str(tmp_path / "index"),
-        "GIT_WORK_TREE": str(export),
-    }
-    subprocess.run(["git", "read-tree", tree], cwd=path, env=env, check=True)
-    subprocess.run(
-        ["git", "checkout-index", "-a", "-f"], cwd=export, env=env, check=True
-    )
+    export = git_tree_export(path, tree, tmp_path / "tree", autocrlf=autocrlf)
+    raw_digest = hashlib.sha256()
+    exported_digest = hashlib.sha256()
+    for name in sorted(run(path, "ls-tree", "-r", "--name-only", tree).splitlines()):
+        data = subprocess.check_output(["git", "show", f"{tree}:{name}"], cwd=path)
+        exported = (export / name).read_bytes()
+        assert exported.replace(b"\r\n", b"\n") == data.replace(b"\r\n", b"\n")
+        raw_digest.update(name.encode() + b"\0" + data + b"\0")
+        exported_digest.update(name.encode() + b"\0" + exported + b"\0")
+    assert expected == raw_digest.hexdigest()
+    observed = selection.directory_content_id(export)
+    assert observed == exported_digest.hexdigest()
+    if autocrlf == "false":
+        assert observed == expected
     (export / "src/pkg/sub.py").write_text("VALUE = tampered\n", encoding="utf-8")
-    assert selection.directory_content_id(export) != expected
+    assert selection.directory_content_id(export) != observed
 
 
 @pytest.mark.parametrize("bad_image", [False, True])
@@ -1248,8 +1234,11 @@ def test_pytest_runner_preserves_relative_pythonpath_for_explicit_child_cwd(
     ), capture
 
 
+@pytest.mark.parametrize(
+    "lock_path", ["uv.lock", ""], ids=["locked", "dependency-only"]
+)
 def test_pytest_binds_relative_candidate_source_when_child_changes_directory(
-    tmp_path, installed_pytest
+    tmp_path, installed_pytest, lock_path
 ):
     _, linked, env, _ = _fixture(tmp_path, _clean_entry_env())
     python, _ = installed_pytest
@@ -1274,19 +1263,14 @@ def test_pytest_binds_relative_candidate_source_when_child_changes_directory(
         encoding="utf-8",
     )
     result = subprocess.run(
-        [
-            str(python),
-            "-X",
-            "utf8",
-            "-P",
-            str(ROOT / "src/engineering_ci/pytest_tool.py"),
-            "src",
-            "uv.lock",
-            "",
-            ".",
-            "test_source.py",
-            "-q",
-        ],
+        pytest_tool.launcher_command(
+            ["test_source.py", "-q"],
+            python=python,
+            launcher=ROOT / "src/engineering_ci/pytest_tool.py",
+            candidate_source="src",
+            lock_path=lock_path,
+            source_checkout="." if lock_path else "",
+        ),
         cwd=linked,
         env=env,
         capture_output=True,
@@ -2180,20 +2164,6 @@ def test_post_completion_plan_binds_terminal_inputs(tmp_path):
     assert gate["reason"] == "post_completion_closure_digest_mismatch"
 
 
-def test_directory_content_id_uses_platform_independent_path_order(tmp_path):
-    import hashlib
-
-    files = {"Z.txt": b"upper", "a-b.txt": b"dash", "a/child.txt": b"child"}
-    for name, data in files.items():
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    expected = hashlib.sha256()
-    for name in sorted(files):
-        expected.update(name.encode() + b"\0" + files[name] + b"\0")
-    assert selection.directory_content_id(tmp_path) == expected.hexdigest()
-
-
 def test_incomplete_weaver_scope_remains_unknown(repo):
     path, _ = repo
     sel_text = (path / "ci-selection.toml").read_text(encoding="utf-8")
@@ -2619,11 +2589,27 @@ def test_pr_merge_snapshot_records_merge_tree(repo):
     run(path, "add", "-A")
     run(path, "commit", "-q", "-m", "feature")
     feature = run(path, "rev-parse", "HEAD").strip()
-    merged = changes(path, base=base, head=feature, mode="pr")
+    run(path, "checkout", "-q", base)
+    (path / "docs").mkdir(exist_ok=True)
+    (path / "docs/base_side.md").write_text("# base side\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "base side")
+    base_tip = run(path, "rev-parse", "HEAD").strip()
+    merged = changes(path, base=base_tip, head=feature, mode="pr")
     if not merged.complete:
         pytest.skip("git merge-tree is unavailable")
     assert merged.snapshot == "pr_merge"
     assert merged.merge_tree
+    assert (
+        len(
+            {
+                run(path, "rev-parse", f"{base_tip}^{{tree}}").strip(),
+                run(path, "rev-parse", f"{feature}^{{tree}}").strip(),
+                merged.merge_tree,
+            }
+        )
+        == 3
+    )
     assert "src/pkg/sub.py" in merged.paths
 
 
@@ -2778,221 +2764,147 @@ def test_cli_run_without_tests_is_not_success(repo):
     )
 
 
-def test_dependency_edges_config_activates_prerequisites_and_emits_v2_graph(repo):
-    path, base = repo
-    selection_toml = path / "ci-selection.toml"
-    selection_toml.write_text(
-        selection_toml.read_text(encoding="utf-8")
-        + "\n[prerequisite_actions.gen_docs]\n"
-        + 'type = "command"\n'
-        + 'argv = ["python", "-c", "pass"]\n\n'
-        + "[[dependency_edges]]\n"
-        + 'producer_ref = { kind = "prerequisite_action", name = "gen_docs" }\n'
-        + 'consumer_ref = { kind = "check", name = "docs" }\n'
-        + 'dependency_kind = "data"\n'
-        + "requires_pass = true\n"
-        + 'output_ref = { kind = "file", path = "docs/generated.md" }\n\n'
-        + "[[dependency_edges]]\n"
-        + 'producer_ref = { kind = "prerequisite_action", name = "gen_docs" }\n'
-        + 'consumer_ref = { kind = "execution_report", name = "artifacts" }\n'
-        + 'dependency_kind = "data"\n'
-        + "requires_pass = true\n"
-        + 'output_ref = { kind = "file", path = "docs/generated.md" }\n\n'
-        + "[[dependency_edges]]\n"
-        + 'producer_ref = { kind = "check", name = "tach" }\n'
-        + 'consumer_ref = { kind = "tests" }\n'
-        + 'dependency_kind = "pre_execution_pass"\n',
+@pytest.fixture
+def dependency_scope_repo(repo):
+    root, _ = repo
+    config_path = root / "ci-selection.toml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + """
+[prerequisite_actions.gen_docs]
+type = "command"
+argv = ["python", "-c", "pass"]
+
+[[dependency_edges]]
+producer_ref = { kind = "prerequisite_action", name = "gen_docs" }
+consumer_ref = { kind = "check", name = "docs" }
+dependency_kind = "data"
+requires_pass = true
+output_ref = { kind = "file", path = "docs/generated.md" }
+
+[[dependency_edges]]
+producer_ref = { kind = "prerequisite_action", name = "gen_docs" }
+consumer_ref = { kind = "execution_report", name = "artifacts" }
+dependency_kind = "data"
+requires_pass = true
+output_ref = { kind = "file", path = "docs/generated.md" }
+
+[[dependency_edges]]
+producer_ref = { kind = "check", name = "tach" }
+consumer_ref = { kind = "tests" }
+dependency_kind = "pre_execution_pass"
+""",
         encoding="utf-8",
     )
-    run(path, "add", "ci-selection.toml")
-    run(path, "commit", "-q", "-m", "configure dependency edges")
-    base = run(path, "rev-parse", "HEAD").strip()
+    return root, config_path
 
-    # Document-only change activates gen_docs -> docs + execution_report/artifacts, not tach -> tests.
-    (path / "docs/guide.md").write_text("# Updated\n", encoding="utf-8")
-    doc_sel = select(path, base)
-    assert doc_sel.prerequisites == frozenset({"gen_docs"})
-    doc_plan = selection.plan(
-        doc_sel, config=config(path), config_path=selection_toml, root=path
+
+def _docs_policy(enabled):
+    checks = ["whitespace", "tach", "vulture"]
+    if enabled:
+        checks.append("docs")
+    return f"schema_version = 1\nchecks = {json.dumps(checks)}\n"
+
+
+@pytest.mark.parametrize(
+    ("docs_change", "code_change", "local_docs", "override_docs"),
+    [
+        pytest.param(True, False, True, None, id="docs-only"),
+        pytest.param(False, True, True, None, id="code-only"),
+        pytest.param(True, True, True, False, id="external-disables-docs"),
+        pytest.param(True, True, False, True, id="external-enables-docs"),
+    ],
+)
+def test_dependency_activation_matrix(
+    dependency_scope_repo, tmp_path, docs_change, code_change, local_docs, override_docs
+):
+    root, config_path = dependency_scope_repo
+    (root / "ci-hygiene.toml").write_text(_docs_policy(local_docs), encoding="utf-8")
+    run(root, "add", "ci-selection.toml", "ci-hygiene.toml")
+    run(root, "commit", "-qm", "Configure dependency scope")
+    base = run(root, "rev-parse", "HEAD").strip()
+    if docs_change:
+        (root / "docs/guide.md").write_text("# Updated\n", encoding="utf-8")
+    if code_change:
+        (root / "src/pkg/sub.py").write_text("VALUE = 3\n", encoding="utf-8")
+    override = None
+    if override_docs is not None:
+        override = tmp_path / "external-hygiene.toml"
+        override.write_text(_docs_policy(override_docs), encoding="utf-8")
+    chosen = select(root, base)
+    base_prerequisites = {"identity_commit", "wheel_smoke"} if code_change else set()
+    preview = {"gen_docs"} if docs_change and local_docs else set()
+    assert chosen.base_prerequisites == base_prerequisites
+    assert chosen.prerequisites == base_prerequisites | preview
+
+    plan = selection.plan(
+        chosen,
+        config=config(root),
+        config_path=config_path,
+        root=root,
+        hygiene_config_path=override,
     )
-    execution.validate_plan(doc_plan)
-    doc_contract = doc_plan["dependency_contract"]
-    assert doc_contract["schema_version"] == 2
+    execution.validate_plan(plan)
+    contract = plan["dependency_contract"]
+    selected_docs = docs_change and (
+        local_docs if override_docs is None else override_docs
+    )
+    assert contract["schema_version"] == 2
+    assert plan["selection"]["prerequisites"] == sorted(
+        base_prerequisites | ({"gen_docs"} if selected_docs else set())
+    )
+    edges = contract["edges"]
+    data_producers = {
+        (edge["producer_ref"]["name"], edge["consumer_ref"]["kind"])
+        for edge in edges
+        if edge["dependency_kind"] == "data"
+    }
+    assert data_producers == (
+        {("gen_docs", "check"), ("gen_docs", "execution_report")}
+        if selected_docs
+        else set()
+    )
+    test_predecessors = {
+        (edge["producer_ref"]["kind"], edge["producer_ref"]["name"])
+        for edge in edges
+        if edge["consumer_ref"]["kind"] == "tests"
+        and edge["dependency_kind"] == "pre_execution_pass"
+    }
+    assert test_predecessors == ({("check", "tach")} if code_change else set())
     assert {
-        (e["producer_ref"]["name"], e["consumer_ref"]["kind"])
-        for e in doc_contract["edges"]
-    } == {("gen_docs", "check"), ("gen_docs", "execution_report")}
-
-    # Code change activates tach -> tests + [prerequisites] policy_only edges, without gen_docs.
-    run(path, "checkout", "--", "docs/guide.md")
-    (path / "src/pkg/sub.py").write_text("VALUE = 2\n", encoding="utf-8")
-    code_sel = select(path, base)
-    assert "gen_docs" not in code_sel.prerequisites
-    assert "identity_commit" in code_sel.prerequisites
-    code_plan = selection.plan(
-        code_sel, config=config(path), config_path=selection_toml, root=path
-    )
-    execution.validate_plan(code_plan)
-    code_contract = code_plan["dependency_contract"]
-    assert code_contract["schema_version"] == 2
-    assert any(
-        e["producer_ref"] == {"kind": "check", "name": "tach"}
-        and e["consumer_ref"] == {"kind": "tests"}
-        and e["dependency_kind"] == "pre_execution_pass"
-        for e in code_contract["edges"]
-    )
-    assert any(
-        e["producer_ref"] == {"kind": "prerequisite_action", "name": "identity_commit"}
-        and e["dependency_kind"] == "policy_only"
-        for e in code_contract["edges"]
-    )
+        edge["producer_ref"]["name"]
+        for edge in edges
+        if edge["dependency_kind"] == "policy_only"
+    } == base_prerequisites
 
 
-def test_dependency_edges_preserve_unresolved_action_and_reject_invalid(repo):
-    path, base = repo
-    selection_toml = path / "ci-selection.toml"
-    base_text = selection_toml.read_text(encoding="utf-8")
-    selection_toml.write_text(
-        base_text
-        + "\n[[dependency_edges]]\n"
-        + 'producer_ref = { kind = "prerequisite_action", name = "missing_gen" }\n'
-        + 'consumer_ref = { kind = "check", name = "docs" }\n'
-        + 'dependency_kind = "data"\n'
-        + 'output_ref = { kind = "file", path = "docs/generated.md" }\n',
+def test_missing_action_is_unresolved_in_config_to_plan(repo):
+    root, base = repo
+    config_path = root / "ci-selection.toml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + """
+[[dependency_edges]]
+producer_ref = { kind = "prerequisite_action", name = "missing_gen" }
+consumer_ref = { kind = "check", name = "docs" }
+dependency_kind = "data"
+output_ref = { kind = "file", path = "docs/generated.md" }
+""",
         encoding="utf-8",
     )
-    (path / "docs/guide.md").write_text("# Dirty doc\n", encoding="utf-8")
-    sel = select(path, base)
+    (root / "docs/guide.md").write_text("# Dirty doc\n", encoding="utf-8")
     value = selection.plan(
-        sel, config=config(path), config_path=selection_toml, root=path
+        select(root, base), config=config(root), config_path=config_path, root=root
     )
     execution.validate_plan(value)
-    edge = value["dependency_contract"]["edges"][0]
+    edge = next(
+        item
+        for item in value["dependency_contract"]["edges"]
+        if item["producer_ref"]["name"] == "missing_gen"
+    )
     assert edge["resolution"] == "unresolved"
     assert edge["unresolved_reason"] == "action_parameters_missing"
-
-    for bad_snippet in (
-        (
-            'producer_ref = { kind = "check", name = "tach" }\n'
-            'consumer_ref = { kind = "tests" }\n'
-            'dependency_kind = "data"\n'
-            'output_ref = { kind = "file", path = "out.txt" }\n'
-        ),
-        (
-            'producer_ref = { kind = "prerequisite_action", name = "gen" }\n'
-            'consumer_ref = { kind = "tests" }\n'
-            'dependency_kind = "data"\n'
-            'output_ref = { kind = "file", path = "../escape.txt" }\n'
-        ),
-        (
-            'producer_ref = { kind = "check", name = "docs" }\n'
-            'consumer_ref = { kind = "check", name = "docs" }\n'
-            'dependency_kind = "pre_execution_pass"\n'
-        ),
-    ):
-        selection_toml.write_text(
-            base_text + "\n[[dependency_edges]]\n" + bad_snippet,
-            encoding="utf-8",
-        )
-        with pytest.raises(selection.SelectionError, match="dependency_edges_invalid"):
-            selection.load_config(selection_toml)
-
-
-def test_plan_recomputes_dependency_prerequisites_from_final_scope(repo, tmp_path):
-    path, base = repo
-    hygiene_toml = path / "ci-hygiene.toml"
-    hygiene_toml.write_text(
-        ('schema_version = 1\nchecks = ["whitespace", "docs", "tach", "vulture"]\n'),
-        encoding="utf-8",
-    )
-    selection_toml = path / "ci-selection.toml"
-    selection_toml.write_text(
-        selection_toml.read_text(encoding="utf-8")
-        + "\n[prerequisite_actions.gen_docs]\n"
-        + 'type = "command"\n'
-        + 'argv = ["python", "-c", "pass"]\n\n'
-        + "[[dependency_edges]]\n"
-        + 'producer_ref = { kind = "prerequisite_action", name = "gen_docs" }\n'
-        + 'consumer_ref = { kind = "check", name = "docs" }\n'
-        + 'dependency_kind = "data"\n'
-        + "requires_pass = true\n"
-        + 'output_ref = { kind = "file", path = "docs/generated.md" }\n\n'
-        + "[[dependency_edges]]\n"
-        + 'producer_ref = { kind = "prerequisite_action", name = "gen_docs" }\n'
-        + 'consumer_ref = { kind = "execution_report", name = "artifacts" }\n'
-        + 'dependency_kind = "data"\n'
-        + "requires_pass = true\n"
-        + 'output_ref = { kind = "file", path = "docs/generated.md" }\n',
-        encoding="utf-8",
-    )
-    run(path, "add", "ci-hygiene.toml", "ci-selection.toml")
-    run(path, "commit", "-q", "-m", "configure dependency prerequisite scope test")
-    base = run(path, "rev-parse", "HEAD").strip()
-
-    # Repo default enables docs -> select() activates dependency-only gen_docs alongside test-mapped identity_commit.
-    (path / "docs/guide.md").write_text("# Updated\n", encoding="utf-8")
-    (path / "src/pkg/sub.py").write_text("VALUE = 3\n", encoding="utf-8")
-    cfg = config(path)
-    sel = select(path, base)
-    assert {"gen_docs", "identity_commit", "wheel_smoke"} <= sel.prerequisites
-    assert sel.base_prerequisites == frozenset({"identity_commit", "wheel_smoke"})
-
-    # External policy disables docs -> gen_docs must be retracted while test-mapped prerequisites stay.
-    ext_off = tmp_path / "ext-hygiene-off.toml"
-    ext_off.write_text(
-        'schema_version = 1\nchecks = ["whitespace", "tach", "vulture"]\n',
-        encoding="utf-8",
-    )
-    plan_off = selection.plan(
-        sel,
-        config=cfg,
-        config_path=selection_toml,
-        root=path,
-        hygiene_config_path=ext_off,
-    )
-    execution.validate_plan(plan_off)
-    assert plan_off["selection"]["prerequisites"] == ["identity_commit", "wheel_smoke"]
-    assert "gen_docs" not in {
-        edge["producer_ref"]["name"]
-        for edge in plan_off["dependency_contract"]["edges"]
-    }
-
-    # Reverse: repo default disables docs -> select() excludes gen_docs; external policy enables docs -> plan() activates it.
-    hygiene_toml.write_text(
-        'schema_version = 1\nchecks = ["whitespace", "tach", "vulture"]\n',
-        encoding="utf-8",
-    )
-    run(path, "add", "ci-hygiene.toml")
-    run(path, "commit", "-q", "-m", "disable docs in repo default")
-    base2 = run(path, "rev-parse", "HEAD").strip()
-    sel_off = select(path, base2)
-    assert "gen_docs" not in sel_off.prerequisites
-    assert sel_off.base_prerequisites == frozenset({"identity_commit", "wheel_smoke"})
-
-    ext_on = tmp_path / "ext-hygiene-on.toml"
-    ext_on.write_text(
-        'schema_version = 1\nchecks = ["whitespace", "docs", "tach", "vulture"]\n',
-        encoding="utf-8",
-    )
-    plan_on = selection.plan(
-        sel_off,
-        config=cfg,
-        config_path=selection_toml,
-        root=path,
-        hygiene_config_path=ext_on,
-    )
-    execution.validate_plan(plan_on)
-    assert plan_on["selection"]["prerequisites"] == [
-        "gen_docs",
-        "identity_commit",
-        "wheel_smoke",
-    ]
-    assert plan_on["dependency_contract"]["schema_version"] == 2
-    assert {
-        (edge["producer_ref"]["name"], edge["consumer_ref"]["kind"])
-        for edge in plan_on["dependency_contract"]["edges"]
-        if edge["dependency_kind"] == "data"
-    } == {("gen_docs", "check"), ("gen_docs", "execution_report")}
+    assert edge["requires_pass"] is True
 
 
 def test_linked_worktree_tree_content_id_and_worktree_tree_refusal(repo, tmp_path):

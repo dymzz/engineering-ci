@@ -30,6 +30,7 @@ import re
 
 from . import check_contract, expected_checks, source_inventory, terminal_expected
 from .identity import wire
+from .planning import view as planning_view
 
 RECONCILIATION_KIND = "engineering-ci-expected-result-reconciliation"
 RECONCILIATION_VERSION = 1
@@ -495,162 +496,21 @@ def _execution_report(value, report_ref):
 
 def _select_scope(expected, ref_scope_id):
     """Return one single-Ref Expected scope, never the aggregate container."""
-    if not isinstance(expected, dict):
-        raise ReconciliationError("expected_invalid")
-    if expected.get("kind") != expected_checks.EXPECTED_KIND:
-        raise ReconciliationError("expected_kind_invalid")
-    schema_version = expected.get("schema_version")
-    if schema_version not in expected_checks.EXPECTED_VERSIONS:
-        raise ReconciliationError("expected_schema_unsupported")
-    per_ref = expected.get("per_ref")
-    if per_ref is not None:
-        if ref_scope_id is None:
-            raise ReconciliationError("expected_ref_scope_required")
-        if not isinstance(per_ref, (list, tuple)):
-            raise ReconciliationError("expected_invalid")
-        matches = [
-            item
-            for item in per_ref
-            if isinstance(item, dict) and item.get("scope_id") == ref_scope_id
-        ]
-        if len(matches) != 1:
-            raise ReconciliationError("expected_ref_scope_unknown")
-        ref = matches[0]
-        scope = {
-            "schema_version": schema_version,
-            "status": ref.get("status"),
-            "reason": ref.get("reason"),
-            "consumer": expected.get("consumer"),
-            "profile_ref": expected.get("profile_ref"),
-            "profile_source": expected.get("profile_source"),
-            "effective_profile": expected.get("effective_profile"),
-            "selection_rule_ref": expected.get("selection_rule_ref"),
-            "hygiene_rule_ref": expected.get("hygiene_rule_ref"),
-            "sources_rule_ref": expected.get("sources_rule_ref"),
-            "event_ref": ref.get("event_ref"),
-            "source_ref": ref.get("source"),
-            "checks": ref.get("checks", []),
-            "non_check_obligations": ref.get("non_check_obligations", []),
-            "scope_id": ref.get("scope_id"),
-            "expected_set_ref": ref.get("expected_set_ref"),
-            "consumer_completeness": "per_ref",
-            "ref": {
-                key: ref[key]
-                for key in (
-                    "local_ref",
-                    "remote_ref",
-                    "ref_action",
-                    "force_push",
-                    "baseline_status",
-                    "source_ref",
-                )
-                if key in ref
-            },
-        }
-    else:
-        if ref_scope_id is not None:
-            raise ReconciliationError("expected_ref_scope_unexpected")
-        scope = {
-            "schema_version": schema_version,
-            "status": expected.get("status"),
-            "reason": expected.get("reason"),
-            "consumer": expected.get("consumer"),
-            "profile_ref": expected.get("profile_ref"),
-            "profile_source": expected.get("profile_source"),
-            "effective_profile": expected.get("effective_profile"),
-            "selection_rule_ref": expected.get("selection_rule_ref"),
-            "hygiene_rule_ref": expected.get("hygiene_rule_ref"),
-            "sources_rule_ref": expected.get("sources_rule_ref"),
-            "event_ref": expected.get("event_ref"),
-            "source_ref": expected.get("source_ref"),
-            "checks": expected.get("checks"),
-            "non_check_obligations": expected.get("non_check_obligations", []),
-            "scope_id": expected.get("scope_id"),
-            "expected_set_ref": expected.get("expected_set_ref"),
-            "consumer_completeness": expected.get("consumer_completeness"),
-            "ref": {},
-        }
-    if scope["status"] not in expected_checks.STATUSES:
-        raise ReconciliationError("expected_status_invalid")
-    if not isinstance(scope["checks"], (list, tuple)):
-        raise ReconciliationError("expected_checks_invalid")
-    if not isinstance(scope["event_ref"], dict):
-        raise ReconciliationError("expected_event_invalid")
-    if not isinstance(scope["source_ref"], dict):
-        raise ReconciliationError("expected_source_invalid")
-    if not isinstance(scope["selection_rule_ref"], dict):
-        raise ReconciliationError("expected_selection_rule_invalid")
-    if schema_version == 2 and not isinstance(scope["effective_profile"], dict):
-        raise ReconciliationError("expected_effective_profile_missing")
-    if scope["source_ref"].get("snapshot") == "multi":
-        raise ReconciliationError("expected_multi_ref_requires_per_ref")
-    return scope
+    return planning_view.select_expected_scope(
+        expected,
+        ref_scope_id,
+        require_v2=False,
+        error_type=ReconciliationError,
+    )
 
 
 def _verify_scope(scope):
     """Recompute immutable identities and parent/entry consistency."""
-    checks = []
-    seen = set()
-    for entry in scope["checks"]:
-        if not isinstance(entry, dict):
-            raise ReconciliationError("expected_check_invalid")
-        missing = [key for key in _ENTRY_FIELDS if key not in entry]
-        if missing:
-            raise ReconciliationError("expected_check_incomplete")
-        ref = _sha256_ref(entry.get("expected_check_ref"), "expected_check_ref_invalid")
-        if ref in seen:
-            raise ReconciliationError("expected_check_ref_duplicate")
-        seen.add(ref)
-        if expected_checks.entry_identity(entry) != ref:
-            raise ReconciliationError("expected_check_ref_mismatch")
-        if entry["event_ref"] != scope["event_ref"]:
-            raise ReconciliationError("expected_entry_event_mismatch")
-        if entry["source_ref"] != scope["source_ref"]:
-            raise ReconciliationError("expected_entry_source_mismatch")
-        if entry["selection_rule_ref"] != scope["selection_rule_ref"]:
-            raise ReconciliationError("expected_entry_rule_mismatch")
-        if entry["profile_ref"] != scope["profile_ref"]:
-            raise ReconciliationError("expected_entry_profile_mismatch")
-        if not isinstance(entry["applicability"], dict):
-            raise ReconciliationError("expected_applicability_invalid")
-        if not isinstance(entry["input_refs"], list):
-            raise ReconciliationError("expected_input_refs_invalid")
-        checks.append(entry)
-    expected_set_ref = expected_checks.set_identity(
-        checks,
-        scope.get("non_check_obligations") or (),
-        schema_version=scope["schema_version"],
+    return planning_view.verify_expected_scope(
+        scope,
+        require_v2=False,
+        error_type=ReconciliationError,
     )
-    if expected_set_ref != _sha256_ref(
-        scope.get("expected_set_ref"), "expected_set_ref_invalid"
-    ):
-        raise ReconciliationError("expected_set_ref_mismatch")
-    profile = scope.get("effective_profile") or {}
-    if scope["schema_version"] == 1:
-        scope_ref = expected_checks.scope_identity(
-            scope.get("consumer"),
-            scope.get("profile_ref"),
-            scope.get("profile_source"),
-            scope["event_ref"],
-            scope["source_ref"],
-            scope.get("selection_rule_ref"),
-        )
-    else:
-        scope_ref = expected_checks.scope_identity(
-            scope.get("consumer"),
-            scope.get("profile_ref"),
-            scope.get("profile_source"),
-            scope["event_ref"],
-            scope["source_ref"],
-            scope.get("selection_rule_ref"),
-            scope.get("hygiene_rule_ref"),
-            scope.get("sources_rule_ref"),
-            profile_sha256=profile.get("profile_sha256"),
-            evaluated_at=profile.get("evaluated_at"),
-        )
-    if scope_ref != _sha256_ref(scope.get("scope_id"), "expected_scope_id_invalid"):
-        raise ReconciliationError("expected_scope_id_mismatch")
-    return checks
 
 
 def _instance_key(instance):

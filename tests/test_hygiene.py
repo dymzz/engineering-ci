@@ -1,6 +1,7 @@
 """Generic repository hygiene checks with explicit native outcomes."""
 
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -109,47 +110,43 @@ def test_clean_whitespace_passes(repo):
     assert by_name(result)["whitespace"]["exit_code"] == 0
 
 
-def test_docs_without_applicable_files_is_not_applicable(repo):
+@pytest.mark.parametrize(
+    ("scope", "exit_code", "missing", "status", "reason"),
+    [
+        pytest.param("code", 0, (), "not_applicable", "no_documents", id="no-docs"),
+        pytest.param("docs", 0, (), "passed", None, id="native-pass"),
+        pytest.param(
+            "docs", 0, ("lychee",), "failed", "tool_unavailable", id="missing"
+        ),
+        pytest.param("docs", 2, (), "failed", "lychee_findings", id="broken-links"),
+    ],
+)
+def test_docs_native_scope_matrix(repo, scope, exit_code, missing, status, reason):
     path, base = repo
-    (path / "src/pkg/sub.py").write_text("VALUE = 2\n", encoding="utf-8")
-    fake = FakeRunner()
+    if scope == "code":
+        (path / "src/pkg/sub.py").write_text("VALUE = 2\n", encoding="utf-8")
+    else:
+        (path / "docs/guide.md").write_text("# changed\n", encoding="utf-8")
+    fake = FakeRunner(
+        code=exit_code, missing=missing, stderr="native successful-tool diagnostic"
+    )
     result = report(path, base, checks=("docs",), runner=fake)
-    assert by_name(result)["docs"]["status"] == "not_applicable"
-    assert [call for call in fake.calls if call[0][0] != "git"] == []
-
-
-def test_docs_runs_lychee_once_with_active_files(repo):
-    path, base = repo
-    (path / "docs/guide.md").write_text("# changed\n", encoding="utf-8")
-    fake = FakeRunner(stderr="native successful-tool diagnostic")
-    result = report(path, base, checks=("docs",), runner=fake)
-    assert result["status"] == "passed"
-    assert by_name(result)["docs"]["exit_code"] == 0
-    assert by_name(result)["docs"]["stderr"] == "native successful-tool diagnostic"
+    entry = by_name(result)["docs"]
+    assert result["status"] == entry["status"] == status
     tools = [call for call in fake.calls if call[0][0] != "git"]
+    if scope == "code":
+        assert tools == []
+        return
+    assert entry["reason"] == reason
+    assert entry["exit_code"] == (127 if missing else exit_code)
+    if status == "passed":
+        assert entry["stderr"] == "native successful-tool diagnostic"
     assert len(tools) == 1
     argv, data = tools[0]
     assert Path(argv[0]).stem == "lychee"
     # Lychee takes explicit inputs; stdin is not an accepted invocation.
     assert data is None
     assert "docs/guide.md" in argv
-
-
-def test_missing_link_checker_is_a_failure(repo):
-    path, base = repo
-    (path / "docs/guide.md").write_text("# changed\n", encoding="utf-8")
-    fake = FakeRunner(missing=("lychee",))
-    result = report(path, base, checks=("docs",), runner=fake)
-    assert result["status"] == "failed"
-    assert by_name(result)["docs"]["reason"] == "tool_unavailable"
-
-
-def test_broken_links_fail(repo):
-    path, base = repo
-    (path / "docs/guide.md").write_text("# changed\n", encoding="utf-8")
-    result = report(path, base, checks=("docs",), runner=FakeRunner(code=2))
-    assert result["status"] == "failed"
-    assert by_name(result)["docs"]["reason"] == "lychee_findings"
 
 
 @pytest.mark.parametrize(
@@ -210,20 +207,50 @@ def test_tach_failure_propagates(repo):
     assert by_name(result)["tach"]["reason"] == "tach_check_failed"
 
 
-def test_tach_external_runs_separately_when_enabled(repo):
+@pytest.mark.parametrize(
+    ("declared", "keep_default", "reason"),
+    [
+        ("tach.toml", True, None),
+        ("pyproject.toml", False, None),
+        ("pyproject.toml", True, "tach_native_config_path_mismatch"),
+        (".tach.toml", True, "tach_native_config_path_unsupported"),
+    ],
+)
+def test_tach_checks_use_the_discoverable_config(repo, declared, keep_default, reason):
     path, base = repo
     (path / "src/pkg/sub.py").write_text("VALUE = 2\n", encoding="utf-8")
+    if declared == "pyproject.toml":
+        (path / declared).write_text(
+            "[tool.tach]\nsource_roots = ['src']\n", encoding="utf-8"
+        )
+    elif declared == ".tach.toml":
+        shutil.copyfile(path / "tach.toml", path / declared)
+    if not keep_default:
+        (path / "tach.toml").unlink()
     value = dataclasses.replace(
         config(path, ("tach",)),
-        tach=dataclasses.replace(config(path).tach, external=True),
+        tach=dataclasses.replace(config(path).tach, path=declared, external=True),
     )
     fake = FakeRunner()
     result = hygiene.run(changes(path, base), value, root=path, runner=fake)
-    assert result["status"] == "passed"
-    assert by_name(result)["tach"]["status"] == "passed"
-    assert by_name(result)["tach_external"]["status"] == "passed"
     tools = [call[0] for call in fake.calls if call[0][0] != "git"]
+    checks = by_name(result)
+    if reason is not None:
+        assert result["status"] == "failed"
+        assert tools == []
+        for name in ("tach", "tach_external"):
+            assert checks[name]["reason"] == reason
+            assert checks[name]["exit_code"] is None
+            assert not checks[name]["execution_started"]
+        return
+    assert result["status"] == "passed"
     assert tools == [("tach", "check"), ("tach", "check-external")]
+    for name in ("tach", "tach_external"):
+        assert checks[name]["status"] == "passed"
+        assert checks[name]["native_check_input"]["tool_config_ref"] == {
+            "path": declared,
+            "sha256": hashlib.sha256((path / declared).read_bytes()).hexdigest(),
+        }
 
 
 def test_tach_external_failure_is_independent_of_tach_check(repo):

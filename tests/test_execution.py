@@ -3132,15 +3132,24 @@ def test_execute_pr_merge_refuses_feature_head(repo):
     run(path, "add", "-A")
     run(path, "commit", "-q", "-m", "feature")
     feature = run(path, "rev-parse", "HEAD").strip()
-    merged = selection.changeset(path, base=base, head=feature, mode="pr")
+    # Advance base on a disjoint file so base_tip, feature, and merge_tree are all distinct!
+    run(path, "checkout", "-q", base)
+    (path / "docs").mkdir(exist_ok=True)
+    (path / "docs/base_advance.md").write_text("# base advance\n", encoding="utf-8")
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", "base advance")
+    base_tip = run(path, "rev-parse", "HEAD").strip()
+    run(path, "checkout", "-q", feature)
+    merged = selection.changeset(path, base=base_tip, head=feature, mode="pr")
     if not merged.complete or not merged.merge_tree:
         pytest.skip("git merge-tree unavailable")
-    if merged.merge_tree == selection._tree_of(path, "HEAD"):
-        pytest.skip("merge tree equals feature HEAD tree")
+    base_tree = selection._tree_of(path, base_tip)
+    feature_tree = selection._tree_of(path, feature)
+    assert len({base_tree, feature_tree, merged.merge_tree}) == 3
     value = plan(
         ["tests.test_pkg"],
         git={
-            "base_ref": base,
+            "base_ref": base_tip,
             "head_ref": feature,
             "base_commit": merged.base_commit,
             "head_commit": feature,
@@ -3495,7 +3504,7 @@ def test_tach_external_unauthorized_failure_is_preserved_with_attribution(
         check_scope=[{"name": "tach", "status": "selected"}],
     )
 
-    def fake_hygiene_run(changes, cfg, *, root, runner):
+    def fake_hygiene_run(changes, cfg, *, root, runner, **_kwargs):
         return {
             "status": "failed",
             "checks": [
@@ -3562,6 +3571,33 @@ def test_target_test_gate_blocks_before_container_startup():
     gated_tach["selection"]["requires_tach_check"] = True
     gated_tach["selection"]["tach_graph_validation"] = {"status": "not_executed"}
     assert execution.target_test_gate(gated_tach) == ("tach_graph_unvalidated", None)
+    contradicted = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
+    contradicted["selection"]["requires_tach_check"] = True
+    contradicted["selection"]["tach_graph_validation"] = {
+        "status": "passed",
+        "exit_code": 127,
+    }
+    assert execution.target_test_gate(contradicted) == ("tach_graph_unvalidated", None)
+    admitted = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
+    admitted["selection"]["requires_tach_check"] = True
+    admitted["selection"]["tach_graph_validation"] = {
+        "status": "passed",
+        "exit_code": 0,
+    }
+    assert execution.target_test_gate(admitted) is None
+    typed = {
+        "producer_ref": {"kind": "check", "name": "tach"},
+        "consumer_ref": {"kind": "tests"},
+        "dependency_kind": "pre_execution_pass",
+        "execution_phase": "pre_execution",
+    }
+    gated_tach["dependency_contract"] = {"schema_version": 2, "edges": [typed]}
+    assert execution.target_test_gate(gated_tach) is None
+    gated_tach["selection"]["coverage_required"] = True
+    assert execution.target_test_gate(gated_tach) == (
+        "coverage_evidence_required",
+        "not_measured",
+    )
 
     gated_cov = plan(["tests.test_pkg"], git={"snapshot": "worktree"})
     gated_cov["selection"]["coverage_required"] = True
@@ -3582,7 +3618,7 @@ def test_target_test_gate_blocks_before_container_startup():
     assert native_section.index(
         "execution.target_test_gate(value)"
     ) < native_section.index("_tests(")
-    assert dag_section.index("execution.target_test_gate(value)") < dag_section.index(
+    assert dag_section.index("execution.target_test_gate(") < dag_section.index(
         "_tests("
     )
 
@@ -3686,11 +3722,12 @@ def test_execution_propagates_code_prefixes_and_blocks_unplanned_tach_external(r
     without_ext["check_scope"] = [
         item for item in without_ext["check_scope"] if item["name"] != "tach_external"
     ]
-    without_ext["selection"]["check_scope"] = [
-        item
-        for item in without_ext["selection"].get("check_scope", [])
-        if item["name"] != "tach_external"
-    ]
+    if "check_scope" in without_ext["selection"]:
+        without_ext["selection"]["check_scope"] = [
+            item
+            for item in without_ext["selection"]["check_scope"]
+            if item["name"] != "tach_external"
+        ]
     if "expected_checks" in without_ext:
         without_ext["expected_checks"]["checks"] = [
             item
@@ -5940,7 +5977,9 @@ def test_gitfree_export_retains_unverified_members_and_refuses_forged_deletions(
                     "sha256": hashlib.sha256(hyg_path.read_bytes()).hexdigest(),
                 }
             },
-            "check_scope": [{"name": "whitespace", "inputs": list(changed)}],
+            "check_scope": [
+                {"name": "whitespace", "status": "selected", "inputs": list(changed)}
+            ],
             "expected_checks": {"checks": [entry]},
         }
 

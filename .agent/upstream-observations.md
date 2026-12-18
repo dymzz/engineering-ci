@@ -1,5 +1,10 @@
 # 上游库使用观察
 
+## Tach 0.35.3 的 Map 配置回退
+
+- 在同一个 Windows 验证目录内，配置项 `exact` 给出字符串时，原生解析失败。`tach map` 仍以默认配置在同一目录输出空图并退出 0，`tach check` 和 `tach check-external` 均退出 1。
+- ECI 的受检 Map 复用原生解析和 Map 函数，直接交接解析成功的配置对象。有效配置下的依赖违规仍由独立 Check 判断。[锁定版解析](https://github.com/tach-org/tach/blob/v0.35.3/python/tach/parsing/config.py#L77-L99) · [#193 原生证据](../docs/verification/plan-dependencies/pr-193/review-6319885967.zip)
+
 ## Windows ProcessContainer：原生 Lefthook 的 MSYS 子进程启动失败
 
 - 在 Windows 执行 #175 的原生 `git commit` 时，Lefthook 已进入 `pre-commit`，其

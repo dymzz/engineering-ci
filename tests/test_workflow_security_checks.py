@@ -171,22 +171,24 @@ reason = "shell scripts"
         'source_roots = ["src"]\n[[modules]]\npath = "src"\ndepends_on = []\n',
         encoding="utf-8",
     )
-    for rel, content in (workflows or {}).items():
-        target = repo / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8", newline="\n")
-    for rel, content in (shells or {}).items():
-        target = repo / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Write LF line endings so ShellCheck never trips on CRLF SC1017 on Windows.
-        target.write_text(content, encoding="utf-8", newline="\n")
-
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "config", "user.name", "ECI Test")
     _git(repo, "config", "core.autocrlf", "false")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "initial")
+    _git(repo, "commit", "-q", "-m", "base")
+    if workflows or shells:
+        for rel, content in (workflows or {}).items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="\n")
+        for rel, content in (shells or {}).items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Write LF line endings so ShellCheck never trips on CRLF SC1017 on Windows.
+            target.write_text(content, encoding="utf-8", newline="\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "initial")
     head = _git(repo, "rev-parse", "HEAD").strip()
     return repo, head
 
@@ -206,11 +208,29 @@ def _build_plan_and_expected(
     hyg_cfg = hygiene.load_config(hyg_path)
     head_tree = _git(repo, "rev-parse", "HEAD^{tree}").strip()
     head_commit = _git(repo, "rev-parse", "HEAD").strip()
+    base_commit = None
+    if with_baseline:
+        if snapshot == "commit" and changed:
+            parent_probe = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD~1"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            base_commit = (
+                parent_probe.stdout.strip()
+                if parent_probe.returncode == 0
+                else head_commit
+            )
+        else:
+            base_commit = head_commit
     changeset = selection.ChangeSet(
         root=repo,
         base_ref="origin/main",
         head_ref="HEAD",
-        base_commit=head_commit if with_baseline else None,
+        base_commit=base_commit,
         head_commit=head_commit,
         tree=head_tree,
         paths=tuple(changed),
@@ -1561,8 +1581,8 @@ def test_profile_to_native_result_to_expected_strict_binding(tmp_path):
     # evaluate_expected_satisfaction & #104 reconcile_expected_results.
     repo, _ = _init_repo(
         tmp_path / "verified",
-        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
-        shells={"scripts/ok.sh": '#!/bin/sh\necho "clean"\n'},
+        workflows={},
+        shells={},
     )
     declared = [
         "whitespace",
@@ -1607,6 +1627,16 @@ declared_checks = {json.dumps(declared)}
     )
     _git(repo, "add", "ci-selection.toml")
     _git(repo, "commit", "-q", "-m", "bind effective profile policy")
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github/workflows/ci.yml").write_text(
+        CLEAN_ZIZMOR_WORKFLOW, encoding="utf-8", newline="\n"
+    )
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts/ok.sh").write_text(
+        '#!/bin/sh\necho "clean"\n', encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", ".github/workflows/ci.yml", "scripts/ok.sh")
+    _git(repo, "commit", "-q", "-m", "add workflow and shell targets")
 
     plan_v2, exp_v2 = _build_plan_and_expected(
         repo,

@@ -69,18 +69,18 @@ argv = ["python", "-m", "your_wheel_smoke"]
 
 ## Engineering CI project adoption
 
-The root `tach.toml` describes imports in the shipped `src/engineering_ci`
-package. Tach 0.35.3 generates the dependency lists with `tach sync` and
-validates them with `tach check --exact`. Register new Python module paths in
-the graph when they are added. Existing cycles are part of the observed graph.
-Cycle removal and dependency bans are tracked by #162 B1.
+The root `tach.toml` configures `src`, `tests` and `.dagger/src` for the
+Tach 0.35.3 file map. Selection follows native reverse import edges from
+that map. `tach sync` and `tach check --exact` maintain the separately
+declared module constraints for `src/engineering_ci`.
 
-`ci-selection.toml` records test consumers for the audited module groups,
-shared fixtures and test helpers. Strict reverse-closure selection escalates
-when any impacted module lacks a mapping. Review non-import consumers alongside the graph when
-extending mappings. String-based entry points, Dagger sources, configuration
-and fixtures can affect tests through paths that Tach cannot observe. Global
-inputs, shared pytest setup and unknown paths retain conservative escalation.
+`ci-selection.toml` records test consumers for audited module groups and
+shared fixtures. Test-to-test imports discovered by Tach feed the same
+reverse closure. A test that appears only as a dependent still participates
+in the map. Selection escalates when an adopted test path lacks native
+coverage or an impacted module lacks a required mapping. String-based
+entry points, runtime loading, fixture resources and shared pytest setup
+can affect tests independently of import edges.
 
 This project adoption is the first #162 A2 slice after #165 was closed. It uses
 the existing explicit Host Selection and Dagger Tach entry points. Default
@@ -102,10 +102,9 @@ for the native commands and the bound Plan query.
   same snapshot as a commit.
 - A missing base/head or failed diff produces `complete: false`. Selection then
   escalates and never reports zero changes.
-- Push/PR event objects and simulated merge trees are not implemented in this
-  slice; callers must pass explicit commits they actually hold.
-- Paths from NUL-separated Git reports are preserved exactly (backslashes are
-  normalised only); leading spaces are not stripped.
+- Push and PR comparisons use their respective Git snapshot modes below.
+- Comparison preserves logical paths from NUL-separated Git reports, including
+  literal backslashes on POSIX and names that Git would quote in text output.
 
 ### Snapshot modes and execution binding
 
@@ -131,6 +130,50 @@ byte comparison `not_requested`. `PlanExecution.enforce` interprets the native
 verdict. A Git Hook using that result as a check of the captured Index also
 requires an independently verified byte binding and same-Invocation
 reconciliation. Evidence admission is a separate #63 decision.
+
+Independent verification of an automatic Plan reads the same Git comparison
+again and replays its RefDecision against the bound Selection configuration.
+The replay checks the test targets, full or escalated mode, Check scope,
+dependency edges and prerequisite actions. A targeted decision that uses a
+native impact graph must match a new Tach observation. Full inventory and
+graph-free decisions use the same replay without a native Map. The immutable
+replay uses one materialized Git Tree for the graph and policy inputs. In a Windows
+checkout, the config hash still identifies the observed bytes. The existing
+config-text comparison also reconciles those bytes with the Git blob after
+line-ending conversion. A Bundle reader can bind the comparison to supplied
+expected base, head and tree values. The top-level verification result
+describes the independent decision, including any Ref handoff. The
+`tach_graph_verification` component describes whether Tach was independently
+observed. Full, no-work and Check-only Plans can carry graph diagnostics
+without re-running Map for a graph-free decision. Historical graph-only
+replay verifies the graph component while the decision stays unverified.
+
+For a multi-Ref Plan, an accessible Git object database supplies each push
+comparison. Replay checks the actual before/after relation, target Tree,
+changed paths and deletions before evaluating the Ref and aggregate scope.
+A materialized target directory can establish the content, configuration,
+inventory and replay against the declared changes. Its Git comparison axis
+remains unverifiable when the comparison objects are unavailable.
+
+The Plan projects the configured framework, source and test roots, coverage,
+and Check prefixes from the same effective Selection configuration. Host
+and Dagger use the projected source root when launching pytest. Dagger also
+checks the repo-bound projection against the exported Source before tests.
+Independent replay compares the projection with the actual bound configuration
+even when a partial declaration omits its normalized model.
+
+In a worktree, native Tach and test discovery share an observed member set.
+Test discovery includes eligible files under the configured test directory
+even if a Tach exclusion removes them from the import map. Public impact and
+scope evaluation reuse a live observation while its Source and test inventory
+match. A fixed Git Tree can reuse its bound observation.
+
+A typed Tach PASS edge is satisfied by the producer's actual result in
+the Host or Dagger dependency graph. Dagger Plan checks pass their bound Source
+and generated files into the pinned Tach runner. The standalone Tach check
+binds its own Source. An explicit `select --validate-tach`
+still records its native Check result. Older Plans may require a prevalidated
+result through the historical gate when no typed Tach edge supplies it.
 
 Selection Plans carry `git.source_tree_id_version` for the directory content
 identity. Version 2 binds each member's kind, length-framed path, byte length
