@@ -46,12 +46,15 @@ def test_tach_map_original_stays_inside_src():
         "tests/test_reconciliation.py",
         ".dagger/src/engineering_ci_module/main.py",
     }.isdisjoint(keys)
-    selection_key = next(
-        key for key in raw if norm(key) == "src/engineering_ci/selection.py"
-    )
-    dependents = [norm(item) for item in raw[selection_key]]
-    assert dependents
-    assert all(item.startswith("src/engineering_ci/") for item in dependents)
+    graph = {
+        norm(path): {norm(item) for item in imports} for path, imports in raw.items()
+    }
+    selection_path = "src/engineering_ci/selection.py"
+    direct_importers = {
+        path for path, imports in graph.items() if selection_path in imports
+    }
+    assert "src/engineering_ci/hook_checks.py" in direct_importers
+    assert "src/engineering_ci/_io.py" in graph[selection_path] - direct_importers
 
 
 def test_release_publishing_does_not_import_the_dagger_module():

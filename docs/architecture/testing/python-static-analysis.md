@@ -106,20 +106,24 @@ directory that contains only the entrypoint, its sibling module and that
 requirements file, then runs deptry there. A same-named path in the candidate
 is not part of that directory. A comment that names a package is not a declaration.
 
-`tach` runs the existing pinned `tach check` once. `tach map` at that same
-0.35.3 pin, with `source_roots = ["src"]`, is stored at
-`docs/verification/tach-0.35.3/dependency-map.json`: 62 `src` files, no
-`tests/` or `.dagger/` key. Closures for `tests/_git_repo.py`,
-`tests/test_reconciliation.py` and `.dagger/src/engineering_ci_module/main.py`
-return `File not found in dependent map`. The `selection.py` dependent closure
-stays inside `src/engineering_ci`. That map is the production module graph. `engineering-ci select` and the
-hook plan call locked `tach map` and walk the file reverse index.
-`tach.toml` `depends_on` stays the architecture check; it is not the impact
-graph once native observation is on. A test file absent from the map
-escalates (`Native Tach graph does not cover test imports`). A test helper
-absent from the map stays an unmapped path and escalates. Recorded direct
-imports stay only for paths the map does not contain. If `tach map` fails,
-selection escalates instead of using the declared module edges as a file graph.
+`tach` runs the existing pinned `tach check` once. The [Tach 0.35.3
+dependency map](../../verification/tach-0.35.3/dependency-map.json) records 62
+production files under `src`. Its entries point from a file to its imports.
+For `selection.py`, nine files directly import it, and native
+`tach map --direction dependents --closure src/engineering_ci/selection.py`
+reports 23 members including the input file. The standalone graph leaves
+`tests/_git_repo.py` and `tests/test_reconciliation.py` outside that scope.
+The existing Selection policy escalates those shared paths. The source-bound
+native graph and replay are owned by [#184](https://github.com/dymzz/engineering-ci/issues/184)
+and used in the joint candidate. This checkout retains the existing declared
+module selection for its standalone comparison.
+
+The standalone Windows evidence covers 21 targeted tests, the locked static
+tools and the native offline link Check. Its manifest binds the tested code
+diff to `b6bccb9`. The local joint observations bind to tree `d40972c` and
+cover Source-bound two-Ref and Index selection and the negative Dagger link
+Check. [Native evidence](../../verification/pr-195/windows-static-selection-20261219.zip) · [Review 6391123731](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6391123731)
+
 Root `ci-hygiene.toml` selects whitespace and forwarding for commit hooks.
 The selection-app fixture also selects docs, vulture, and tach so the host
 functions can be tested. Verify and `python-ci` run the pinned Dagger
