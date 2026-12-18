@@ -9467,3 +9467,425 @@ def test_round232_p2_repo_effective_profile_checkout_independence(tmp_path, caps
     assert ext_unavail["reason"] == "effective_profile_unavailable"
     assert ext_unavail["per_ref_handoff"]["axes"]["git_comparison"] == "verified"
     assert ext_unavail["per_ref_handoff"]["axes"]["projection_replay"] == "unverifiable"
+
+
+def test_round233_p2_multi_ref_delete_effective_profile_binding(tmp_path, capsys):
+    """A5 P2 counterexamples for multi-ref delete-only & mixed update+delete EffectiveProfile:
+
+    1. Delete-only multi-ref with update-only or wrong-Ref disk Profile MUST reject the
+       entire Plan (effective_profile_event_mismatch).
+    2. Delete-only multi-ref with valid delete disk Profile succeeds & verifies, rejects
+       tampering (legacy ref_deleted binding / update-only forgery even with root=None /
+       disk modification), and degrades honestly to effective_profile_unavailable when
+       the disk file is removed.
+    3. Delete-only multi-ref with partial-coverage disk Profile verifies covered Ref 1
+       while failing closed on uncovered Ref 2 (status=unknown, effective_profile_event_mismatch).
+    4. Mixed update + delete multi-ref: delete Ref NEVER inherits update Ref's Profile;
+       fails closed (status=unknown) when disk Profile is update-only or missing, verifies
+       when disk Profile covers delete + target Ref, degrades to effective_profile_unavailable
+       when verified disk Profile is removed, and rejects forged inheritance on all facades.
+    5. Single-ref push delete retains valid disk/event Profile semantics and rejects mismatch.
+    """
+    import io
+
+    from engineering_ci.planning import verification as planning_verification
+
+    repo = tmp_path / "r233_del_repo"
+    _init_dual_module_ab_repo(
+        repo,
+        checks=("whitespace", "docs"),
+        extra_top_toml='ignored_files = ["ci-effective-profile.json"]\n',
+    )
+    base_head = _git(repo, "rev-parse", "HEAD").strip()
+    zero = "0" * 40
+    prof_path = repo / "ci-effective-profile.json"
+
+    # Branch ref_a: valid target-tree update-only Profile targeting ONLY refs/heads/ref_a
+    _git(repo, "checkout", "-qb", "ref_a", base_head)
+    prof_update_a = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/ref_a",
+        profile_revision="ref-a-update-only",
+        required_obligations=[
+            {"obligation_ref": "ob.ws", "kind": "check", "check_names": ["whitespace"]}
+        ],
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_update_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 7\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref A update-only profile")
+    ref_a_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Two old branches to delete
+    _git(repo, "checkout", "-qb", "old1", base_head)
+    old1_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-qb", "old2", base_head)
+    old2_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", base_head)
+
+    def _run_multi_json(stdin_text: str) -> tuple[int, str, str]:
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO(stdin_text)
+        try:
+            try:
+                rc = selection.main(
+                    [
+                        "--root",
+                        str(repo),
+                        "--mode",
+                        "multi",
+                        "--stdin",
+                        "--effective-profile",
+                        "ci-effective-profile.json",
+                        "--json",
+                    ]
+                )
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else 1
+        finally:
+            sys.stdin = old_stdin
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err
+
+    del_only_stdin = (
+        f"refs/heads/old1 {zero} refs/heads/old1 {old1_head}\n"
+        f"refs/heads/old2 {zero} refs/heads/old2 {old2_head}\n"
+    )
+    mixed_stdin = (
+        f"refs/heads/ref_a {ref_a_head} refs/heads/ref_a {base_head}\n"
+        f"refs/heads/old1 {zero} refs/heads/old1 {old1_head}\n"
+    )
+
+    # 1. Delete-only multi-ref with update-only disk Profile -> MUST reject entire Plan!
+    prof_path.write_text(
+        json.dumps(prof_update_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc, _, err = _run_multi_json(del_only_stdin)
+    assert rc == 1
+    assert "effective_profile_event_mismatch" in err
+
+    # Delete-only multi-ref with delete Profile targeting WRONG Ref -> MUST reject!
+    prof_del_other = _sample_profile(
+        context="push",
+        action="delete",
+        target="refs/heads/other",
+        profile_revision="del-other-only",
+        required_obligations=[],
+        declared_checks=[],
+    )
+    prof_path.write_text(
+        json.dumps(prof_del_other, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc, _, err = _run_multi_json(del_only_stdin)
+    assert rc == 1
+    assert "effective_profile_event_mismatch" in err
+
+    # 2. Delete-only multi-ref with valid delete disk Profile covering both old1 & old2
+    prof_del_all = _sample_profile(
+        context="push",
+        action="delete",
+        target="refs/heads/*",
+        targets=["refs/heads/old1", "refs/heads/old2"],
+        profile_revision="del-all-valid",
+        required_obligations=[],
+        declared_checks=[],
+    )
+    del_all_bytes = (json.dumps(prof_del_all, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    prof_path.write_bytes(del_all_bytes)
+    rc, out, err = _run_multi_json(del_only_stdin)
+    assert rc == 0, err
+    del_plan = json.loads(out)
+    for pr in del_plan["expected_checks"]["per_ref"]:
+        assert pr["profile_revision"] == "del-all-valid"
+        assert pr["profile_binding"]["status"] == "verified"
+        assert pr["profile_binding"]["binding_source"] == "ref_deleted_disk"
+    assert (
+        planning_verification.verify_plan_projection(del_plan, root=repo)["status"]
+        == "verified"
+    )
+    assert (
+        planning_verification.verify_per_ref_source_handoff(del_plan, root=repo)[
+            "status"
+        ]
+        == "verified"
+    )
+
+    # Forged delete-only Plan using legacy status="ref_deleted" binding -> REJECTED everywhere!
+    forged_legacy = json.loads(json.dumps(del_plan))
+    forged_legacy["expected_checks"]["per_ref"][0]["profile_binding"] = {
+        "status": "ref_deleted",
+        "policy_scope": "repo_target_tree",
+        "path": "ci-effective-profile.json",
+    }
+    with pytest.raises(
+        plan_contract.PlanError, match="effective_profile_input_mismatch"
+    ):
+        plan_contract.validate(forged_legacy)
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_plan_projection(forged_legacy, root=repo)
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_per_ref_source_handoff(forged_legacy, root=repo)
+
+    # Forged delete-only Plan embedding update-only Profile -> REJECTED even structure-only (root=None)!
+    forged_upd = json.loads(json.dumps(del_plan))
+    forged_upd["expected_checks"]["effective_profile"] = prof_update_a
+    forged_upd["inputs"]["effective_profile"]["effective_profile_ref"]["sha256"] = (
+        prof_update_a["profile_sha256"]
+    )
+    forged_upd["inputs"]["effective_profile"]["profile_sha256"] = prof_update_a[
+        "profile_sha256"
+    ]
+    forged_upd["inputs"]["effective_profile"]["profile_revision"] = "ref-a-update-only"
+    forged_upd["generator"]["effective_profile_sha256"] = prof_update_a[
+        "profile_sha256"
+    ]
+    with pytest.raises(
+        plan_contract.PlanError, match="effective_profile_event_mismatch"
+    ):
+        plan_contract.validate(forged_upd)
+
+    # Disk tampered to update-only -> REJECTED with effective_profile_input_mismatch!
+    prof_path.write_text(
+        json.dumps(prof_update_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_plan_projection(del_plan, root=repo)
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_per_ref_source_handoff(del_plan, root=repo)
+
+    # Disk removed -> degrades honestly to effective_profile_unavailable!
+    prof_path.unlink()
+    del_unavail = planning_verification.verify_plan_projection(del_plan, root=repo)
+    del_ho_unavail = planning_verification.verify_per_ref_source_handoff(
+        del_plan, root=repo
+    )
+    assert del_unavail["status"] == "unknown"
+    assert del_unavail["reason"] == "effective_profile_unavailable"
+    for res in (del_ho_unavail, del_unavail["per_ref_handoff"]):
+        assert res["status"] == "unknown"
+        assert res["reason"] == "effective_profile_unavailable"
+        assert res["axes"]["git_comparison"] == "verified"
+        assert res["axes"]["projection_replay"] == "unverifiable"
+    prof_path.write_bytes(del_all_bytes)
+    assert (
+        planning_verification.verify_plan_projection(del_plan, root=repo)["status"]
+        == "verified"
+    )
+
+    # 3. Delete-only partial coverage (covers old1 only, NOT old2) -> old1 verified, old2 unknown!
+    prof_del_old1 = _sample_profile(
+        context="push",
+        action="delete",
+        target="refs/heads/old1",
+        profile_revision="del-old1-only",
+        required_obligations=[],
+        declared_checks=[],
+    )
+    prof_path.write_text(
+        json.dumps(prof_del_old1, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc, out, err = _run_multi_json(del_only_stdin)
+    assert rc == 0, err
+    part_del_plan = json.loads(out)
+    assert part_del_plan["expected_checks"]["status"] != "complete"
+    pr0, pr1 = part_del_plan["expected_checks"]["per_ref"]
+    assert pr0["profile_binding"]["status"] == "verified"
+    assert pr0["profile_revision"] == "del-old1-only"
+    assert pr1["status"] == "unknown"
+    assert pr1["profile_binding"]["status"] == "invalid"
+    assert pr1["profile_binding"]["reason"] == "effective_profile_event_mismatch"
+    assert (
+        planning_verification.verify_plan_projection(part_del_plan, root=repo)["status"]
+        == "verified"
+    )
+
+    # 4a. Mixed update + delete with update-only disk Profile -> delete Ref fails closed (never inherits)!
+    prof_path.write_text(
+        json.dumps(prof_update_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc, out, err = _run_multi_json(mixed_stdin)
+    assert rc == 0, err
+    mixed_bad_disk = json.loads(out)
+    assert mixed_bad_disk["expected_checks"]["status"] != "complete"
+    m_upd, m_del = mixed_bad_disk["expected_checks"]["per_ref"]
+    assert m_upd["profile_binding"]["status"] == "verified"
+    assert m_upd["profile_revision"] == "ref-a-update-only"
+    assert m_del["status"] == "unknown"
+    assert m_del["profile_binding"]["status"] == "invalid"
+    assert m_del["profile_binding"]["binding_source"] == "ref_deleted_disk"
+    assert m_del["profile_binding"]["reason"] == "effective_profile_event_mismatch"
+    assert "profile_revision" not in m_del
+    assert (
+        planning_verification.verify_plan_projection(mixed_bad_disk, root=repo)[
+            "status"
+        ]
+        == "verified"
+    )
+    # Forging mixed Plan so delete Ref inherits update Ref's Profile -> REJECTED!
+    forged_mixed = json.loads(json.dumps(mixed_bad_disk))
+    forged_mixed["expected_checks"]["per_ref"][1].pop("profile_binding", None)
+    forged_mixed["expected_checks"]["per_ref"][1]["status"] = "partial"
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_plan_projection(forged_mixed, root=repo)
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_per_ref_source_handoff(forged_mixed, root=repo)
+
+    # 4b. Mixed update + delete with checkout MISSING disk file -> update Ref verified, delete Ref unknown/missing!
+    prof_path.unlink()
+    rc, out, err = _run_multi_json(mixed_stdin)
+    assert rc == 0, err
+    mixed_missing = json.loads(out)
+    m_upd_m, m_del_m = mixed_missing["expected_checks"]["per_ref"]
+    assert m_upd_m["profile_binding"]["status"] == "verified"
+    assert m_del_m["status"] == "unknown"
+    assert m_del_m["profile_binding"]["status"] == "missing"
+    assert m_del_m["profile_binding"]["binding_source"] == "ref_deleted_disk"
+    assert (
+        planning_verification.verify_plan_projection(mixed_missing, root=repo)["status"]
+        == "verified"
+    )
+
+    # 4c. Mixed update + delete with valid delete disk Profile -> BOTH verified; disk removed -> unavailable!
+    del_old1_bytes = (
+        json.dumps(prof_del_old1, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    prof_path.write_bytes(del_old1_bytes)
+    rc, out, err = _run_multi_json(mixed_stdin)
+    assert rc == 0, err
+    mixed_ok = json.loads(out)
+    m_upd_ok, m_del_ok = mixed_ok["expected_checks"]["per_ref"]
+    assert m_upd_ok["profile_revision"] == "ref-a-update-only"
+    assert m_upd_ok["profile_binding"]["status"] == "verified"
+    assert m_del_ok["profile_revision"] == "del-old1-only"
+    assert m_del_ok["profile_binding"]["status"] == "verified"
+    assert m_del_ok["profile_binding"]["binding_source"] == "ref_deleted_disk"
+    assert (
+        planning_verification.verify_plan_projection(mixed_ok, root=repo)["status"]
+        == "verified"
+    )
+    assert (
+        planning_verification.verify_per_ref_source_handoff(mixed_ok, root=repo)[
+            "status"
+        ]
+        == "verified"
+    )
+    delete_first_stdin = "".join(reversed(mixed_stdin.splitlines(keepends=True)))
+    rc, out, err = _run_multi_json(delete_first_stdin)
+    assert rc == 0, err
+    mixed_delete_first = json.loads(out)
+    assert (
+        planning_verification.verify_plan_projection(mixed_delete_first, root=repo)[
+            "status"
+        ]
+        == "verified"
+    )
+    # Remove disk Profile -> mixed Plan degrades honestly to effective_profile_unavailable!
+    prof_path.unlink()
+    for mixed_plan in (mixed_ok, mixed_delete_first):
+        mixed_unavail = planning_verification.verify_plan_projection(
+            mixed_plan, root=repo
+        )
+        assert mixed_unavail["status"] == "unknown"
+        assert mixed_unavail["reason"] == "effective_profile_unavailable"
+        assert mixed_unavail["per_ref_handoff"]["axes"]["git_comparison"] == "verified"
+        assert (
+            mixed_unavail["per_ref_handoff"]["axes"]["projection_replay"]
+            == "unverifiable"
+        )
+    wrong_digest = json.loads(json.dumps(mixed_delete_first))
+    wrong_digest["inputs"]["effective_profile"]["sha256"] = "a" * 64
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_plan_projection(wrong_digest, root=repo)
+    # Tamper disk Profile to update-only -> REJECTED!
+    prof_path.write_text(
+        json.dumps(prof_update_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    for mixed_plan in (mixed_ok, mixed_delete_first):
+        with pytest.raises(
+            planning_verification.PlanVerificationError,
+            match="effective_profile_input_mismatch",
+        ):
+            planning_verification.verify_plan_projection(mixed_plan, root=repo)
+
+    # 5. Single-ref push delete controls: valid delete disk Profile passes; update-only rejects!
+    cfg_r = selection.load_config(repo / "ci-selection.toml")
+    sd_cs = selection.changeset(
+        repo,
+        base=old1_head,
+        before=old1_head,
+        after=zero,
+        mode="push",
+        local_ref="refs/heads/old1",
+        remote_ref="refs/heads/old1",
+    )
+    prof_path.write_bytes(del_old1_bytes)
+    sd_plan = selection.plan(
+        selection.select(sd_cs, cfg_r, root=repo),
+        config=cfg_r,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path=prof_path,
+    )
+    assert sd_plan["inputs"]["effective_profile"]["profile_revision"] == "del-old1-only"
+    assert (
+        planning_verification.verify_plan_projection(sd_plan, root=repo)["status"]
+        == "verified"
+    )
+    prof_path.write_text(
+        json.dumps(prof_update_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(
+        expected_checks.ExpectedError, match="effective_profile_event_mismatch"
+    ):
+        selection.plan(
+            selection.select(sd_cs, cfg_r, root=repo),
+            config=cfg_r,
+            config_path=repo / "ci-selection.toml",
+            root=repo,
+            effective_profile_path=prof_path,
+        )

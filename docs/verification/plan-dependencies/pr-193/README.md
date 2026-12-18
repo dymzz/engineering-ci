@@ -1,5 +1,11 @@
 # #193 原生影响图与 Plan 复验
 
+## 多 Ref 删除与更新混合推送的 Profile 回放
+
+在 `cf58b3347b7956c6c9462a511a6d3cf28e80258a` 上继续验证 [#184](https://github.com/dymzz/engineering-ci/issues/184) 的 R1.2/R2.2 和 [复审 6406173121](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6406173121) 的目标树绑定问题。更新 Ref 使用其目标 Git Tree 的 Profile，删除 Ref 按已绑定的磁盘 Profile 核对。混合推送中，代表 Profile 随后缺失时保留 Git 比对事实，将投影回放标为证据不足。可见内容不符或伪造摘要仍拒绝。
+
+[Windows 原生验证原件](windows-profile-replay-20261219T032434-6606ac08.zip) 包含同次 pytest 的 JUnit、ReportLog、metadata 和 summary，以及锁定 Pyright 的原始 JSON。退出均为 `0`。pytest 选中并完成 14 项，覆盖两种 Ref 顺序、缺失和错摘要对照及 CI 空差分。Pyright 1.1.414 分析 24 个文件，零错误、零警告。该次验证是实现者自审。以 `cf58b33` 为基线的受检 `src` / `tests` 二进制差分 SHA-256 为 `c1c241f61e8cc846e1c7c3f626c4728ee97ee51a4666a79608c8ae395f55eaab`。独立复审和 PR 检查以提交后的实际远端候选为准。
+
 ## 复审 6406173121
 
 本轮在基线 `46733bbb0a1fc945513ab6f23b38cf3f8027c51b`（Tree `4921843fdea4a29f90573fce867f85725d26c424`）上针对 [复审 6406173121](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6406173121) 剩余的 1 项 P2、1 项 P3 与 R7.4 端到端验收完成收口（仅限 `#193`，不触碰 `#195`、不合并 PR、不新增大型 ZIP）：

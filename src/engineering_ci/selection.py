@@ -491,25 +491,29 @@ def plan(
             first_valid_prof: dict[str, Any] | None = None
             first_valid_binding: dict[str, Any] | None = None
             first_error_reason: str | None = None
-            has_non_delete_ref = False
             for ref in selection.changeset.references:
                 if isinstance(ref, dict) and ref.get("ref_action") == "delete":
-                    per_ref_effective_profiles.append(
-                        (
-                            None,
-                            {
-                                "status": "ref_deleted",
-                                "policy_scope": "repo_target_tree",
-                                "path": prof_rel,
-                            },
+                    obs_prof, obs_binding = (
+                        planning_scope.observe_effective_profile_for_delete_ref(
+                            root,
+                            prof_rel,
+                            ref,
+                            error_type=expected_checks.ExpectedError,
                         )
                     )
+                    per_ref_effective_profiles.append((obs_prof, obs_binding))
+                    if obs_prof is not None and first_valid_prof is None:
+                        first_valid_prof = obs_prof
+                        first_valid_binding = obs_binding
+                    elif obs_prof is None and first_error_reason is None:
+                        first_error_reason = str(
+                            obs_binding.get("reason") or "effective_profile_missing"
+                        )
                 elif (
                     isinstance(ref, dict)
                     and isinstance(ref.get("tree"), str)
                     and ref["tree"]
                 ):
-                    has_non_delete_ref = True
                     obs_prof, obs_binding = (
                         planning_scope.observe_effective_profile_for_tree(
                             root,
@@ -528,7 +532,6 @@ def plan(
                             obs_binding.get("reason") or "effective_profile_missing"
                         )
                 else:
-                    has_non_delete_ref = True
                     per_ref_effective_profiles.append(
                         (
                             None,
@@ -545,10 +548,6 @@ def plan(
             if first_valid_prof is not None and first_valid_binding is not None:
                 loaded_profile = first_valid_prof
                 profile_raw_sha = first_valid_binding.get("sha256")
-            elif not has_non_delete_ref:
-                loaded_profile = expected_checks.load_effective_profile(
-                    resolved_profile_path
-                )
             else:
                 raise expected_checks.ExpectedError(
                     first_error_reason or "effective_profile_missing"
@@ -865,13 +864,11 @@ def plan(
         for ref in selection.changeset.references:
             if isinstance(ref, dict) and ref.get("ref_action") == "delete":
                 per_ref_effective_profiles.append(
-                    (
-                        None,
-                        {
-                            "status": "ref_deleted",
-                            "policy_scope": "repo_target_tree",
-                            "path": prof_rel,
-                        },
+                    planning_scope.observe_effective_profile_for_delete_ref(
+                        root,
+                        prof_rel,
+                        ref,
+                        error_type=expected_checks.ExpectedError,
                     )
                 )
             elif (

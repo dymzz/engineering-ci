@@ -1120,10 +1120,7 @@ def derive_per_ref_projections(
                     independent_approval=independent_approval,
                     error_type=error_type,
                 )
-            elif (
-                isinstance(obs_binding, Mapping)
-                and obs_binding.get("status") != "ref_deleted"
-            ):
+            elif isinstance(obs_binding, Mapping):
                 ref_profile = None
                 ref_profile_ref = None
                 ref_profile_source = None
@@ -1508,6 +1505,22 @@ def derive_expected_checks(
         parsed_profile = planning_scope.parse_effective_profile(
             effective_profile, git=container_git, error_type=error_type
         )
+        if container_git is None and changeset.snapshot == "multi":
+            refs_for_check = list(changeset.references or ())
+            any_ref_covered = False
+            for ref in refs_for_check:
+                if not isinstance(ref, Mapping):
+                    continue
+                try:
+                    planning_scope.match_per_ref_profile_event(
+                        effective_profile, ref, error_type=error_type
+                    )
+                    any_ref_covered = True
+                    break
+                except ValueError:
+                    continue
+            if not any_ref_covered:
+                raise error_type("effective_profile_event_mismatch")
         authority_proven = planning_scope.verify_profile_authority(
             effective_profile,
             selection_rule=sel_rule,

@@ -594,15 +594,13 @@ def _observe_per_ref_effective_profile(
     if prof_rel is None:
         return False, None, None
     if plan_ref.get("ref_action") == "delete":
-        return (
-            True,
-            None,
-            {
-                "status": "ref_deleted",
-                "policy_scope": "repo_target_tree",
-                "path": prof_rel,
-            },
+        disk_root = odb_root or fallback_root
+        if disk_root is None:
+            return False, None, None
+        obs_prof, obs_binding = planning_scope.observe_effective_profile_for_delete_ref(
+            disk_root, prof_rel, plan_ref, error_type=error_type
         )
+        return True, obs_prof, obs_binding
     ref_tree = plan_ref.get("tree")
     if odb_root is not None and isinstance(ref_tree, str) and ref_tree:
         obs_prof, obs_binding = planning_scope.observe_effective_profile_for_tree(
@@ -620,17 +618,19 @@ def _observe_per_ref_effective_profile(
 def _verify_per_ref_effective_profile_binding(
     proj_ref: Mapping[str, Any],
     *,
+    plan_ref: Mapping[str, Any] | None = None,
     observed_profile: Mapping[str, Any] | None,
     observed_binding: Mapping[str, Any],
     fallback_profile: Mapping[str, Any] | None,
     error_type: type[ValueError],
-) -> None:
-    """Reject stale checkout EffectiveProfile projections against target-tree truth."""
+) -> bool:
+    """Verify per-Ref EffectiveProfile binding; return True if a deleted-Ref disk profile is unavailable."""
     declared_binding = proj_ref.get("profile_binding")
-    if observed_binding.get("status") == "ref_deleted":
-        if declared_binding is not None and declared_binding != observed_binding:
-            raise error_type("effective_profile_input_mismatch")
-        return
+    if (
+        isinstance(declared_binding, Mapping)
+        and declared_binding.get("status") == "ref_deleted"
+    ):
+        raise error_type("effective_profile_input_mismatch")
     if observed_profile is not None:
         declared_sha = proj_ref.get("profile_sha256") or (
             fallback_profile.get("profile_sha256")
@@ -641,6 +641,11 @@ def _verify_per_ref_effective_profile_binding(
             raise error_type("effective_profile_input_mismatch")
         if declared_binding is not None and declared_binding != observed_binding:
             raise error_type("effective_profile_input_mismatch")
+        if (
+            observed_binding.get("binding_source") == "ref_deleted_disk"
+            and declared_binding is None
+        ):
+            raise error_type("effective_profile_input_mismatch")
         if proj_ref.get("profile_ref") is not None and proj_ref.get(
             "profile_ref"
         ) != observed_profile.get("profile_ref"):
@@ -649,13 +654,39 @@ def _verify_per_ref_effective_profile_binding(
             "profile_revision"
         ) != observed_profile.get("profile_revision"):
             raise error_type("effective_profile_input_mismatch")
-        return
+        return False
+    if (
+        observed_binding.get("binding_source") == "ref_deleted_disk"
+        and observed_binding.get("status") == "missing"
+        and isinstance(declared_binding, Mapping)
+        and declared_binding.get("binding_source") == "ref_deleted_disk"
+        and declared_binding.get("path") == observed_binding.get("path")
+        and declared_binding.get("status") in {"verified", "invalid"}
+    ):
+        if (
+            declared_binding.get("status") == "verified"
+            and isinstance(plan_ref, Mapping)
+            and isinstance(fallback_profile, Mapping)
+            and (
+                proj_ref.get("profile_sha256") is None
+                or proj_ref.get("profile_sha256")
+                == fallback_profile.get("profile_sha256")
+            )
+        ):
+            try:
+                planning_scope.match_per_ref_profile_event(
+                    fallback_profile, plan_ref, error_type=error_type
+                )
+            except ValueError:
+                raise error_type("effective_profile_input_mismatch") from None
+        return True
     if (
         not isinstance(declared_binding, Mapping)
         or declared_binding != observed_binding
         or proj_ref.get("status") != "unknown"
     ):
         raise error_type("effective_profile_input_mismatch")
+    return False
 
 
 def _replay_odb_ref_selections(
@@ -676,6 +707,7 @@ def _replay_odb_ref_selections(
     refs = list(obs.effective_refs)
     chosen = plan.get("selection") or {}
     inputs = plan.get("inputs") or {}
+    profile_input = inputs.get("effective_profile")
     recorded = chosen.get("per_ref")
     config_path = (inputs.get("config") or {}).get("path")
 
@@ -705,15 +737,68 @@ def _replay_odb_ref_selections(
             references=tuple(refs),
         )
 
+    expected_block = plan.get("expected_checks")
+    delete_profile_unavailable = False
+    representative_profile_unavailable = False
+    if (
+        isinstance(expected_block, Mapping)
+        and expected_block.get("schema_version") == planning_view.EXPECTED_V2
+        and isinstance(expected_block.get("per_ref"), list)
+        and len(expected_block["per_ref"]) == len(refs)
+    ):
+        fallback_prof = (
+            expected_block.get("effective_profile")
+            if isinstance(expected_block.get("effective_profile"), Mapping)
+            else None
+        )
+        for plan_ref, proj_ref in zip(refs, expected_block["per_ref"], strict=True):
+            if not isinstance(plan_ref, Mapping) or not isinstance(proj_ref, Mapping):
+                continue
+            repo_scoped, obs_prof, obs_binding = _observe_per_ref_effective_profile(
+                inputs,
+                plan_ref,
+                odb_root=Path(root),
+                mat_dir=None,
+                fallback_root=root,
+                error_type=error_type,
+            )
+            if (
+                repo_scoped
+                and obs_binding is not None
+                and _verify_per_ref_effective_profile_binding(
+                    proj_ref,
+                    plan_ref=plan_ref,
+                    observed_profile=obs_prof,
+                    observed_binding=obs_binding,
+                    fallback_profile=fallback_prof,
+                    error_type=error_type,
+                )
+            ):
+                delete_profile_unavailable = True
+                declared_binding = proj_ref.get("profile_binding")
+                if (
+                    isinstance(profile_input, Mapping)
+                    and isinstance(declared_binding, Mapping)
+                    and declared_binding.get("status") == "verified"
+                    and isinstance(declared_binding.get("sha256"), str)
+                    and declared_binding.get("sha256") == profile_input.get("sha256")
+                    and proj_ref.get("profile_sha256")
+                    == profile_input.get("profile_sha256")
+                ):
+                    representative_profile_unavailable = True
+
     profile_changed = _replay_profile_changed(
-        inputs.get("effective_profile"),
+        profile_input,
         root,
         effective_comparison,
         error_type=error_type,
+        unavailable_deleted_profile=representative_profile_unavailable,
     )
+    # A missing representative does not erase the Profile path from the comparison
+    # for Refs that still have their target trees.
     prof_rel = (
-        planning_scope.effective_profile_rel_path(inputs.get("effective_profile"), root)
-        if profile_changed is not None
+        planning_scope.effective_profile_rel_path(profile_input, root)
+        if profile_changed is not None or representative_profile_unavailable
         else None
     )
     per_ref_profile_changed = [
@@ -749,37 +834,8 @@ def _replay_odb_ref_selections(
     if recorded is not None and entries != recorded:
         raise error_type("expected_per_ref_selection_mismatch")
 
-    expected_block = plan.get("expected_checks")
-    if (
-        isinstance(expected_block, Mapping)
-        and expected_block.get("schema_version") == planning_view.EXPECTED_V2
-        and isinstance(expected_block.get("per_ref"), list)
-        and len(expected_block["per_ref"]) == len(refs)
-    ):
-        fallback_prof = (
-            expected_block.get("effective_profile")
-            if isinstance(expected_block.get("effective_profile"), Mapping)
-            else None
-        )
-        for plan_ref, proj_ref in zip(refs, expected_block["per_ref"], strict=True):
-            if not isinstance(plan_ref, Mapping) or not isinstance(proj_ref, Mapping):
-                continue
-            repo_scoped, obs_prof, obs_binding = _observe_per_ref_effective_profile(
-                inputs,
-                plan_ref,
-                odb_root=Path(root),
-                mat_dir=None,
-                fallback_root=root,
-                error_type=error_type,
-            )
-            if repo_scoped and obs_binding is not None:
-                _verify_per_ref_effective_profile_binding(
-                    proj_ref,
-                    observed_profile=obs_prof,
-                    observed_binding=obs_binding,
-                    fallback_profile=fallback_prof,
-                    error_type=error_type,
-                )
+    if delete_profile_unavailable:
+        profile_changed = None
 
     has_non_delete = any(
         isinstance(ref, Mapping) and ref.get("ref_action") != "delete" for ref in refs
@@ -1093,6 +1149,28 @@ def verify_per_ref_source_handoff(
         except planning_scope.SelectionError:
             raise error_type("expected_per_ref_source_unverifiable") from None
         if plan_ref.get("ref_action") == "delete":
+            if expected.get("schema_version") == planning_view.EXPECTED_V2:
+                repo_scoped, obs_prof, obs_binding = _observe_per_ref_effective_profile(
+                    inputs_block,
+                    plan_ref,
+                    odb_root=None,
+                    mat_dir=None,
+                    fallback_root=root,
+                    error_type=error_type,
+                )
+                if repo_scoped and obs_binding is not None:
+                    _verify_per_ref_effective_profile_binding(
+                        proj_ref,
+                        plan_ref=plan_ref,
+                        observed_profile=obs_prof,
+                        observed_binding=obs_binding,
+                        fallback_profile=(
+                            expected.get("effective_profile")
+                            if isinstance(expected.get("effective_profile"), Mapping)
+                            else None
+                        ),
+                        error_type=error_type,
+                    )
             verified_refs.append(idx)
             continue
         non_delete_count += 1
@@ -1157,6 +1235,7 @@ def verify_per_ref_source_handoff(
             if repo_scoped and obs_binding is not None:
                 _verify_per_ref_effective_profile_binding(
                     proj_ref,
+                    plan_ref=plan_ref,
                     observed_profile=obs_prof,
                     observed_binding=obs_binding,
                     fallback_profile=(
@@ -1491,7 +1570,14 @@ def _validate_per_ref(
         active_ref_profile_source = expected.get("profile_source")
         active_ref_authority = authority_proven
         active_ref_binding: Mapping[str, Any] | None = None
+        ref_profile_unavailable = False
         if schema_version == planning_view.EXPECTED_V2 and profile is not None:
+            declared_ref_binding = proj_ref.get("profile_binding")
+            if (
+                isinstance(declared_ref_binding, Mapping)
+                and declared_ref_binding.get("status") == "ref_deleted"
+            ):
+                raise error_type("effective_profile_input_mismatch")
             ref_mat_dir = verified_mats[idx] if idx < len(verified_mats) else None
             repo_scoped, obs_ref_prof, obs_ref_binding = (
                 _observe_per_ref_effective_profile(
@@ -1504,8 +1590,9 @@ def _validate_per_ref(
                 )
             )
             if repo_scoped and obs_ref_binding is not None:
-                _verify_per_ref_effective_profile_binding(
+                ref_profile_unavailable = _verify_per_ref_effective_profile_binding(
                     proj_ref,
+                    plan_ref=plan_ref,
                     observed_profile=obs_ref_prof,
                     observed_binding=obs_ref_binding,
                     fallback_profile=profile,
@@ -1526,51 +1613,95 @@ def _validate_per_ref(
                         error_type=error_type,
                     )
                     active_ref_binding = obs_ref_binding
-                elif obs_ref_binding.get("status") == "ref_deleted":
-                    active_ref_binding = (
-                        obs_ref_binding if "profile_binding" in proj_ref else None
-                    )
+                elif ref_profile_unavailable:
+                    if (
+                        isinstance(declared_ref_binding, Mapping)
+                        and declared_ref_binding.get("status") == "verified"
+                        and (
+                            proj_ref.get("profile_sha256") is None
+                            or proj_ref.get("profile_sha256")
+                            == profile.get("profile_sha256")
+                        )
+                    ):
+                        active_ref_binding = declared_ref_binding
+                        ref_profile_unavailable = False
+                    elif (
+                        isinstance(declared_ref_binding, Mapping)
+                        and declared_ref_binding.get("status") == "invalid"
+                    ):
+                        active_ref_profile = None
+                        active_ref_profile_ref = None
+                        active_ref_profile_source = None
+                        active_ref_authority = False
+                        active_ref_binding = declared_ref_binding
+                        ref_profile_unavailable = False
                 else:
                     active_ref_profile = None
                     active_ref_profile_ref = None
                     active_ref_profile_source = None
                     active_ref_authority = False
                     active_ref_binding = obs_ref_binding
+            elif (
+                isinstance(inputs_block.get("effective_profile"), Mapping)
+                and inputs_block["effective_profile"].get("policy_scope")
+                == "repo_target_tree"
+            ):
+                if isinstance(
+                    declared_ref_binding, Mapping
+                ) and declared_ref_binding.get("status") in {"missing", "invalid"}:
+                    active_ref_profile = None
+                    active_ref_profile_ref = None
+                    active_ref_profile_source = None
+                    active_ref_authority = False
+                    active_ref_binding = declared_ref_binding
+                elif proj_ref.get("profile_sha256") is None or proj_ref.get(
+                    "profile_sha256"
+                ) == profile.get("profile_sha256"):
+                    planning_scope.match_per_ref_profile_event(
+                        profile, plan_ref, error_type=error_type
+                    )
+                    if isinstance(declared_ref_binding, Mapping):
+                        active_ref_binding = declared_ref_binding
+                else:
+                    # Structure-only validation without ODB/disk for a distinct per-Ref profile.
+                    ref_profile_unavailable = True
 
-        expected_scope = planning_view.scope_identity(
-            expected.get("consumer"),
-            active_ref_profile_ref,
-            active_ref_profile_source,
-            expected_ref_event,
-            expected_ref_source,
-            expected.get("selection_rule_ref"),
-            (
-                expected.get("hygiene_rule_ref")
-                if active_ref_profile is not None
-                else None
-            ),
-            (
-                expected.get("sources_rule_ref")
-                if active_ref_profile is not None
-                else None
-            ),
-            profile_sha256=(
-                active_ref_profile.get("profile_sha256")
-                if active_ref_profile is not None
-                else None
-            ),
-            evaluated_at=(
-                active_ref_profile.get("evaluated_at")
-                if active_ref_profile is not None
-                else None
-            ),
-        )
-        if proj_ref.get("scope_id") != expected_scope:
-            raise error_type("expected_per_ref_scope_id_mismatch")
+        if not ref_profile_unavailable:
+            expected_scope = planning_view.scope_identity(
+                expected.get("consumer"),
+                active_ref_profile_ref,
+                active_ref_profile_source,
+                expected_ref_event,
+                expected_ref_source,
+                expected.get("selection_rule_ref"),
+                (
+                    expected.get("hygiene_rule_ref")
+                    if active_ref_profile is not None
+                    else None
+                ),
+                (
+                    expected.get("sources_rule_ref")
+                    if active_ref_profile is not None
+                    else None
+                ),
+                profile_sha256=(
+                    active_ref_profile.get("profile_sha256")
+                    if active_ref_profile is not None
+                    else None
+                ),
+                evaluated_at=(
+                    active_ref_profile.get("evaluated_at")
+                    if active_ref_profile is not None
+                    else None
+                ),
+            )
+            if proj_ref.get("scope_id") != expected_scope:
+                raise error_type("expected_per_ref_scope_id_mismatch")
 
         target_ref = plan_ref.get("remote_ref") or plan_ref.get("local_ref")
         if (
-            schema_version == planning_view.EXPECTED_V2
+            not ref_profile_unavailable
+            and schema_version == planning_view.EXPECTED_V2
             and active_ref_profile is not None
         ):
             resolved = planning_projection.resolve_expected_rules(
@@ -1590,16 +1721,19 @@ def _validate_per_ref(
         plan_ref_obs = list(plan_ref.get("non_check_obligations") or ())
         if ref_action == "delete" and "ref_deletion" not in plan_ref_obs:
             raise error_type("expected_per_ref_obligations_mismatch")
-        expected_non_check = planning_projection.expected_non_check_obligations(
-            plan_ref_obs,
-            resolved.profile_non_check,
-            source_ref=source_label,
-        )
         actual_non_check = proj_ref.get("non_check_obligations")
-        if (
-            not isinstance(actual_non_check, list)
-            or actual_non_check != expected_non_check
-        ):
+        if not ref_profile_unavailable:
+            expected_non_check = planning_projection.expected_non_check_obligations(
+                plan_ref_obs,
+                resolved.profile_non_check,
+                source_ref=source_label,
+            )
+            if (
+                not isinstance(actual_non_check, list)
+                or actual_non_check != expected_non_check
+            ):
+                raise error_type("expected_per_ref_obligations_mismatch")
+        elif not isinstance(actual_non_check, list):
             raise error_type("expected_per_ref_obligations_mismatch")
 
         ref_paths = set(plan_ref.get("paths") or ())
@@ -1643,7 +1777,8 @@ def _validate_per_ref(
             raise error_type("expected_per_ref_status_invalid")
 
         if (
-            schema_version == planning_view.EXPECTED_V2
+            not ref_profile_unavailable
+            and schema_version == planning_view.EXPECTED_V2
             and active_ref_profile is not None
         ):
             _validate_profile_check_mappings(
@@ -1655,7 +1790,7 @@ def _validate_per_ref(
                 error_type=error_type,
             )
 
-        if check_scope is not None:
+        if check_scope is not None and not ref_profile_unavailable:
             if (
                 recomputed_sel_entries is not None
                 and isinstance(selection_block, Mapping)
@@ -1852,6 +1987,22 @@ def validate_projection(
         parsed_prof = planning_scope.parse_effective_profile(
             expected.get("effective_profile"), git=container_git, error_type=error_type
         )
+        if container_git is None and git.get("snapshot") == "multi":
+            multi_refs = git.get("references") or ()
+            any_ref_covered = False
+            for ref in multi_refs:
+                if not isinstance(ref, Mapping):
+                    continue
+                try:
+                    planning_scope.match_per_ref_profile_event(
+                        parsed_prof.raw, ref, error_type=error_type
+                    )
+                    any_ref_covered = True
+                    break
+                except ValueError:
+                    continue
+            if not any_ref_covered:
+                raise error_type("effective_profile_event_mismatch")
         profile = parsed_prof.raw
         canonical_phase = profile.get("phase")
         expected_phase = expected.get("phase")
@@ -3019,7 +3170,9 @@ def _replay_bound_config(identity, binder, source, checkout, *, error_type):
         raise error_type(error.code) from None
 
 
-def _replay_profile_changed(profile, source, comparison, *, error_type):
+def _replay_profile_changed(
+    profile, source, comparison, *, error_type, unavailable_deleted_profile=False
+):
     if not isinstance(profile, Mapping) or profile.get("path") is None:
         return False
     path = profile["path"]
@@ -3049,7 +3202,7 @@ def _replay_profile_changed(profile, source, comparison, *, error_type):
         return False
 
     # Multi-ref ODB repo_target_tree profiles are resolved directly from each
-    # non-delete Ref's Git target tree, independent of the working checkout.
+    # non-delete Ref's Git target tree and (for delete Refs) disk/event policy.
     if (
         getattr(comparison, "snapshot", None) == "multi"
         and getattr(comparison, "references", ())
@@ -3060,65 +3213,86 @@ def _replay_profile_changed(profile, source, comparison, *, error_type):
             for ref in comparison.references
             if isinstance(ref, Mapping) and ref.get("ref_action") != "delete"
         ]
-        if non_delete_refs:
-            valid_observed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        delete_refs = [
+            ref
+            for ref in comparison.references
+            if isinstance(ref, Mapping) and ref.get("ref_action") == "delete"
+        ]
+        valid_observed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for ref in non_delete_refs:
+            ref_tree = ref.get("tree")
+            if not isinstance(ref_tree, str) or not ref_tree:
+                continue
+            obs_prof, obs_binding = planning_scope.observe_effective_profile_for_tree(
+                source, ref_tree, path, ref=ref, error_type=error_type
+            )
+            if obs_prof is not None:
+                valid_observed.append((obs_prof, obs_binding))
+        for ref in delete_refs:
+            obs_prof, obs_binding = (
+                planning_scope.observe_effective_profile_for_delete_ref(
+                    source, path, ref, error_type=error_type
+                )
+            )
+            if obs_prof is not None:
+                valid_observed.append((obs_prof, obs_binding))
+        if not valid_observed:
+            if delete_refs and not non_delete_refs:
+                # Distinguish missing disk file (unavailable) from present wrong-event/invalid disk file (mismatch).
+                _, disk_check_binding = (
+                    planning_scope.observe_effective_profile_for_delete_ref(
+                        source, path, delete_refs[0], error_type=error_type
+                    )
+                )
+                if disk_check_binding.get("status") == "invalid":
+                    raise error_type("effective_profile_input_mismatch")
+            return None
+        declared_sha = profile.get("sha256")
+        declared_prof_sha = profile.get("profile_sha256")
+        matched = any(
+            obs_b.get("sha256") == declared_sha
+            and obs_p.get("profile_sha256") == declared_prof_sha
+            for obs_p, obs_b in valid_observed
+        )
+        if not matched:
+            # Tolerate legacy LF/CRLF line-ending difference only when text matches.
             for ref in non_delete_refs:
                 ref_tree = ref.get("tree")
                 if not isinstance(ref_tree, str) or not ref_tree:
                     continue
-                obs_prof, obs_binding = (
-                    planning_scope.observe_effective_profile_for_tree(
-                        source, ref_tree, path, ref=ref, error_type=error_type
-                    )
+                blob = git_source.run_git_bytes(
+                    Path(source), "show", f"{ref_tree}:{path}"
                 )
-                if obs_prof is not None:
-                    valid_observed.append((obs_prof, obs_binding))
-            if not valid_observed:
-                return None
-            declared_sha = profile.get("sha256")
-            declared_prof_sha = profile.get("profile_sha256")
-            matched = any(
-                obs_b.get("sha256") == declared_sha
-                and obs_p.get("profile_sha256") == declared_prof_sha
-                for obs_p, obs_b in valid_observed
-            )
-            if not matched:
-                # Tolerate legacy LF/CRLF line-ending difference only when text matches.
-                for ref in non_delete_refs:
-                    ref_tree = ref.get("tree")
-                    if not isinstance(ref_tree, str) or not ref_tree:
-                        continue
-                    blob = git_source.run_git_bytes(
-                        Path(source), "show", f"{ref_tree}:{path}"
+                if blob.returncode != 0:
+                    continue
+                try:
+                    checkout_loc = binding.ConfigLocation.resolve(
+                        path, root=comparison.root
                     )
-                    if blob.returncode != 0:
-                        continue
-                    try:
-                        checkout_loc = binding.ConfigLocation.resolve(
-                            path, root=comparison.root
+                    if checkout_loc.policy_scope == "repo_target_tree":
+                        checkout_raw = binding.read_config_bytes(
+                            checkout_loc.path,
+                            limit=selection_config_mod.MAX_CONFIG_BYTES,
+                            error_type=selection_config_mod.SelectionError,
                         )
-                        if checkout_loc.policy_scope == "repo_target_tree":
-                            checkout_raw = binding.read_config_bytes(
-                                checkout_loc.path,
-                                limit=selection_config_mod.MAX_CONFIG_BYTES,
-                                error_type=selection_config_mod.SelectionError,
+                        if hashlib.sha256(
+                            checkout_raw
+                        ).hexdigest() == declared_sha and binding.config_source_text(
+                            checkout_raw
+                        ) == binding.config_source_text(blob.stdout):
+                            decoded = planning_scope.decode_effective_profile(
+                                path, blob.stdout, error_type=error_type
                             )
-                            if (
-                                hashlib.sha256(checkout_raw).hexdigest() == declared_sha
-                                and binding.config_source_text(checkout_raw)
-                                == binding.config_source_text(blob.stdout)
-                            ):
-                                decoded = planning_scope.decode_effective_profile(
-                                    path, blob.stdout, error_type=error_type
-                                )
-                                if decoded["profile_sha256"] == declared_prof_sha:
-                                    matched = True
-                                    break
-                    except (OSError, ValueError):
-                        continue
-            if not matched:
-                raise error_type("effective_profile_input_mismatch")
-            return path in comparison.paths
+                            if decoded["profile_sha256"] == declared_prof_sha:
+                                matched = True
+                                break
+                except (OSError, ValueError):
+                    continue
+        if not matched:
+            if unavailable_deleted_profile:
+                return None
+            raise error_type("effective_profile_input_mismatch")
+        return path in comparison.paths
 
     def read_at(root):
         location = binding.ConfigLocation.resolve(path, root=root)
@@ -3261,7 +3435,15 @@ def _verify_declared_obligations(
     escalated = bool(chosen.get("escalated"))
     full_tests = bool(chosen.get("full_tests"))
     valid_statuses = {"targeted", "escalated", "no_changes", "no_tests", "blocked"}
-    if changeset.ref_action == "delete" and not declared_tests:
+    all_deleted_multi = (
+        changeset.snapshot == "multi"
+        and bool(changeset.references)
+        and all(
+            isinstance(ref, Mapping) and ref.get("ref_action") == "delete"
+            for ref in changeset.references
+        )
+    )
+    if (changeset.ref_action == "delete" or all_deleted_multi) and not declared_tests:
         valid_statuses.add("not_applicable")
     if (
         (declared_status not in valid_statuses)

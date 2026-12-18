@@ -2381,6 +2381,20 @@ def observe_effective_profile_in_dir(
     }
 
 
+def observe_effective_profile_for_delete_ref(
+    root: Path | str,
+    rel_path: str,
+    ref: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = SelectionError,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Read, decode, and event-validate a repo-local EffectiveProfile on disk for a deleted Ref."""
+    decoded, info = observe_effective_profile_in_dir(
+        root, rel_path, ref=ref, error_type=error_type
+    )
+    return decoded, {**info, "binding_source": "ref_deleted_disk"}
+
+
 def workflow_config_digests_from_tree(
     root: Path | str,
     tree: str,
@@ -5386,6 +5400,7 @@ __all__ = [
     "matching_tree_observation",
     "module_for",
     "non_test_check_scopes",
+    "observe_effective_profile_for_delete_ref",
     "observe_effective_profile_for_tree",
     "observe_effective_profile_in_dir",
     "observe_tach_impact_graph",
