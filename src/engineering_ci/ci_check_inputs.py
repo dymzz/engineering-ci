@@ -153,8 +153,10 @@ TOOLCHAIN_PREFIXES = (
 # paths so a candidate's own classification rules cannot drop them.
 SELF_VERIFICATION_FILES = (
     ".github/workflows/ci.yml",
+    "pyproject.toml",
     "src/engineering_ci/_io.py",
     "src/engineering_ci/_paths.py",
+    "src/engineering_ci/check_contract.py",
     "src/engineering_ci/ci_applicability.py",
     "src/engineering_ci/ci_check_inputs.py",
     "src/engineering_ci/cli/__init__.py",
@@ -167,6 +169,7 @@ SELF_VERIFICATION_FILES = (
     "src/engineering_ci/plan_contract.py",
     "src/engineering_ci/selection.py",
     "src/engineering_ci/source_inventory.py",
+    "tach.toml",
     "tests/test_ci_applicability.py",
     "tests/test_stage02_plan_target_host.py",
 )

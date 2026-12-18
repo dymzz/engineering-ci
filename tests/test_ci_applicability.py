@@ -156,7 +156,7 @@ def test_nested_gitignore_is_a_ruff_discovery_input(tmp_path):
 
 @pytest.mark.parametrize(
     "path",
-    ["src/engineering_ci/check_contract.py", "src/engineering_ci/native_producer.py"],
+    ["src/engineering_ci/hygiene.py", "src/engineering_ci/native_producer.py"],
 )
 def test_python_contract_change_runs_the_repository_source_checks(tmp_path, path):
     root = _repo(tmp_path / "repo")
@@ -1078,7 +1078,205 @@ def test_workflow_publishes_only_a_path_verified_decision(
             else "independent_git_diff_mismatch"
         )
         assert reason in completed.stderr
-        assert summary.read_text(encoding="utf-8").splitlines() == [
-            f"Full CI fallback (`{reason}`). The candidate plan was rejected."
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_rc", "expected_reason"),
+    [
+        pytest.param("force-full-valid", 0, None, id="force-full-valid"),
+        pytest.param(
+            "force-full-unavailable-plan",
+            0,
+            None,
+            id="force-full-unavailable-plan",
+        ),
+        pytest.param(
+            "force-full-ignored-no-work",
+            1,
+            "independent_force_full_mismatch",
+            id="force-full-ignored-no-work",
+        ),
+        pytest.param(
+            "force-full-dropped-check",
+            1,
+            "independent_force_full_mismatch",
+            id="force-full-dropped-check",
+        ),
+        pytest.param(
+            "force-full-tampered-output",
+            1,
+            "independent_force_full_mismatch",
+            id="force-full-tampered-output",
+        ),
+        pytest.param(
+            "non-full-phantom-app-path",
+            1,
+            "independent_git_diff_mismatch",
+            id="non-full-phantom-app-path",
+        ),
+        pytest.param(
+            "non-full-phantom-plan-path",
+            1,
+            "independent_git_diff_mismatch",
+            id="non-full-phantom-plan-path",
+        ),
+        pytest.param(
+            "non-full-spurious-truncated",
+            1,
+            "independent_git_diff_mismatch",
+            id="non-full-spurious-truncated",
+        ),
+    ],
+)
+def test_workflow_independent_verifier_enforces_force_full_and_exact_diff(
+    tmp_path, scenario, expected_rc, expected_reason
+):
+    """R8.1 / R6.2: Workflow verifier rejects forced-full bypasses, phantom paths,
+    and spurious truncation flags, while preserving legitimate full+unavailable Plan."""
+    root = _repo(tmp_path / "repo")
+    _commit(
+        root,
+        "ci-selection.toml",
+        'schema_version = 1\nframework = "pytest"\nignored_prefixes = ["guides/"]\n'
+        '[module_tests]\n"pkg.core" = ["tests.test_core"]\n',
+    )
+    _commit(
+        root,
+        "tach.toml",
+        'source_roots = ["src"]\n[[modules]]\npath = "pkg.core"\ndepends_on = []\n',
+    )
+    _commit(root, "tests/test_core.py", "def test_core():\n    assert True\n")
+    is_force_full = scenario.startswith("force-full-")
+    changed = (
+        "src/engineering_ci/check_contract.py" if is_force_full else "src/pkg/core.py"
+    )
+    _commit(root, changed)
+
+    # Verify R6.2 sync: pyproject.toml, check_contract.py, tach.toml in SELF_VERIFICATION_FILES
+    for required_guard_path in (
+        "pyproject.toml",
+        "src/engineering_ci/check_contract.py",
+        "tach.toml",
+    ):
+        assert required_guard_path in ci_check_inputs.SELF_VERIFICATION_FILES
+
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    decision = _job_block(workflow, "change-applicability")
+    guard = _run_workflow_guard(root, tmp_path, decision)
+    assert guard["force_full"] == ("true" if is_force_full else "false")
+
+    bundle_dir = tmp_path / "ci-plan-bundle"
+    app_file = tmp_path / "ci-applicability.json"
+    plan_file = bundle_dir / "plan.json"
+    manifest_file = bundle_dir / "plan-bundle-manifest.json"
+    candidate_out = tmp_path / "candidate-github-output.txt"
+    candidate_summary = tmp_path / "candidate-applicability-summary.md"
+    cli_args = [
+        "--root",
+        str(root),
+        "--event",
+        "pull_request",
+        "--base",
+        "HEAD^",
+        "--head",
+        "HEAD",
+        "--output",
+        str(app_file),
+        "--plan-bundle-dir",
+        str(bundle_dir),
+        "--github-output",
+        str(candidate_out),
+        "--summary",
+        str(candidate_summary),
+    ]
+    if is_force_full:
+        cli_args.extend(["--full", "--full-reason", guard["full_reason"]])
+    assert dispatch.ci_applicability_main(cli_args) == 0
+
+    if scenario == "force-full-unavailable-plan":
+        if plan_file.exists():
+            plan_file.unlink()
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest["plan_status"] = "unavailable"
+        manifest["plan_sha256"] = None
+        manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    elif scenario == "force-full-ignored-no-work":
+        app = json.loads(app_file.read_text(encoding="utf-8"))
+        app["layer_1_trigger"]["full_requested"] = False
+        for item in app["layer_3_planned_scope"]["checks"]:
+            item["status"] = "not_applicable"
+        app_file.write_text(json.dumps(app), encoding="utf-8")
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest["plan_mode"] = "no_work"
+        manifest["checks"] = {k: False for k in manifest["checks"]}
+        manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+        out_lines = [
+            "plan_mode=no_work"
+            if line.startswith("plan_mode=")
+            else line.replace("=true", "=false")
+            for line in candidate_out.read_text(encoding="utf-8").splitlines()
         ]
+        candidate_out.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    elif scenario == "force-full-dropped-check":
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest["checks"]["tests"] = False
+        manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    elif scenario == "force-full-tampered-output":
+        candidate_out.write_text(
+            candidate_out.read_text(encoding="utf-8").replace(
+                "tests=true", "tests=false"
+            ),
+            encoding="utf-8",
+        )
+    elif scenario == "non-full-phantom-app-path":
+        app = json.loads(app_file.read_text(encoding="utf-8"))
+        app["layer_2_candidate"]["changed_paths"].append("src/pkg/phantom.py")
+        app["layer_2_candidate"]["changed_path_count"] = 2
+        app_file.write_text(json.dumps(app), encoding="utf-8")
+    elif scenario == "non-full-phantom-plan-path":
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        plan["git"]["changed_paths"].append("src/pkg/phantom.py")
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    elif scenario == "non-full-spurious-truncated":
+        app = json.loads(app_file.read_text(encoding="utf-8"))
+        app["layer_2_candidate"]["changed_paths_truncated"] = True
+        app_file.write_text(json.dumps(app), encoding="utf-8")
+
+    _, producer, publish = _workflow_step_run(decision, "decide").partition(
+        'uv run --locked --no-sync "${args[@]}"\n'
+    )
+    assert producer
+    script = (
+        'set -euo pipefail\ncandidate_out="$RUNNER_TEMP/candidate-github-output.txt"\n'
+        'candidate_summary="$RUNNER_TEMP/candidate-applicability-summary.md"\n'
+        + publish.replace("python3 - ", '"$TEST_PYTHON" - ', 1)
+    )
+    output = tmp_path / "github-output.txt"
+    summary = tmp_path / "github-summary.md"
+    completed = subprocess.run(
+        [_workflow_bash(root), "-c", script],
+        cwd=root,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": tmp_path.as_posix(),
+            "GITHUB_OUTPUT": output.as_posix(),
+            "GITHUB_STEP_SUMMARY": summary.as_posix(),
+            "FORCE_FULL": guard["force_full"],
+            "TEST_PYTHON": Path(sys.executable).as_posix(),
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert completed.returncode == expected_rc, completed.stderr
+    if expected_rc == 0:
+        assert output.read_bytes() == candidate_out.read_bytes()
+        assert summary.read_bytes() == candidate_summary.read_bytes()
+    else:
+        assert expected_reason is not None
+        assert expected_reason in completed.stderr
         assert not output.exists()
+        assert summary.read_text(encoding="utf-8").splitlines() == [
+            f"Full CI fallback (`{expected_reason}`). The candidate plan was rejected."
+        ]

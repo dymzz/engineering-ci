@@ -248,25 +248,36 @@ def load_effective_profile(path, *, git=None):
     return _decode_effective_profile(resolved, observed.require_bytes(), git=git)
 
 
-def effective_profile_identity(path=None, profile=None, *, root=None):
+def effective_profile_identity(
+    path=None,
+    profile=None,
+    *,
+    root=None,
+    raw_sha256=None,
+    policy_scope=None,
+):
     """Bind an EffectiveProfile and optional on-disk source into Plan inputs."""
-    raw_sha = None
+    raw_sha = raw_sha256
     stored_path = None
+    resolved_scope = policy_scope or "event_external"
     if path is not None:
         raw_path = Path(path)
         if not raw_path.is_absolute() and root is not None:
             resolved = (Path(root) / raw_path).resolve()
         else:
             resolved = raw_path.resolve()
-        observed = _observe_effective_profile(resolved)
-        raw_sha = observed.sha256
         stored_path = str(resolved)
         if root is not None:
             base = Path(root).resolve()
             if resolved.is_relative_to(base):
                 stored_path = resolved.relative_to(base).as_posix()
-        if profile is None:
-            profile = _decode_effective_profile(resolved, observed.require_bytes())
+                if policy_scope is None:
+                    resolved_scope = "repo_target_tree"
+        if raw_sha is None or profile is None:
+            observed = _observe_effective_profile(resolved)
+            raw_sha = observed.sha256
+            if profile is None:
+                profile = _decode_effective_profile(resolved, observed.require_bytes())
     if not isinstance(profile, dict):
         raise ExpectedError("effective_profile_invalid")
     validate_effective_profile(profile)
@@ -286,6 +297,7 @@ def effective_profile_identity(path=None, profile=None, *, root=None):
         "context": profile["context"],
         "action": profile["action"],
         "target": profile["target"],
+        "policy_scope": resolved_scope,
         "domain_complete": bool(profile.get("domain_complete", False)),
         "authority_verified": bool(profile.get("authority_verified", False)),
     }
@@ -573,6 +585,7 @@ def derive_expected_checks(
     selection_binding=None,
     per_ref_scopes=None,
     per_ref_selections=None,
+    per_ref_effective_profiles=None,
     root=None,
     workflow_config_digests=None,
     independent_approval=None,
@@ -598,6 +611,7 @@ def derive_expected_checks(
         selection_binding=selection_binding,
         per_ref_scopes=per_ref_scopes,
         per_ref_selections=per_ref_selections,
+        per_ref_effective_profiles=per_ref_effective_profiles,
         root=root,
         workflow_config_digests=workflow_config_digests,
         independent_approval=independent_approval,

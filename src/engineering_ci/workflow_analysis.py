@@ -1391,7 +1391,8 @@ def _inspect_config_file(
             "sha256": None,
             "reason": "workflow_config_unverified",
         }
-    if not in_root or raw.is_absolute():
+    has_parent_traversal = ".." in PurePosixPath(rel_path.replace("\\", "/")).parts
+    if not in_root or raw.is_absolute() or has_parent_traversal:
         admitted = _admitted_external_entry(admitted_external_configs, rel_path, target)
         if admitted is None or not target.is_file():
             return {

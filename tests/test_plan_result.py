@@ -5311,3 +5311,141 @@ def test_r3_1_r4_2_dagger_no_work_verification_and_overlay_delivered_target_bind
     assert bound_meta[1]["resolved_path"] == "tests/pkg"
     assert bound_meta[1]["argument"] == "./tests/pkg"
     assert "generated_origin" not in bound_meta[1]  # cleared on fallback to base!
+
+
+def test_r7_4_dagger_two_way_malformed_tool_metadata_archive_and_report_fail_closed(
+    tmp_path,
+):
+    """R7.4 Dagger-side two-way acceptance: malformed tool metadata or asset mismatch
+    on either docs witness (links OR inventory) preserves raw native exit, observed
+    tool metadata, tool_resolution_error, and legal sibling NativeResult inside the
+    Dagger report & archive while failing closed on satisfaction and report checks."""
+    from engineering_ci import check_contract, execution
+
+    docs_def = check_contract.definition_for("docs")
+    source = check_contract.source_ref(
+        "commit",
+        declared_target_tree="1" * 40,
+        actual_execution_source="1" * 40,
+        verified_scope=["README.md"],
+        scope_kind="check_input_closure",
+        binding_status="content_digest",
+        content_digest="2" * 64,
+    )
+    rule = check_contract.rule_ref(
+        "engineering-ci.hygiene", 1, path="ci-hygiene.toml", digest="3" * 64
+    )
+
+    # Direction 1 (Dagger): malformed links artifact_sha256 + valid sibling inventory
+    dagger_bad_links = {
+        "name": "docs",
+        "status": "passed",
+        "exit_code": 0,
+        "executable": "lychee",
+        "access_id": "lychee/docs",
+        "artifact_sha256": "bad-sha",
+        "stdout": "ok",
+        "stderr": "",
+        "inventory": {
+            "tool": "git",
+            "executable": "git",
+            "exit_code": 0,
+            "access_id": "git/ls-files",
+            "stdout": "README.md\n",
+            "stderr": "",
+        },
+    }
+    res_d1 = execution._native_results(
+        docs_def,
+        dagger_bad_links,
+        name="docs",
+        source=source,
+        rule=rule,
+        baseline=None,
+        origin="dagger",
+        run_instance="r7-4-dagger-1",
+        index=0,
+    )
+    assert len(res_d1) == 2
+    inv_d1, links_d1 = res_d1
+    assert inv_d1["result_origin"] == "dagger"
+    assert inv_d1["tool"] is not None
+    assert links_d1["result_origin"] == "dagger"
+    assert links_d1["tool"] is None
+    assert links_d1["native_exit_code"] == 0
+    assert (
+        links_d1["evidence"]["tool_resolution_error"] == "tool_artifact_sha256_invalid"
+    )
+    assert (
+        links_d1["evidence"]["observed_tool_metadata"]["artifact_sha256"] == "bad-sha"
+    )
+    assert check_contract.evaluate_check_satisfaction(docs_def, res_d1)["status"] == (
+        "unsatisfied"
+    )
+
+    # Direction 2 (Dagger): mismatched inventory tool_id + valid sibling links
+    dagger_bad_inv = {
+        "name": "docs",
+        "status": "passed",
+        "exit_code": 0,
+        "executable": "lychee",
+        "access_id": "lychee/docs",
+        "stdout": "ok",
+        "stderr": "",
+        "inventory": {
+            "tool": "git",
+            "executable": "git",
+            "exit_code": 0,
+            "access_id": "git/ls-files",
+            "tool_id": "wrong-dagger-git",
+            "tool_id_source": "eci_pinned_asset",
+            "stdout": "README.md\n",
+            "stderr": "",
+        },
+    }
+    res_d2 = execution._native_results(
+        docs_def,
+        dagger_bad_inv,
+        name="docs",
+        source=source,
+        rule=rule,
+        baseline=None,
+        origin="dagger",
+        run_instance="r7-4-dagger-2",
+        index=0,
+    )
+    assert len(res_d2) == 2
+    inv_d2, links_d2 = res_d2
+    assert inv_d2["result_origin"] == "dagger"
+    assert inv_d2["tool"] is None
+    assert inv_d2["native_exit_code"] == 0
+    assert inv_d2["evidence"]["tool_resolution_error"] == "result_tool_mismatch"
+    assert inv_d2["evidence"]["observed_tool_metadata"]["tool_id"] == "wrong-dagger-git"
+    assert links_d2["result_origin"] == "dagger"
+    assert links_d2["tool"] is not None
+    assert check_contract.evaluate_check_satisfaction(docs_def, res_d2)["status"] == (
+        "unsatisfied"
+    )
+
+    # Archive round-trip: write Dagger report JSON preserving both NativeResults and verify intact
+    archive_dir = tmp_path / "dagger-r74-archive"
+    archive_dir.mkdir()
+    report_path = archive_dir / "plan-result.json"
+    archive_payload = {
+        "origin": "dagger",
+        "checks": [
+            {"name": "docs", "native_results": res_d1},
+            {"name": "docs", "native_results": res_d2},
+        ],
+    }
+    report_path.write_text(
+        json.dumps(archive_payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    reloaded = json.loads(report_path.read_text(encoding="utf-8"))
+    for check_entry in reloaded["checks"]:
+        assert len(check_entry["native_results"]) == 2
+        sat = check_contract.evaluate_check_satisfaction(
+            docs_def, check_entry["native_results"]
+        )
+        assert sat["status"] == "unsatisfied"

@@ -751,9 +751,17 @@ def recompute_ref_projection(
     selection_check_rule: Any = None,
     workflow_rule_by_check: Mapping[str, Any] | None = None,
     authority_proven: bool = True,
+    profile_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure per-ref Expected projection shared by producer and independent verifier."""
-    schema_version = EXPECTED_V2 if effective_profile is not None else EXPECTED_VERSION
+    profile_binding_invalid = isinstance(profile_binding, Mapping) and (
+        profile_binding.get("status") in {"missing", "invalid"}
+    )
+    schema_version = (
+        EXPECTED_V2
+        if (effective_profile is not None or profile_binding is not None)
+        else EXPECTED_VERSION
+    )
     ref_action = ref.get("ref_action")
     object_type = ref.get("object_type")
     force_push = bool(ref.get("force_push", False))
@@ -937,11 +945,21 @@ def recompute_ref_projection(
     declared_complete = isinstance(declared_checks, list) and (
         configured_domain <= set(declared_checks)
     )
+    if profile_binding_invalid and isinstance(profile_binding, Mapping):
+        ref_conflicts = list(ref_conflicts)
+        ref_conflicts.append(
+            {
+                "kind": "effective_profile_binding",
+                "code": profile_binding.get("reason") or "effective_profile_invalid",
+                "path": profile_binding.get("path"),
+            }
+        )
     ref_blocked = isinstance(ref_selection, Mapping) and (
         ref_selection.get("status") == "blocked"
     )
     if (
-        (not ref_complete and ref_action != "delete")
+        profile_binding_invalid
+        or (not ref_complete and ref_action != "delete")
         or ref_blocked
         or any(
             item["applicability"]["status"] in {"unknown", "incomplete", "blocked"}
@@ -1013,6 +1031,13 @@ def recompute_ref_projection(
             projection["config_source_binding"] = ref_selection["config_source_binding"]
         if "source_snapshot_ref" in ref_selection:
             projection["source_snapshot_ref"] = ref_selection["source_snapshot_ref"]
+    if isinstance(profile_binding, Mapping):
+        projection["profile_binding"] = dict(profile_binding)
+        if effective_profile is not None:
+            projection["profile_ref"] = dict(effective_profile["profile_ref"])
+            projection["profile_revision"] = effective_profile["profile_revision"]
+            projection["profile_sha256"] = effective_profile["profile_sha256"]
+            projection["profile_source"] = effective_profile["approval_source"]
     return projection
 
 
@@ -1031,6 +1056,10 @@ def derive_per_ref_projections(
     source_prefixes: Any = None,
     weaver_prefixes: Any = None,
     effective_profile: Mapping[str, Any] | None = None,
+    per_ref_effective_profiles: Sequence[
+        tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]
+    ]
+    | None = None,
     per_ref_scopes: Sequence[Any] | None = None,
     per_ref_selections: Sequence[Any] | None = None,
     sources_config: Any = None,
@@ -1040,6 +1069,8 @@ def derive_per_ref_projections(
     selection_config: Any = None,
     per_ref_workflow_rule_by_check: Sequence[Mapping[str, Any] | None] | None = None,
     authority_proven: bool = True,
+    independent_approval: Mapping[str, Any] | None = None,
+    error_type: type[ValueError] = ProjectionError,
 ) -> list[dict[str, Any]] | None:
     if changeset.snapshot != "multi" or not changeset.references:
         return None
@@ -1064,6 +1095,39 @@ def derive_per_ref_projections(
                 root=changeset.root,
                 tree=ref["tree"],
             )
+        ref_profile: Mapping[str, Any] | None = effective_profile
+        ref_profile_binding: Mapping[str, Any] | None = None
+        ref_profile_ref = profile_ref
+        ref_profile_source = profile_source
+        ref_authority = authority_proven
+        if isinstance(per_ref_effective_profiles, (list, tuple)) and idx < len(
+            per_ref_effective_profiles
+        ):
+            obs_prof, obs_binding = per_ref_effective_profiles[idx]
+            ref_profile_binding = obs_binding
+            if obs_prof is not None:
+                ref_profile = obs_prof
+                ref_profile_ref = obs_prof.get("profile_ref")
+                ref_profile_source = obs_prof.get("approval_source")
+                ref_authority = planning_scope.verify_profile_authority(
+                    obs_prof,
+                    selection_rule=selection_rule,
+                    hygiene_rule=hygiene_rule,
+                    sources_rule=sources_rule,
+                    config_policy=getattr(
+                        selection_config, "effective_profile_policy", None
+                    ),
+                    independent_approval=independent_approval,
+                    error_type=error_type,
+                )
+            elif (
+                isinstance(obs_binding, Mapping)
+                and obs_binding.get("status") != "ref_deleted"
+            ):
+                ref_profile = None
+                ref_profile_ref = None
+                ref_profile_source = None
+                ref_authority = False
         projections.append(
             recompute_ref_projection(
                 ref,
@@ -1072,13 +1136,13 @@ def derive_per_ref_projections(
                 hygiene_rule=hygiene_rule,
                 sources_rule=sources_rule,
                 consumer=consumer,
-                profile_ref=profile_ref,
-                profile_source=profile_source,
+                profile_ref=ref_profile_ref,
+                profile_source=ref_profile_source,
                 hygiene_config=hygiene_config,
                 code_prefixes=code_prefixes,
                 source_prefixes=source_prefixes,
                 weaver_prefixes=weaver_prefixes,
-                effective_profile=effective_profile,
+                effective_profile=ref_profile,
                 root=changeset.root,
                 ref_scope=(
                     per_ref_scopes[idx]
@@ -1096,7 +1160,8 @@ def derive_per_ref_projections(
                 sources_identity=sources_identity,
                 selection_check_rule=selection_check_rule,
                 workflow_rule_by_check=ref_wf_rules,
-                authority_proven=authority_proven,
+                authority_proven=ref_authority,
+                profile_binding=ref_profile_binding,
             )
         )
     return projections
@@ -1353,6 +1418,10 @@ def derive_expected_checks(
     selection_binding: Any = None,
     per_ref_scopes: Sequence[Any] | None = None,
     per_ref_selections: Sequence[Any] | None = None,
+    per_ref_effective_profiles: Sequence[
+        tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]
+    ]
+    | None = None,
     root: Path | str | None = None,
     workflow_config_digests: Mapping[str, Any] | None = None,
     independent_approval: Mapping[str, Any] | None = None,
@@ -1481,6 +1550,7 @@ def derive_expected_checks(
         source_prefixes=source_prefixes,
         weaver_prefixes=weaver_prefixes,
         effective_profile=effective_profile,
+        per_ref_effective_profiles=per_ref_effective_profiles,
         per_ref_scopes=per_ref_scopes,
         per_ref_selections=per_ref_selections,
         sources_config=sources_config,
@@ -1489,6 +1559,8 @@ def derive_expected_checks(
         workflow_rule_by_check=workflow_rule_by_check,
         selection_config=effective_sel_cfg,
         authority_proven=authority_proven,
+        independent_approval=independent_approval,
+        error_type=error_type,
     )
     if effective_profile is not None:
         return _derive_v2_from_profile(

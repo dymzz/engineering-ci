@@ -2192,6 +2192,11 @@ def effective_profile_rel_path(
     """Return the repo-relative logical path of an EffectiveProfile, or None."""
     if root is None or profile_or_path is None:
         return None
+    if (
+        isinstance(profile_or_path, Mapping)
+        and profile_or_path.get("policy_scope") == "event_external"
+    ):
+        return None
     raw_path = (
         profile_or_path.get("path")
         if isinstance(profile_or_path, Mapping)
@@ -2200,16 +2205,180 @@ def effective_profile_rel_path(
     if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
         return None
     text = str(raw_path)
-    p = Path(text)
-    if not p.is_absolute():
-        norm = _normalized(text)
-        return norm if source_inventory.is_valid_logical_member_path(norm) else None
     try:
-        rel = p.resolve().relative_to(Path(root).resolve()).as_posix()
+        loc = binding.ConfigLocation.resolve(text, root=root)
     except (OSError, ValueError):
         return None
-    norm = _normalized(rel)
+    if loc.policy_scope != "repo_target_tree":
+        return None
+    norm = _normalized(loc.stored_path)
     return norm if source_inventory.is_valid_logical_member_path(norm) else None
+
+
+def match_per_ref_profile_event(
+    profile: Mapping[str, Any],
+    ref: Mapping[str, Any],
+    *,
+    error_type: type[ValueError] = SelectionError,
+) -> None:
+    """Validate that a per-Ref EffectiveProfile covers the target push ref/action."""
+    if profile.get("context") != "push":
+        raise error_type("effective_profile_event_mismatch")
+    ref_action = ref.get("ref_action") or "update"
+    if profile.get("action") not in {ref_action, "multi"}:
+        raise error_type("effective_profile_event_mismatch")
+    target_ref = ref.get("remote_ref") or ref.get("local_ref")
+    if not isinstance(target_ref, str) or not target_ref:
+        raise error_type("effective_profile_event_mismatch")
+    declared_targets = profile.get("targets")
+    if declared_targets is not None:
+        if not isinstance(declared_targets, list) or any(
+            not isinstance(t, str) or not t for t in declared_targets
+        ):
+            raise error_type("effective_profile_scope_missing")
+        allowed_targets = set(declared_targets)
+    else:
+        raw_target = profile.get("target")
+        allowed_targets = (
+            {raw_target} if isinstance(raw_target, str) and raw_target else set()
+        )
+    if not _target_matches(target_ref, allowed_targets):
+        raise error_type("effective_profile_event_mismatch")
+
+
+def observe_effective_profile_for_tree(
+    root: Path | str,
+    tree: str,
+    rel_path: str,
+    *,
+    git: Mapping[str, Any] | None = None,
+    ref: Mapping[str, Any] | None = None,
+    error_type: type[ValueError] = SelectionError,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Read and decode one repo-local EffectiveProfile directly from a Git target tree."""
+    repo_root = Path(root)
+    norm = _normalized(rel_path)
+    if not source_inventory.is_valid_logical_member_path(norm):
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": rel_path,
+            "reason": "effective_profile_invalid",
+        }
+    entry_probe = git_source.run_git_text(repo_root, "ls-tree", "-z", tree, "--", norm)
+    if entry_probe.returncode != 0 or not entry_probe.stdout:
+        return None, {
+            "status": "missing",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "reason": "effective_profile_missing",
+        }
+    header = entry_probe.stdout.split("\0", 1)[0].split("\t", 1)[0].split()
+    if len(header) < 2 or header[0] == "120000" or header[1] != "blob":
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "reason": "effective_profile_invalid",
+        }
+    res = git_source.run_git_bytes(repo_root, "show", f"{tree}:{norm}")
+    if res.returncode != 0 or len(res.stdout) > MAX_CONFIG_BYTES:
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "reason": "effective_profile_invalid",
+        }
+    raw_sha = hashlib.sha256(res.stdout).hexdigest()
+    try:
+        decoded = decode_effective_profile(
+            norm, res.stdout, git=git, error_type=error_type
+        )
+        if ref is not None and git is None:
+            match_per_ref_profile_event(decoded, ref, error_type=error_type)
+    except ValueError as err:
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "sha256": raw_sha,
+            "reason": getattr(err, "code", None) or "effective_profile_invalid",
+        }
+    return decoded, {
+        "status": "verified",
+        "policy_scope": "repo_target_tree",
+        "path": norm,
+        "sha256": raw_sha,
+        "profile_sha256": decoded["profile_sha256"],
+        "profile_ref": dict(decoded["profile_ref"]),
+        "profile_revision": decoded["profile_revision"],
+        "approval_source": decoded["approval_source"],
+    }
+
+
+def observe_effective_profile_in_dir(
+    mat_dir: Path | str,
+    rel_path: str,
+    *,
+    git: Mapping[str, Any] | None = None,
+    ref: Mapping[str, Any] | None = None,
+    error_type: type[ValueError] = SelectionError,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Read and decode one repo-local EffectiveProfile inside a verified materialized dir."""
+    norm = _normalized(rel_path)
+    if not source_inventory.is_valid_logical_member_path(norm):
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": rel_path,
+            "reason": "effective_profile_invalid",
+        }
+    loc = binding.ConfigLocation.resolve(norm, root=mat_dir)
+    if loc.policy_scope != "repo_target_tree":
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "reason": "effective_profile_invalid",
+        }
+    try:
+        raw = binding.read_config_bytes(
+            loc.path, limit=MAX_CONFIG_BYTES, error_type=SelectionError
+        )
+    except SelectionError as err:
+        return None, {
+            "status": "missing" if err.code == "config_missing" else "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "reason": (
+                "effective_profile_missing"
+                if err.code == "config_missing"
+                else "effective_profile_invalid"
+            ),
+        }
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    try:
+        decoded = decode_effective_profile(norm, raw, git=git, error_type=error_type)
+        if ref is not None and git is None:
+            match_per_ref_profile_event(decoded, ref, error_type=error_type)
+    except ValueError as err:
+        return None, {
+            "status": "invalid",
+            "policy_scope": "repo_target_tree",
+            "path": norm,
+            "sha256": raw_sha,
+            "reason": getattr(err, "code", None) or "effective_profile_invalid",
+        }
+    return decoded, {
+        "status": "verified",
+        "policy_scope": "repo_target_tree",
+        "path": norm,
+        "sha256": raw_sha,
+        "profile_sha256": decoded["profile_sha256"],
+        "profile_ref": dict(decoded["profile_ref"]),
+        "profile_revision": decoded["profile_revision"],
+        "approval_source": decoded["approval_source"],
+    }
 
 
 def workflow_config_digests_from_tree(
@@ -2351,7 +2520,16 @@ def workflow_config_digests_from_tree(
         )
         for rel_path in sorted(external_paths):
             if rel_path in disk_digests:
-                digests[rel_path] = disk_digests[rel_path]
+                entry = disk_digests[rel_path]
+                if entry.get("policy_scope") == "repo_target_tree":
+                    digests[rel_path] = {
+                        "path": rel_path,
+                        "status": "outside_root",
+                        "sha256": None,
+                        "reason": "workflow_config_outside_root",
+                    }
+                else:
+                    digests[rel_path] = entry
     return digests
 
 
@@ -4824,7 +5002,13 @@ def match_profile_event(
         raise error_type("effective_profile_event_mismatch")
 
 
-def decode_effective_profile(path, raw, *, git=None, error_type=SelectionError):
+def decode_effective_profile(
+    path: Path | str,
+    raw: bytes,
+    *,
+    git: Mapping[str, Any] | None = None,
+    error_type: type[ValueError] = SelectionError,
+) -> dict[str, Any]:
     try:
         if Path(path).suffix.lower() == ".toml":
             profile = tomllib.loads(raw.decode("utf-8"))
@@ -5197,10 +5381,13 @@ __all__ = [
     "effective_workflow_rule_refs_for_tree",
     "evaluate_scope",
     "match_base_prerequisites",
+    "match_per_ref_profile_event",
     "match_profile_event",
     "matching_tree_observation",
     "module_for",
     "non_test_check_scopes",
+    "observe_effective_profile_for_tree",
+    "observe_effective_profile_in_dir",
     "observe_tach_impact_graph",
     "observe_tree_members",
     "parse_effective_profile",

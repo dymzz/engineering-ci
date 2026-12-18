@@ -7624,8 +7624,8 @@ def test_r1_r2_raw_event_target_tree_rules_identity_reuse_profile_and_blocked_pr
         target="refs/heads/ref_a",
         targets=["refs/heads/ref_a", "refs/heads/ref_b"],
         declared_checks=["whitespace", "actionlint"],
+        profile_revision="rev-2",
     )
-    prof_v2["profile_revision"] = "rev-2"
     prof_path.write_text(
         json.dumps(prof_v2, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -8546,3 +8546,541 @@ def test_r8_5_r8_6_r5_3_r6_2_r7_6_consumer_boundaries_and_static_helper(
     )
     assert sel_orphan.escalated is True
     assert set(sel_orphan.tests) == {"tests.test_a", "tests.test_b"}
+
+
+def test_round231_r1_2_r2_2_per_ref_effective_profile_cli_abs_path_and_workflow_traversal(
+    tmp_path,
+):
+    """Review 6404500217 counterexamples CE1, CE2, CE3:
+
+    - CE1: multi-ref repo-local EffectiveProfile binds each non-delete Ref's OWN
+      target-tree profile (both A/B and B/A order, ODB and materialized non-ODB),
+      rejecting stale checkout projections with effective_profile_input_mismatch,
+      while preserving shared event_external profiles.
+    - CE2: selection.main --mode multi --stdin --run --effective-profile resolves
+      an absolute path inside the original repo checkout identically to a relative
+      path (per-Ref materialized target tree, never stale checkout).
+    - CE3: workflow_config_digests_from_tree refuses non-canonical traversal paths
+      like 'foo/../.github/actionlint.yaml' instead of falling back to checkout
+      base bytes as repo_target_tree/verified.
+    """
+    import hashlib
+    import io
+    from types import SimpleNamespace
+
+    from engineering_ci import workflow_analysis
+    from engineering_ci.planning import scope as planning_scope
+    from engineering_ci.planning import verification as planning_verification
+
+    repo = tmp_path / "r231_repo"
+    _init_dual_module_ab_repo(
+        repo,
+        checks=("whitespace", "docs", "actionlint"),
+        extra_top_toml='ignored_files = ["ci-effective-profile.json"]\n',
+    )
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "name: ci\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - run: echo ok\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    base_al_cfg = "self-hosted-runner:\n  labels: [base-only]\n"
+    (repo / ".github" / "actionlint.yaml").write_text(
+        base_al_cfg, encoding="utf-8", newline="\n"
+    )
+    prof_path = repo / "ci-effective-profile.json"
+    prof_base = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/*",
+        targets=["refs/heads/ref_a", "refs/heads/ref_b"],
+        profile_revision="rev-base",
+        required_obligations=[
+            {
+                "obligation_ref": "ob.ws",
+                "kind": "check",
+                "check_names": ["whitespace"],
+            }
+        ],
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_base, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base with rev-base profile and actionlint.yaml")
+    base_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Ref A: updates repo-local ci-effective-profile.json to rev-a-new (+ docs & actionlint)
+    _git(repo, "checkout", "-qb", "ref_a", base_head)
+    prof_a_new = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/*",
+        targets=["refs/heads/ref_a", "refs/heads/ref_b"],
+        profile_revision="rev-a-new",
+        required_obligations=[
+            {
+                "obligation_ref": "ob.ws",
+                "kind": "check",
+                "check_names": ["whitespace"],
+            },
+            {
+                "obligation_ref": "ob.docs",
+                "kind": "check",
+                "check_names": ["docs"],
+            },
+        ],
+        declared_checks=["whitespace", "docs", "actionlint", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_a_new, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "ci-effective-profile.json")
+    _git(repo, "commit", "-qm", "ref A updates repo-local profile to rev-a-new")
+    ref_a_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Ref B: code-only change, keeps rev-base profile
+    _git(repo, "checkout", "-qb", "ref_b", base_head)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 42  # ref b code only\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "src/pkg/a.py")
+    _git(repo, "commit", "-qm", "ref B code only keeps rev-base")
+    ref_b_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Ref A_missing: deletes ci-effective-profile.json in its target tree
+    _git(repo, "checkout", "-qb", "ref_a_missing", base_head)
+    prof_path.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref A deletes repo-local profile")
+    ref_a_missing_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Target tree for CE3: distinct .github/actionlint.yaml bytes vs checkout base
+    _git(repo, "checkout", "-qb", "ref_al_target", base_head)
+    target_al_cfg = "self-hosted-runner:\n  labels: [target-only]\n"
+    (repo / ".github" / "actionlint.yaml").write_text(
+        target_al_cfg, encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", ".github/actionlint.yaml")
+    _git(repo, "commit", "-qm", "target actionlint.yaml")
+    al_target_head = _git(repo, "rev-parse", "HEAD").strip()
+    al_target_tree = _git(repo, "rev-parse", f"{al_target_head}^{{tree}}").strip()
+
+    # Keep checkout at base_head (rev-base & base_al_cfg)!
+    _git(repo, "checkout", "-q", base_head)
+    cfg = selection.load_config(repo / "ci-selection.toml")
+
+    # --- CE1: both A/B and B/A order bind each Ref's own target-tree EffectiveProfile ---
+    for order, a_idx, b_idx in (
+        (
+            [
+                ("refs/heads/ref_a", ref_a_head, "refs/heads/ref_a", base_head),
+                ("refs/heads/ref_b", ref_b_head, "refs/heads/ref_b", base_head),
+            ],
+            0,
+            1,
+        ),
+        (
+            [
+                ("refs/heads/ref_b", ref_b_head, "refs/heads/ref_b", base_head),
+                ("refs/heads/ref_a", ref_a_head, "refs/heads/ref_a", base_head),
+            ],
+            1,
+            0,
+        ),
+    ):
+        cs = selection.changeset_multi(repo, order)
+        ab_plan = selection.plan(
+            selection.select(cs, cfg, root=repo),
+            config=cfg,
+            config_path=repo / "ci-selection.toml",
+            root=repo,
+            effective_profile_path="ci-effective-profile.json",
+        )
+        assert ab_plan["inputs"]["effective_profile"]["policy_scope"] == (
+            "repo_target_tree"
+        )
+        proj_a = ab_plan["expected_checks"]["per_ref"][a_idx]
+        proj_b = ab_plan["expected_checks"]["per_ref"][b_idx]
+        assert proj_a["profile_revision"] == "rev-a-new"
+        assert proj_a["profile_sha256"] == prof_a_new["profile_sha256"]
+        assert proj_a["profile_binding"]["status"] == "verified"
+        assert "docs" in {c["name"] for c in proj_a["checks"]}
+        assert proj_b["profile_revision"] == "rev-base"
+        assert proj_b["profile_sha256"] == prof_base["profile_sha256"]
+        assert proj_b["profile_binding"]["status"] == "verified"
+        assert "docs" not in {c["name"] for c in proj_b["checks"]}
+        assert (
+            planning_verification.verify_plan_projection(ab_plan, root=repo)["status"]
+            == "verified"
+        )
+        assert (
+            planning_verification.verify_per_ref_source_handoff(ab_plan, root=repo)[
+                "status"
+            ]
+            == "verified"
+        )
+
+        # Tamper Ref A back to stale checkout rev-base (even stripping profile_binding):
+        # BOTH verify_plan_projection and verify_per_ref_source_handoff MUST reject!
+        stale_plan = json.loads(json.dumps(ab_plan))
+        stale_a = stale_plan["expected_checks"]["per_ref"][a_idx]
+        stale_a.pop("profile_binding", None)
+        stale_a["profile_revision"] = "rev-base"
+        stale_a["profile_sha256"] = prof_base["profile_sha256"]
+        with pytest.raises(
+            planning_verification.PlanVerificationError,
+            match="effective_profile_input_mismatch",
+        ):
+            planning_verification.verify_plan_projection(stale_plan, root=repo)
+        with pytest.raises(
+            planning_verification.PlanVerificationError,
+            match="effective_profile_input_mismatch",
+        ):
+            planning_verification.verify_per_ref_source_handoff(stale_plan, root=repo)
+
+        # Non-ODB materialized_sources path: honest passes, stale rev-base rejected!
+        non_odb_root = tmp_path / f"non_odb_{a_idx}"
+        non_odb_root.mkdir(exist_ok=True)
+        (non_odb_root / "ci-selection.toml").write_bytes(
+            (repo / "ci-selection.toml").read_bytes()
+        )
+        detached_plan = json.loads(json.dumps(ab_plan))
+        detached_plan["git"]["root"] = str(non_odb_root)
+        detached_stale = json.loads(json.dumps(stale_plan))
+        detached_stale["git"]["root"] = str(non_odb_root)
+        tree_a = cs.references[a_idx]["tree"]
+        tree_b = cs.references[b_idx]["tree"]
+        with (
+            git_source.materialized_tree(repo, tree_a) as (mat_a, _),
+            git_source.materialized_tree(repo, tree_b) as (mat_b, _),
+        ):
+            mats = {a_idx: mat_a, b_idx: mat_b}
+            handoff_ok = planning_verification.verify_per_ref_source_handoff(
+                detached_plan, root=non_odb_root, materialized_sources=mats
+            )
+            assert handoff_ok["status"] == "verified"
+            with pytest.raises(
+                planning_verification.PlanVerificationError,
+                match="effective_profile_input_mismatch",
+            ):
+                planning_verification.verify_per_ref_source_handoff(
+                    detached_stale, root=non_odb_root, materialized_sources=mats
+                )
+
+    # CE1 missing-in-target-tree: Ref A deleted ci-effective-profile.json -> unknown, stale rejected
+    miss_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/ref_a", ref_a_missing_head, "refs/heads/ref_a", base_head),
+            ("refs/heads/ref_b", ref_b_head, "refs/heads/ref_b", base_head),
+        ],
+    )
+    miss_plan = selection.plan(
+        selection.select(miss_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path="ci-effective-profile.json",
+    )
+    assert miss_plan["expected_checks"]["per_ref"][0]["status"] == "unknown"
+    assert (
+        miss_plan["expected_checks"]["per_ref"][0]["profile_binding"]["status"]
+        == "missing"
+    )
+    assert (
+        planning_verification.verify_plan_projection(miss_plan, root=repo)["status"]
+        == "verified"
+    )
+    fake_miss = json.loads(json.dumps(miss_plan))
+    fake_miss["expected_checks"]["per_ref"][0].pop("profile_binding", None)
+    fake_miss["expected_checks"]["per_ref"][0]["status"] = "partial"
+    with pytest.raises(
+        planning_verification.PlanVerificationError,
+        match="effective_profile_input_mismatch",
+    ):
+        planning_verification.verify_plan_projection(fake_miss, root=repo)
+
+    # CE1 control: external event_external profile IS legitimately shared across Refs
+    ext_prof_path = tmp_path / "event-external-profile.json"
+    ext_prof_path.write_text(
+        json.dumps(prof_base, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ext_cs = selection.changeset_multi(
+        repo,
+        [
+            ("refs/heads/ref_a", ref_a_head, "refs/heads/ref_a", base_head),
+            ("refs/heads/ref_b", ref_b_head, "refs/heads/ref_b", base_head),
+        ],
+    )
+    ext_plan = selection.plan(
+        selection.select(ext_cs, cfg, root=repo),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path=ext_prof_path,
+    )
+    assert ext_plan["inputs"]["effective_profile"]["policy_scope"] == "event_external"
+    assert "profile_binding" not in ext_plan["expected_checks"]["per_ref"][0]
+    assert "profile_binding" not in ext_plan["expected_checks"]["per_ref"][1]
+
+    # --- CE2: selection.main --mode multi --stdin --run --effective-profile (rel vs abs) ---
+    stdin_payload = (
+        f"refs/heads/ref_a {ref_a_head} refs/heads/ref_a {base_head}\n"
+        f"refs/heads/ref_b {ref_b_head} refs/heads/ref_b {base_head}\n"
+    )
+
+    def _run_cli_with_profile(prof_arg: str) -> tuple[int, list[dict]]:
+        captured: list[dict] = []
+
+        def _capture_exec(ref_plan, *, root, junit_path=None):
+            al_status = next(
+                s["status"]
+                for s in ref_plan["check_scope"]
+                if s["name"] == "actionlint"
+            )
+            captured.append(
+                {
+                    "profile_revision": ref_plan["inputs"]["effective_profile"][
+                        "profile_revision"
+                    ],
+                    "profile_sha256": ref_plan["inputs"]["effective_profile"][
+                        "profile_sha256"
+                    ],
+                    "actionlint_status": al_status,
+                    "expected_names": [
+                        c["name"] for c in ref_plan["expected_checks"]["checks"]
+                    ],
+                }
+            )
+            if al_status == "selected":
+                return {
+                    "status": "blocked",
+                    "exit_code": 5,
+                    "prerequisites": [],
+                    "checks": [
+                        {
+                            "name": "actionlint",
+                            "status": "not_executed",
+                            "executed": False,
+                            "exit_code": None,
+                        }
+                    ],
+                    "tests": {"status": "not_executed", "exit_code": None},
+                }
+            return {
+                "status": "passed",
+                "exit_code": 0,
+                "prerequisites": [],
+                "checks": [
+                    {
+                        "name": "whitespace",
+                        "status": "passed",
+                        "executed": True,
+                        "exit_code": 0,
+                    }
+                ],
+                "tests": {"status": "passed", "exit_code": 0},
+            }
+
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO(stdin_payload)
+        try:
+            rc = selection.main(
+                [
+                    "--root",
+                    str(repo),
+                    "--config",
+                    str(repo / "ci-selection.toml"),
+                    "--mode",
+                    "multi",
+                    "--stdin",
+                    "--run",
+                    "--allow-empty",
+                    "--effective-profile",
+                    prof_arg,
+                ],
+                plan_executor=_capture_exec,
+            )
+        finally:
+            sys.stdin = old_stdin
+        return rc, captured
+
+    rc_rel, cap_rel = _run_cli_with_profile("ci-effective-profile.json")
+    rc_abs, cap_abs = _run_cli_with_profile(str(repo / "ci-effective-profile.json"))
+    assert rc_rel == rc_abs == 5
+    assert cap_rel == cap_abs
+    assert cap_abs[0]["profile_revision"] == "rev-a-new"
+    assert cap_abs[0]["profile_sha256"] == prof_a_new["profile_sha256"]
+    assert cap_abs[0]["actionlint_status"] == "selected"
+    assert "docs" in cap_abs[0]["expected_names"]
+    assert cap_abs[1]["profile_revision"] == "rev-base"
+    assert cap_abs[1]["profile_sha256"] == prof_base["profile_sha256"]
+    assert cap_abs[1]["actionlint_status"] == "not_applicable"
+    assert "docs" not in cap_abs[1]["expected_names"]
+
+    # CE2 control: external profile path stays shared across both Refs
+    rc_ext, cap_ext = _run_cli_with_profile(str(ext_prof_path))
+    assert rc_ext == 0
+    assert [c["profile_revision"] for c in cap_ext] == ["rev-base", "rev-base"]
+
+    # --- CE3: workflow_config_digests_from_tree refuses traversal fallback to checkout ---
+    base_sha = hashlib.sha256(base_al_cfg.encode("utf-8")).hexdigest()
+    target_sha = hashlib.sha256(target_al_cfg.encode("utf-8")).hexdigest()
+    assert base_sha != target_sha
+
+    for good_cfg in (".github/actionlint.yaml", "./.github/actionlint.yaml"):
+        d = planning_scope.workflow_config_digests_from_tree(
+            repo,
+            al_target_tree,
+            SimpleNamespace(
+                actionlint_config=good_cfg, shellcheck_config="", zizmor_config=""
+            ),
+        )
+        entry = d[good_cfg]
+        assert entry["status"] == "verified"
+        assert entry["policy_scope"] == "repo_target_tree"
+        assert entry["sha256"] == target_sha
+
+    trav = planning_scope.workflow_config_digests_from_tree(
+        repo,
+        al_target_tree,
+        SimpleNamespace(
+            actionlint_config="foo/../.github/actionlint.yaml",
+            shellcheck_config="",
+            zizmor_config="",
+        ),
+    )
+    trav_entry = trav["foo/../.github/actionlint.yaml"]
+    assert trav_entry["status"] == "outside_root"
+    assert trav_entry["reason"] == "workflow_config_outside_root"
+    assert trav_entry.get("policy_scope") != "repo_target_tree"
+    assert trav_entry.get("sha256") is None
+
+    ext_al_path = tmp_path / "outside-actionlint.yaml"
+    ext_al_path.write_text("self-hosted-runner:\n  labels: [ext]\n", encoding="utf-8")
+    ext_al = planning_scope.workflow_config_digests_from_tree(
+        repo,
+        al_target_tree,
+        SimpleNamespace(
+            actionlint_config=str(ext_al_path),
+            shellcheck_config="",
+            zizmor_config="",
+        ),
+    )
+    ext_entry = next(iter(ext_al.values()))
+    assert ext_entry["status"] == "outside_root"
+    assert ext_entry["reason"] == "workflow_config_outside_root"
+
+    # Single-ref Plan on al_target_head + verify_plan_projection binds target tree
+    al_single_cs = selection.changeset(
+        repo,
+        base=base_head,
+        before=base_head,
+        after=al_target_head,
+        mode="push",
+        local_ref="refs/heads/ref_a",
+        remote_ref="refs/heads/ref_a",
+    )
+    al_single_plan = selection.plan(
+        selection.select(al_single_cs, cfg, root=repo, use_native_tach=True),
+        config=cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path="ci-effective-profile.json",
+        use_native_tach=True,
+    )
+    assert (
+        al_single_plan["inputs"]["config"]["workflow_config_digests"][
+            ".github/actionlint.yaml"
+        ]["sha256"]
+        == target_sha
+    )
+    assert (
+        planning_verification.verify_plan_projection(al_single_plan, root=repo)[
+            "status"
+        ]
+        == "verified"
+    )
+
+    # Native actionlint contract via run_workflow_script_suite: clean + finding + traversal refusal
+    seen_argvs: list[list[str]] = []
+
+    def _clean_runner(argv, cwd):
+        seen_argvs.append(list(argv))
+        if "-version" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"{workflow_analysis.ACTIONLINT_VERSION}\n", stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    def _finding_runner(argv, cwd):
+        seen_argvs.append(list(argv))
+        if "-version" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"{workflow_analysis.ACTIONLINT_VERSION}\n", stderr=""
+            )
+        finding = json.dumps(
+            [
+                {
+                    "message": "unknown runner label",
+                    "filepath": ".github/workflows/ci.yml",
+                    "line": 4,
+                    "column": 14,
+                    "kind": "runner-label",
+                }
+            ]
+        )
+        return subprocess.CompletedProcess(argv, 1, stdout=finding, stderr="")
+
+    sel_al = {
+        "actionlint": {
+            "name": "actionlint",
+            "status": "selected",
+            "inputs": [".github/workflows/ci.yml"],
+        }
+    }
+    res_clean = workflow_analysis.run_workflow_script_suite(
+        sel_al,
+        root=repo,
+        actionlint_config=".github/actionlint.yaml",
+        shellcheck_inline=False,
+        runner=_clean_runner,
+    )["actionlint"]
+    assert res_clean["status"] == "passed"
+    assert any(
+        arg == "-config-file=.github/actionlint.yaml"
+        for argv in seen_argvs
+        for arg in argv
+    )
+
+    res_find = workflow_analysis.run_workflow_script_suite(
+        sel_al,
+        root=repo,
+        actionlint_config=".github/actionlint.yaml",
+        shellcheck_inline=False,
+        runner=_finding_runner,
+    )["actionlint"]
+    assert res_find["status"] == "failed"
+    assert len(res_find["findings"]) == 1
+
+    trav_calls_before = len(seen_argvs)
+    res_trav = workflow_analysis.run_workflow_script_suite(
+        sel_al,
+        root=repo,
+        actionlint_config="foo/../.github/actionlint.yaml",
+        shellcheck_inline=False,
+        runner=_clean_runner,
+    )["actionlint"]
+    assert res_trav["status"] == "not_executed"
+    assert res_trav["reason"] == "workflow_config_outside_root"
+    assert res_trav["execution_started"] is False
+    assert len(seen_argvs) == trav_calls_before

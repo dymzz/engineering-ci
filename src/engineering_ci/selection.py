@@ -457,25 +457,6 @@ def plan(
     )
     hygiene_identity = bound_hygiene.identity if bound_hygiene is not None else None
     sources_identity = bound_sources.identity if bound_sources is not None else None
-    resolved_profile_path = None
-    if effective_profile_path is not None:
-        raw_prof_path = Path(effective_profile_path)
-        resolved_profile_path = (
-            raw_prof_path if raw_prof_path.is_absolute() else root / raw_prof_path
-        ).resolve()
-    loaded_profile = effective_profile
-    if loaded_profile is None and resolved_profile_path is not None:
-        loaded_profile = expected_checks.load_effective_profile(resolved_profile_path)
-    profile_identity = (
-        expected_checks.effective_profile_identity(
-            path=resolved_profile_path,
-            profile=loaded_profile,
-            root=root,
-        )
-        if loaded_profile is not None
-        else None
-    )
-
     exec_tree = getattr(selection.changeset, "execution_tree", None)
     matching_obs = (
         _matching_tree_observation(selection.tree_observations, root, exec_tree)
@@ -485,11 +466,69 @@ def plan(
     is_multi = selection.changeset.snapshot == "multi" and bool(
         selection.changeset.references
     )
+    resolved_profile_path = None
+    prof_rel: str | None = None
+    profile_scope: str | None = None
+    profile_raw_sha: str | None = None
+    if effective_profile_path is not None:
+        prof_loc = binding.ConfigLocation.resolve(effective_profile_path, root=root)
+        resolved_profile_path = prof_loc.path
+        profile_scope = prof_loc.policy_scope
+        if prof_loc.policy_scope == "repo_target_tree":
+            prof_rel = prof_loc.stored_path
+    loaded_profile = effective_profile
+    if loaded_profile is None and resolved_profile_path is not None:
+        if (
+            not is_multi
+            and prof_rel is not None
+            and exec_tree
+            and git_source.resolve_git_dir(root) is not None
+        ):
+            tree_prof, tree_binding = planning_scope.observe_effective_profile_for_tree(
+                root,
+                exec_tree,
+                prof_rel,
+                error_type=expected_checks.ExpectedError,
+            )
+            if tree_prof is not None:
+                loaded_profile = tree_prof
+                profile_raw_sha = tree_binding.get("sha256")
+            elif tree_binding.get("status") == "invalid":
+                raise expected_checks.ExpectedError(
+                    str(tree_binding.get("reason") or "effective_profile_invalid")
+                )
+            elif (
+                selection.changeset.snapshot in {"worktree", "index"}
+                or git_source.tree_of(root, "HEAD") == exec_tree
+            ):
+                loaded_profile = expected_checks.load_effective_profile(
+                    resolved_profile_path
+                )
+            else:
+                raise expected_checks.ExpectedError("effective_profile_missing")
+        else:
+            loaded_profile = expected_checks.load_effective_profile(
+                resolved_profile_path
+            )
+    profile_identity = (
+        expected_checks.effective_profile_identity(
+            path=resolved_profile_path,
+            profile=loaded_profile,
+            root=root,
+            raw_sha256=profile_raw_sha,
+            policy_scope=profile_scope,
+        )
+        if loaded_profile is not None
+        else None
+    )
 
     observed_graph = getattr(selection, "impact_graph", None)
     tach_obs: ImpactGraphObservation | None = None
 
-    prof_rel = planning_scope.effective_profile_rel_path(resolved_profile_path, root)
+    if prof_rel is None:
+        prof_rel = planning_scope.effective_profile_rel_path(
+            resolved_profile_path, root
+        )
     profile_changed = bool(
         prof_rel is not None and prof_rel in set(selection.changeset.paths)
     )
@@ -727,6 +766,52 @@ def plan(
         wf_digests = workflow_analysis.workflow_config_digests(
             root, config.workflow_checks
         )
+    per_ref_effective_profiles = None
+    if (
+        is_multi
+        and loaded_profile is not None
+        and prof_rel is not None
+        and git_source.resolve_git_dir(root) is not None
+    ):
+        per_ref_effective_profiles = []
+        for ref in selection.changeset.references:
+            if isinstance(ref, dict) and ref.get("ref_action") == "delete":
+                per_ref_effective_profiles.append(
+                    (
+                        None,
+                        {
+                            "status": "ref_deleted",
+                            "policy_scope": "repo_target_tree",
+                            "path": prof_rel,
+                        },
+                    )
+                )
+            elif (
+                isinstance(ref, dict)
+                and isinstance(ref.get("tree"), str)
+                and ref["tree"]
+            ):
+                per_ref_effective_profiles.append(
+                    planning_scope.observe_effective_profile_for_tree(
+                        root,
+                        ref["tree"],
+                        prof_rel,
+                        ref=ref,
+                        error_type=expected_checks.ExpectedError,
+                    )
+                )
+            else:
+                per_ref_effective_profiles.append(
+                    (
+                        None,
+                        {
+                            "status": "missing",
+                            "policy_scope": "repo_target_tree",
+                            "path": prof_rel,
+                            "reason": "effective_profile_missing",
+                        },
+                    )
+                )
     expected = expected_checks.derive_expected_checks(
         final_selection.changeset,
         scope,
@@ -744,6 +829,7 @@ def plan(
         selection_config=config,
         per_ref_scopes=per_ref_scopes,
         per_ref_selections=per_ref_entries,
+        per_ref_effective_profiles=per_ref_effective_profiles,
         root=root,
         workflow_config_digests=wf_digests,
         independent_approval=independent_approval,
@@ -1838,6 +1924,16 @@ def _run_multi_ref_selection(
         if resolved_cfg.is_relative_to(resolved_root)
         else None
     )
+    profile_rel: Path | None = None
+    external_profile_path: Path | None = None
+    if args.effective_profile is not None:
+        prof_loc = binding.ConfigLocation.resolve(
+            args.effective_profile, root=resolved_root
+        )
+        if prof_loc.policy_scope == "repo_target_tree":
+            profile_rel = Path(prof_loc.stored_path)
+        else:
+            external_profile_path = prof_loc.path
     env_report_dir = os.environ.get("ECI_PYTEST_REPORT_DIRECTORY")
     results: list[dict] = []
     for idx, ref in enumerate(changes.references):
@@ -1944,12 +2040,17 @@ def _run_multi_ref_selection(
                         use_native_tach=use_native_tach,
                         _preview_dependencies=False,
                     )
+                    ref_profile_path = (
+                        (mat_root / profile_rel)
+                        if profile_rel is not None
+                        else external_profile_path
+                    )
                     ref_plan = plan(
                         ref_sel,
                         config=ref_cfg,
                         config_path=ref_cfg_path,
                         root=mat_root,
-                        effective_profile_path=args.effective_profile,
+                        effective_profile_path=ref_profile_path,
                         use_native_tach=use_native_tach,
                     )
                 except ValueError as error:
