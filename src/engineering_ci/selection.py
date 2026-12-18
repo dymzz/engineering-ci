@@ -557,6 +557,7 @@ def plan(
             not is_multi
             and prof_rel is not None
             and selection.changeset.snapshot != "worktree"
+            and selection.changeset.ref_action != "delete"
             and git_source.resolve_git_dir(root) is not None
         ):
             if selection.changeset.snapshot == "index":
