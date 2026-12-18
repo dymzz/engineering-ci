@@ -1160,7 +1160,10 @@ def test_h01_multi_ref_proof_axes_profile_delete_empty_mixed_and_bundle(
     no_odb = tmp_path / "no-odb"
     no_odb.mkdir()
 
-    # H01.2: Effective Profile unavailable on disk -> git_comparison verified, projection_replay unverifiable.
+    # H01.2: Genuine Effective Profile unavailability (event_external file removed) ->
+    # git_comparison stays verified while projection_replay degrades to unverifiable.
+    ext_prof_path = tmp_path / "h01-external-profile.json"
+    ext_prof_path.write_bytes(profile_bytes)
     prof_cs = selection.changeset_multi(
         repo, [("refs/heads/main", head, "refs/heads/main", profile_base)]
     )
@@ -1169,9 +1172,9 @@ def test_h01_multi_ref_proof_axes_profile_delete_empty_mixed_and_bundle(
         config=cfg,
         config_path=cfg_path,
         root=repo,
-        effective_profile_path=profile_path,
+        effective_profile_path=ext_prof_path,
     )
-    profile_path.unlink()
+    ext_prof_path.unlink()
     prof_handoff = planning_verification.verify_per_ref_source_handoff(
         prof_plan, root=repo
     )
@@ -1187,10 +1190,26 @@ def test_h01_multi_ref_proof_axes_profile_delete_empty_mixed_and_bundle(
         assert res["axes"]["inventory_status"] == "verified"
         assert res["axes"]["git_comparison"] == "verified"
         assert res["axes"]["projection_replay"] == "unverifiable"
-    profile_path.write_bytes(profile_bytes)
+    ext_prof_path.write_bytes(profile_bytes)
     prof_restored = planning_verification.verify_plan_projection(prof_plan, root=repo)
     assert prof_restored["status"] == "verified"
     assert prof_restored["per_ref_handoff"]["axes"]["projection_replay"] == "verified"
+
+    # Repo-local ODB multi-ref remains verified even when working checkout deletes its copy.
+    repo_prof_plan = selection.plan(
+        selection.select(prof_cs, cfg, root=repo),
+        config=cfg,
+        config_path=cfg_path,
+        root=repo,
+        effective_profile_path=profile_path,
+    )
+    profile_path.unlink()
+    repo_prof_ver = planning_verification.verify_plan_projection(
+        repo_prof_plan, root=repo
+    )
+    assert repo_prof_ver["status"] == "verified"
+    assert repo_prof_ver["per_ref_handoff"]["axes"]["projection_replay"] == "verified"
+    profile_path.write_bytes(profile_bytes)
 
     # H01.3 / H01.4 / H01.6: delete-only under ODB (with/without config), non-ODB, and CI Bundle reader.
     delete_cs = selection.changeset_multi(
@@ -9084,3 +9103,367 @@ def test_round231_r1_2_r2_2_per_ref_effective_profile_cli_abs_path_and_workflow_
     assert res_trav["reason"] == "workflow_config_outside_root"
     assert res_trav["execution_started"] is False
     assert len(seen_argvs) == trav_calls_before
+
+
+def test_round232_p2_repo_effective_profile_checkout_independence(tmp_path, capsys):
+    """Review 6406173121 P2 counterexamples:
+
+    1. Commit target tree == HEAD^{tree} missing Profile while worktree has an
+       untracked Profile -> select --json MUST fail closed (effective_profile_missing),
+       NEVER binding worktree-only bytes as repo_target_tree.
+    2. Index tree staged-deleted Profile while worktree still has the file ->
+       select --mode index --json MUST fail closed (effective_profile_missing),
+       and when Index stages a different revision than worktree, Index binds the
+       staged revision.
+    3. Multi-ref fixed refs (Ref A = ref-a-policy targeting refs/heads/ref_a,
+       Ref B = ref-b-policy targeting refs/heads/ref_b) produce identical verified
+       plans regardless of whether checkout is on base_no_prof (file missing),
+       ref_a, or ref_b, for both relative and absolute repo-local paths.
+    4. Controls: worktree mode reads worktree Profile; external shared Profile
+       works across multi-ref and degrades to effective_profile_unavailable when removed.
+    """
+    import io
+
+    from engineering_ci.planning import verification as planning_verification
+
+    repo = tmp_path / "r232_repo"
+    _init_dual_module_ab_repo(
+        repo,
+        checks=("whitespace", "docs"),
+        extra_top_toml='ignored_files = ["ci-effective-profile.json"]\n',
+    )
+    base_no_prof = _git(repo, "rev-parse", "HEAD").strip()
+
+    # Commit 1 (still NO ci-effective-profile.json in tree)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 2\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "src/pkg/a.py")
+    _git(repo, "commit", "-qm", "commit without profile")
+    commit_no_prof = _git(repo, "rev-parse", "HEAD").strip()
+
+    # 1. Commit mode: target tree == HEAD^{tree} lacks Profile, worktree has untracked file -> MUST reject!
+    prof_path = repo / "ci-effective-profile.json"
+    wt_only_prof = _sample_profile(
+        context="commit",
+        action="commit",
+        target="HEAD",
+        profile_revision="worktree-only",
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(wt_only_prof, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(SystemExit) as exc_commit:
+        selection.main(
+            [
+                "--root",
+                str(repo),
+                "--mode",
+                "commit",
+                "--base",
+                base_no_prof,
+                "--head",
+                commit_no_prof,
+                "--effective-profile",
+                "ci-effective-profile.json",
+                "--json",
+            ]
+        )
+    assert exc_commit.value.code == 1
+    assert "effective_profile_missing" in capsys.readouterr().err
+
+    # Control: worktree mode DOES read working-tree Profile
+    wt_prof_valid = _sample_profile(
+        context="worktree",
+        action="worktree",
+        target="HEAD",
+        profile_revision="worktree-valid",
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(wt_prof_valid, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_wt = selection.main(
+        [
+            "--root",
+            str(repo),
+            "--mode",
+            "worktree",
+            "--effective-profile",
+            "ci-effective-profile.json",
+            "--json",
+        ]
+    )
+    assert rc_wt == 0
+    wt_plan = json.loads(capsys.readouterr().out)
+    assert (
+        wt_plan["inputs"]["effective_profile"]["profile_revision"] == "worktree-valid"
+    )
+
+    # 2. Index mode: staged delete while worktree keeps file -> MUST reject!
+    #    And staged revision differing from dirty worktree -> MUST bind staged revision!
+    idx_before_prof = _sample_profile(
+        context="index",
+        action="index",
+        target="HEAD",
+        profile_revision="before-staged-delete",
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(idx_before_prof, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "ci-effective-profile.json")
+    _git(repo, "commit", "-qm", "add index profile")
+
+    # Stage deletion (--cached) in Index while worktree keeps file intact (ignored so
+    # index_untracked_inputs does not mask the staged-delete Index tree itself!) ->
+    # MUST fail closed with effective_profile_missing for BOTH --base HEAD and default base!
+    (repo / ".gitignore").write_text(
+        "ci-effective-profile.json\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore untracked profile for staged-delete test")
+    _git(repo, "rm", "--cached", "-q", "ci-effective-profile.json")
+    assert prof_path.is_file()
+    for extra_base in (["--base", "HEAD"], []):
+        with pytest.raises(SystemExit) as exc_idx_del:
+            selection.main(
+                [
+                    "--root",
+                    str(repo),
+                    "--mode",
+                    "index",
+                    *extra_base,
+                    "--effective-profile",
+                    "ci-effective-profile.json",
+                    "--json",
+                ]
+            )
+        assert exc_idx_del.value.code == 1
+        assert "effective_profile_missing" in capsys.readouterr().err
+
+    # Stage rev-staged in Index -> clean Index binds rev-staged & verifies!
+    idx_staged_prof = _sample_profile(
+        context="index",
+        action="index",
+        target="HEAD",
+        profile_revision="rev-staged",
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(idx_staged_prof, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", "-f", "ci-effective-profile.json")
+    rc_idx_ok = selection.main(
+        [
+            "--root",
+            str(repo),
+            "--mode",
+            "index",
+            "--base",
+            "HEAD",
+            "--effective-profile",
+            "ci-effective-profile.json",
+            "--json",
+        ]
+    )
+    assert rc_idx_ok == 0
+    idx_plan = json.loads(capsys.readouterr().out)
+    assert idx_plan["inputs"]["effective_profile"]["profile_revision"] == "rev-staged"
+    assert (
+        planning_verification.verify_plan_projection(idx_plan, root=repo)["status"]
+        == "verified"
+    )
+    # Even if worktree is overwritten with rev-dirty-wt, plan() against the Index ChangeSet
+    # MUST still bind rev-staged from index_tree (never rev-dirty-wt from checkout)!
+    idx_cs = selection.changeset(repo, base="HEAD", mode="index")
+    idx_dirty_prof = _sample_profile(
+        context="index",
+        action="index",
+        target="HEAD",
+        profile_revision="rev-dirty-wt",
+        declared_checks=["whitespace", "docs", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(idx_dirty_prof, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    idx_cfg = selection.load_config(repo / "ci-selection.toml")
+    idx_plan_dirty_wt = selection.plan(
+        selection.select(idx_cs, idx_cfg, root=repo),
+        config=idx_cfg,
+        config_path=repo / "ci-selection.toml",
+        root=repo,
+        effective_profile_path="ci-effective-profile.json",
+    )
+    assert (
+        idx_plan_dirty_wt["inputs"]["effective_profile"]["profile_revision"]
+        == "rev-staged"
+    )
+    assert (
+        idx_plan_dirty_wt["inputs"]["effective_profile"]["sha256"]
+        == (idx_plan["inputs"]["effective_profile"]["sha256"])
+    )
+    _git(repo, "reset", "--hard", "-q", base_no_prof)
+    assert not prof_path.exists()
+
+    # 3. Multi-ref fixed refs with distinct single-branch target profiles:
+    #    switching checkout across base_no_prof (missing file!), ref_a, ref_b ->
+    #    ALL succeed and verify identically!
+    _git(repo, "checkout", "-qb", "ref_a", base_no_prof)
+    prof_a = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/ref_a",
+        profile_revision="ref-a-policy",
+        required_obligations=[
+            {"obligation_ref": "ob.ws", "kind": "check", "check_names": ["whitespace"]}
+        ],
+        declared_checks=["whitespace", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_a, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "A = 10\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref A adds ref-a-policy")
+    ref_a_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    _git(repo, "checkout", "-qb", "ref_b", base_no_prof)
+    prof_b = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/ref_b",
+        profile_revision="ref-b-policy",
+        required_obligations=[
+            {"obligation_ref": "ob.docs", "kind": "check", "check_names": ["docs"]}
+        ],
+        declared_checks=["whitespace", "docs", "pytest"],
+    )
+    prof_path.write_text(
+        json.dumps(prof_b, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "src" / "pkg" / "b.py").write_text(
+        "B = 20\n", encoding="utf-8", newline="\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "ref B adds ref-b-policy")
+    ref_b_head = _git(repo, "rev-parse", "HEAD").strip()
+
+    stdin_text = (
+        f"refs/heads/ref_a {ref_a_head} refs/heads/ref_a {base_no_prof}\n"
+        f"refs/heads/ref_b {ref_b_head} refs/heads/ref_b {base_no_prof}\n"
+    )
+    observed_plans: list[dict] = []
+    for checkout_rev in (base_no_prof, ref_a_head, ref_b_head):
+        _git(repo, "checkout", "-q", checkout_rev)
+        if checkout_rev == base_no_prof:
+            assert not prof_path.exists()
+        for prof_arg in ("ci-effective-profile.json", str(prof_path)):
+            old_stdin = sys.stdin
+            sys.stdin = io.StringIO(stdin_text)
+            try:
+                rc_m = selection.main(
+                    [
+                        "--root",
+                        str(repo),
+                        "--mode",
+                        "multi",
+                        "--stdin",
+                        "--effective-profile",
+                        prof_arg,
+                        "--json",
+                    ]
+                )
+            finally:
+                sys.stdin = old_stdin
+            assert rc_m == 0
+            plan_m = json.loads(capsys.readouterr().out)
+            per_ref = plan_m["expected_checks"]["per_ref"]
+            assert [p["profile_revision"] for p in per_ref] == [
+                "ref-a-policy",
+                "ref-b-policy",
+            ]
+            assert [p["profile_binding"]["status"] for p in per_ref] == [
+                "verified",
+                "verified",
+            ]
+            ver = planning_verification.verify_plan_projection(plan_m, root=repo)
+            assert ver["status"] == "verified"
+            assert ver["per_ref_handoff"]["axes"]["projection_replay"] == "verified"
+            observed_plans.append(plan_m)
+
+    # All 6 runs (3 checkouts x rel/abs path) MUST produce identical per_ref & inputs.effective_profile!
+    for other in observed_plans[1:]:
+        assert (
+            other["inputs"]["effective_profile"]
+            == observed_plans[0]["inputs"]["effective_profile"]
+        )
+        assert (
+            other["expected_checks"]["per_ref"]
+            == observed_plans[0]["expected_checks"]["per_ref"]
+        )
+
+    # 4. Control: shared external profile works when checkout lacks repo profile,
+    #    and degrades to effective_profile_unavailable if removed.
+    _git(repo, "checkout", "-q", base_no_prof)
+    ext_shared = tmp_path / "shared-external-profile.json"
+    ext_data = _sample_profile(
+        context="push",
+        action="update",
+        target="refs/heads/*",
+        targets=["refs/heads/ref_a", "refs/heads/ref_b"],
+        profile_revision="ext-shared",
+        declared_checks=["whitespace", "pytest"],
+    )
+    ext_shared.write_text(
+        json.dumps(ext_data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    old_stdin = sys.stdin
+    sys.stdin = io.StringIO(stdin_text)
+    try:
+        rc_ext = selection.main(
+            [
+                "--root",
+                str(repo),
+                "--mode",
+                "multi",
+                "--stdin",
+                "--effective-profile",
+                str(ext_shared),
+                "--json",
+            ]
+        )
+    finally:
+        sys.stdin = old_stdin
+    assert rc_ext == 0
+    ext_plan = json.loads(capsys.readouterr().out)
+    assert ext_plan["inputs"]["effective_profile"]["policy_scope"] == "event_external"
+    assert (
+        planning_verification.verify_plan_projection(ext_plan, root=repo)["status"]
+        == "verified"
+    )
+    ext_shared.unlink()
+    ext_unavail = planning_verification.verify_plan_projection(ext_plan, root=repo)
+    assert ext_unavail["status"] == "unknown"
+    assert ext_unavail["reason"] == "effective_profile_unavailable"
+    assert ext_unavail["per_ref_handoff"]["axes"]["git_comparison"] == "verified"
+    assert ext_unavail["per_ref_handoff"]["axes"]["projection_replay"] == "unverifiable"

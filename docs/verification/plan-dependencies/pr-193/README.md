@@ -1,5 +1,20 @@
 # #193 原生影响图与 Plan 复验
 
+## 复审 6406173121
+
+本轮在基线 `46733bbb0a1fc945513ab6f23b38cf3f8027c51b`（Tree `4921843fdea4a29f90573fce867f85725d26c424`）上针对 [复审 6406173121](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6406173121) 剩余的 1 项 P2、1 项 P3 与 R7.4 端到端验收完成收口（仅限 `#193`，不触碰 `#195`、不合并 PR、不新增大型 ZIP）：
+
+- **P2 · 仓内 `EffectiveProfile` 彻底脱离原 checkout 依赖**：
+  - `src/engineering_ci/selection.py`：`plan()` 对所有非 `worktree` 的 Tree 锚定快照（`commit`、`push`、`pr_merge`、`index`，包括 `index` 缺基线时经 `git write-tree` 获取的真实 Index Tree）严格仅从目标 Git Tree 读取 `repo_target_tree` `EffectiveProfile`，彻底移除 `snapshot == "index"` 与 `HEAD^{tree} == exec_tree` 时的 checkout 磁盘回退；在 `multi` 模式下先逐 Ref 从各自目标 Git Tree 观察 `EffectiveProfile` 并以确定性首个有效 Ref 构造容器摘要（不再先读取原 checkout 文件），使固定 refs 在原 checkout 缺文件或切换至任意 Ref 时产生完全一致的 Plan。
+  - `src/engineering_ci/planning/projection.py` 与 `src/engineering_ci/planning/verification.py`：在 `multi` + `repo_target_tree` 场景下，每 Ref 各自通过 `match_per_ref_profile_event` 独立校验其目标分支与动作（支持各分支独立单目标 `EffectiveProfile`），`_replay_profile_changed` 对 `multi` ODB `repo_target_tree` 直接从各非删除 Ref 目标 Tree 复验（脱离原 checkout），对 `event_external` 外部文件校验存在性/摘要并在移除时诚实降级为 `effective_profile_unavailable`（`git_comparison="verified"`、`projection_replay="unverifiable"`），单 Ref 摘要失配不再因 checkout 缺文件被掩盖为 `None`。
+  - 回归测试：`tests/test_stage02_plan_target_host.py` 新增 `test_round232_p2_repo_effective_profile_checkout_independence`（覆盖 Commit 目标树缺 Profile + 工作区独有文件拒绝、Index 暂存删除拒绝与暂存版本优先、多 Ref 固定 refs 切换 3 个 checkout × 相对/绝对路径 6 组完全一致且 `verified`、`worktree` 模式与外部共享 Profile 对照），并同步将 `H01.2` 不可用反例切换为真实的 `event_external` 外部文件移除（同时新增仓内 ODB 多 Ref 删去工作区副本仍 `verified` 的对照）。
+- **P3 · 独立 Git 差分为空纳入同一精确路径校验**：
+  - `.github/workflows/ci.yml`：移除 `if not raw_paths:` 早退分支，将空集合 `raw_paths == set()` 纳入同一 `count == len(raw_paths)`、`truncated == (len(raw_paths) > 256)`、`app_paths == raw_paths` 与 `plan_paths == raw_paths` 精确校验。
+  - `tests/test_ci_applicability.py`：在 `test_workflow_independent_verifier_enforces_force_full_and_exact_diff` 增补 `empty-diff-valid`（`BASE=HEAD` 合法空差分 `no_work` / 0 Check 退出 0）与 `empty-diff-stale-baseline-plan`（`BASE=HEAD` 传入较早基线 `src/pkg/core.py` 原 Plan 退出 1 且报 `independent_git_diff_mismatch`、不发布输出）。
+- **R7.4 Dagger 端到端执行与归档验收升级**：
+  - `tests/test_plan_result.py`：将 `test_r7_4_dagger_two_way_malformed_tool_metadata_archive_and_report_fail_closed` 升级为从真实 Git 仓库生成 Schema v2 Plan 并驱动真实 `.dagger/src/engineering_ci_module/plan_execution.py` 的 `execute(...)` → `execution.execute` → `_run_hygiene_checks` → `_native_results` 完整管线，在双向（`bad-links` 与 `bad-inventory`）实测归档目录同时包含 `plan.json`、`report.json`、`host/report.json` 与匹配 `host_report_sha256`，保留双 `NativeResult`（坏侧 `tool=None` + 原始 `native_exit_code=0` + `tool_resolution_error` + `observed_tool_metadata`，合法 sibling 保留）且满足判定 fail-closed（`unsatisfied`）。
+- **本地门禁与 Windows 封存回归**：锁定 Ruff 检查与格式检查（6 文件 0 错误）、`tach check --exact`（退出 0）与 Pyright `1.1.414`（15 个显式合同模块 `0 errors, 0 warnings`）均通过；Windows 封存定向 pytest `20261218T154026-e6da0708`（`junit.xml` SHA-256 `b2ad713a66f5a1ed...`，`report_sealed=true`，原生退出 0，**204/204 通过、0 失败、0 跳过**，含 `test_round232_*`、`test_round231_*`、`test_r1_r2_*`、`test_r7_4_*` Host+Dagger、`test_h01_*`、完整 `test_ci_applicability.py`、完整 `test_expected_checks.py`、`test_config_binding.py` 与 `test_link_check.py`）。
+
 ## 复审 6404500217
 
 本轮在基线 `3fc854f84896fe8f244d2a8b34b9379105c2a94a` 上针对第 231 轮 [复审 6404500217](https://github.com/dymzz/engineering-ci/pull/193#pullrequestreview-6404500217) 指出的全部剩余阻塞项与验收余项完成收口（仅限 `#193`，不触碰 `#195`、不合并 PR、不新增大型 ZIP）：

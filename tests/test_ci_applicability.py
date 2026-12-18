@@ -506,7 +506,7 @@ def _workflow_bash(root):
     return "bash"
 
 
-def _run_workflow_guard(root, tmp_path, decision):
+def _run_workflow_guard(root, tmp_path, decision, *, base="HEAD^"):
     output = tmp_path / "guard-output.txt"
     subprocess.run(
         [_workflow_bash(root), "-c", _workflow_step_run(decision, "guard")],
@@ -514,7 +514,7 @@ def _run_workflow_guard(root, tmp_path, decision):
         env={
             **os.environ,
             "EVENT_NAME": "pull_request",
-            "PR_BASE_SHA": _git(root, "rev-parse", "HEAD^").stdout.strip(),
+            "PR_BASE_SHA": _git(root, "rev-parse", base).stdout.strip(),
             "HEAD_SHA": _git(root, "rev-parse", "HEAD").stdout.strip(),
             "PUSH_BEFORE_SHA": "",
             "FULL_INPUT": "",
@@ -1126,6 +1126,13 @@ def test_workflow_publishes_only_a_path_verified_decision(
             "independent_git_diff_mismatch",
             id="non-full-spurious-truncated",
         ),
+        pytest.param("empty-diff-valid", 0, None, id="empty-diff-valid"),
+        pytest.param(
+            "empty-diff-stale-baseline-plan",
+            1,
+            "independent_git_diff_mismatch",
+            id="empty-diff-stale-baseline-plan",
+        ),
     ],
 )
 def test_workflow_independent_verifier_enforces_force_full_and_exact_diff(
@@ -1147,6 +1154,7 @@ def test_workflow_independent_verifier_enforces_force_full_and_exact_diff(
     )
     _commit(root, "tests/test_core.py", "def test_core():\n    assert True\n")
     is_force_full = scenario.startswith("force-full-")
+    is_empty_diff = scenario.startswith("empty-diff-")
     changed = (
         "src/engineering_ci/check_contract.py" if is_force_full else "src/pkg/core.py"
     )
@@ -1162,8 +1170,11 @@ def test_workflow_independent_verifier_enforces_force_full_and_exact_diff(
 
     workflow = WORKFLOW.read_text(encoding="utf-8")
     decision = _job_block(workflow, "change-applicability")
-    guard = _run_workflow_guard(root, tmp_path, decision)
+    guard_base = "HEAD" if is_empty_diff else "HEAD^"
+    guard = _run_workflow_guard(root, tmp_path, decision, base=guard_base)
     assert guard["force_full"] == ("true" if is_force_full else "false")
+    if is_empty_diff:
+        assert (tmp_path / "applicability-changed-files.txt").read_bytes() == b""
 
     bundle_dir = tmp_path / "ci-plan-bundle"
     app_file = tmp_path / "ci-applicability.json"
@@ -1171,13 +1182,14 @@ def test_workflow_independent_verifier_enforces_force_full_and_exact_diff(
     manifest_file = bundle_dir / "plan-bundle-manifest.json"
     candidate_out = tmp_path / "candidate-github-output.txt"
     candidate_summary = tmp_path / "candidate-applicability-summary.md"
+    cli_base = "HEAD" if scenario == "empty-diff-valid" else "HEAD^"
     cli_args = [
         "--root",
         str(root),
         "--event",
         "pull_request",
         "--base",
-        "HEAD^",
+        cli_base,
         "--head",
         "HEAD",
         "--output",

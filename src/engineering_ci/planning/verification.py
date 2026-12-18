@@ -1840,8 +1840,17 @@ def validate_projection(
             if expected.get("non_check_obligations") != expected_non_check:
                 raise error_type("expected_non_check_obligations_mismatch")
     else:
+        container_git: Mapping[str, Any] | None = git
+        if (
+            git.get("snapshot") == "multi"
+            and isinstance(plan, Mapping)
+            and isinstance((plan.get("inputs") or {}).get("effective_profile"), Mapping)
+            and (plan.get("inputs") or {})["effective_profile"].get("policy_scope")
+            == "repo_target_tree"
+        ):
+            container_git = None
         parsed_prof = planning_scope.parse_effective_profile(
-            expected.get("effective_profile"), git=git, error_type=error_type
+            expected.get("effective_profile"), git=container_git, error_type=error_type
         )
         profile = parsed_prof.raw
         canonical_phase = profile.get("phase")
@@ -3014,8 +3023,102 @@ def _replay_profile_changed(profile, source, comparison, *, error_type):
     if not isinstance(profile, Mapping) or profile.get("path") is None:
         return False
     path = profile["path"]
-    if not source_inventory.is_valid_logical_member_path(path):
+    if not isinstance(path, str) or not path.strip():
         return None
+    policy_scope = profile.get("policy_scope")
+    is_logical = source_inventory.is_valid_logical_member_path(path)
+
+    # External (event_external) profiles live outside the repository tree.
+    if policy_scope == "event_external" or not is_logical:
+        try:
+            ext_loc = binding.ConfigLocation.resolve(path, root=source)
+            raw = binding.read_config_bytes(
+                ext_loc.path,
+                limit=selection_config_mod.MAX_CONFIG_BYTES,
+                error_type=selection_config_mod.SelectionError,
+            )
+        except (OSError, ValueError):
+            return None
+        if hashlib.sha256(raw).hexdigest() != profile.get("sha256"):
+            raise error_type("effective_profile_input_mismatch")
+        decoded = planning_scope.decode_effective_profile(
+            path, raw, error_type=error_type
+        )
+        if decoded["profile_sha256"] != profile.get("profile_sha256"):
+            raise error_type("effective_profile_input_mismatch")
+        return False
+
+    # Multi-ref ODB repo_target_tree profiles are resolved directly from each
+    # non-delete Ref's Git target tree, independent of the working checkout.
+    if (
+        getattr(comparison, "snapshot", None) == "multi"
+        and getattr(comparison, "references", ())
+        and git_source.resolve_git_dir(source) is not None
+    ):
+        non_delete_refs = [
+            ref
+            for ref in comparison.references
+            if isinstance(ref, Mapping) and ref.get("ref_action") != "delete"
+        ]
+        if non_delete_refs:
+            valid_observed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for ref in non_delete_refs:
+                ref_tree = ref.get("tree")
+                if not isinstance(ref_tree, str) or not ref_tree:
+                    continue
+                obs_prof, obs_binding = (
+                    planning_scope.observe_effective_profile_for_tree(
+                        source, ref_tree, path, ref=ref, error_type=error_type
+                    )
+                )
+                if obs_prof is not None:
+                    valid_observed.append((obs_prof, obs_binding))
+            if not valid_observed:
+                return None
+            declared_sha = profile.get("sha256")
+            declared_prof_sha = profile.get("profile_sha256")
+            matched = any(
+                obs_b.get("sha256") == declared_sha
+                and obs_p.get("profile_sha256") == declared_prof_sha
+                for obs_p, obs_b in valid_observed
+            )
+            if not matched:
+                # Tolerate legacy LF/CRLF line-ending difference only when text matches.
+                for ref in non_delete_refs:
+                    ref_tree = ref.get("tree")
+                    if not isinstance(ref_tree, str) or not ref_tree:
+                        continue
+                    blob = git_source.run_git_bytes(
+                        Path(source), "show", f"{ref_tree}:{path}"
+                    )
+                    if blob.returncode != 0:
+                        continue
+                    try:
+                        checkout_loc = binding.ConfigLocation.resolve(
+                            path, root=comparison.root
+                        )
+                        if checkout_loc.policy_scope == "repo_target_tree":
+                            checkout_raw = binding.read_config_bytes(
+                                checkout_loc.path,
+                                limit=selection_config_mod.MAX_CONFIG_BYTES,
+                                error_type=selection_config_mod.SelectionError,
+                            )
+                            if (
+                                hashlib.sha256(checkout_raw).hexdigest() == declared_sha
+                                and binding.config_source_text(checkout_raw)
+                                == binding.config_source_text(blob.stdout)
+                            ):
+                                decoded = planning_scope.decode_effective_profile(
+                                    path, blob.stdout, error_type=error_type
+                                )
+                                if decoded["profile_sha256"] == declared_prof_sha:
+                                    matched = True
+                                    break
+                    except (OSError, ValueError):
+                        continue
+            if not matched:
+                raise error_type("effective_profile_input_mismatch")
+            return path in comparison.paths
 
     def read_at(root):
         location = binding.ConfigLocation.resolve(path, root=root)
@@ -3029,18 +3132,21 @@ def _replay_profile_changed(profile, source, comparison, *, error_type):
 
     try:
         raw = read_at(source)
-        if hashlib.sha256(raw).hexdigest() != profile.get("sha256"):
-            checkout_raw = read_at(comparison.root)
-            if hashlib.sha256(checkout_raw).hexdigest() != profile.get(
-                "sha256"
-            ) or binding.config_source_text(checkout_raw) != binding.config_source_text(
-                raw
-            ):
-                raise error_type("effective_profile_input_mismatch")
     except selection_config_mod.SelectionError as error:
         if error.code == "config_missing":
             return None
         raise error_type(error.code) from None
+    if hashlib.sha256(raw).hexdigest() != profile.get("sha256"):
+        try:
+            checkout_raw = read_at(comparison.root)
+        except selection_config_mod.SelectionError:
+            raise error_type("effective_profile_input_mismatch") from None
+        if hashlib.sha256(checkout_raw).hexdigest() != profile.get(
+            "sha256"
+        ) or binding.config_source_text(checkout_raw) != binding.config_source_text(
+            raw
+        ):
+            raise error_type("effective_profile_input_mismatch")
     decoded = planning_scope.decode_effective_profile(path, raw, error_type=error_type)
     if decoded["profile_sha256"] != profile.get("profile_sha256"):
         raise error_type("effective_profile_input_mismatch")

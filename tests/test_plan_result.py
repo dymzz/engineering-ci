@@ -5314,138 +5314,175 @@ def test_r3_1_r4_2_dagger_no_work_verification_and_overlay_delivered_target_bind
 
 
 def test_r7_4_dagger_two_way_malformed_tool_metadata_archive_and_report_fail_closed(
-    tmp_path,
+    modules, monkeypatch, tmp_path
 ):
-    """R7.4 Dagger-side two-way acceptance: malformed tool metadata or asset mismatch
-    on either docs witness (links OR inventory) preserves raw native exit, observed
-    tool metadata, tool_resolution_error, and legal sibling NativeResult inside the
-    Dagger report & archive while failing closed on satisfaction and report checks."""
-    from engineering_ci import check_contract, execution
+    """R7.4 Dagger-side two-way end-to-end acceptance through plan_execution.execute:
+    malformed tool metadata or asset mismatch on either docs witness (links OR
+    inventory) preserves raw native exit, observed_tool_metadata, tool_resolution_error,
+    and legal sibling NativeResult inside the actual PlanExecution report.json &
+    artifacts bundle while failing closed on satisfaction and report verification."""
+    import subprocess
 
+    from engineering_ci import check_contract, hygiene
+    from engineering_ci import selection as real_selection
+
+    _, collector = modules
     docs_def = check_contract.definition_for("docs")
-    source = check_contract.source_ref(
-        "commit",
-        declared_target_tree="1" * 40,
-        actual_execution_source="1" * 40,
-        verified_scope=["README.md"],
-        scope_kind="check_input_closure",
-        binding_status="content_digest",
-        content_digest="2" * 64,
-    )
-    rule = check_contract.rule_ref(
-        "engineering-ci.hygiene", 1, path="ci-hygiene.toml", digest="3" * 64
-    )
 
-    # Direction 1 (Dagger): malformed links artifact_sha256 + valid sibling inventory
-    dagger_bad_links = {
-        "name": "docs",
-        "status": "passed",
-        "exit_code": 0,
-        "executable": "lychee",
-        "access_id": "lychee/docs",
-        "artifact_sha256": "bad-sha",
-        "stdout": "ok",
-        "stderr": "",
-        "inventory": {
-            "tool": "git",
-            "executable": "git",
-            "exit_code": 0,
-            "access_id": "git/ls-files",
-            "stdout": "README.md\n",
-            "stderr": "",
-        },
+    src_files = {
+        "ci-selection.toml": (
+            b'schema_version = 1\nframework = "pytest"\ntach = "tach.toml"\n'
+            b'checks = ["docs"]\n'
+        ),
+        "ci-hygiene.toml": b'schema_version = 1\nchecks = ["docs"]\n',
+        "tach.toml": b'source_roots = ["src"]\n[[modules]]\npath = "pkg"\ndepends_on = []\n',
+        "src/pkg/__init__.py": b"",
+        "README.md": b"# Hello\n",
     }
-    res_d1 = execution._native_results(
-        docs_def,
-        dagger_bad_links,
-        name="docs",
-        source=source,
-        rule=rule,
-        baseline=None,
-        origin="dagger",
-        run_instance="r7-4-dagger-1",
-        index=0,
+    disk = tmp_path / "r74_dagger_src"
+    for rel, raw in src_files.items():
+        target = disk / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    subprocess.run(["git", "init", "-q"], cwd=disk, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=disk, check=True
     )
-    assert len(res_d1) == 2
-    inv_d1, links_d1 = res_d1
-    assert inv_d1["result_origin"] == "dagger"
-    assert inv_d1["tool"] is not None
-    assert links_d1["result_origin"] == "dagger"
-    assert links_d1["tool"] is None
-    assert links_d1["native_exit_code"] == 0
-    assert (
-        links_d1["evidence"]["tool_resolution_error"] == "tool_artifact_sha256_invalid"
-    )
-    assert (
-        links_d1["evidence"]["observed_tool_metadata"]["artifact_sha256"] == "bad-sha"
-    )
-    assert check_contract.evaluate_check_satisfaction(docs_def, res_d1)["status"] == (
-        "unsatisfied"
-    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=disk, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=disk, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=disk, check=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=disk,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    src_files["README.md"] = b"# Hello Updated\n"
+    (disk / "README.md").write_bytes(src_files["README.md"])
+    subprocess.run(["git", "add", "README.md"], cwd=disk, check=True)
+    subprocess.run(["git", "commit", "-qm", "update readme"], cwd=disk, check=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=disk,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
-    # Direction 2 (Dagger): mismatched inventory tool_id + valid sibling links
-    dagger_bad_inv = {
-        "name": "docs",
-        "status": "passed",
-        "exit_code": 0,
-        "executable": "lychee",
-        "access_id": "lychee/docs",
-        "stdout": "ok",
-        "stderr": "",
-        "inventory": {
-            "tool": "git",
-            "executable": "git",
-            "exit_code": 0,
-            "access_id": "git/ls-files",
-            "tool_id": "wrong-dagger-git",
-            "tool_id_source": "eci_pinned_asset",
-            "stdout": "README.md\n",
-            "stderr": "",
-        },
-    }
-    res_d2 = execution._native_results(
-        docs_def,
-        dagger_bad_inv,
-        name="docs",
-        source=source,
-        rule=rule,
-        baseline=None,
-        origin="dagger",
-        run_instance="r7-4-dagger-2",
-        index=0,
+    cfg_model = real_selection.load_config(disk / "ci-selection.toml")
+    cs = real_selection.changeset(disk, base=base_sha, head=head_sha, mode="commit")
+    sel = real_selection.select(cs, cfg_model, root=disk)
+    docs_plan = real_selection.plan(
+        sel,
+        config=cfg_model,
+        config_path=disk / "ci-selection.toml",
+        root=disk,
     )
-    assert len(res_d2) == 2
-    inv_d2, links_d2 = res_d2
-    assert inv_d2["result_origin"] == "dagger"
-    assert inv_d2["tool"] is None
-    assert inv_d2["native_exit_code"] == 0
-    assert inv_d2["evidence"]["tool_resolution_error"] == "result_tool_mismatch"
-    assert inv_d2["evidence"]["observed_tool_metadata"]["tool_id"] == "wrong-dagger-git"
-    assert links_d2["result_origin"] == "dagger"
-    assert links_d2["tool"] is not None
-    assert check_contract.evaluate_check_satisfaction(docs_def, res_d2)["status"] == (
-        "unsatisfied"
+    # Strip host git root so Dagger runs pure exported source mode with verified source_tree_id
+    docs_plan["git"]["root"] = None
+    docs_plan["git"]["source_tree_id"] = real_selection.directory_content_id(
+        disk, version=2
     )
+    docs_plan["git"]["source_tree_id_version"] = 2
 
-    # Archive round-trip: write Dagger report JSON preserving both NativeResults and verify intact
-    archive_dir = tmp_path / "dagger-r74-archive"
-    archive_dir.mkdir()
-    report_path = archive_dir / "plan-result.json"
-    archive_payload = {
-        "origin": "dagger",
-        "checks": [
-            {"name": "docs", "native_results": res_d1},
-            {"name": "docs", "native_results": res_d2},
-        ],
-    }
-    report_path.write_text(
-        json.dumps(archive_payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    reloaded = json.loads(report_path.read_text(encoding="utf-8"))
-    for check_entry in reloaded["checks"]:
-        assert len(check_entry["native_results"]) == 2
-        sat = check_contract.evaluate_check_satisfaction(
-            docs_def, check_entry["native_results"]
+    cases = [
+        (
+            "bad-links",
+            {
+                "name": "docs",
+                "status": "passed",
+                "exit_code": 0,
+                "executable": "lychee",
+                "access_id": "lychee/docs",
+                "artifact_sha256": "bad-sha",
+                "stdout": "ok",
+                "stderr": "",
+                "inventory": {
+                    "tool": "git",
+                    "executable": "git",
+                    "exit_code": 0,
+                    "access_id": "git/ls-files",
+                    "stdout": "README.md\n",
+                    "stderr": "",
+                },
+            },
+            "tool_artifact_sha256_invalid",
+            1,
+            0,
+        ),
+        (
+            "bad-inventory",
+            {
+                "name": "docs",
+                "status": "passed",
+                "exit_code": 0,
+                "executable": "lychee",
+                "access_id": "lychee/docs",
+                "stdout": "ok",
+                "stderr": "",
+                "inventory": {
+                    "tool": "git",
+                    "executable": "git",
+                    "exit_code": 0,
+                    "access_id": "git/ls-files",
+                    "tool_id": "wrong-dagger-git",
+                    "tool_id_source": "eci_pinned_asset",
+                    "stdout": "README.md\n",
+                    "stderr": "",
+                },
+            },
+            "result_tool_mismatch",
+            0,
+            1,
+        ),
+    ]
+
+    class _DummyModule:
+        pass
+
+    for label, fake_docs_item, expected_err, bad_idx, good_idx in cases:
+        monkeypatch.setattr(
+            hygiene,
+            "run",
+            lambda _root, *_a, _item=fake_docs_item, **_kw: {
+                "status": "passed",
+                "inventory": dict(_item["inventory"]),
+                "checks": [dict(_item)],
+            },
         )
-        assert sat["status"] == "unsatisfied"
+        pe = asyncio.run(
+            collector.execute(
+                _DummyModule(),
+                MemoryFile(json.dumps(docs_plan)),
+                MemoryDirectory(src_files),
+                "3.14",
+                "ci-weaver.toml",
+            )
+        )
+        raw_report = asyncio.run(pe.report())
+        report = json.loads(raw_report)
+        # Artifacts bundle actually contains plan.json, report.json, and host/report.json
+        assert "plan.json" in pe.artifacts.files
+        assert "report.json" in pe.artifacts.files
+        assert "host/report.json" in pe.artifacts.files
+        archived_report = json.loads(pe.artifacts.files["report.json"])
+        assert archived_report == report
+        assert archived_report["source_handoff"]["host_report_sha256"] == (
+            hashlib.sha256(pe.artifacts.files["host/report.json"].encode()).hexdigest()
+        )
+
+        docs_checks = [c for c in archived_report["checks"] if c.get("name") == "docs"]
+        assert len(docs_checks) == 1, label
+        native_results = docs_checks[0]["native_results"]
+        assert len(native_results) == 2, label
+        bad_nr = native_results[bad_idx]
+        good_nr = native_results[good_idx]
+        assert bad_nr["tool"] is None, label
+        assert bad_nr["native_exit_code"] == 0, label
+        assert bad_nr["evidence"]["tool_resolution_error"] == expected_err, label
+        assert "observed_tool_metadata" in bad_nr["evidence"], label
+        assert good_nr["tool"] is not None, label
+
+        sat = check_contract.evaluate_check_satisfaction(docs_def, native_results)
+        assert sat["status"] == "unsatisfied", label

@@ -1494,8 +1494,19 @@ def derive_expected_checks(
     )
     if effective_profile is not None:
         assert changeset_git is not None
+        # When repo-local per-Ref profiles are independently observed and validated
+        # against each Ref's own target/action, the multi-ref container profile is
+        # validated structurally without forcing Ref A's single-branch target to
+        # list every sibling branch in the same push.
+        container_git = (
+            None
+            if (
+                changeset.snapshot == "multi" and per_ref_effective_profiles is not None
+            )
+            else changeset_git
+        )
         parsed_profile = planning_scope.parse_effective_profile(
-            effective_profile, git=changeset_git, error_type=error_type
+            effective_profile, git=container_git, error_type=error_type
         )
         authority_proven = planning_scope.verify_profile_authority(
             effective_profile,

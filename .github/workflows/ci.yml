@@ -262,43 +262,38 @@ jobs:
               else:
                   raw_bytes = Path(raw_file).read_bytes()
                   raw_paths = {p.decode("utf-8", "surrogateescape") for p in raw_bytes.split(b"\0") if p}
-                  if not raw_paths:
-                      if checks_valid:
-                          sys.exit(0)
-                      reason = "independent_git_diff_mismatch"
-                  else:
-                      candidate = app["layer_2_candidate"]
-                      app_listed = candidate["changed_paths"]
-                      app_paths = set(app_listed)
-                      truncated = candidate["changed_paths_truncated"]
-                      count = candidate["changed_path_count"]
-                      plan_paths = set(
-                          json.loads(Path(plan_file).read_text(encoding="utf-8"))["git"]["changed_paths"]
-                      )
-                      expected_truncated = len(raw_paths) > MAX_ENTRIES
-                      paths_exact = (
-                          isinstance(app_listed, list)
-                          and len(app_listed) == len(app_paths)
-                          and (
-                              (not expected_truncated and app_paths == raw_paths)
-                              or (
-                                  expected_truncated
-                                  and len(app_listed) == MAX_ENTRIES
-                                  and app_paths <= raw_paths
-                              )
+                  candidate = app["layer_2_candidate"]
+                  app_listed = candidate["changed_paths"]
+                  app_paths = set(app_listed)
+                  truncated = candidate["changed_paths_truncated"]
+                  count = candidate["changed_path_count"]
+                  plan_paths = set(
+                      json.loads(Path(plan_file).read_text(encoding="utf-8"))["git"]["changed_paths"]
+                  )
+                  expected_truncated = len(raw_paths) > MAX_ENTRIES
+                  paths_exact = (
+                      isinstance(app_listed, list)
+                      and len(app_listed) == len(app_paths)
+                      and (
+                          (not expected_truncated and app_paths == raw_paths)
+                          or (
+                              expected_truncated
+                              and len(app_listed) == MAX_ENTRIES
+                              and app_paths <= raw_paths
                           )
                       )
-                      if (
-                          checks_valid
-                          and type(count) is int
-                          and count == len(raw_paths)
-                          and type(truncated) is bool
-                          and truncated is expected_truncated
-                          and paths_exact
-                          and plan_paths == raw_paths
-                      ):
-                          sys.exit(0)
-                      reason = "independent_git_diff_mismatch"
+                  )
+                  if (
+                      checks_valid
+                      and type(count) is int
+                      and count == len(raw_paths)
+                      and type(truncated) is bool
+                      and truncated is expected_truncated
+                      and paths_exact
+                      and plan_paths == raw_paths
+                  ):
+                      sys.exit(0)
+                  reason = "independent_git_diff_mismatch"
           except (KeyError, OSError, TypeError, ValueError):
               reason = "independent_diff_check_failed"
 
