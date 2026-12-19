@@ -163,9 +163,18 @@ Import Linter and Grimp are not installed. The in-package graph is Tach's.
 `engineering_ci.release.publishing` reads the recorded pytest exit and JUnit
 counts from `engineering_ci.pytest_contracts`. The repository Tach Check
 uses the pinned native dependents closure of `release/publishing.py` to
-reject a direct or indirect dependency in the reverse direction. The
-`tach_check` consumer function still checks the caller's declared graph.
+reject a direct or indirect dependency in the reverse direction. That
+closure reads the candidate's production Python files under `src` with a
+fixed scan scope. The declared check uses the candidate's Tach configuration,
+including domain files, and the public `tach_check` function keeps that
+declared-graph behavior.
 deptry reports undeclared package imports.
+
+The follow-up for Review 6422646998 replays the workflow decision for a
+domain-only change. The guard emits `force_full=false`, the classifier emits
+`tach=true`, and the native Check exits with `1` on the invalid edge. A
+separate fixture verifies that an excluded relay still fails the protected
+closure while the declared check passes. [Native evidence](../../verification/pr-195/review-6422646998-tach-inputs.zip) · [Review 6422646998](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6422646998)
 
 P1's direct automatic constraints stay on the tools that already express them.
 `strict_markers` rejects an unregistered marker decorator. Ruff's default

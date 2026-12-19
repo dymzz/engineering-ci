@@ -201,11 +201,15 @@ def test_version_check_implementation_is_a_version_input(tmp_path):
     assert _statuses(report) == _only(*_SOURCE_PYTHON, "version")
 
 
-def test_tach_config_selects_the_graph_check(tmp_path):
+@pytest.mark.parametrize(
+    "path", ["tach.toml", "src/engineering_ci/runtime/tach.domain.toml"]
+)
+def test_tach_config_selects_the_graph_check(tmp_path, path):
     root = _repo(tmp_path / "repo")
-    _commit(root, "tach.toml", "exact = true\n")
+    _commit(root, path, "# Tach configuration change\n")
     report = _report(root)
     assert _statuses(report) == _only("tach", "pyright-contracts", "tests")
+    assert _check(report, "tach")["inputs"] == [path]
 
 
 def test_vulture_whitelist_is_a_vulture_input(tmp_path):
@@ -499,6 +503,7 @@ def test_core_ci_exports_one_native_execution_and_gates_before_diagnostics():
             for prefix in ci_check_inputs.SELF_VERIFICATION_PREFIXES
         ),
         ("src/engineering_ci/selection.py.bak", "false"),
+        ("src/engineering_ci/runtime/tach.domain.toml", "false"),
         ("guides/common-tasks.md", "false"),
     ],
 )

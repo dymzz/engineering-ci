@@ -794,10 +794,27 @@ class EngineeringCi:
         publishing = "src/engineering_ci/release/publishing.py"
         contracts = "src/engineering_ci/pytest_contracts.py"
         arguments = ["map", "--direction", "dependents", "--closure", publishing]
-        observation = await self._run_tach(source, arguments)
+        # Observe the production Python files without the candidate's Tach filters.
+        boundary_source = (
+            dag.directory()
+            .with_directory(
+                "src", source.directory("src"), include=["**/*.py", "**/*.pyi"]
+            )
+            .with_new_file(
+                "tach.toml",
+                'source_roots = ["src"]\n'
+                "respect_gitignore = false\n"
+                "ignore_type_checking_imports = false\n",
+            )
+        )
+        observation = await self._run_tach(boundary_source, arguments)
         print(
             json.dumps(
-                {"arguments": arguments, "native": observation},
+                {
+                    "arguments": arguments,
+                    "source_directory_digest": await boundary_source.digest(),
+                    "native": observation,
+                },
                 ensure_ascii=False,
                 sort_keys=True,
             )

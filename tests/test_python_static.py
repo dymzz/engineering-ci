@@ -1348,16 +1348,39 @@ class SourceBoundaryTests(unittest.TestCase):
             for node in main_ast.body
             if isinstance(node, ast.ClassDef) and node.name == "EngineeringCi"
         )
-        methods = {
-            node.name: ast.get_source_segment(main_text, node) or ""
+        method_nodes = {
+            node.name: node
             for node in root.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        methods = {
+            name: ast.get_source_segment(main_text, node) or ""
+            for name, node in method_nodes.items()
         }
         self.assertNotIn("repository.SOURCE_EXCLUDES", methods["_uv_tool_container"])
         self.assertIn("_bound_public_source", methods["_uv_tool_container"])
         self.assertIn("_bound_public_source", methods["_uv_container"])
         self.assertIn("_bound_public_source", methods["_weaver_execution"])
-        self.assertIn("_bound_public_source", methods["tach_check"])
+        for caller, callee, source_arg in (
+            ("tach_check", "_run_tach", "source"),
+            ("_run_tach", "_bound_public_source", "source"),
+            ("tach", "tach_check", "source"),
+            ("tach", "_run_tach", "boundary_source"),
+        ):
+            with self.subTest(caller=caller, callee=callee):
+                self.assertTrue(
+                    any(
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == callee
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "self"
+                        and node.args
+                        and isinstance(node.args[0], ast.Name)
+                        and node.args[0].id == source_arg
+                        for node in ast.walk(method_nodes[caller])
+                    )
+                )
         self.assertIn(
             "repository_scan_filter_refusal", methods["_run_repository_script"]
         )
