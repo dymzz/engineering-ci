@@ -111,15 +111,31 @@ def select(repo, base, *, full=False, include_worktree=True):
         ),
         (
             "tests/test_release_manifest.py",
-            {"tests.test_release_manifest", "tests.test_manual_release"},
-            None,
+            {
+                "tests.test_release_verification",
+                "tests.test_required_assessment_release",
+                "tests.test_execution",
+            },
+            "Global configuration modified",
         ),
         ("tests/_git_repo.py", set(), "Unknown or unmapped path"),
         ("tests/test_reconciliation.py", set(), "Global configuration modified"),
         (
             "tests/test_security_policy.py",
-            {"tests.test_security_policy", "tests.test_workflow_security_checks"},
-            None,
+            {
+                "tests.test_workflow_security_checks",
+                "tests.test_workflow_target_sources",
+            },
+            "Global configuration modified",
+        ),
+        (
+            "tests/test_hooks.py",
+            {
+                "tests.test_native_hooks",
+                "tests.test_engineering_entry",
+                "tests.test_verify_report",
+            },
+            "Global configuration modified",
         ),
         ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
         ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
@@ -147,6 +163,7 @@ def test_repository_selection_adoption_uses_audited_edges(path, expected, escala
         assert result.status == "escalated"
         assert "tests.test_selection" in result.tests
         assert "tests.test_execution" in result.tests
+        assert expected.issubset(result.tests)
         assert escalation in result.escalation_reason
     else:
         assert result.status == "targeted"

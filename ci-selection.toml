@@ -17,8 +17,26 @@ escalation_files = [
     "tests/_eci_pytest_report.py",
     "tests/_eci_pytest_scope.py",
     "tests/conftest.py",
-    # This shared test module has consumers outside the standalone Tach roots.
+    # Shared test providers with importers outside the standalone Tach roots.
+    "tests/test_admission.py",
+    "tests/test_cicd_telemetry.py",
+    "tests/test_eci_pytest_report.py",
+    "tests/test_engineering_entry.py",
+    "tests/test_generated_producer_resolution.py",
+    "tests/test_github_receiver.py",
+    "tests/test_historical_reuse.py",
+    "tests/test_hooks.py",
+    "tests/test_manual_release.py",
+    "tests/test_native_hooks.py",
+    "tests/test_native_tool_contract.py",
+    "tests/test_pytest_report.py",
     "tests/test_reconciliation.py",
+    "tests/test_release_manifest.py",
+    "tests/test_release_verification.py",
+    "tests/test_required_assessment.py",
+    "tests/test_required_assessment_check.py",
+    "tests/test_security_policy.py",
+    "tests/test_workflow_security_checks.py",
     "uv.lock",
 ]
 escalation_prefixes = [".github/workflows/"]
@@ -87,19 +105,9 @@ exact = "tests/test_dependency_security.py"
 tests = ["tests.test_dependency_security_git"]
 reason = "Git security tests import the shared runner and project helpers from this file"
 
-[[non_code_rules]]
-exact = "tests/test_release_manifest.py"
-tests = ["tests.test_manual_release"]
-reason = "Manual release tests import the manifest build and publication helpers from this file"
-
 # tests/_git_repo.py is intentionally unmapped. A fixed list of direct
 # importers is not the file reverse closure. Selection escalates that path
 # until the native graph owned by #184 covers test helpers.
-
-[[non_code_rules]]
-exact = "tests/test_security_policy.py"
-tests = ["tests.test_workflow_security_checks"]
-reason = "Workflow security tests import policy document and reception helpers from this file"
 
 [check_scope]
 # Independent ShellCheck covers repository scripts only. Workflow inline shell

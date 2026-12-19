@@ -113,7 +113,11 @@ For `selection.py`, nine files directly import it, and native
 `tach map --direction dependents --closure src/engineering_ci/selection.py`
 reports 23 members including the input file. The standalone graph leaves
 `tests/_git_repo.py` and `tests/test_reconciliation.py` outside that scope.
-The existing Selection policy escalates those shared paths. The source-bound
+The existing Selection policy escalates those shared paths. It also escalates
+shared test modules such as `test_release_manifest.py`, `test_security_policy.py`
+and `test_hooks.py` whose consumer closure the standalone graph cannot prove.
+The audited `test_dependency_security.py` mapping and ordinary direct test
+selection still target their covered consumers. The source-bound
 native graph and replay are owned by [#184](https://github.com/dymzz/engineering-ci/issues/184)
 and used in the joint candidate. This checkout retains the existing declared
 module selection for its standalone comparison.
@@ -123,6 +127,13 @@ tools and the native offline link Check. Its manifest binds the tested code
 diff to `b6bccb9`. The local joint observations bind to tree `d40972c` and
 cover Source-bound two-Ref and Index selection and the negative Dagger link
 Check. [Native evidence](../../verification/pr-195/windows-static-selection-20261219.zip) · [Review 6391123731](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6391123731)
+
+The next #195 revision checks the affected-test policy in worktree, Index
+and commit modes. All nine shared-provider cases escalate, and the ordinary
+test control runs five tests through Selection. The Tach Check also rejects
+the separately declared path through a helper into publishing. The archive
+contains the source patch and native outputs for both findings.
+[Native evidence](../../verification/pr-195/review-6422332746.zip) · [Review 6422332746](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6422332746)
 
 Root `ci-hygiene.toml` selects whitespace and forwarding for commit hooks.
 The selection-app fixture also selects docs, vulture, and tach so the host
@@ -150,9 +161,11 @@ selects this check even when the deleted path is not itself a document.
 
 Import Linter and Grimp are not installed. The in-package graph is Tach's.
 `engineering_ci.release.publishing` reads the recorded pytest exit and JUnit
-counts from `engineering_ci.pytest_contracts` instead of inserting the Dagger
-module path. deptry reports an undeclared `engineering_ci_module` or Vesryn
-import; that is not a second import-graph implementation.
+counts from `engineering_ci.pytest_contracts`. The repository Tach Check
+uses the pinned native dependents closure of `release/publishing.py` to
+reject a direct or indirect dependency in the reverse direction. The
+`tach_check` consumer function still checks the caller's declared graph.
+deptry reports undeclared package imports.
 
 P1's direct automatic constraints stay on the tools that already express them.
 `strict_markers` rejects an unregistered marker decorator. Ruff's default

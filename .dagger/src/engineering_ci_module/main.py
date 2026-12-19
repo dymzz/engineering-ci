@@ -785,11 +785,37 @@ class EngineeringCi:
             dagger.Directory, DefaultPath("/"), Ignore(repository.SOURCE_EXCLUDES)
         ],
     ) -> None:
-        """Fail unless the pinned Tach graph matches the current modules."""
+        """Check the declared Tach graph and the pytest reporting dependency direction."""
         payload = json.loads(await self.tach_check(source))
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         if payload["exit_code"] != 0:
             raise RuntimeError(payload["stdout"] or payload["stderr"] or "tach failed")
+
+        publishing = "src/engineering_ci/release/publishing.py"
+        contracts = "src/engineering_ci/pytest_contracts.py"
+        arguments = ["map", "--direction", "dependents", "--closure", publishing]
+        observation = await self._run_tach(source, arguments)
+        print(
+            json.dumps(
+                {"arguments": arguments, "native": observation},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        if observation["exit_code"] != 0:
+            raise RuntimeError(
+                observation["stderr"] or observation["stdout"] or "Tach map failed"
+            )
+        closure = json.loads(observation["stdout"])
+        dependents = closure.get(publishing) if isinstance(closure, dict) else None
+        if (
+            not isinstance(dependents, list)
+            or publishing not in dependents
+            or any(not isinstance(path, str) for path in dependents)
+        ):
+            raise RuntimeError("Tach did not report the publishing dependent closure")
+        if contracts in dependents:
+            raise RuntimeError("pytest_contracts must not depend on release.publishing")
 
     @function
     @check
@@ -1433,6 +1459,13 @@ class EngineeringCi:
         source: _FilteredSource,
     ) -> str:
         """Run pinned Tach inside the existing uv image; Source keeps non-Python files."""
+        return json.dumps(
+            await self._run_tach(source, ["check"]),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+    async def _run_tach(self, source: dagger.Directory, arguments: list[str]) -> dict:
         container = (
             dag.container()
             .from_(tooling.UV_IMAGE)
@@ -1446,22 +1479,18 @@ class EngineeringCi:
             .with_workdir("/workspace")
         )
         result = container.with_exec(
-            ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", "check"],
+            ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", *arguments],
             expect=dagger.ReturnType.ANY,
         )
         exit_code = await result.exit_code()
-        return json.dumps(
-            {
-                "tool": "tach",
-                "version": tooling.TACH_VERSION,
-                "status": "passed" if exit_code == 0 else "failed",
-                "exit_code": exit_code,
-                "stdout": await result.stdout(),
-                "stderr": await result.stderr(),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
+        return {
+            "tool": "tach",
+            "version": tooling.TACH_VERSION,
+            "status": "passed" if exit_code == 0 else "failed",
+            "exit_code": exit_code,
+            "stdout": await result.stdout(),
+            "stderr": await result.stderr(),
+        }
 
     async def _lychee_container(self) -> tuple[dagger.Container, dict | None]:
         """Install pinned Lychee inside the cached uv image."""
