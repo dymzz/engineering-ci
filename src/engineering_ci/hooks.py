@@ -528,18 +528,6 @@ def resolve_index_path(event, *, root):
     return resolved
 
 
-def _event_path(root, path, git_dir):
-    resolved = Path(path).resolve()
-    try:
-        return resolved.relative_to(Path(root).resolve()).as_posix()
-    except ValueError:
-        pass
-    try:
-        return resolved.relative_to(git_dir).as_posix()
-    except ValueError:
-        return str(resolved)
-
-
 def canonical_event_bytes(event):
     """Canonical bytes shared by event publication and digest verification."""
     return json.dumps(event, sort_keys=True, separators=(",", ":")).encode("utf-8")

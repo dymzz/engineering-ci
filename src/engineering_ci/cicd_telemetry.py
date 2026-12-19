@@ -3190,11 +3190,6 @@ def gh_api_get(path, *, runner=None):
         raise TelemetryError("github_api_invalid_json") from error
 
 
-def _jobs_path_page(base_path, page):
-    separator = "&" if "?" in base_path else "?"
-    return f"{base_path}{separator}per_page={_JOBS_PAGE_SIZE}&page={page}"
-
-
 def fetch_attempt_jobs(api_get, jobs_path):
     """Fetch the complete Job list for one Attempt using shared GitHub pagination.
 

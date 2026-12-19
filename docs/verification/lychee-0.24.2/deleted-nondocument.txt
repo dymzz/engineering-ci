@@ -1,0 +1,11 @@
+command: lychee --offline --no-progress docs/guide.md
+exit: 2
+--- stdout ---
+Issues found in 1 input. Find details below.
+
+[docs/guide.md]:
+[ERROR] file:///<temp>/docs/assets/topic.png (at 3:1) | File not found. Check if file exists and path is correct
+
+🔍 1 Total (in 10ms) 🔗 1 Unique ✅ 0 OK 🚫 1 Error
+
+--- stderr ---

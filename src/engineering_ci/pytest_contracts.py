@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 
 NATIVE_PYTEST_SCHEMA_VERSION = 1
@@ -114,6 +116,19 @@ def parse_junit_suites_and_counts(
         totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
     )
     return suites, totals
+
+
+def recorded_pytest_exit_code(directory: Path) -> int:
+    """Read the original pytest exit file used by the exported `python -S` gate.
+
+    The exported ``ci.py`` keeps its own stdlib reader so `python -S` does not
+    import this package. Callers that already import the library use this
+    function; tests compare the two readers on the same file.
+    """
+    body = (directory / "exit-code.txt").read_text(encoding="ascii")
+    if re.fullmatch(r"\d{1,3}\n?", body) is None or not 0 <= int(body) <= 255:
+        raise ValueError("Invalid or missing original pytest exit code")
+    return int(body)
 
 
 def is_pytest_invocation_metadata(payload: Any) -> bool:

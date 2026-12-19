@@ -134,6 +134,14 @@ verify:
     - name: pyright-contracts
       # Keep same-run static evidence visible; default report frontend hides print().
       run: dagger check --engineering-ci --check=pyright-contracts --progress=logs
+    - name: vulture
+      run: dagger check --engineering-ci --check=vulture --progress=logs
+    - name: deptry
+      run: dagger check --engineering-ci --check=deptry --progress=logs
+    - name: tach
+      run: dagger check --engineering-ci --check=tach --progress=logs
+    - name: local-links
+      run: dagger check --engineering-ci --check=local-links --progress=logs
     - name: metadata
       run: sh scripts/verify-metadata.sh
     - name: core-tests

@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from _git_repo import git_stdout as run
+from _git_repo import init_selection_app
 from test_engineering_entry import _clean_entry_env, _entry, _fixture
 from test_native_hooks import _create_test_venv
 
@@ -29,27 +31,14 @@ SELECTION_APP_CONSUMERS = {
 }
 
 
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
-
-
 @pytest.fixture
 def repo(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "selection@example.invalid")
-    run(target, "config", "user.name", "Selection Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    return target, run(target, "rev-parse", "HEAD").strip()
+    return init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="selection@example.invalid",
+        name="Selection Test",
+    )
 
 
 def config(repo):
@@ -122,18 +111,31 @@ def select(repo, base, *, full=False, include_worktree=True):
         ),
         (
             "tests/test_release_manifest.py",
-            {"tests.test_release_manifest", "tests.test_manual_release"},
-            None,
+            {
+                "tests.test_release_verification",
+                "tests.test_required_assessment_release",
+                "tests.test_execution",
+            },
+            "Global configuration modified",
         ),
-        (
-            "tests/test_reconciliation.py",
-            {"tests.test_reconciliation", "tests.test_workflow_security_checks"},
-            None,
-        ),
+        ("tests/_git_repo.py", set(), "Unknown or unmapped path"),
+        ("tests/test_reconciliation.py", set(), "Global configuration modified"),
         (
             "tests/test_security_policy.py",
-            {"tests.test_security_policy", "tests.test_workflow_security_checks"},
-            None,
+            {
+                "tests.test_workflow_security_checks",
+                "tests.test_workflow_target_sources",
+            },
+            "Global configuration modified",
+        ),
+        (
+            "tests/test_hooks.py",
+            {
+                "tests.test_native_hooks",
+                "tests.test_engineering_entry",
+                "tests.test_verify_report",
+            },
+            "Global configuration modified",
         ),
         ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
         ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
@@ -161,6 +163,7 @@ def test_repository_selection_adoption_uses_audited_edges(path, expected, escala
         assert result.status == "escalated"
         assert "tests.test_selection" in result.tests
         assert "tests.test_execution" in result.tests
+        assert expected.issubset(result.tests)
         assert escalation in result.escalation_reason
     else:
         assert result.status == "targeted"

@@ -5,14 +5,20 @@ import json
 import subprocess
 from pathlib import Path
 
+import _actions_run
 import pytest
 
 from engineering_ci import cicd_telemetry, github_receiver
 
-RUN_START = 1_700_000_000_000_000_000
-RUN_END = 1_700_000_120_000_000_000
-JOB_START = 1_700_000_010_000_000_000
-JOB_END = 1_700_000_090_000_000_000
+RUN_START = _actions_run.RUN_START
+RUN_END = _actions_run.RUN_END
+JOB_START = _actions_run.JOB_START
+JOB_END = _actions_run.JOB_END
+
+
+def _channel_ignoring_transport(endpoint, insecure=False):  # noqa: V107
+    """Accept the exporter keyword; this fake channel does not connect."""
+    return object()
 
 
 def _external_githubreceiver_spans(run_id, attempt, job_ids, *, job_urls=None):
@@ -108,27 +114,9 @@ def _attach_external_githubreceiver_traces(report):
 
 
 def complete_facts(**overrides):
-    value = {
-        "workflow_name": "Engineering CI",
-        "run_id": "42627302972",
-        "run_attempt": 1,
-        "job_id": "129194268575",
-        "job_name": "python-ci / checks",
-        "job_url": (
-            "https://github.com/dymzz/engineering-ci/actions/"
-            "runs/42627302972/job/129194268575"
-        ),
-        "run_conclusion": "success",
-        "job_conclusion": "success",
-        "head_sha": "a" * 40,
-        "repository": "dymzz/engineering-ci",
-        "run_started_at_ns": RUN_START,
-        "run_completed_at_ns": RUN_END,
-        "job_started_at_ns": JOB_START,
-        "job_completed_at_ns": JOB_END,
-    }
-    value.update(overrides)
-    return cicd_telemetry.facts_from_mapping(value)
+    return cicd_telemetry.facts_from_mapping(
+        _actions_run.actions_run_mapping(**overrides)
+    )
 
 
 def test_produce_emits_pipeline_and_task_spans():
@@ -1104,13 +1092,13 @@ def test_witness_is_saved_before_a_rejected_export(tmp_path, monkeypatch):
         def Export(self, request, timeout=None):
             return _Response()
 
-    def rejecting(report, endpoint, *, insecure=False, **kwargs):
+    def rejecting(report, endpoint, *, insecure=False, **kwargs):  # noqa: V107
         assert witness.is_file()
         return export(
             report,
             endpoint,
             insecure=True,
-            channel_factory=lambda endpoint, insecure=False: object(),
+            channel_factory=_channel_ignoring_transport,
             logs_stub_factory=_Stub,
         )
 
@@ -1674,7 +1662,7 @@ def test_export_otlp_grpc_sets_rpc_accepted_without_delivered():
         report,
         "localhost:4317",
         insecure=True,
-        channel_factory=lambda endpoint, insecure=False: object(),
+        channel_factory=_channel_ignoring_transport,
         stub_factory=_Stub,
     )
     assert report["claims"]["rpc_accepted"] is True
@@ -1707,7 +1695,7 @@ def test_export_otlp_grpc_partial_reject_fails():
             report,
             "localhost:4317",
             insecure=True,
-            channel_factory=lambda endpoint, insecure=False: object(),
+            channel_factory=_channel_ignoring_transport,
             stub_factory=_Stub,
         )
         raise AssertionError("expected otlp_grpc_partial_reject")

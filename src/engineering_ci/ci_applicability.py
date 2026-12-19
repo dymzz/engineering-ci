@@ -99,7 +99,32 @@ def _paths_of(changes):
     return sorted(set(changes.paths or ()))
 
 
+def _apply_deleted_link_targets(results, changes):
+    """Recheck documents when a non-document path was deleted or renamed.
+
+    Git records a rename as a deletion plus an addition. The unchanged
+    document that referenced the old path is not in the change set, so the
+    link check has to run from ``deleted_paths`` rather than from the deleted
+    path's own suffix. An ordinary edit of that path does not take this branch.
+    """
+    if not getattr(changes, "deleted_paths_resolved", False):
+        return results
+    deleted = tuple(getattr(changes, "deleted_paths", ()) or ())
+    if not deleted:
+        return results
+    link = next(check for check in check_inputs.CI_CHECKS if check.documentation_scope)
+    updated = []
+    for result in results:
+        if result["name"] == link.name and result["status"] != "applicable":
+            updated.append(_applicable(link, "deleted_paths", deleted))
+        else:
+            updated.append(result)
+    return updated
+
+
 def _matches(check, path):
+    if check.documentation_scope:
+        return check_inputs.is_local_link_input(path)
     if check_inputs.is_source_excluded_path(path):
         return False
     return check_inputs.matches_check(path, check)
@@ -198,7 +223,9 @@ def decide(changes, *, full=False, full_reason=None):
             "applicable",
             "self_verification_inputs",
         )
-    results = [_check_result(check, paths) for check in checks]
+    results = _apply_deleted_link_targets(
+        [_check_result(check, paths) for check in checks], changes
+    )
     applicable = [check for check in results if check["status"] == "applicable"]
     status = "applicable" if applicable else "not_applicable"
     reason = "applicable_checks_present" if applicable else "no_applicable_checks"

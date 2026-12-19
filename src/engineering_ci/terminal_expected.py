@@ -327,32 +327,6 @@ def _partial_is_phase_only(parent):
     return True
 
 
-def _terminal_applicability_is_sole_unknown(parent):
-    """True when unknown status is solely weaver_terminal pre-post_completion."""
-    if parent.get("status") != "unknown":
-        return False
-    if parent.get("reason") not in _TERMINAL_UNKNOWN_REASONS:
-        return False
-    if parent.get("conflicts"):
-        return False
-    if _parent_has_coexisting_partial_gap(parent):
-        return False
-    terminal_unresolved = False
-    for check in parent.get("checks") or []:
-        if not isinstance(check, dict):
-            continue
-        app_status = _check_app_status(check)
-        if _is_terminal_check(check):
-            if app_status in _UNRESOLVED_APP or app_status == "not_applicable":
-                terminal_unresolved = True
-            continue
-        if app_status in _UNRESOLVED_APP:
-            return False
-        if check.get("rule_status") in {"unknown", "unresolved"}:
-            return False
-    return terminal_unresolved
-
-
 def _terminal_has_unresolved_applicability(parent):
     for check in parent.get("checks") or []:
         if not isinstance(check, dict) or not _is_terminal_check(check):

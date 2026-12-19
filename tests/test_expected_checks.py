@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _git_repo import git_stdout as run
+from _git_repo import init_selection_app
 
 from engineering_ci import (
     check_contract,
@@ -24,28 +26,15 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
 
 
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
-
-
 @pytest.fixture
 def repo(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "expected@example.invalid")
-    run(target, "config", "user.name", "Expected Test")
-    run(target, "config", "core.autocrlf", "false")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    return target, run(target, "rev-parse", "HEAD").strip()
+    return init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="expected@example.invalid",
+        name="Expected Test",
+        autocrlf=True,
+    )
 
 
 def make_plan(repo):
