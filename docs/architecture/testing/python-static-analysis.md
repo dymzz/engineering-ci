@@ -134,11 +134,24 @@ trigger the Source inventory fallback. Covered direct selections remain precise.
 
 Shared pytest setup can serve consumers with no import edge to the provider.
 If Tach reaches a `conftest.py` or another configured global input, Selection
-uses native directory collection. Literal `pytest_plugins` declarations are
-matched against Python files from the same Source, including ancestor
-`conftest.py` registrations. An affected declaration site or plugin provider, or a
-declaration that cannot be resolved from the captured Source, uses the same
-fallback. Selection inspects declarations without loading candidate plugins.
+uses native directory collection. For opt-in pytest dependency checks,
+Selection reuses the bound pytest launcher to observe plugin and fixture
+origins after startup hooks. The observation stops before test collection
+and uses pytest's effective configuration, environment and registration API.
+The fixture origins also cover functions contributed by plugin objects.
+Selection matches these origins against the captured candidate Python files
+and compares them with the Tach closure. An affected or unbound registration
+uses the existing directory fallback. The literal `pytest_plugins` check
+continues to cover declarations in modules first loaded during collection.
+
+The Windows follow-up to [Review 6430667212](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6430667212)
+reproduced both false passes on `ede1503`. On the repaired candidate, seven
+fixture registration scenarios ran through worktree, opt-in index and commit.
+All 21 invocations executed the failing consumer and returned exit 1. The
+shared-fixture controls passed, independent test changes remained targeted,
+and 48 focused tests passed. The archive includes startup and collection
+timings, the native registrations, command logs, JUnit and replay inputs.
+[Windows registration evidence](../../verification/pr-195/review-6430667212-pytest-registration.zip)
 
 The Windows follow-up to [Review 6430268073](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6430268073)
 reproduced both false passes on `50a3145`. The candidate exercised the

@@ -150,7 +150,7 @@ def test_repository_selection_adoption_uses_audited_edges(
     monkeypatch.setattr(
         selection,
         "_impacted_test_paths",
-        lambda root, changes, tests_dir, paths, *, pytest: (
+        lambda root, changes, tests_dir, paths, *, pytest, src_root: (
             paths | {"tests/test_dependency_security_git.py"}
             if "tests/test_dependency_security.py" in paths
             else paths
@@ -291,6 +291,57 @@ def test_pytest_setup_scope(registrar, declaration, changed, needs_collection):
         "tests/test_independent.py": b"",
     }
     assert selection._pytest_setup_is_impacted(files, {changed}) is needs_collection
+
+
+@pytest.mark.parametrize("registration", ["config", "hook", "environment", "object"])
+def test_pytest_observes_startup_plugins_before_collection(
+    repo, monkeypatch, registration
+):
+    root, _ = repo
+    (root / "tests" / "review_provider.py").write_text(
+        "import pytest\n@pytest.fixture\ndef witness():\n    return 1\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_should_not_import.py").write_text(
+        "from pathlib import Path\nPath('collected').touch()\n", encoding="utf-8"
+    )
+    config = "\n[tool.pytest.ini_options]\npythonpath = ['tests']\n"
+    if registration == "config":
+        config += "addopts = '-p review_provider'\n"
+    elif registration == "hook":
+        (root / "tests" / "conftest.py").write_text(
+            "def pytest_configure(config):\n"
+            "    config.pluginmanager.import_plugin('review_provider')\n",
+            encoding="utf-8",
+        )
+    elif registration == "object":
+        (root / "tests" / "conftest.py").write_text(
+            "from importlib import import_module\nclass Shared: pass\n"
+            "def pytest_configure(config):\n"
+            "    Shared.witness = staticmethod(import_module('review_provider').witness)\n"
+            "    config.pluginmanager.register(Shared())\n",
+            encoding="utf-8",
+        )
+    else:
+        monkeypatch.setenv("PYTEST_PLUGINS", "review_provider")
+    with (root / "pyproject.toml").open("a", encoding="utf-8") as stream:
+        stream.write(config)
+    captured = {}
+    assert (
+        selection.run_tests(
+            ("./tests",),
+            root=root,
+            framework="pytest",
+            capture=captured,
+            observe_plugins=True,
+        )
+        == 0
+    ), captured.get("stderr", captured)
+    assert (
+        "tests/review_provider.py"
+        in captured["launch"]["record"]["startup_plugin_sources"]
+    )
+    assert not (root / "collected").exists()
 
 
 @pytest.mark.parametrize(

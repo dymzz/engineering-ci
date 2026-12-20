@@ -1919,7 +1919,7 @@ def _declared_pytest_plugins(data: bytes) -> set[str] | None:
 
 
 def _pytest_setup_is_impacted(files: dict[str, bytes], impacted: set[str]) -> bool:
-    """Check shared setup whose consumers are outside the import graph."""
+    """Keep coverage for conftest imports and declarations loaded during collection."""
     if any(
         os.path.normcase(PurePosixPath(path).name) == "conftest.py" for path in impacted
     ):
@@ -1946,6 +1946,36 @@ def _pytest_setup_is_impacted(files: dict[str, bytes], impacted: set[str]) -> bo
     return False
 
 
+def _pytest_startup_paths(root, changes, tests_dir, files, src_root):
+    directories = {tests_dir}
+    for path in map(PurePosixPath, files):
+        if os.path.normcase(path.name) == "conftest.py" and path.parent.is_relative_to(
+            tests_dir
+        ):
+            directories.add(path.parent)
+    capture = {}
+    code = run_tests(
+        tuple("./" + directory.as_posix() for directory in sorted(directories)),
+        root=root,
+        framework="pytest",
+        src_root=src_root,
+        expected_tree=changes.execution_tree,
+        index_tree=changes.index_tree,
+        index_file=changes.index_file,
+        capture=capture,
+        full_suite=True,
+        observe_plugins=True,
+    )
+    origins = capture.get("launch", {}).get("record", {}).get("startup_plugin_sources")
+    if (
+        code
+        or not isinstance(origins, list)
+        or any(not isinstance(path, str) or path not in files for path in origins)
+    ):
+        return None
+    return set(origins)
+
+
 def _impacted_test_paths(
     root: Path,
     changes: ChangeSet,
@@ -1953,6 +1983,7 @@ def _impacted_test_paths(
     changed_paths: set[str],
     *,
     pytest: bool,
+    src_root: str,
 ) -> set[str] | None:
     """Observe the reverse closure on the same Source used for selection."""
     if tests_dir.is_absolute() or ".." in tests_dir.parts:
@@ -2009,6 +2040,13 @@ def _impacted_test_paths(
             if observation.returncode != 0:
                 return None
             mapping = json.loads(observation.stdout)
+            startup_paths = (
+                _pytest_startup_paths(root, changes, tests_dir, files, src_root)
+                if pytest
+                else set()
+            )
+            if startup_paths is None:
+                return None
             if live and _test_python_files(root, tests_dir, pytest=pytest) != files:
                 return None
     except (OSError, ValueError):
@@ -2031,7 +2069,10 @@ def _impacted_test_paths(
             return None
         dependents[path] = paths
     impacted = _reverse_closure(changed_paths, dependents)
-    if pytest and _pytest_setup_is_impacted(files, impacted):
+    if pytest and (
+        not impacted.isdisjoint(startup_paths)
+        or _pytest_setup_is_impacted(files, impacted)
+    ):
         return None
     # Pytest prepends the parent of the outermost package (or the test's own
     # directory). Tach only models the checkout and configured test roots.
@@ -2547,7 +2588,12 @@ def select(
         if test_inputs:
             pytest = source_lookup is not None
             observed = _impacted_test_paths(
-                root, changes, tests_dir, test_inputs, pytest=pytest
+                root,
+                changes,
+                tests_dir,
+                test_inputs,
+                pytest=pytest,
+                src_root=config.src_root,
             )
             native_scope = None
             if observed is None:
@@ -4991,6 +5037,7 @@ def run_tests(
     source_overlay=None,
     source_checkout=None,
     observe_source=None,
+    observe_plugins=False,
 ):
     """Run selected targets with their native framework; return the native exit."""
     modules = tuple(modules)
@@ -5112,6 +5159,7 @@ def run_tests(
                 lock_path=checkout / "uv.lock" if managed else None,
                 source_checkout=origin,
                 capture=capture,
+                observe_plugins=observe_plugins,
             )
             if (
                 capture is not None
