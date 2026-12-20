@@ -2,6 +2,7 @@ schema_version = 1
 framework = "pytest"
 tach = "tach.toml"
 strict_modules = true
+verify_test_dependencies = true
 escalation_files = [
     ".gitattributes",
     ".python-version",

@@ -260,7 +260,7 @@ CI_CHECKS = (
         job="python-ci",
         dagger_check="tach",
         suffixes=(".py", ".pyi"),
-        names=("tach.domain.toml",),
+        names=(".gitignore", "tach.domain.toml"),
         files=("tach.toml",),
     ),
     CheckInputs(

@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import tomllib
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -36,6 +37,7 @@ from engineering_ci import (
 from engineering_ci._io import ReadContract, observe_bytes
 from engineering_ci._paths import (
     read_source_entry,
+    read_source_file,
     stat_source_file,
 )
 from engineering_ci.authority import records as authority_records
@@ -153,6 +155,7 @@ class Config:
         EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None
     ) = None
     workflow_checks: WorkflowChecksConfig = field(default_factory=WorkflowChecksConfig)
+    verify_test_dependencies: bool = False
 
 
 @dataclass(frozen=True)
@@ -444,6 +447,7 @@ def _config_from_values(value: SelectionConfigWire) -> Config:
         strict_modules=strict_modules,
         coverage_required=coverage_required,
         check_scope=check_scope,
+        verify_test_dependencies=value.get("verify_test_dependencies", False),
         dependency_edges=dependency_edges,
         commit=commit_policy,
         push=push_policy,
@@ -576,6 +580,8 @@ def _normalize_config(config: Config) -> SelectionConfigWire:
     # consumers keep the same effective_config_ref digest under schema 1.
     if not config.commit.select_tests:
         normalized["commit"] = {"select_tests": False}
+    if config.verify_test_dependencies:
+        normalized["verify_test_dependencies"] = True
     return normalized
 
 
@@ -1821,6 +1827,115 @@ def _reverse_closure(changed, reverse):
     return impacted
 
 
+def _test_python_files(root: Path, tests_dir: PurePosixPath) -> dict[str, bytes] | None:
+    directory = root / tests_dir
+    if not directory.is_dir() or directory.resolve() != directory:
+        return None
+
+    def raise_error(error):
+        raise error
+
+    files = {}
+    for parent, directories, names in directory.walk(on_error=raise_error):
+        directories[:] = [
+            name for name in directories if name not in {".git", ".venv", "__pycache__"}
+        ]
+        if any(
+            (parent / name).is_symlink() or (parent / name).is_junction()
+            for name in directories
+        ):
+            return None
+        for name in names:
+            path = parent / name
+            if path.suffix != ".py":
+                continue
+            relative = path.relative_to(root)
+            files[relative.as_posix()] = read_source_file(root, relative)
+    return files
+
+
+def _test_dependents(
+    root: Path, changes: ChangeSet, tests_dir: PurePosixPath, changed_paths: set[str]
+) -> dict[str, set[str]] | None:
+    """Observe native test dependents on the same Source used for selection."""
+    if tests_dir.is_absolute() or ".." in tests_dir.parts:
+        return None
+    root = root.resolve()
+    live = changes.snapshot == "worktree"
+    try:
+        with ExitStack() as stack:
+            candidate = root
+            if not live:
+                if changes.execution_tree is None:
+                    return None
+                candidate, _ = stack.enter_context(
+                    git_source.materialized_tree(
+                        root, changes.execution_tree, head=changes.head_commit
+                    )
+                )
+                candidate = candidate.resolve()
+            files = _test_python_files(candidate, tests_dir)
+            if files is None or not changed_paths <= files.keys():
+                return None
+
+            directory = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="eci-test-imports-")
+                )
+            )
+            for name, data in files.items():
+                destination = directory / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+            roots = list(dict.fromkeys([".", tests_dir.as_posix()]))
+            (directory / "tach.toml").write_text(
+                f"source_roots = {json.dumps(roots)}\n"
+                "respect_gitignore = false\n"
+                "ignore_type_checking_imports = false\n",
+                encoding="utf-8",
+            )
+            observation = subprocess.run(
+                [
+                    "uvx",
+                    "--offline",
+                    "--from",
+                    "tach==0.35.3",
+                    "tach",
+                    "map",
+                    "--direction",
+                    "dependents",
+                ],
+                cwd=directory,
+                capture_output=True,
+                check=False,
+            )
+            if observation.returncode != 0:
+                return None
+            mapping = json.loads(observation.stdout)
+            if live and _test_python_files(root, tests_dir) != files:
+                return None
+    except (OSError, ValueError):
+        return None
+
+    if not isinstance(mapping, dict):
+        return None
+    dependents = {}
+    for name, consumers in mapping.items():
+        path = _normalized(name)
+        if (
+            path not in files
+            or path in dependents
+            or not isinstance(consumers, list)
+            or any(not isinstance(item, str) for item in consumers)
+        ):
+            return None
+        paths = {_normalized(item) for item in consumers}
+        if not paths <= files.keys():
+            return None
+        dependents[path] = paths
+    return dependents
+
+
 def _module_for(path, modules, src_root):
     prefix = _normalized(src_root).rstrip("/") + "/"
     if not path.startswith(prefix):
@@ -2306,6 +2421,42 @@ def select(
         for module in sorted(impacted):
             for test in config.module_tests.get(module, ()):
                 add_configured_target(test, f"Impacted by Python module: {module}")
+    if config.verify_test_dependencies:
+        tests_dir = PurePosixPath(_normalized(config.tests_dir))
+        test_inputs = {
+            path
+            for path in paths
+            if PurePosixPath(path).is_relative_to(tests_dir)
+            and path.endswith(".py")
+            and not _is_ignored(path, config)
+        }
+        if test_inputs:
+            observed = _test_dependents(root, changes, tests_dir, test_inputs)
+            if observed is None:
+                reason = "Native test dependency evidence unavailable for the candidate Source"
+            else:
+                impacted_tests = {
+                    _discovered_test_target(PurePosixPath(path), source_lookup)
+                    for path in _reverse_closure(test_inputs, observed)
+                    if PurePosixPath(path).name.startswith("test_")
+                    and path.endswith(".py")
+                }
+                missing = sorted(impacted_tests - selected)
+                reason = (
+                    "Shared test dependents outside the selected targets: "
+                    + ", ".join(missing)
+                    if missing
+                    else None
+                )
+            if reason:
+                return _escalated(
+                    changes,
+                    config,
+                    resolved_all_tests,
+                    reason,
+                    root=root,
+                    tree_observations=obs_bundle,
+                )
     ordered = tuple(sorted(selected))
     if source_lookup is None:
         base_prereqs = frozenset(

@@ -168,12 +168,12 @@ def test_notebook_and_nested_ruff_config_are_lint_and_format_inputs(tmp_path):
     assert _check(report, "lock")["reason"] == "check_inputs_changed"
 
 
-def test_nested_gitignore_is_a_ruff_discovery_input(tmp_path):
+def test_nested_gitignore_is_a_ruff_and_tach_discovery_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "src/.gitignore", "generated.py\n")
     report = _report(root)
     assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests"
+        "lint", "format-check", "pyright-contracts", "tach", "tests"
     )
 
 

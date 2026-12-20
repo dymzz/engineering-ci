@@ -144,7 +144,18 @@ def select(repo, base, *, full=False, include_worktree=True):
         ("tests/conftest.py", set(), "Global configuration modified"),
     ],
 )
-def test_repository_selection_adoption_uses_audited_edges(path, expected, escalation):
+def test_repository_selection_adoption_uses_audited_edges(
+    monkeypatch, path, expected, escalation
+):
+    monkeypatch.setattr(
+        selection,
+        "_test_dependents",
+        lambda *args: {
+            "tests/test_dependency_security.py": {
+                "tests/test_dependency_security_git.py"
+            }
+        },
+    )
     changeset = selection.ChangeSet(
         root=ROOT,
         base_ref="base",
@@ -173,6 +184,48 @@ def test_repository_selection_adoption_uses_audited_edges(path, expected, escala
             (ROOT / Path(*target.split("."))).with_suffix(".py").is_file()
             for target in result.tests
         )
+
+
+@pytest.mark.parametrize(
+    ("observed", "escalates"),
+    [
+        ({"tests/test_pkg.py": {"tests/test_other.py"}}, False),
+        (
+            {
+                "tests/test_pkg.py": {"tests/test_other.py"},
+                "tests/test_other.py": {"tests/test_sub.py"},
+            },
+            True,
+        ),
+        (None, True),
+    ],
+    ids=["covered", "new-transitive-consumer", "unobserved"],
+)
+def test_exact_test_mapping_requires_coverage_of_current_dependents(
+    repo, monkeypatch, observed, escalates
+):
+    path, base = repo
+    (path / "tests/test_pkg.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    original = config(path)
+    policy = dataclasses.replace(
+        original,
+        verify_test_dependencies=True,
+        non_code_rules=(
+            *original.non_code_rules,
+            selection.NonCodeRule(
+                None, "tests/test_pkg.py", ("tests.test_other",), "Known consumer"
+            ),
+        ),
+    )
+    monkeypatch.setattr(selection, "_test_dependents", lambda *args: observed)
+    result = selection.select(changes(path, base), policy, root=path)
+    assert result.status == ("escalated" if escalates else "targeted")
+    if escalates:
+        assert "tests.test_sub" in result.tests
+    else:
+        assert set(result.tests) == {"tests.test_pkg", "tests.test_other"}
 
 
 def test_plan_validator_accepts_all_actual_selector_scope_states(repo):

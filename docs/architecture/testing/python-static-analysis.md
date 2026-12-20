@@ -119,8 +119,12 @@ and `test_hooks.py` whose consumer closure the standalone graph cannot prove.
 The audited `test_dependency_security.py` mapping and ordinary direct test
 selection still target their covered consumers. The source-bound
 native graph and replay are owned by [#184](https://github.com/dymzz/engineering-ci/issues/184)
-and used in the joint candidate. This checkout retains the existing declared
-module selection for its standalone comparison.
+and used in the joint candidate. Standalone Selection retains its declared
+targets. With `verify_test_dependencies` enabled, it verifies a changed test
+file's native dependent closure against those targets using the candidate
+Source. Worktree files are observed before and after the scan. Commit and
+Index modes use the verified Git tree. Uncovered dependents or unavailable
+evidence use the existing full-suite escalation.
 
 The standalone Windows evidence covers 21 targeted tests, the locked static
 tools and the native offline link Check. Its manifest binds the tested code
@@ -164,10 +168,11 @@ Import Linter and Grimp are not installed. The in-package graph is Tach's.
 counts from `engineering_ci.pytest_contracts`. The repository Tach Check
 uses the pinned native dependents closure of `release/publishing.py` to
 reject a direct or indirect dependency in the reverse direction. That
-closure reads the candidate's production Python files under `src` with a
-fixed scan scope. The declared check uses the candidate's Tach configuration,
-including domain files, and the public `tach_check` function keeps that
-declared-graph behavior.
+closure reads the candidate's runtime `.py` files under `src` with a fixed
+scan scope. A same-named stub cannot hide the runtime file in that scope.
+The declared check uses the candidate's Tach configuration, including domain
+and ignore files. The public `tach_check` function keeps that declared-graph
+behavior and its stub support.
 deptry reports undeclared package imports.
 
 The follow-up for Review 6422646998 replays the workflow decision for a
@@ -175,6 +180,12 @@ domain-only change. The guard emits `force_full=false`, the classifier emits
 `tach=true`, and the native Check exits with `1` on the invalid edge. A
 separate fixture verifies that an excluded relay still fails the protected
 closure while the declared check passes. [Native evidence](../../verification/pr-195/review-6422646998-tach-inputs.zip) · [Review 6422646998](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6422646998)
+
+The next #195 follow-up checks an added test consumer against worktree,
+Index and commit selection, including native pytest failures and a stale
+exact mapping. The native Check controls also cover add, modify and delete
+of a nested `.gitignore` and the runtime closure with and without a
+same-named stub. [Native evidence](../../verification/pr-195/review-6423978315-native-inputs.zip) · [Review 6423978315](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6423978315)
 
 P1's direct automatic constraints stay on the tools that already express them.
 `strict_markers` rejects an unregistered marker decorator. Ruff's default

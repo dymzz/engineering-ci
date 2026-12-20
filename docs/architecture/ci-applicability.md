@@ -45,7 +45,7 @@ PR 与 push 的累积差分确定候选完整义务；相对既有有效证据�
 | `pyright-contracts` | Dagger Repository Source 内的非排除路径，用于锁定项目的准备及配置范围内的导入解析 |
 | `vulture` | `.py`/`.pyi`，以及 `config/vulture_whitelist.py` |
 | `deptry` | `.py`/`.pyi`，根与 `.dagger/` 的 `pyproject.toml`/`uv.lock`，以及 `weaver-requirements.txt` |
-| `tach` | `.py`/`.pyi`、根 `tach.toml` 和 Tach 读取的 `tach.domain.toml` |
+| `tach` | `.py`/`.pyi`、根 `tach.toml`、Tach 读取的 `tach.domain.toml` 和各层 `.gitignore` |
 | `local-links` | Lychee 实际读取的 `README.md`、`AGENTS.md`、`.dagger/AGENTS.md`，以及 `docs/`、`guides/`、`design/`、`scripts/`、`.agent/` 下的 `.md`/`.markdown`/`.html`/`.htm`/`.css`/`.txt`/`.xml`。`docs/verification/**/*.txt` 是捕获记录，不作为输入。已解析的 `deleted_paths` 非空时，即使被删文件本身不是文档，也适用，以便回查未修改的引用者 |
 | `tests` | Dagger Repository Source 内任一非排除路径（完整 pytest 义务） |
 | `version` | 两个项目的 `pyproject.toml`/`uv.lock`、`src/engineering_ci/release/`、`_paths.py`、包 `__init__.py` |

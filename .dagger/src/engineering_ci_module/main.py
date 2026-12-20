@@ -794,12 +794,10 @@ class EngineeringCi:
         publishing = "src/engineering_ci/release/publishing.py"
         contracts = "src/engineering_ci/pytest_contracts.py"
         arguments = ["map", "--direction", "dependents", "--closure", publishing]
-        # Observe the production Python files without the candidate's Tach filters.
+        # Check runtime imports without candidate filters or stub shadowing.
         boundary_source = (
             dag.directory()
-            .with_directory(
-                "src", source.directory("src"), include=["**/*.py", "**/*.pyi"]
-            )
+            .with_directory("src", source.directory("src"), include=["**/*.py"])
             .with_new_file(
                 "tach.toml",
                 'source_roots = ["src"]\n'
