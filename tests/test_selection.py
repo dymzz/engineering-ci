@@ -149,12 +149,12 @@ def test_repository_selection_adoption_uses_audited_edges(
 ):
     monkeypatch.setattr(
         selection,
-        "_test_dependents",
-        lambda *args: {
-            "tests/test_dependency_security.py": {
-                "tests/test_dependency_security_git.py"
-            }
-        },
+        "_impacted_test_paths",
+        lambda root, changes, tests_dir, paths: (
+            paths | {"tests/test_dependency_security_git.py"}
+            if "tests/test_dependency_security.py" in paths
+            else paths
+        ),
     )
     changeset = selection.ChangeSet(
         root=ROOT,
@@ -189,17 +189,14 @@ def test_repository_selection_adoption_uses_audited_edges(
 @pytest.mark.parametrize(
     ("observed", "escalates"),
     [
-        ({"tests/test_pkg.py": {"tests/test_other.py"}}, False),
+        ({"tests/test_pkg.py", "tests/test_other.py"}, False),
         (
-            {
-                "tests/test_pkg.py": {"tests/test_other.py"},
-                "tests/test_other.py": {"tests/test_sub.py"},
-            },
+            {"tests/test_pkg.py", "tests/test_other.py", "tests/test_sub.py"},
             True,
         ),
         (None, True),
     ],
-    ids=["covered", "new-transitive-consumer", "unobserved"],
+    ids=["covered", "new-consumer", "unobserved"],
 )
 def test_exact_test_mapping_requires_coverage_of_current_dependents(
     repo, monkeypatch, observed, escalates
@@ -211,6 +208,7 @@ def test_exact_test_mapping_requires_coverage_of_current_dependents(
     original = config(path)
     policy = dataclasses.replace(
         original,
+        framework="pytest",
         verify_test_dependencies=True,
         non_code_rules=(
             *original.non_code_rules,
@@ -219,13 +217,73 @@ def test_exact_test_mapping_requires_coverage_of_current_dependents(
             ),
         ),
     )
-    monkeypatch.setattr(selection, "_test_dependents", lambda *args: observed)
+    monkeypatch.setattr(selection, "_impacted_test_paths", lambda *args: observed)
     result = selection.select(changes(path, base), policy, root=path)
     assert result.status == ("escalated" if escalates else "targeted")
-    if escalates:
+    if observed is None:
+        assert result.tests == ("./tests",)
+        assert result.full_tests
+    elif escalates:
         assert "tests.test_sub" in result.tests
     else:
         assert set(result.tests) == {"tests.test_pkg", "tests.test_other"}
+
+
+@pytest.mark.parametrize(
+    ("directory", "consumer"),
+    [("tests", "witness_consumer_test.py"), ("tests/unit", "test_witness_consumer.py")],
+    ids=["suffix", "nested-import"],
+)
+def test_select_run_covers_shared_test_consumers(
+    repo, monkeypatch, directory, consumer, capfd
+):
+    path, _ = repo
+    config_path = path / "ci-selection.toml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            'framework = "unittest"',
+            'framework = "pytest"\nverify_test_dependencies = true',
+        ),
+        encoding="utf-8",
+    )
+    tests = path / directory
+    tests.mkdir(exist_ok=True)
+    provider = tests / "test_witness_provider.py"
+    provider.write_text(
+        "value = 1\ndef test_provider():\n    assert value > 0\n", encoding="utf-8"
+    )
+    (tests / consumer).write_text(
+        "from test_witness_provider import value\ndef test_consumer():\n    assert value == 1\n",
+        encoding="utf-8",
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "Commit the shared test relationship")
+    base = run(path, "rev-parse", "HEAD").strip()
+    provider.write_text(
+        provider.read_text(encoding="utf-8").replace("value = 1", "value = 2"),
+        encoding="utf-8",
+    )
+
+    # The native map sees the root test edge but omits the nested bare import.
+    mapping = (
+        {f"{directory}/{provider.name}": [f"{directory}/{consumer}"]}
+        if directory == "tests"
+        else {}
+    )
+    native_run = subprocess.run
+
+    def run_with_test_map(argv, *args, **kwargs):
+        if argv[:2] == ["uvx", "--offline"]:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps(mapping).encode(), b""
+            )
+        return native_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(selection.subprocess, "run", run_with_test_map)
+    assert selection.main(["--root", str(path), "--base", base, "--run"]) == 1
+    result = capfd.readouterr().out.replace("\\", "/")
+    assert f"{directory}/{consumer}::test_consumer" in result
+    assert "assert 2 == 1" in result
 
 
 def test_plan_validator_accepts_all_actual_selector_scope_states(repo):
@@ -2741,23 +2799,26 @@ def test_overlapping_rules_prioritize_exact_and_do_not_shadow(repo):
     assert result.tests == ("tests.test_sub",)
 
 
-def test_nested_test_discovery_and_direct_mapping(repo):
+@pytest.mark.parametrize(
+    ("framework", "stem"), [("unittest", "test_nested"), ("pytest", "nested_test")]
+)
+def test_nested_test_discovery_and_direct_mapping(repo, framework, stem):
     path, base = repo
+    policy = dataclasses.replace(config(path), framework=framework)
     nested = path / "tests/unit"
     nested.mkdir(parents=True)
-    (nested / "test_nested.py").write_text(
+    (nested / f"{stem}.py").write_text(
         "import unittest\n\n\nclass T(unittest.TestCase):\n"
         "    def test_ok(self):\n        self.assertTrue(True)\n",
         encoding="utf-8",
     )
-    full = select(path, base, full=True)
-    assert "tests.unit.test_nested" in full.tests
-    (nested / "test_nested.py").write_text(
-        (nested / "test_nested.py").read_text(encoding="utf-8") + "\n# changed\n",
-        encoding="utf-8",
-    )
-    targeted = select(path, base)
-    assert targeted.tests == ("tests.unit.test_nested",)
+    run(path, "add", "tests")
+    run(path, "commit", "-qm", "Add nested test")
+    target = f"tests.unit.{stem}"
+    for mode in ("worktree", "commit"):
+        candidate = changes(path, base, mode=mode)
+        assert target in selection.select(candidate, policy, root=path, full=True).tests
+        assert selection.select(candidate, policy, root=path).tests == (target,)
 
 
 def test_pr_merge_uses_base_tip_not_merge_base(repo):

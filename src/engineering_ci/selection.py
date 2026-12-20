@@ -1680,6 +1680,12 @@ def _discovered_test_target(path, source_lookup):
     return dotted
 
 
+def _is_test_module(path, *, pytest):
+    return path.suffix == ".py" and (
+        path.name.startswith("test_") or (pytest and path.stem.endswith("_test"))
+    )
+
+
 def _test_modules(root, tests_dir_rel, source_lookup):
     relative = Path(tests_dir_rel)
     tests_dir = root / relative
@@ -1690,8 +1696,9 @@ def _test_modules(root, tests_dir_rel, source_lookup):
             _discovered_test_target(
                 relative / path.relative_to(tests_dir), source_lookup
             )
-            for path in tests_dir.rglob("test_*.py")
-            if path.is_file()
+            for path in tests_dir.rglob("*.py")
+            if _is_test_module(path, pytest=source_lookup is not None)
+            and path.is_file()
         )
     )
 
@@ -1710,10 +1717,10 @@ def _tree_test_modules_from_members(observation, tests_dir_rel, source_lookup):
             item = entry.path
         except UnicodeError:
             continue
-        if not item or not item.endswith(".py"):
+        if not item:
             continue
         p = PurePosixPath(item)
-        if not p.name.startswith("test_"):
+        if not _is_test_module(p, pytest=source_lookup is not None):
             continue
         if not p.is_relative_to(rel_prefix):
             continue
@@ -1854,10 +1861,10 @@ def _test_python_files(root: Path, tests_dir: PurePosixPath) -> dict[str, bytes]
     return files
 
 
-def _test_dependents(
+def _impacted_test_paths(
     root: Path, changes: ChangeSet, tests_dir: PurePosixPath, changed_paths: set[str]
-) -> dict[str, set[str]] | None:
-    """Observe native test dependents on the same Source used for selection."""
+) -> set[str] | None:
+    """Observe the reverse closure on the same Source used for selection."""
     if tests_dir.is_absolute() or ".." in tests_dir.parts:
         return None
     root = root.resolve()
@@ -1933,7 +1940,19 @@ def _test_dependents(
         if not paths <= files.keys():
             return None
         dependents[path] = paths
-    return dependents
+    impacted = _reverse_closure(changed_paths, dependents)
+    # Pytest prepends the parent of the outermost package (or the test's own
+    # directory). Tach only models the checkout and configured test roots.
+    for path in impacted:
+        for parent in PurePosixPath(path).parents:
+            if parent == tests_dir:
+                break
+            if (
+                not parent.name.isidentifier()
+                or (parent / "__init__.py").as_posix() not in files
+            ):
+                return None
+    return impacted
 
 
 def _module_for(path, modules, src_root):
@@ -2353,10 +2372,9 @@ def select(
             for rule in rules:
                 for test in rule.tests:
                     add_configured_target(test, rule.reason)
-        if (
-            PurePosixPath(path).is_relative_to(_normalized(config.tests_dir))
-            and path.endswith(".py")
-            and path.split("/")[-1].startswith("test_")
+        test_path = PurePosixPath(path)
+        if test_path.is_relative_to(_normalized(config.tests_dir)) and _is_test_module(
+            test_path, pytest=source_lookup is not None
         ):
             if deleted_resolved:
                 is_deleted_test = path in deleted_set
@@ -2431,15 +2449,27 @@ def select(
             and not _is_ignored(path, config)
         }
         if test_inputs:
-            observed = _test_dependents(root, changes, tests_dir, test_inputs)
+            observed = _impacted_test_paths(root, changes, tests_dir, test_inputs)
             if observed is None:
                 reason = "Native test dependency evidence unavailable for the candidate Source"
+                native_scope = _pytest_source_path(config.tests_dir)
+                if source_lookup is not None and native_scope is not None:
+                    return _escalated(
+                        changes,
+                        config,
+                        ("./" + native_scope,),
+                        reason,
+                        full_tests=True,
+                        root=root,
+                        tree_observations=obs_bundle,
+                    )
             else:
                 impacted_tests = {
                     _discovered_test_target(PurePosixPath(path), source_lookup)
-                    for path in _reverse_closure(test_inputs, observed)
-                    if PurePosixPath(path).name.startswith("test_")
-                    and path.endswith(".py")
+                    for path in observed
+                    if _is_test_module(
+                        PurePosixPath(path), pytest=source_lookup is not None
+                    )
                 }
                 missing = sorted(impacted_tests - selected)
                 reason = (
