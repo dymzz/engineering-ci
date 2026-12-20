@@ -150,7 +150,7 @@ def test_repository_selection_adoption_uses_audited_edges(
     monkeypatch.setattr(
         selection,
         "_impacted_test_paths",
-        lambda root, changes, tests_dir, paths: (
+        lambda root, changes, tests_dir, paths, *, pytest: (
             paths | {"tests/test_dependency_security_git.py"}
             if "tests/test_dependency_security.py" in paths
             else paths
@@ -194,9 +194,10 @@ def test_repository_selection_adoption_uses_audited_edges(
             {"tests/test_pkg.py", "tests/test_other.py", "tests/test_sub.py"},
             True,
         ),
+        ({"tests/test_pkg.py", "tests/shared_setup.py"}, True),
         (None, True),
     ],
-    ids=["covered", "new-consumer", "unobserved"],
+    ids=["covered", "new-consumer", "global-dependent", "unobserved"],
 )
 def test_exact_test_mapping_requires_coverage_of_current_dependents(
     repo, monkeypatch, observed, escalates
@@ -210,6 +211,7 @@ def test_exact_test_mapping_requires_coverage_of_current_dependents(
         original,
         framework="pytest",
         verify_test_dependencies=True,
+        escalation_files=original.escalation_files | {"tests/shared_setup.py"},
         non_code_rules=(
             *original.non_code_rules,
             selection.NonCodeRule(
@@ -217,16 +219,78 @@ def test_exact_test_mapping_requires_coverage_of_current_dependents(
             ),
         ),
     )
-    monkeypatch.setattr(selection, "_impacted_test_paths", lambda *args: observed)
+    monkeypatch.setattr(
+        selection, "_impacted_test_paths", lambda *args, **kwargs: observed
+    )
     result = selection.select(changes(path, base), policy, root=path)
     assert result.status == ("escalated" if escalates else "targeted")
-    if observed is None:
+    if observed is None or "tests/shared_setup.py" in observed:
         assert result.tests == ("./tests",)
         assert result.full_tests
     elif escalates:
         assert "tests.test_sub" in result.tests
     else:
         assert set(result.tests) == {"tests.test_pkg", "tests.test_other"}
+
+
+@pytest.mark.parametrize(
+    ("registrar", "declaration", "changed", "needs_collection"),
+    [
+        ("conftest.py", "from test_provider import fixture", "conftest.py", True),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = ('test_provider',)",
+            "tests/test_provider.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = 'test_provider'",
+            "tests/test_independent.py",
+            False,
+        ),
+        (
+            "tests/test_registrar.py",
+            "pytest_plugins = ['test_provider']",
+            "tests/test_registrar.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = load_plugins()",
+            "tests/test_independent.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = ['not_in_source']",
+            "tests/test_provider.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = []\npytest_plugins.append('test_provider')",
+            "tests/test_provider.py",
+            True,
+        ),
+    ],
+    ids=[
+        "ancestor",
+        "literal",
+        "independent",
+        "registrar",
+        "computed",
+        "unbound",
+        "mutated",
+    ],
+)
+def test_pytest_setup_scope(registrar, declaration, changed, needs_collection):
+    files = {
+        registrar: declaration.encode(),
+        "tests/test_provider.py": b"",
+        "tests/test_independent.py": b"",
+    }
+    assert selection._pytest_setup_is_impacted(files, {changed}) is needs_collection
 
 
 @pytest.mark.parametrize(

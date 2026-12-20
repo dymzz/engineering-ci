@@ -132,6 +132,22 @@ evidence is otherwise unavailable, Selection defers collection to pytest
 within the bound test directory. Observed dependents outside the selection
 trigger the Source inventory fallback. Covered direct selections remain precise.
 
+Shared pytest setup can serve consumers with no import edge to the provider.
+If Tach reaches a `conftest.py` or another configured global input, Selection
+uses native directory collection. Literal `pytest_plugins` declarations are
+matched against Python files from the same Source, including ancestor
+`conftest.py` registrations. An affected declaration site or plugin provider, or a
+declaration that cannot be resolved from the captured Source, uses the same
+fallback. Selection inspects declarations without loading candidate plugins.
+
+The Windows follow-up to [Review 6430268073](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6430268073)
+reproduced both false passes on `50a3145`. The candidate exercised the
+explicit import, literal plugin registration and ancestor conftest cases
+through worktree, opt-in index and commit. All nine invocations ran the
+consumer and returned exit 1, the fixture controls passed, and ordinary
+changes still selected one test module. The focused regression passed 37
+nodes. [Windows fixture evidence](../../verification/pr-195/review-6430268073-native-fixtures.zip)
+
 The Windows follow-up to [Review 6429138390](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6429138390)
 observed the locked Tach graph and ran both counterexamples and a mixed-case
 suffix through worktree, index and commit selection. Pytest executed the
