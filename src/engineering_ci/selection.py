@@ -1681,9 +1681,10 @@ def _discovered_test_target(path, source_lookup):
 
 
 def _is_test_module(path, *, pytest):
-    return path.suffix == ".py" and (
-        path.name.startswith("test_") or (pytest and path.stem.endswith("_test"))
-    )
+    if path.suffix != ".py":
+        return False
+    stem = os.path.normcase(path.stem) if pytest else path.stem
+    return stem.startswith("test_") or (pytest and stem.endswith("_test"))
 
 
 def _test_modules(root, tests_dir_rel, source_lookup):

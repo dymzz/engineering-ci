@@ -231,8 +231,18 @@ def test_exact_test_mapping_requires_coverage_of_current_dependents(
 
 @pytest.mark.parametrize(
     ("directory", "consumer"),
-    [("tests", "witness_consumer_test.py"), ("tests/unit", "test_witness_consumer.py")],
-    ids=["suffix", "nested-import"],
+    [
+        pytest.param("tests", "witness_consumer_test.py", id="suffix"),
+        pytest.param("tests/unit", "test_witness_consumer.py", id="nested-import"),
+        pytest.param(
+            "tests",
+            "witness_consumer_TEST.py",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows pytest glob behavior"
+            ),
+            id="windows-case",
+        ),
+    ],
 )
 def test_select_run_covers_shared_test_consumers(
     repo, monkeypatch, directory, consumer, capfd
@@ -2800,7 +2810,18 @@ def test_overlapping_rules_prioritize_exact_and_do_not_shadow(repo):
 
 
 @pytest.mark.parametrize(
-    ("framework", "stem"), [("unittest", "test_nested"), ("pytest", "nested_test")]
+    ("framework", "stem"),
+    [
+        ("unittest", "test_nested"),
+        ("pytest", "nested_test"),
+        pytest.param(
+            "pytest",
+            "TEST_nested",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows pytest glob behavior"
+            ),
+        ),
+    ],
 )
 def test_nested_test_discovery_and_direct_mapping(repo, framework, stem):
     path, base = repo

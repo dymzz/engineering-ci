@@ -125,19 +125,21 @@ file's native dependent closure against those targets using the candidate
 Source. Worktree files are observed before and after the scan. Commit and
 Index modes use the verified Git tree. Direct selection, dependent coverage,
 and both Source inventories recognize pytest's default prefix and suffix test
-filenames. If a changed or reached test module can be imported through a
-nested pytest import root outside the roots modeled by Tach, or the native
+filenames with pytest's platform-specific case matching. If a changed or
+reached test module can be imported through a nested pytest import root
+outside the roots modeled by Tach, or the native
 evidence is otherwise unavailable, Selection defers collection to pytest
 within the bound test directory. Observed dependents outside the selection
 trigger the Source inventory fallback. Covered direct selections remain precise.
 
 The Windows follow-up to [Review 6429138390](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6429138390)
-observed the locked Tach graph and ran both counterexamples through worktree,
-index and commit selection. Pytest executed the consumer and returned exit 1
-in all six cases. Both pre-change fixtures passed and the focused run passed
-26 nodes. The broader Selection file reproduced the same 11 launcher failures
-on the candidate and on baseline `ac120f7`. The archive carries the candidate
-patch, replay fixtures, exact commands, exits and native reports.
+observed the locked Tach graph and ran both counterexamples and a mixed-case
+suffix through worktree, index and commit selection. Pytest executed the
+consumer and returned exit 1 in all nine cases. The three pre-change fixtures
+passed, and the focused run passed 28 nodes. The broader Selection file
+reproduced the same 11 launcher failures on `b4b6c4e` and on the
+reviewed baseline `ac120f7`. The archive carries the candidate patch, replay
+fixtures, exact commands, exits and native reports.
 [Windows Selection evidence](../../verification/pr-195/review-6429138390-native-selection.zip)
 
 The standalone Windows evidence covers 21 targeted tests, the locked static
