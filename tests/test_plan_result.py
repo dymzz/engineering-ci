@@ -2106,13 +2106,14 @@ def test_external_hygiene_scope_drives_dag_producer_and_dagger_consumption(
 def test_pr103_pr108_converged_dagger_profile_chain(modules, tmp_path):
     import shutil
 
-    from test_execution import ROOT, FakeRunner, run
+    from _git_repo import FakeRunner
+    from _git_repo import git_stdout as run
     from test_reconciliation import _attach_effective_profile_policy
 
     from engineering_ci import check_contract, execution, expected_checks, selection
 
     _result, collector = modules
-    fixture = ROOT / "tests/fixtures/selection-app"
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/selection-app"
     repo = tmp_path / "repo"
     shutil.copytree(fixture, repo)
     run(repo, "init", "-q", "-b", "main")
@@ -2558,7 +2559,7 @@ def test_dag_generated_refs_are_bound_before_native_result_identity(
 def test_dagger_plan_execution_producer_artifact_handoff_reaches_resolution(
     modules, tmp_path, snapshot
 ):
-    from test_execution import run
+    from _git_repo import git_stdout as run
     from test_reconciliation import make_observation, make_routing
 
     from engineering_ci import execution, hygiene, reconciliation, selection

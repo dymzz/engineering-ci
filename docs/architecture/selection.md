@@ -81,6 +81,20 @@ when any impacted module lacks a mapping. Review non-import consumers alongside 
 extending mappings. String-based entry points, Dagger sources, configuration
 and fixtures can affect tests through paths that Tach cannot observe. Global
 inputs, shared pytest setup and unknown paths retain conservative escalation.
+With `verify_test_dependencies` enabled, pytest selection also observes the
+bound pytest session's startup and collection-phase registrations when the
+entire `pytest_collection` hook call returns, including wrapper completion.
+The observer exits before pytest dispatches `pytest_runtestloop`. Previews
+reuse the already materialized candidate Source. Collection failures
+(`session.testsfailed`, `session.shouldfail`, `session.shouldstop`) exit with
+`pytest.ExitCode.INTERRUPTED` (`2`) and leave plugin observations unset. Early
+exceptions including `pytest.exit(0)` retain their native handling with
+observations unset, so selection falls back to directory collection.
+Registered plugins and non-local fixtures that can serve affected tests outside
+the import closure use native directory collection; module-local fixtures stay
+scoped to their test file unless that file is registered as a plugin or imported
+elsewhere. See the
+[pytest adoption contract](testing/python-static-analysis.md#engineering-ci-project-adoption).
 
 This project adoption is the first #162 A2 slice after #165 was closed. It uses
 the existing explicit Host Selection and Dagger Tach entry points. Default

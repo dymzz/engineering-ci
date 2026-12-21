@@ -105,3 +105,13 @@ extend-select = [
     "B", "SIM", "PIE",
     "PT014", "PT015", "PT016", "PT022", "PT024", "PT025", "PT026", "PT031",
 ]
+
+# pytest_tool imports pytest and _pytest to bind the locked dev-group
+# distribution. That is the tool-identity check, not a published runtime dependency.
+[tool.deptry]
+known_first_party = ["engineering_ci"]
+package_module_name_map = { "grpcio" = "grpc", "opentelemetry-proto" = "opentelemetry", "protobuf" = "google" }
+
+[tool.deptry.per_rule_ignores]
+DEP001 = ["_pytest"]
+DEP004 = ["pytest"]

@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from _git_repo import git_stdout as run
+from _git_repo import init_selection_app
 from test_engineering_entry import _clean_entry_env, _entry, _fixture
 from test_native_hooks import _create_test_venv
 
@@ -29,27 +31,14 @@ SELECTION_APP_CONSUMERS = {
 }
 
 
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
-
-
 @pytest.fixture
 def repo(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "selection@example.invalid")
-    run(target, "config", "user.name", "Selection Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    return target, run(target, "rev-parse", "HEAD").strip()
+    return init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="selection@example.invalid",
+        name="Selection Test",
+    )
 
 
 def config(repo):
@@ -122,18 +111,31 @@ def select(repo, base, *, full=False, include_worktree=True):
         ),
         (
             "tests/test_release_manifest.py",
-            {"tests.test_release_manifest", "tests.test_manual_release"},
-            None,
+            {
+                "tests.test_release_verification",
+                "tests.test_required_assessment_release",
+                "tests.test_execution",
+            },
+            "Global configuration modified",
         ),
-        (
-            "tests/test_reconciliation.py",
-            {"tests.test_reconciliation", "tests.test_workflow_security_checks"},
-            None,
-        ),
+        ("tests/_git_repo.py", set(), "Unknown or unmapped path"),
+        ("tests/test_reconciliation.py", set(), "Global configuration modified"),
         (
             "tests/test_security_policy.py",
-            {"tests.test_security_policy", "tests.test_workflow_security_checks"},
-            None,
+            {
+                "tests.test_workflow_security_checks",
+                "tests.test_workflow_target_sources",
+            },
+            "Global configuration modified",
+        ),
+        (
+            "tests/test_hooks.py",
+            {
+                "tests.test_native_hooks",
+                "tests.test_engineering_entry",
+                "tests.test_verify_report",
+            },
+            "Global configuration modified",
         ),
         ("src/engineering_ci/sources.py", set(), "lack registered test mappings"),
         ("src/engineering_ci/new_module.py", set(), "lack registered test mappings"),
@@ -142,7 +144,18 @@ def select(repo, base, *, full=False, include_worktree=True):
         ("tests/conftest.py", set(), "Global configuration modified"),
     ],
 )
-def test_repository_selection_adoption_uses_audited_edges(path, expected, escalation):
+def test_repository_selection_adoption_uses_audited_edges(
+    monkeypatch, path, expected, escalation
+):
+    monkeypatch.setattr(
+        selection,
+        "_impacted_test_paths",
+        lambda root, changes, tests_dir, paths, *, pytest, src_root: (
+            paths | {"tests/test_dependency_security_git.py"}
+            if "tests/test_dependency_security.py" in paths
+            else paths
+        ),
+    )
     changeset = selection.ChangeSet(
         root=ROOT,
         base_ref="base",
@@ -161,6 +174,7 @@ def test_repository_selection_adoption_uses_audited_edges(path, expected, escala
         assert result.status == "escalated"
         assert "tests.test_selection" in result.tests
         assert "tests.test_execution" in result.tests
+        assert expected.issubset(result.tests)
         assert escalation in result.escalation_reason
     else:
         assert result.status == "targeted"
@@ -170,6 +184,471 @@ def test_repository_selection_adoption_uses_audited_edges(path, expected, escala
             (ROOT / Path(*target.split("."))).with_suffix(".py").is_file()
             for target in result.tests
         )
+
+
+@pytest.mark.parametrize(
+    ("observed", "escalates"),
+    [
+        ({"tests/test_pkg.py", "tests/test_other.py"}, False),
+        (
+            {"tests/test_pkg.py", "tests/test_other.py", "tests/test_sub.py"},
+            True,
+        ),
+        ({"tests/test_pkg.py", "tests/shared_setup.py"}, True),
+        (None, True),
+    ],
+    ids=["covered", "new-consumer", "global-dependent", "unobserved"],
+)
+def test_exact_test_mapping_requires_coverage_of_current_dependents(
+    repo, monkeypatch, observed, escalates
+):
+    path, base = repo
+    (path / "tests/test_pkg.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    original = config(path)
+    policy = dataclasses.replace(
+        original,
+        framework="pytest",
+        verify_test_dependencies=True,
+        escalation_files=original.escalation_files | {"tests/shared_setup.py"},
+        non_code_rules=(
+            *original.non_code_rules,
+            selection.NonCodeRule(
+                None, "tests/test_pkg.py", ("tests.test_other",), "Known consumer"
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        selection, "_impacted_test_paths", lambda *args, **kwargs: observed
+    )
+    result = selection.select(changes(path, base), policy, root=path)
+    assert result.status == ("escalated" if escalates else "targeted")
+    if observed is None or "tests/shared_setup.py" in observed:
+        assert result.tests == ("./tests",)
+        assert result.full_tests
+    elif escalates:
+        assert "tests.test_sub" in result.tests
+    else:
+        assert set(result.tests) == {"tests.test_pkg", "tests.test_other"}
+
+
+@pytest.mark.parametrize(
+    ("registrar", "declaration", "changed", "needs_collection"),
+    [
+        ("conftest.py", "from test_provider import fixture", "conftest.py", True),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = ('test_provider',)",
+            "tests/test_provider.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = 'test_provider'",
+            "tests/test_independent.py",
+            False,
+        ),
+        (
+            "tests/test_registrar.py",
+            "pytest_plugins = ['test_provider']",
+            "tests/test_registrar.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = load_plugins()",
+            "tests/test_independent.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = ['not_in_source']",
+            "tests/test_provider.py",
+            True,
+        ),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = []\npytest_plugins.append('test_provider')",
+            "tests/test_provider.py",
+            True,
+        ),
+    ],
+    ids=[
+        "ancestor",
+        "literal",
+        "independent",
+        "registrar",
+        "computed",
+        "unbound",
+        "mutated",
+    ],
+)
+def test_pytest_setup_scope(registrar, declaration, changed, needs_collection):
+    files = {
+        registrar: declaration.encode(),
+        "tests/test_provider.py": b"",
+        "tests/test_independent.py": b"",
+    }
+    assert selection._pytest_setup_is_impacted(files, {changed}) is needs_collection
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        "config",
+        "hook",
+        "environment",
+        "object",
+        "collect_file",
+        "makemodule",
+        "collection_wrapper",
+    ],
+)
+def test_pytest_observes_registrations_before_execution(
+    repo, monkeypatch, registration
+):
+    root, _ = repo
+    (root / "tests" / "review_provider.py").write_text(
+        "import pytest\n@pytest.fixture\ndef witness():\n    return 1\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_consumer.py").write_text(
+        "from pathlib import Path\n"
+        "def test_consumer(witness):\n"
+        "    Path('ran').touch()\n"
+        "    assert witness == 1\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_local_fixture.py").write_text(
+        "from pathlib import Path\nimport pytest\n"
+        "@pytest.fixture\ndef local_fx():\n    return 1\n"
+        "def test_local(local_fx):\n    Path('ran').touch()\n    assert local_fx == 1\n",
+        encoding="utf-8",
+    )
+    config = "\n[tool.pytest.ini_options]\npythonpath = ['tests']\n"
+    if registration == "config":
+        config += "addopts = '-p review_provider'\n"
+    elif registration == "hook":
+        (root / "tests" / "conftest.py").write_text(
+            "def pytest_configure(config):\n"
+            "    config.pluginmanager.import_plugin('review_provider')\n",
+            encoding="utf-8",
+        )
+    elif registration == "object":
+        (root / "tests" / "conftest.py").write_text(
+            "from importlib import import_module\nclass Shared: pass\n"
+            "def pytest_configure(config):\n"
+            "    Shared.witness = staticmethod(import_module('review_provider').witness)\n"
+            "    config.pluginmanager.register(Shared())\n",
+            encoding="utf-8",
+        )
+    elif registration == "collect_file":
+        (root / "tests" / "conftest.py").write_text(
+            "def pytest_collect_file(file_path, parent):\n"
+            "    if file_path.name == 'test_consumer.py':\n"
+            "        parent.config.pluginmanager.import_plugin('review_provider')\n",
+            encoding="utf-8",
+        )
+    elif registration == "makemodule":
+        (root / "tests" / "conftest.py").write_text(
+            "def pytest_pycollect_makemodule(module_path, parent):\n"
+            "    if module_path.name == 'test_consumer.py':\n"
+            "        parent.config.pluginmanager.import_plugin('review_provider')\n",
+            encoding="utf-8",
+        )
+    elif registration == "collection_wrapper":
+        (root / "tests" / "conftest.py").write_text(
+            "import pytest\n"
+            "@pytest.hookimpl(wrapper=True, tryfirst=True)\n"
+            "def pytest_collection(session):\n"
+            "    result = yield\n"
+            "    session.config.pluginmanager.import_plugin('review_provider')\n"
+            "    return result\n",
+            encoding="utf-8",
+        )
+    else:
+        monkeypatch.setenv("PYTEST_PLUGINS", "review_provider")
+    with (root / "pyproject.toml").open("a", encoding="utf-8") as stream:
+        stream.write(config)
+    captured = {}
+    assert (
+        selection.run_tests(
+            ("./tests",),
+            root=root,
+            framework="pytest",
+            capture=captured,
+            observe_plugins=True,
+        )
+        == 0
+    ), captured.get("stderr", captured)
+    origins = captured["launch"]["record"]["startup_plugin_sources"]
+    assert "tests/review_provider.py" in origins
+    assert "tests/test_local_fixture.py" not in origins
+    assert not (root / "ran").exists()
+
+
+def test_select_commit_preview_from_other_checkout_preserves_precision(
+    repo, monkeypatch, tmp_path
+):
+    root, _ = repo
+    config = root / "ci-selection.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            'framework = "unittest"',
+            'framework = "pytest"\nverify_test_dependencies = true',
+        )
+        + "\n[commit]\nselect_tests = true\n",
+        encoding="utf-8",
+    )
+    loop_marker = tmp_path / "runtestloop-entered"
+    (root / "tests" / "conftest.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "from _pytest.main import pytest_runtestloop as native_runtestloop\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_runtestloop(session):\n"
+        f"    Path({str(loop_marker)!r}).touch()\n"
+        "    return native_runtestloop(session)\n",
+        encoding="utf-8",
+    )
+    run(root, "add", "-A")
+    run(root, "commit", "-qm", "Enable pytest dependency verification")
+    base = run(root, "rev-parse", "HEAD").strip()
+    with (root / "tests" / "test_pkg.py").open("a", encoding="utf-8") as stream:
+        stream.write("\n# independent commit change\n")
+    run(root, "add", "tests/test_pkg.py")
+    run(root, "commit", "-qm", "Change independent test")
+    target = run(root, "rev-parse", "HEAD").strip()
+    run(root, "checkout", "-q", base)
+
+    # Linux CI test containers do not pre-cache uvx/tach; mirror the adjacent test.
+    native_run = subprocess.run
+
+    def run_with_test_map(argv, *args, **kwargs):
+        if argv[:2] == ["uvx", "--offline"]:
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+        return native_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(selection.subprocess, "run", run_with_test_map)
+    policy = selection.load_config(config)
+    target_changes = selection.changeset(root, base=base, head=target, mode="commit")
+    plan = selection.select(target_changes, policy, root=root)
+    assert not loop_marker.exists()
+    assert plan.status == "targeted"
+    assert plan.tests == ("tests.test_pkg",)
+
+    captured = {}
+    assert (
+        selection.run_tests(
+            plan.tests,
+            root=root,
+            framework="pytest",
+            expected_tree=target_changes.execution_tree,
+            capture=captured,
+        )
+        == 4
+    )
+    assert captured["source_refusal"] == "checkout_tree_mismatch"
+
+
+def test_pytest_collection_failure_and_early_exit_fall_back(repo, monkeypatch, capfd):
+    root, _ = repo
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n", encoding="utf-8")
+    config = root / "ci-selection.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            'framework = "unittest"',
+            'framework = "pytest"\nverify_test_dependencies = true',
+        )
+        + "\n[commit]\nselect_tests = true\n",
+        encoding="utf-8",
+    )
+    pyproj = root / "pyproject.toml"
+    pyproj.write_text(
+        "[tool.pytest.ini_options]\npythonpath = ['tests', 'src']\n",
+        encoding="utf-8",
+    )
+    tests = root / "tests"
+    unit = tests / "unit"
+    unit.mkdir()
+    (tests / "conftest.py").write_text(
+        "from importlib import import_module\n"
+        "import pytest\n"
+        "def pytest_collect_file(file_path, parent):\n"
+        "    if file_path.name == 'test_review_consumer.py':\n"
+        "        provider = import_module('test_review_provider')\n"
+        "        if provider.VALUE != 1:\n"
+        "            raise pytest.Collector.CollectError('fixture rejected')\n"
+        "        parent.config.pluginmanager.import_plugin('test_review_provider')\n",
+        encoding="utf-8",
+    )
+    provider = tests / "test_review_provider.py"
+    provider_src = (
+        "import pytest\nVALUE = 1\n"
+        "@pytest.fixture\ndef shared_value():\n    return VALUE\n"
+        "def test_provider():\n    assert True\n"
+    )
+    provider.write_text(provider_src, encoding="utf-8")
+    (unit / "test_review_consumer.py").write_text(
+        "def test_consumer(shared_value):\n    assert shared_value == 1\n",
+        encoding="utf-8",
+    )
+    run(root, "add", "-A")
+    run(root, "commit", "-qm", "Establish collection-phase fixture")
+    base = run(root, "rev-parse", "HEAD").strip()
+
+    native_run = subprocess.run
+
+    def run_with_test_map(argv, *args, **kwargs):
+        if argv[:2] == ["uvx", "--offline"]:
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+        return native_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(selection.subprocess, "run", run_with_test_map)
+
+    provider.write_text(
+        provider_src.replace("VALUE = 1", "VALUE = 2"), encoding="utf-8"
+    )
+    for mode in ("worktree", "index", "commit"):
+        if mode == "index":
+            run(root, "add", "tests/test_review_provider.py")
+        elif mode == "commit":
+            run(root, "commit", "-qm", "Reject fixture during collection")
+        mode_changes = selection.changeset(root, base=base, head="HEAD", mode=mode)
+        plan = selection.select(mode_changes, selection.load_config(config), root=root)
+        assert plan.status == "escalated"
+        assert plan.tests == ("./tests",)
+        assert (
+            plan.escalation_reason
+            == "Test dependency coverage unavailable for the candidate Source"
+        )
+        assert (
+            selection.main(
+                ["--root", str(root), "--base", base, "--mode", mode, "--run"]
+            )
+            == 2
+        )
+        assert "Interrupted: 1 error during collection" in capfd.readouterr().out
+
+    # Both a wrapper's cleanup failure and an early successful exit leave
+    # sources unset. Keep the latter in place for the Selection fallback check.
+    for hook, expected_exit in (
+        (
+            (
+                "@pytest.hookimpl(wrapper=True, tryfirst=True)\n"
+                "def pytest_collection(session):\n"
+                "    yield\n"
+                "    pytest.exit('outer collection wrapper aborted', returncode=7)\n"
+            ),
+            7,
+        ),
+        (
+            (
+                "def pytest_collection_modifyitems(items):\n"
+                "    pytest.exit('early stop', returncode=0)\n"
+            ),
+            0,
+        ),
+    ):
+        (tests / "conftest.py").write_text("import pytest\n" + hook, encoding="utf-8")
+        captured = {}
+        assert (
+            selection.run_tests(
+                ("./tests",),
+                root=root,
+                framework="pytest",
+                capture=captured,
+                observe_plugins=True,
+            )
+            == expected_exit
+        )
+        assert captured["launch"]["record"]["startup_plugin_sources"] is None
+    run(root, "add", "tests/conftest.py")
+    run(root, "commit", "-qm", "Exit early during collection")
+    early_base = run(root, "rev-parse", "HEAD").strip()
+    provider.write_text(
+        provider_src.replace("VALUE = 1", "VALUE = 3"), encoding="utf-8"
+    )
+    early_changes = selection.changeset(
+        root, base=early_base, head="HEAD", mode="worktree"
+    )
+    early_plan = selection.select(
+        early_changes, selection.load_config(config), root=root
+    )
+    assert early_plan.status == "escalated"
+    assert early_plan.tests == ("./tests",)
+    assert (
+        early_plan.escalation_reason
+        == "Test dependency coverage unavailable for the candidate Source"
+    )
+
+
+@pytest.mark.parametrize(
+    ("directory", "consumer"),
+    [
+        pytest.param("tests", "witness_consumer_test.py", id="suffix"),
+        pytest.param("tests/unit", "test_witness_consumer.py", id="nested-import"),
+        pytest.param(
+            "tests",
+            "witness_consumer_TEST.py",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows pytest glob behavior"
+            ),
+            id="windows-case",
+        ),
+    ],
+)
+def test_select_run_covers_shared_test_consumers(
+    repo, monkeypatch, directory, consumer, capfd
+):
+    path, _ = repo
+    config_path = path / "ci-selection.toml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            'framework = "unittest"',
+            'framework = "pytest"\nverify_test_dependencies = true',
+        ),
+        encoding="utf-8",
+    )
+    tests = path / directory
+    tests.mkdir(exist_ok=True)
+    provider = tests / "test_witness_provider.py"
+    provider.write_text(
+        "value = 1\ndef test_provider():\n    assert value > 0\n", encoding="utf-8"
+    )
+    (tests / consumer).write_text(
+        "from test_witness_provider import value\ndef test_consumer():\n    assert value == 1\n",
+        encoding="utf-8",
+    )
+    run(path, "add", "-A")
+    run(path, "commit", "-qm", "Commit the shared test relationship")
+    base = run(path, "rev-parse", "HEAD").strip()
+    provider.write_text(
+        provider.read_text(encoding="utf-8").replace("value = 1", "value = 2"),
+        encoding="utf-8",
+    )
+
+    # The native map sees the root test edge but omits the nested bare import.
+    mapping = (
+        {f"{directory}/{provider.name}": [f"{directory}/{consumer}"]}
+        if directory == "tests"
+        else {}
+    )
+    native_run = subprocess.run
+
+    def run_with_test_map(argv, *args, **kwargs):
+        if argv[:2] == ["uvx", "--offline"]:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps(mapping).encode(), b""
+            )
+        return native_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(selection.subprocess, "run", run_with_test_map)
+    assert selection.main(["--root", str(path), "--base", base, "--run"]) == 1
+    result = capfd.readouterr().out.replace("\\", "/")
+    assert f"{directory}/{consumer}::test_consumer" in result
+    assert "assert 2 == 1" in result
 
 
 def test_plan_validator_accepts_all_actual_selector_scope_states(repo):
@@ -2685,23 +3164,37 @@ def test_overlapping_rules_prioritize_exact_and_do_not_shadow(repo):
     assert result.tests == ("tests.test_sub",)
 
 
-def test_nested_test_discovery_and_direct_mapping(repo):
+@pytest.mark.parametrize(
+    ("framework", "stem"),
+    [
+        ("unittest", "test_nested"),
+        ("pytest", "nested_test"),
+        pytest.param(
+            "pytest",
+            "TEST_nested",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows pytest glob behavior"
+            ),
+        ),
+    ],
+)
+def test_nested_test_discovery_and_direct_mapping(repo, framework, stem):
     path, base = repo
+    policy = dataclasses.replace(config(path), framework=framework)
     nested = path / "tests/unit"
     nested.mkdir(parents=True)
-    (nested / "test_nested.py").write_text(
+    (nested / f"{stem}.py").write_text(
         "import unittest\n\n\nclass T(unittest.TestCase):\n"
         "    def test_ok(self):\n        self.assertTrue(True)\n",
         encoding="utf-8",
     )
-    full = select(path, base, full=True)
-    assert "tests.unit.test_nested" in full.tests
-    (nested / "test_nested.py").write_text(
-        (nested / "test_nested.py").read_text(encoding="utf-8") + "\n# changed\n",
-        encoding="utf-8",
-    )
-    targeted = select(path, base)
-    assert targeted.tests == ("tests.unit.test_nested",)
+    run(path, "add", "tests")
+    run(path, "commit", "-qm", "Add nested test")
+    target = f"tests.unit.{stem}"
+    for mode in ("worktree", "commit"):
+        candidate = changes(path, base, mode=mode)
+        assert target in selection.select(candidate, policy, root=path, full=True).tests
+        assert selection.select(candidate, policy, root=path).tests == (target,)
 
 
 def test_pr_merge_uses_base_tip_not_merge_base(repo):

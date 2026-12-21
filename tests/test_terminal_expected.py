@@ -119,9 +119,6 @@ def make_parent_expected(
     return parent
 
 
-TARGET_TREE = "a" * 40
-
-
 def matching_run_subject(entry=None, parent=None, **changes):
     """Provider Git subject — distinct from Plan directory content SHA-256."""
     entry = entry or make_b2_terminal_entry()

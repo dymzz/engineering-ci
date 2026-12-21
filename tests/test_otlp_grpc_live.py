@@ -2,6 +2,7 @@
 
 from concurrent import futures
 
+import _actions_run
 import grpc
 import pytest
 from opentelemetry.proto.collector.logs.v1 import (
@@ -19,8 +20,8 @@ from opentelemetry.proto.collector.trace.v1 import (
 
 from engineering_ci import cicd_telemetry, github_receiver
 
-JOB_START = 1_700_000_010_000_000_000
-JOB_END = 1_700_000_090_000_000_000
+JOB_START = _actions_run.JOB_START
+JOB_END = _actions_run.JOB_END
 EXECUTING = {
     "state": "executing",
     "start_ns": JOB_START,
@@ -86,26 +87,7 @@ def _attach_external_githubreceiver_traces(report: dict) -> None:
 
 
 def complete_facts(**overrides):
-    value = {
-        "workflow_name": "Engineering CI",
-        "run_id": "42627302972",
-        "run_attempt": 1,
-        "job_id": "129194268575",
-        "job_name": "python-ci / checks",
-        "job_url": (
-            "https://github.com/dymzz/engineering-ci/actions/"
-            "runs/42627302972/job/129194268575"
-        ),
-        "run_conclusion": "success",
-        "job_conclusion": "success",
-        "head_sha": "a" * 40,
-        "repository": "dymzz/engineering-ci",
-        "run_started_at_ns": 1_700_000_000_000_000_000,
-        "run_completed_at_ns": 1_700_000_120_000_000_000,
-        "job_started_at_ns": JOB_START,
-        "job_completed_at_ns": JOB_END,
-        "run_status": "completed",
-    }
+    value = _actions_run.actions_run_mapping(run_status="completed")
     value.update(overrides)
     return cicd_telemetry.facts_from_mapping(value)
 

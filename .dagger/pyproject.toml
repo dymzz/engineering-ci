@@ -18,6 +18,28 @@ module-name = "engineering_ci_module"
 dagger-io = { path = "sdk", editable = true }
 engineering-ci = { path = ".." }
 
+# pytest_matrix_runtime optionally imports pytest inside the matrix container.
+# pytest stays in the dev group. Sibling modules are first-party files, not packages.
+# weaver_runtime.py is the container entrypoint. Its third-party imports are pinned
+# in weaver-requirements.txt, not in this project's dependencies: those pins conflict
+# with engineering-ci's opentelemetry-proto range. The entrypoint is excluded here,
+# and tests/test_static_adoption.py binds its imports to that requirements file.
+[tool.deptry]
+extend_exclude = [".*weaver_runtime\\.py"]
+known_first_party = [
+    "engineering_ci_module",
+    "pytest_ci",
+    "pytest_contracts",
+    "pytest_matrix",
+    "pytest_quality",
+    "pytest_report",
+    "weaver",
+]
+package_module_name_map = { "dagger-io" = "dagger", "engineering-ci" = "engineering_ci", "PyYAML" = "yaml", "grpcio" = "grpc", "protobuf" = "google", "opentelemetry-proto" = "opentelemetry" }
+
+[tool.deptry.per_rule_ignores]
+DEP004 = ["pytest"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",

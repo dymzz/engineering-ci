@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -16,8 +17,10 @@ import tomllib
 from contextlib import nullcontext
 from importlib import metadata
 from pathlib import Path
+from types import ModuleType
 
 _SESSION_PATH_ENV = "ECI_PYTEST_SESSION_PYTHONPATH"
+_OBSERVE_PLUGINS = "--eci-observe-startup-plugins"
 _TOOL_PACKAGES = ("pytest", "_pytest")
 MAX_LAUNCH_RECORD_BYTES = 32768
 _TOOL_IDENTITY_FIELDS = (
@@ -269,8 +272,106 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
     return list(dict.fromkeys(str(Path(entry or ".").resolve()) for entry in paths))
 
 
+def _resolve_origin(owner, root, runtime):
+    try:
+        origin = Path(inspect.getfile(inspect.unwrap(owner))).resolve(strict=True)
+    except (OSError, TypeError, ValueError):
+        return False
+    if any(origin.is_relative_to(directory) for directory in runtime):
+        return None
+    if not origin.is_relative_to(root):
+        return False
+    return origin, origin.relative_to(root).as_posix()
+
+
+def _startup_plugin_sources(session, root, observer):
+    config = session.config
+    if config.inipath is not None and not config.inipath.resolve().is_relative_to(root):
+        return None
+    rootpath = getattr(config, "rootpath", None)
+    if rootpath is not None:
+        rootpath = Path(rootpath).resolve()
+        if not rootpath.is_relative_to(root):
+            return None
+    # After collection finishes, pluginmanager and fixturemanager hold both
+    # startup plugins and plugins/fixtures registered during collection hooks
+    # (for example pytest_collect_file or pytest_pycollect_makemodule).
+    fixtures = getattr(
+        getattr(session, "_fixturemanager", None), "_arg2fixturedefs", None
+    )
+    if fixtures is None:
+        return None
+    runtime = (Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve())
+    sources = set()
+    for plugin in config.pluginmanager.get_plugins():
+        if plugin is observer:
+            continue
+        owner = plugin if isinstance(plugin, (ModuleType, type)) else type(plugin)
+        resolved = _resolve_origin(owner, root, runtime)
+        if resolved is False:
+            return None
+        if resolved is not None:
+            sources.add(resolved[1])
+    for definitions in fixtures.values():
+        for fixture in definitions:
+            resolved = _resolve_origin(fixture.func, root, runtime)
+            if resolved is False:
+                return None
+            if resolved is None:
+                continue
+            origin, relative = resolved
+            base = (getattr(fixture, "baseid", "") or "").split("::", 1)[0]
+            if base and rootpath is not None:
+                base_path = (rootpath / base).resolve()
+                if base_path == origin and base_path.is_file():
+                    continue
+            sources.add(relative)
+    return sorted(sources)
+
+
+def _observe_pytest_startup(pytest_main, arguments):
+    import pytest
+
+    root = Path.cwd().resolve()
+    sources = None
+
+    class Observer:
+        def pytest_sessionstart(self, session):
+            def after_collection(outcome, hook_name, _implementations, arguments):
+                nonlocal sources
+                if (
+                    hook_name != "pytest_collection"
+                    or arguments.get("session") is not session
+                    or outcome.excinfo is not None
+                ):
+                    return
+                if session.testsfailed or session.shouldfail or session.shouldstop:
+                    pytest.exit(
+                        "observed pytest collection failure",
+                        returncode=pytest.ExitCode.INTERRUPTED,
+                    )
+                sources = _startup_plugin_sources(session, root, self)
+                pytest.exit("observed pytest registrations", returncode=0)
+
+            # The monitor sees collection after its wrappers finish. Exiting
+            # here stops pytest before it dispatches the test execution hook.
+            config = session.config
+            undo = config.pluginmanager.add_hookcall_monitoring(
+                lambda *_: None, after_collection
+            )
+            config.add_cleanup(undo)
+
+    return pytest_main(arguments, plugins=[Observer()]), sources
+
+
 def _launch(
-    source: str, lock_path: str, record_path: str, checkout: str, arguments: list[str]
+    source: str,
+    lock_path: str,
+    record_path: str,
+    checkout: str,
+    arguments: list[str],
+    *,
+    observe_plugins: bool = False,
 ) -> int:
     original_argv = list(sys.argv)
     # Restore user argv before importing pytest or loading any plugins/tests so
@@ -315,7 +416,12 @@ def _launch(
             str(pytest_main_file) if pytest_main_file.is_file() else record["tool"]
         )
         _write_launch_record(record_path, record)
-        code = pytest_main(arguments)
+        if observe_plugins:
+            code, record["startup_plugin_sources"] = _observe_pytest_startup(
+                pytest_main, arguments
+            )
+        else:
+            code = pytest_main(arguments)
         _write_launch_record(
             record_path, {**record, "state": "completed", "pytest_exit_code": int(code)}
         )
@@ -428,6 +534,7 @@ def launcher_command(
     lock_path="",
     record_path="",
     source_checkout="",
+    observe_plugins=False,
 ):
     return [
         os.fspath(python),
@@ -435,6 +542,7 @@ def launcher_command(
         "utf8",
         "-P",
         os.fspath(launcher),
+        *([_OBSERVE_PLUGINS] if observe_plugins else []),
         os.fspath(candidate_source),
         os.fspath(lock_path),
         os.fspath(record_path),
@@ -453,6 +561,7 @@ def run_pytest(
     lock_path=None,
     source_checkout=None,
     capture=None,
+    observe_plugins=False,
 ):
     """Capture launcher readiness separately from the native pytest exit."""
     from engineering_ci.tool_environment import project_invocation_env
@@ -465,6 +574,8 @@ def run_pytest(
         session_path_env=_SESSION_PATH_ENV,
     )
     projected_env = projected.to_dict()
+    if observe_plugins:
+        projected_env["ECI_PYTEST_NO_AUTO_REPORT"] = "1"
     capturing = capture is not None
     with (
         tempfile.TemporaryDirectory(prefix="eci-pytest-")
@@ -479,6 +590,7 @@ def run_pytest(
             candidate_source=candidate_source,
             lock_path=lock_path if lock_path is not None else "",
             record_path=path or "",
+            observe_plugins=observe_plugins,
             source_checkout=(source_checkout or root.resolve())
             if lock_path is not None
             else "",
@@ -540,4 +652,8 @@ def run_pytest(
 
 
 if __name__ == "__main__":
-    raise SystemExit(_launch(*sys.argv[1:5], sys.argv[5:]))
+    observe_plugins = sys.argv[1:2] == [_OBSERVE_PLUGINS]
+    launch_args = sys.argv[2:] if observe_plugins else sys.argv[1:]
+    raise SystemExit(
+        _launch(*launch_args[:4], launch_args[4:], observe_plugins=observe_plugins)
+    )

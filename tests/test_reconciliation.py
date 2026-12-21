@@ -2,11 +2,10 @@
 
 import copy
 import json
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from _git_repo import init_selection_app
 
 from engineering_ci import (
     check_contract,
@@ -17,17 +16,6 @@ from engineering_ci import (
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
-
-
-def run(repo, *args):
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    ).stdout
 
 
 def _attach_effective_profile_policy(path, profile):
@@ -1853,14 +1841,12 @@ def test_validate_receipt_rejects_authority_or_identity_tampering():
 
 
 def test_real_plan_expected_projection_is_accepted_without_routing(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "reconcile@example.invalid")
-    run(target, "config", "user.name", "Reconcile Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    base = run(target, "rev-parse", "HEAD").strip()
+    target, base = init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="reconcile@example.invalid",
+        name="Reconcile Test",
+    )
     config = selection.load_config(target / "ci-selection.toml")
     changes = selection.changeset(target, base=base, mode="worktree")
     chosen = selection.select(changes, config, root=target)
@@ -1883,14 +1869,12 @@ def test_real_plan_expected_projection_is_accepted_without_routing(tmp_path):
 
 
 def test_real_v2_effective_profile_expected_is_accepted(tmp_path):
-    target = tmp_path / "repo"
-    shutil.copytree(FIXTURE, target)
-    run(target, "init", "-q", "-b", "main")
-    run(target, "config", "user.email", "reconcile@example.invalid")
-    run(target, "config", "user.name", "Reconcile Test")
-    run(target, "add", "-A")
-    run(target, "commit", "-q", "-m", "base")
-    base = run(target, "rev-parse", "HEAD").strip()
+    target, base = init_selection_app(
+        tmp_path,
+        FIXTURE,
+        email="reconcile@example.invalid",
+        name="Reconcile Test",
+    )
     (target / "docs/guide.md").write_text("# docs change\n", encoding="utf-8")
     config_path = target / "ci-selection.toml"
     base_config = selection.load_config(config_path)
