@@ -135,14 +135,40 @@ trigger the Source inventory fallback. Covered direct selections remain precise.
 Shared pytest setup can serve consumers with no import edge to the provider.
 If Tach reaches a `conftest.py` or another configured global input, Selection
 uses native directory collection. For opt-in pytest dependency checks,
-Selection reuses the bound pytest launcher to observe plugin and fixture
-origins after startup hooks. The observation stops before test collection
-and uses pytest's effective configuration, environment and registration API.
-The fixture origins also cover functions contributed by plugin objects.
-Selection matches these origins against the captured candidate Python files
-and compares them with the Tach closure. An affected or unbound registration
-uses the existing directory fallback. The literal `pytest_plugins` check
-continues to cover declarations in modules first loaded during collection.
+Selection reuses the bound pytest launcher to observe plugin and shared
+fixture origins in `pytest_collection_finish` (`trylast=True`), after startup
+and collection hooks (`pytest_collect_file`, `pytest_pycollect_makemodule`,
+and nested declarations) and before any test body executes. For read-only
+previews on commit or index Sources, the probe reuses the already-materialized
+candidate checkout and environment instead of re-checking the host checkout
+tree (actual execution entry points keep `worktree_tree_refusal` and
+`index_source_refusal`). It uses pytest's effective configuration, environment
+and registration API, distinguishes module-local fixtures via `fixturedef.baseid`
+against `config.rootpath` so ordinary test files with local fixtures do not
+falsely escalate, matches origins against the captured candidate Python files,
+and falls back to directory collection on any affected, unbound, or failed
+observation. The literal `pytest_plugins` check continues to cover static
+declarations.
+
+The Windows follow-up to [Review 6436199445](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6436199445)
+reproduced the `pytest_collect_file` false pass on `0a1b8a6` across `worktree`,
+`index` and `commit` (only `tests.test_review_provider` ran). On the repaired
+candidate, nine registration scenarios (`collect_file`, `makemodule`, `config`,
+`hook`, `env`, `object`, `import`, `plugins`, `ancestor`) ran across `worktree`,
+opt-in `index` and `commit` (27/27 executed the failing consumer and returned
+exit 1; 9/9 passing controls passed; independent `tests/test_pkg.py` remained
+targeted across `worktree`, `commit` and cross-checkout `commit --head <target>`
+preview). On this repository (101 test files, 2,601 items), observation took
+`2.344s`, returned the 6 shared plugin/fixture origins, and kept both
+`tests/test_identity_time.py` and `tests/test_execution.py` (which defines a
+module-local fixture) targeted. Empirical probes with pinned Lychee `0.24.2`
+confirmed that root `lychee.toml` (`rc 0 -> 2`) and `.lycheeignore` (`rc 2 -> 0`)
+are auto-loaded while `.lychee.toml` and `docs/lychee.toml` are not; both are
+tracked in `LOCAL_LINK_CONFIG_FILES` for `local-links` applicability only (not
+`LOCAL_LINK_ROOT_FILES` scan targets). Sealed Windows pytest
+`20261221T162956-9723a6f2` (`report_sealed=true`, JUnit SHA-256
+`9cd4dfec60762f079388e57957ca8de2430d0fe38b65029708525431ff8d3223`) passed
+64/64 targeted tests.
 
 The Windows follow-up to [Review 6430667212](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6430667212)
 reproduced both false passes on `ede1503`. On the repaired candidate, seven

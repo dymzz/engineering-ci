@@ -293,8 +293,11 @@ def test_pytest_setup_scope(registrar, declaration, changed, needs_collection):
     assert selection._pytest_setup_is_impacted(files, {changed}) is needs_collection
 
 
-@pytest.mark.parametrize("registration", ["config", "hook", "environment", "object"])
-def test_pytest_observes_startup_plugins_before_collection(
+@pytest.mark.parametrize(
+    "registration",
+    ["config", "hook", "environment", "object", "collect_file", "makemodule"],
+)
+def test_pytest_observes_registrations_before_execution(
     repo, monkeypatch, registration
 ):
     root, _ = repo
@@ -302,8 +305,18 @@ def test_pytest_observes_startup_plugins_before_collection(
         "import pytest\n@pytest.fixture\ndef witness():\n    return 1\n",
         encoding="utf-8",
     )
-    (root / "tests" / "test_should_not_import.py").write_text(
-        "from pathlib import Path\nPath('collected').touch()\n", encoding="utf-8"
+    (root / "tests" / "test_consumer.py").write_text(
+        "from pathlib import Path\n"
+        "def test_consumer(witness):\n"
+        "    Path('ran').touch()\n"
+        "    assert witness == 1\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_local_fixture.py").write_text(
+        "from pathlib import Path\nimport pytest\n"
+        "@pytest.fixture\ndef local_fx():\n    return 1\n"
+        "def test_local(local_fx):\n    Path('ran').touch()\n    assert local_fx == 1\n",
+        encoding="utf-8",
     )
     config = "\n[tool.pytest.ini_options]\npythonpath = ['tests']\n"
     if registration == "config":
@@ -322,6 +335,20 @@ def test_pytest_observes_startup_plugins_before_collection(
             "    config.pluginmanager.register(Shared())\n",
             encoding="utf-8",
         )
+    elif registration == "collect_file":
+        (root / "tests" / "conftest.py").write_text(
+            "def pytest_collect_file(file_path, parent):\n"
+            "    if file_path.name == 'test_consumer.py':\n"
+            "        parent.config.pluginmanager.import_plugin('review_provider')\n",
+            encoding="utf-8",
+        )
+    elif registration == "makemodule":
+        (root / "tests" / "conftest.py").write_text(
+            "def pytest_pycollect_makemodule(module_path, parent):\n"
+            "    if module_path.name == 'test_consumer.py':\n"
+            "        parent.config.pluginmanager.import_plugin('review_provider')\n",
+            encoding="utf-8",
+        )
     else:
         monkeypatch.setenv("PYTEST_PLUGINS", "review_provider")
     with (root / "pyproject.toml").open("a", encoding="utf-8") as stream:
@@ -337,11 +364,51 @@ def test_pytest_observes_startup_plugins_before_collection(
         )
         == 0
     ), captured.get("stderr", captured)
-    assert (
-        "tests/review_provider.py"
-        in captured["launch"]["record"]["startup_plugin_sources"]
+    origins = captured["launch"]["record"]["startup_plugin_sources"]
+    assert "tests/review_provider.py" in origins
+    assert "tests/test_local_fixture.py" not in origins
+    assert not (root / "ran").exists()
+
+
+def test_select_commit_preview_from_other_checkout_preserves_precision(repo):
+    root, _ = repo
+    config = root / "ci-selection.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            'framework = "unittest"',
+            'framework = "pytest"\nverify_test_dependencies = true',
+        )
+        + "\n[commit]\nselect_tests = true\n",
+        encoding="utf-8",
     )
-    assert not (root / "collected").exists()
+    run(root, "add", "-A")
+    run(root, "commit", "-qm", "Enable pytest dependency verification")
+    base = run(root, "rev-parse", "HEAD").strip()
+    with (root / "tests" / "test_pkg.py").open("a", encoding="utf-8") as stream:
+        stream.write("\n# independent commit change\n")
+    run(root, "add", "tests/test_pkg.py")
+    run(root, "commit", "-qm", "Change independent test")
+    target = run(root, "rev-parse", "HEAD").strip()
+    run(root, "checkout", "-q", base)
+
+    policy = selection.load_config(config)
+    target_changes = selection.changeset(root, base=base, head=target, mode="commit")
+    plan = selection.select(target_changes, policy, root=root)
+    assert plan.status == "targeted"
+    assert plan.tests == ("tests.test_pkg",)
+
+    captured = {}
+    assert (
+        selection.run_tests(
+            plan.tests,
+            root=root,
+            framework="pytest",
+            expected_tree=target_changes.execution_tree,
+            capture=captured,
+        )
+        == 4
+    )
+    assert captured["source_refusal"] == "checkout_tree_mismatch"
 
 
 @pytest.mark.parametrize(

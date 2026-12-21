@@ -1946,24 +1946,75 @@ def _pytest_setup_is_impacted(files: dict[str, bytes], impacted: set[str]) -> bo
     return False
 
 
-def _pytest_startup_paths(root, changes, tests_dir, files, src_root):
+def _bind_pytest_checkout(
+    modules,
+    *,
+    root,
+    checkout,
+    tree,
+    src_root,
+    source_checkout,
+    overlaid=False,
+):
+    try:
+        if tree and _pytest_source_path(src_root) is None:
+            raise SelectionError("pytest_target_source_mismatch")
+        native_targets = _host_pytest_targets(modules, root, tree, overlaid=overlaid)
+    except SelectionError as error:
+        return None, None, None, ("source_refusal", error.code)
+    origin = Path(source_checkout or root).resolve()
+    managed, contract_refusal = eci_source_contract(checkout, source_checkout=origin)
+    if contract_refusal is not None:
+        return None, None, None, ("tool_refusal", contract_refusal)
+    return native_targets, origin, managed, None
+
+
+def _rewrite_checkout_pythonpath(environment, root, checkout, tree):
+    if checkout != root:
+        for key in ("PYTHONPATH", "ECI_PYTEST_SESSION_PYTHONPATH"):
+            if key in environment:
+                environment[key] = _pytest_bound_pythonpath(
+                    environment[key], root, checkout
+                )
+    if tree:
+        environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+
+def _pytest_startup_paths(
+    root, candidate, candidate_env, tree, tests_dir, files, src_root
+):
     directories = {tests_dir}
     for path in map(PurePosixPath, files):
         if os.path.normcase(path.name) == "conftest.py" and path.parent.is_relative_to(
             tests_dir
         ):
             directories.add(path.parent)
-    capture = {}
-    code = run_tests(
-        tuple("./" + directory.as_posix() for directory in sorted(directories)),
+    modules = tuple("./" + directory.as_posix() for directory in sorted(directories))
+    environment = dict(candidate_env)
+    _rewrite_checkout_pythonpath(environment, root, candidate, tree)
+    native_targets, origin, managed, refusal = _bind_pytest_checkout(
+        modules,
         root=root,
-        framework="pytest",
+        checkout=candidate,
+        tree=tree,
         src_root=src_root,
-        expected_tree=changes.execution_tree,
-        index_tree=changes.index_tree,
-        index_file=changes.index_file,
+        source_checkout=root,
+    )
+    if refusal is not None or native_targets is None:
+        return None
+    arguments = ["-q"]
+    if (candidate / "tests" / "_eci_pytest_scope.py").is_file():
+        arguments.append("--full-suite")
+    capture = {}
+    code = run_pytest(
+        [*arguments, *native_targets],
+        python=sys.executable,
+        root=candidate,
+        candidate_source=str((candidate / src_root).resolve()),
+        environment=environment,
+        lock_path=candidate / "uv.lock" if managed else None,
+        source_checkout=origin,
         capture=capture,
-        full_suite=True,
         observe_plugins=True,
     )
     origins = capture.get("launch", {}).get("record", {}).get("startup_plugin_sources")
@@ -1993,13 +2044,13 @@ def _impacted_test_paths(
     try:
         with ExitStack() as stack:
             candidate = root
+            candidate_env = dict(os.environ)
+            tree = None if live else changes.execution_tree
             if not live:
-                if changes.execution_tree is None:
+                if tree is None:
                     return None
-                candidate, _ = stack.enter_context(
-                    git_source.materialized_tree(
-                        root, changes.execution_tree, head=changes.head_commit
-                    )
+                candidate, candidate_env = stack.enter_context(
+                    git_source.materialized_tree(root, tree, head=changes.head_commit)
                 )
                 candidate = candidate.resolve()
             files = _test_python_files(candidate, tests_dir, pytest=pytest)
@@ -2041,7 +2092,9 @@ def _impacted_test_paths(
                 return None
             mapping = json.loads(observation.stdout)
             startup_paths = (
-                _pytest_startup_paths(root, changes, tests_dir, files, src_root)
+                _pytest_startup_paths(
+                    root, candidate, candidate_env, tree, tests_dir, files, src_root
+                )
                 if pytest
                 else set()
             )
@@ -5089,40 +5142,36 @@ def run_tests(
                 return 4
             source_kind += "_with_generated"
             environment["ENGINEERING_CI_ARTIFACT_DIR"] = str(checkout)
-        if checkout != root:
-            for key in ("PYTHONPATH", "ECI_PYTEST_SESSION_PYTHONPATH"):
-                if key in environment:
-                    environment[key] = _pytest_bound_pythonpath(
-                        environment[key], root, checkout
-                    )
-        if tree:
-            environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        _rewrite_checkout_pythonpath(environment, root, checkout, tree)
 
         native_targets: list[str] = []
         managed = False
         origin: Path | None = None
         if framework == "pytest":
-            try:
-                if tree and _pytest_source_path(src_root) is None:
-                    raise SelectionError("pytest_target_source_mismatch")
-                native_targets = _host_pytest_targets(
-                    modules, root, tree, overlaid=source_overlay is not None
-                )
-            except SelectionError as error:
-                if capture is not None:
-                    capture["source_refusal"] = error.code
-                print(f"execution refused: {error.code}", file=sys.stderr)
-                return 4
-
-            origin = Path(source_checkout or root).resolve()
-            managed, contract_refusal = eci_source_contract(
-                checkout, source_checkout=origin
+            bound_targets, origin, managed, refusal_info = _bind_pytest_checkout(
+                modules,
+                root=root,
+                checkout=checkout,
+                tree=tree,
+                src_root=src_root,
+                source_checkout=source_checkout,
+                overlaid=source_overlay is not None,
             )
-            if contract_refusal is not None:
+            if refusal_info is not None or bound_targets is None:
+                key, code_text = refusal_info or (
+                    "source_refusal",
+                    "pytest_target_source_mismatch",
+                )
                 if capture is not None:
-                    capture["tool_refusal"] = contract_refusal
-                print(f"pytest startup refused: {contract_refusal}", file=sys.stderr)
+                    capture[key] = code_text
+                prefix = (
+                    "execution refused"
+                    if key == "source_refusal"
+                    else "pytest startup refused"
+                )
+                print(f"{prefix}: {code_text}", file=sys.stderr)
                 return 4
+            native_targets = bound_targets
 
         if observe_source is not None and (
             proof := observe_source(base, checkout, kind=source_kind)

@@ -130,6 +130,10 @@ LINK_SOURCE_EXCLUDES = [
 # them does not select the check, and captured verification transcripts are
 # not documents.
 LOCAL_LINK_ROOT_FILES = ("README.md", "AGENTS.md", ".dagger/AGENTS.md")
+# Default configuration and ignore files Lychee 0.24.2 reads automatically from
+# the working directory. Kept separate from LOCAL_LINK_ROOT_FILES so Lychee is
+# not asked to scan these files as documents.
+LOCAL_LINK_CONFIG_FILES = ("lychee.toml", ".lycheeignore")
 LOCAL_LINK_DIRECTORIES = ("docs", "guides", "design", "scripts", ".agent")
 LOCAL_LINK_ROOTS = tuple(f"{name}/" for name in LOCAL_LINK_DIRECTORIES)
 LOCAL_LINK_SUFFIXES = (
@@ -345,7 +349,7 @@ def is_local_link_input(path):
     """
     if path.startswith("docs/verification/") and path.endswith(".txt"):
         return False
-    if path in LOCAL_LINK_ROOT_FILES:
+    if path in LOCAL_LINK_ROOT_FILES or path in LOCAL_LINK_CONFIG_FILES:
         return True
     return path.startswith(LOCAL_LINK_ROOTS) and path.endswith(LOCAL_LINK_SUFFIXES)
 

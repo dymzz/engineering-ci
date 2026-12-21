@@ -272,37 +272,60 @@ def _bind_source_session(source: str, inherited: str, lock_path: str, checkout: 
     return list(dict.fromkeys(str(Path(entry or ".").resolve()) for entry in paths))
 
 
+def _resolve_origin(owner, root, runtime):
+    try:
+        origin = Path(inspect.getfile(inspect.unwrap(owner))).resolve(strict=True)
+    except (OSError, TypeError, ValueError):
+        return False
+    if any(origin.is_relative_to(directory) for directory in runtime):
+        return None
+    if not origin.is_relative_to(root):
+        return False
+    return origin, origin.relative_to(root).as_posix()
+
+
 def _startup_plugin_sources(session, root, observer):
     config = session.config
     if config.inipath is not None and not config.inipath.resolve().is_relative_to(root):
         return None
-    # At the start of collection these are the fixtures already installed by
-    # pytest and its plugins, including functions contributed by plugin objects.
+    rootpath = getattr(config, "rootpath", None)
+    if rootpath is not None:
+        rootpath = Path(rootpath).resolve()
+        if not rootpath.is_relative_to(root):
+            return None
+    # After collection finishes, pluginmanager and fixturemanager hold both
+    # startup plugins and plugins/fixtures registered during collection hooks
+    # (for example pytest_collect_file or pytest_pycollect_makemodule).
     fixtures = getattr(
         getattr(session, "_fixturemanager", None), "_arg2fixturedefs", None
     )
     if fixtures is None:
         return None
-    owners = [
-        plugin if isinstance(plugin, (ModuleType, type)) else type(plugin)
-        for plugin in config.pluginmanager.get_plugins()
-        if plugin is not observer
-    ]
-    owners.extend(
-        fixture.func for definitions in fixtures.values() for fixture in definitions
-    )
     runtime = (Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve())
     sources = set()
-    for owner in owners:
-        try:
-            origin = Path(inspect.getfile(inspect.unwrap(owner))).resolve(strict=True)
-        except (OSError, TypeError, ValueError):
-            return None
-        if any(origin.is_relative_to(directory) for directory in runtime):
+    for plugin in config.pluginmanager.get_plugins():
+        if plugin is observer:
             continue
-        if not origin.is_relative_to(root):
+        owner = plugin if isinstance(plugin, (ModuleType, type)) else type(plugin)
+        resolved = _resolve_origin(owner, root, runtime)
+        if resolved is False:
             return None
-        sources.add(origin.relative_to(root).as_posix())
+        if resolved is not None:
+            sources.add(resolved[1])
+    for definitions in fixtures.values():
+        for fixture in definitions:
+            resolved = _resolve_origin(fixture.func, root, runtime)
+            if resolved is False:
+                return None
+            if resolved is None:
+                continue
+            origin, relative = resolved
+            base = (getattr(fixture, "baseid", "") or "").split("::", 1)[0]
+            if base and rootpath is not None:
+                base_path = (rootpath / base).resolve()
+                if base_path == origin and base_path.is_file():
+                    continue
+            sources.add(relative)
     return sorted(sources)
 
 
@@ -313,11 +336,11 @@ def _observe_pytest_startup(pytest_main, arguments):
     sources = None
 
     class Observer:
-        @pytest.hookimpl(tryfirst=True)
-        def pytest_collection(self, session):
+        @pytest.hookimpl(trylast=True)
+        def pytest_collection_finish(self, session):
             nonlocal sources
             sources = _startup_plugin_sources(session, root, self)
-            pytest.exit("observed pytest startup registrations", returncode=0)
+            pytest.exit("observed pytest registrations", returncode=0)
 
     return pytest_main(arguments, plugins=[Observer()]), sources
 
