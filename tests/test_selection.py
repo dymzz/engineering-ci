@@ -370,7 +370,9 @@ def test_pytest_observes_registrations_before_execution(
     assert not (root / "ran").exists()
 
 
-def test_select_commit_preview_from_other_checkout_preserves_precision(repo):
+def test_select_commit_preview_from_other_checkout_preserves_precision(
+    repo, monkeypatch
+):
     root, _ = repo
     config = root / "ci-selection.toml"
     config.write_text(
@@ -391,6 +393,15 @@ def test_select_commit_preview_from_other_checkout_preserves_precision(repo):
     target = run(root, "rev-parse", "HEAD").strip()
     run(root, "checkout", "-q", base)
 
+    # Linux CI test containers do not pre-cache uvx/tach; mirror the adjacent test.
+    native_run = subprocess.run
+
+    def run_with_test_map(argv, *args, **kwargs):
+        if argv[:2] == ["uvx", "--offline"]:
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+        return native_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(selection.subprocess, "run", run_with_test_map)
     policy = selection.load_config(config)
     target_changes = selection.changeset(root, base=base, head=target, mode="commit")
     plan = selection.select(target_changes, policy, root=root)
