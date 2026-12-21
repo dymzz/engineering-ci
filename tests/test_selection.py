@@ -295,7 +295,15 @@ def test_pytest_setup_scope(registrar, declaration, changed, needs_collection):
 
 @pytest.mark.parametrize(
     "registration",
-    ["config", "hook", "environment", "object", "collect_file", "makemodule"],
+    [
+        "config",
+        "hook",
+        "environment",
+        "object",
+        "collect_file",
+        "makemodule",
+        "collection_wrapper",
+    ],
 )
 def test_pytest_observes_registrations_before_execution(
     repo, monkeypatch, registration
@@ -349,6 +357,16 @@ def test_pytest_observes_registrations_before_execution(
             "        parent.config.pluginmanager.import_plugin('review_provider')\n",
             encoding="utf-8",
         )
+    elif registration == "collection_wrapper":
+        (root / "tests" / "conftest.py").write_text(
+            "import pytest\n"
+            "@pytest.hookimpl(wrapper=True, tryfirst=True)\n"
+            "def pytest_collection(session):\n"
+            "    result = yield\n"
+            "    session.config.pluginmanager.import_plugin('review_provider')\n"
+            "    return result\n",
+            encoding="utf-8",
+        )
     else:
         monkeypatch.setenv("PYTEST_PLUGINS", "review_provider")
     with (root / "pyproject.toml").open("a", encoding="utf-8") as stream:
@@ -371,7 +389,7 @@ def test_pytest_observes_registrations_before_execution(
 
 
 def test_select_commit_preview_from_other_checkout_preserves_precision(
-    repo, monkeypatch
+    repo, monkeypatch, tmp_path
 ):
     root, _ = repo
     config = root / "ci-selection.toml"
@@ -381,6 +399,17 @@ def test_select_commit_preview_from_other_checkout_preserves_precision(
             'framework = "pytest"\nverify_test_dependencies = true',
         )
         + "\n[commit]\nselect_tests = true\n",
+        encoding="utf-8",
+    )
+    loop_marker = tmp_path / "runtestloop-entered"
+    (root / "tests" / "conftest.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "from _pytest.main import pytest_runtestloop as native_runtestloop\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_runtestloop(session):\n"
+        f"    Path({str(loop_marker)!r}).touch()\n"
+        "    return native_runtestloop(session)\n",
         encoding="utf-8",
     )
     run(root, "add", "-A")
@@ -405,6 +434,7 @@ def test_select_commit_preview_from_other_checkout_preserves_precision(
     policy = selection.load_config(config)
     target_changes = selection.changeset(root, base=base, head=target, mode="commit")
     plan = selection.select(target_changes, policy, root=root)
+    assert not loop_marker.exists()
     assert plan.status == "targeted"
     assert plan.tests == ("tests.test_pkg",)
 
@@ -501,25 +531,39 @@ def test_pytest_collection_failure_and_early_exit_fall_back(repo, monkeypatch, c
         )
         assert "Interrupted: 1 error during collection" in capfd.readouterr().out
 
-    # An early pytest.exit(0) inside collection leaves sources unset and escalates.
-    (tests / "conftest.py").write_text(
-        "import pytest\n"
-        "def pytest_collection_modifyitems(items):\n"
-        "    pytest.exit('early stop', returncode=0)\n",
-        encoding="utf-8",
-    )
-    captured = {}
-    assert (
-        selection.run_tests(
-            ("./tests",),
-            root=root,
-            framework="pytest",
-            capture=captured,
-            observe_plugins=True,
+    # Both a wrapper's cleanup failure and an early successful exit leave
+    # sources unset. Keep the latter in place for the Selection fallback check.
+    for hook, expected_exit in (
+        (
+            (
+                "@pytest.hookimpl(wrapper=True, tryfirst=True)\n"
+                "def pytest_collection(session):\n"
+                "    yield\n"
+                "    pytest.exit('outer collection wrapper aborted', returncode=7)\n"
+            ),
+            7,
+        ),
+        (
+            (
+                "def pytest_collection_modifyitems(items):\n"
+                "    pytest.exit('early stop', returncode=0)\n"
+            ),
+            0,
+        ),
+    ):
+        (tests / "conftest.py").write_text("import pytest\n" + hook, encoding="utf-8")
+        captured = {}
+        assert (
+            selection.run_tests(
+                ("./tests",),
+                root=root,
+                framework="pytest",
+                capture=captured,
+                observe_plugins=True,
+            )
+            == expected_exit
         )
-        == 0
-    )
-    assert captured["launch"]["record"]["startup_plugin_sources"] is None
+        assert captured["launch"]["record"]["startup_plugin_sources"] is None
     run(root, "add", "tests/conftest.py")
     run(root, "commit", "-qm", "Exit early during collection")
     early_base = run(root, "rev-parse", "HEAD").strip()

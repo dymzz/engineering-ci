@@ -136,14 +136,14 @@ Shared pytest setup can serve consumers with no import edge to the provider.
 If Tach reaches a `conftest.py` or another configured global input, Selection
 uses native directory collection. For opt-in pytest dependency checks,
 Selection reuses the bound pytest launcher to observe plugin and shared
-fixture origins in `pytest_runtestloop` (`tryfirst=True`), after startup
-and collection hooks (`pytest_collect_file`, `pytest_pycollect_makemodule`,
-and nested declarations) return normally and before any test body executes. If
-`session.testsfailed`, `session.shouldfail`, or `session.shouldstop` is set,
-the observer exits with `pytest.ExitCode.INTERRUPTED` (`2`) and leaves plugin
-observations unset; exceptions already raised during collection (including
-`pytest.exit(0)`) bypass `pytest_runtestloop` and preserve pytest's own exit
-handling with observations unset. For read-only
+fixture origins after Pluggy reports the outcome of the entire
+`pytest_collection` call. That boundary includes the collection hooks and
+their wrapper teardown. A successful probe publishes origins and exits before
+pytest dispatches `pytest_runtestloop`. If `session.testsfailed`,
+`session.shouldfail`, or `session.shouldstop` is set, the observer exits with
+`pytest.ExitCode.INTERRUPTED` (`2`) and leaves plugin observations unset.
+Exceptions raised during collection, including `pytest.exit(0)`, retain
+pytest's own exit handling with observations unset. For read-only
 previews on commit or index Sources, the probe reuses the already-materialized
 candidate checkout and environment instead of re-checking the host checkout
 tree (actual execution entry points keep `worktree_tree_refusal` and
@@ -154,6 +154,12 @@ falsely escalate, matches origins against the captured candidate Python files,
 and falls back to directory collection on any affected, unbound, or failed
 observation. The literal `pytest_plugins` check continues to cover static
 declarations.
+
+The follow-up to [Review 6441940279](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6441940279)
+stops the preview probe at the collection boundary so a competing runtest
+hook cannot execute the selected test bodies. The regression cases cover
+registration and early exit in a collection wrapper, as well as precise
+cross-checkout preview with a competing runtest hook.
 
 The Windows follow-up to [Review 6439805262](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6439805262)
 closed the remaining `F11-R7-R1` and `F09` findings on top of `a257f56`.

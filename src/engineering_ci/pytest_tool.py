@@ -336,16 +336,30 @@ def _observe_pytest_startup(pytest_main, arguments):
     sources = None
 
     class Observer:
-        @pytest.hookimpl(tryfirst=True)
-        def pytest_runtestloop(self, session):
-            nonlocal sources
-            if session.testsfailed or session.shouldfail or session.shouldstop:
-                pytest.exit(
-                    "observed pytest collection failure",
-                    returncode=pytest.ExitCode.INTERRUPTED,
-                )
-            sources = _startup_plugin_sources(session, root, self)
-            pytest.exit("observed pytest registrations", returncode=0)
+        def pytest_sessionstart(self, session):
+            def after_collection(outcome, hook_name, _implementations, arguments):
+                nonlocal sources
+                if (
+                    hook_name != "pytest_collection"
+                    or arguments.get("session") is not session
+                    or outcome.excinfo is not None
+                ):
+                    return
+                if session.testsfailed or session.shouldfail or session.shouldstop:
+                    pytest.exit(
+                        "observed pytest collection failure",
+                        returncode=pytest.ExitCode.INTERRUPTED,
+                    )
+                sources = _startup_plugin_sources(session, root, self)
+                pytest.exit("observed pytest registrations", returncode=0)
+
+            # The monitor sees collection after its wrappers finish. Exiting
+            # here stops pytest before it dispatches the test execution hook.
+            config = session.config
+            undo = config.pluginmanager.add_hookcall_monitoring(
+                lambda *_: None, after_collection
+            )
+            config.add_cleanup(undo)
 
     return pytest_main(arguments, plugins=[Observer()]), sources
 
