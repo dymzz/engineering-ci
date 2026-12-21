@@ -378,21 +378,30 @@ def test_local_link_inputs_are_the_paths_lychee_reads():
     assert ci_check_inputs.is_local_link_input("README.md")
     assert ci_check_inputs.is_local_link_input("lychee.toml")
     assert ci_check_inputs.is_local_link_input(".lycheeignore")
+    assert ci_check_inputs.is_local_link_input(".ignore")
+    assert ci_check_inputs.is_local_link_input("docs/.ignore")
+    assert ci_check_inputs.is_local_link_input("docs/sub/.ignore")
+    assert ci_check_inputs.is_local_link_input("guides/.ignore")
     assert ci_check_inputs.is_local_link_input(
         "docs/verification/python-static-adoption/README.md"
     )
     assert not ci_check_inputs.is_local_link_input(".lychee.toml")
     assert not ci_check_inputs.is_local_link_input("docs/lychee.toml")
+    assert not ci_check_inputs.is_local_link_input("tests/.ignore")
+    assert not ci_check_inputs.is_local_link_input(".dagger/.ignore")
+    assert not ci_check_inputs.is_local_link_input("docs-other/.ignore")
+    assert not ci_check_inputs.is_local_link_input("docs/foo.ignore")
     assert not ci_check_inputs.is_local_link_input("guides-other/probe.md")
     assert not ci_check_inputs.is_local_link_input("src/engineering_ci/selection.py")
     assert not ci_check_inputs.is_local_link_input(
         "docs/verification/python-static-adoption/repair-192-followup/dagger/positive-plain.txt"
     )
     targets = ci_check_inputs.local_link_scan_targets(
-        ["README.md", "lychee.toml", ".lycheeignore", "docs/"]
+        ["README.md", "lychee.toml", ".lycheeignore", ".ignore", "docs/"]
     )
     assert "lychee.toml" not in targets
     assert ".lycheeignore" not in targets
+    assert ".ignore" not in targets
 
 
 @pytest.mark.parametrize(
@@ -400,6 +409,9 @@ def test_local_link_inputs_are_the_paths_lychee_reads():
     [
         ("lychee.toml", 'include_fragments = "full"\n'),
         (".lycheeignore", "missing\\.md\n"),
+        (".ignore", "docs/ignored.md\n"),
+        ("docs/.ignore", "ignored.md\n"),
+        ("docs/sub/.ignore", "ignored.md\n"),
     ],
 )
 def test_editing_lychee_config_selects_local_links(tmp_path, capsys, relative, content):
@@ -430,6 +442,34 @@ def test_editing_lychee_config_selects_local_links(tmp_path, capsys, relative, c
     lines = output.read_text(encoding="utf-8").splitlines()
     assert "local_links=true" in lines
     assert "lint=false" in lines
+
+
+@pytest.mark.parametrize("relative", ["tests/.ignore", ".dagger/.ignore"])
+def test_editing_unscanned_directory_ignore_does_not_select_local_links(
+    tmp_path, capsys, relative
+):
+    root = _repo(tmp_path / "repo")
+    _commit(root, relative, "ignored.md\n")
+    output = tmp_path / "github-output.txt"
+    code = ci_applicability.main(
+        [
+            "--root",
+            str(root),
+            "--event",
+            "pull_request",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--github-output",
+            str(output),
+            "--json",
+        ]
+    )
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert _check(report, "local-links")["status"] == "not_applicable"
+    assert "local_links=false" in output.read_text(encoding="utf-8").splitlines()
 
 
 def test_editing_a_shell_script_does_not_select_local_links(tmp_path):

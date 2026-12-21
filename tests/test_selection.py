@@ -422,6 +422,124 @@ def test_select_commit_preview_from_other_checkout_preserves_precision(
     assert captured["source_refusal"] == "checkout_tree_mismatch"
 
 
+def test_pytest_collection_failure_and_early_exit_fall_back(repo, monkeypatch, capfd):
+    root, _ = repo
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n", encoding="utf-8")
+    config = root / "ci-selection.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            'framework = "unittest"',
+            'framework = "pytest"\nverify_test_dependencies = true',
+        )
+        + "\n[commit]\nselect_tests = true\n",
+        encoding="utf-8",
+    )
+    pyproj = root / "pyproject.toml"
+    pyproj.write_text(
+        "[tool.pytest.ini_options]\npythonpath = ['tests', 'src']\n",
+        encoding="utf-8",
+    )
+    tests = root / "tests"
+    unit = tests / "unit"
+    unit.mkdir()
+    (tests / "conftest.py").write_text(
+        "from importlib import import_module\n"
+        "import pytest\n"
+        "def pytest_collect_file(file_path, parent):\n"
+        "    if file_path.name == 'test_review_consumer.py':\n"
+        "        provider = import_module('test_review_provider')\n"
+        "        if provider.VALUE != 1:\n"
+        "            raise pytest.Collector.CollectError('fixture rejected')\n"
+        "        parent.config.pluginmanager.import_plugin('test_review_provider')\n",
+        encoding="utf-8",
+    )
+    provider = tests / "test_review_provider.py"
+    provider_src = (
+        "import pytest\nVALUE = 1\n"
+        "@pytest.fixture\ndef shared_value():\n    return VALUE\n"
+        "def test_provider():\n    assert True\n"
+    )
+    provider.write_text(provider_src, encoding="utf-8")
+    (unit / "test_review_consumer.py").write_text(
+        "def test_consumer(shared_value):\n    assert shared_value == 1\n",
+        encoding="utf-8",
+    )
+    run(root, "add", "-A")
+    run(root, "commit", "-qm", "Establish collection-phase fixture")
+    base = run(root, "rev-parse", "HEAD").strip()
+
+    native_run = subprocess.run
+
+    def run_with_test_map(argv, *args, **kwargs):
+        if argv[:2] == ["uvx", "--offline"]:
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+        return native_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(selection.subprocess, "run", run_with_test_map)
+
+    provider.write_text(
+        provider_src.replace("VALUE = 1", "VALUE = 2"), encoding="utf-8"
+    )
+    for mode in ("worktree", "index", "commit"):
+        if mode == "index":
+            run(root, "add", "tests/test_review_provider.py")
+        elif mode == "commit":
+            run(root, "commit", "-qm", "Reject fixture during collection")
+        mode_changes = selection.changeset(root, base=base, head="HEAD", mode=mode)
+        plan = selection.select(mode_changes, selection.load_config(config), root=root)
+        assert plan.status == "escalated"
+        assert plan.tests == ("./tests",)
+        assert (
+            plan.escalation_reason
+            == "Test dependency coverage unavailable for the candidate Source"
+        )
+        assert (
+            selection.main(
+                ["--root", str(root), "--base", base, "--mode", mode, "--run"]
+            )
+            == 2
+        )
+        assert "Interrupted: 1 error during collection" in capfd.readouterr().out
+
+    # An early pytest.exit(0) inside collection leaves sources unset and escalates.
+    (tests / "conftest.py").write_text(
+        "import pytest\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    pytest.exit('early stop', returncode=0)\n",
+        encoding="utf-8",
+    )
+    captured = {}
+    assert (
+        selection.run_tests(
+            ("./tests",),
+            root=root,
+            framework="pytest",
+            capture=captured,
+            observe_plugins=True,
+        )
+        == 0
+    )
+    assert captured["launch"]["record"]["startup_plugin_sources"] is None
+    run(root, "add", "tests/conftest.py")
+    run(root, "commit", "-qm", "Exit early during collection")
+    early_base = run(root, "rev-parse", "HEAD").strip()
+    provider.write_text(
+        provider_src.replace("VALUE = 1", "VALUE = 3"), encoding="utf-8"
+    )
+    early_changes = selection.changeset(
+        root, base=early_base, head="HEAD", mode="worktree"
+    )
+    early_plan = selection.select(
+        early_changes, selection.load_config(config), root=root
+    )
+    assert early_plan.status == "escalated"
+    assert early_plan.tests == ("./tests",)
+    assert (
+        early_plan.escalation_reason
+        == "Test dependency coverage unavailable for the candidate Source"
+    )
+
+
 @pytest.mark.parametrize(
     ("directory", "consumer"),
     [

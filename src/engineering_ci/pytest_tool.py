@@ -336,9 +336,14 @@ def _observe_pytest_startup(pytest_main, arguments):
     sources = None
 
     class Observer:
-        @pytest.hookimpl(trylast=True)
-        def pytest_collection_finish(self, session):
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtestloop(self, session):
             nonlocal sources
+            if session.testsfailed or session.shouldfail or session.shouldstop:
+                pytest.exit(
+                    "observed pytest collection failure",
+                    returncode=pytest.ExitCode.INTERRUPTED,
+                )
             sources = _startup_plugin_sources(session, root, self)
             pytest.exit("observed pytest registrations", returncode=0)
 

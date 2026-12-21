@@ -349,9 +349,15 @@ def is_local_link_input(path):
     """
     if path.startswith("docs/verification/") and path.endswith(".txt"):
         return False
-    if path in LOCAL_LINK_ROOT_FILES or path in LOCAL_LINK_CONFIG_FILES:
+    if (
+        path in LOCAL_LINK_ROOT_FILES
+        or path in LOCAL_LINK_CONFIG_FILES
+        or path == ".ignore"
+    ):
         return True
-    return path.startswith(LOCAL_LINK_ROOTS) and path.endswith(LOCAL_LINK_SUFFIXES)
+    return path.startswith(LOCAL_LINK_ROOTS) and (
+        path.endswith(LOCAL_LINK_SUFFIXES) or path.endswith("/.ignore")
+    )
 
 
 def is_toolchain_path(path):

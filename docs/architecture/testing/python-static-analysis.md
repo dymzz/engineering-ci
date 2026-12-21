@@ -136,9 +136,14 @@ Shared pytest setup can serve consumers with no import edge to the provider.
 If Tach reaches a `conftest.py` or another configured global input, Selection
 uses native directory collection. For opt-in pytest dependency checks,
 Selection reuses the bound pytest launcher to observe plugin and shared
-fixture origins in `pytest_collection_finish` (`trylast=True`), after startup
+fixture origins in `pytest_runtestloop` (`tryfirst=True`), after startup
 and collection hooks (`pytest_collect_file`, `pytest_pycollect_makemodule`,
-and nested declarations) and before any test body executes. For read-only
+and nested declarations) return normally and before any test body executes. If
+`session.testsfailed`, `session.shouldfail`, or `session.shouldstop` is set,
+the observer exits with `pytest.ExitCode.INTERRUPTED` (`2`) and leaves plugin
+observations unset; exceptions already raised during collection (including
+`pytest.exit(0)`) bypass `pytest_runtestloop` and preserve pytest's own exit
+handling with observations unset. For read-only
 previews on commit or index Sources, the probe reuses the already-materialized
 candidate checkout and environment instead of re-checking the host checkout
 tree (actual execution entry points keep `worktree_tree_refusal` and
@@ -149,6 +154,27 @@ falsely escalate, matches origins against the captured candidate Python files,
 and falls back to directory collection on any affected, unbound, or failed
 observation. The literal `pytest_plugins` check continues to cover static
 declarations.
+
+The Windows follow-up to [Review 6439805262](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6439805262)
+closed the remaining `F11-R7-R1` and `F09` findings on top of `a257f56`.
+In pytest `9.0.3`, `CollectError` in `pytest_collect_file` escalated to
+`./tests` across `worktree`, `index` and `commit` (native exit `2`,
+`Interrupted: 1 error during collection`); `pytest.exit(0)` in
+`pytest_collection_modifyitems` preserved exit `0` with
+`startup_plugin_sources=None` and escalated to `./tests` (while
+`pytest.exit(0)` in `pytest_collect_file` became a collection error caught via
+`session.testsfailed` with exit `2`). On this repository (`a257f56`), live
+observation took `2.291s`, returned the 6 shared plugin/fixture origins, and
+kept `tests/test_identity_time.py` and `tests/test_execution.py` targeted.
+Native Lychee `0.24.2` and `ci-applicability` confirmed that root `.ignore`,
+`docs/.ignore` and `docs/sub/.ignore` trigger `local-links=applicable`
+(`lychee_rc=0` vs `--no-ignore` `rc=2`), whereas `tests/.ignore` and
+`.dagger/.ignore` remain `not_applicable` (`.dagger/.ignore` left explicit
+`.dagger/AGENTS.md` failing with `rc=2` both with and without `--no-ignore`).
+Sealed Windows pytest `20261221T211240-28531684` (`report_sealed=true`, JUnit
+SHA-256 `b0c7da44ae42e226f6a6e53fc6b8e65392981ed8f58c36f1fad535a474866880`)
+passed 70/70 targeted JUnit cases (`0` `SubTestReport` events); `tach check
+--exact` and Pyright `1.1.414` reported 0 errors and 0 warnings.
 
 The Windows follow-up to [Review 6436199445](https://github.com/dymzz/engineering-ci/pull/195#pullrequestreview-6436199445)
 reproduced the `pytest_collect_file` false pass on `0a1b8a6` across `worktree`,
