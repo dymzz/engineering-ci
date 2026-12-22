@@ -3526,7 +3526,6 @@ def select(
     _preview_dependencies: bool = True,
     _materialized_root: Path | None = None,
     _observed_graph: ImpactGraphObservation | None = None,
-    _impacted_test_paths_observer: Callable[..., set[str] | None] | None = None,
 ) -> Selection:
     """Select tests for one change set; unknown coverage escalates, never passes."""
     if getattr(changes, "source_refusal", None):
@@ -3568,7 +3567,6 @@ def select(
                 tach_executable=tach_executable,
                 tach_runner=tach_runner,
                 _preview_dependencies=_preview_dependencies,
-                _impacted_test_paths_observer=_impacted_test_paths_observer,
             )
             for obs in ref_sel.tree_observations:
                 if obs.status == "complete" and obs.locator.tree:
@@ -3817,26 +3815,15 @@ def select(
         }
         if test_inputs:
             is_pytest = source_lookup is not None
-            observer = _impacted_test_paths_observer or impacted_test_paths
-            if observer is impacted_test_paths:
-                observed = impacted_test_paths(
-                    root_path,
-                    changes,
-                    tests_dir,
-                    test_inputs,
-                    pytest=is_pytest,
-                    src_root=config.src_root,
-                    _materialized_root=_materialized_root,
-                )
-            else:
-                observed = observer(
-                    root_path,
-                    changes,
-                    tests_dir,
-                    test_inputs,
-                    pytest=is_pytest,
-                    src_root=config.src_root,
-                )
+            observed = impacted_test_paths(
+                root_path,
+                changes,
+                tests_dir,
+                test_inputs,
+                pytest=is_pytest,
+                src_root=config.src_root,
+                _materialized_root=_materialized_root,
+            )
             native_scope = None
             if observed is None:
                 reason = "Test dependency coverage unavailable for the candidate Source"

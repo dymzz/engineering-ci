@@ -123,6 +123,7 @@ bind_test_targets = planning_scope.bind_test_targets
 observe_tach_impact_graph = planning_scope.observe_tach_impact_graph
 resolve_impact = planning_scope.resolve_impact
 evaluate_scope = planning_scope.evaluate_scope
+select = planning_scope.select
 
 _is_test_module = planning_scope.is_test_module
 _global_selection_input = planning_scope.global_selection_input
@@ -134,17 +135,6 @@ _rewrite_checkout_pythonpath = planning_scope.rewrite_checkout_pythonpath
 _host_pytest_targets = planning_scope.host_pytest_targets
 _bind_pytest_checkout = planning_scope.bind_pytest_checkout
 _pytest_startup_paths = planning_scope.pytest_startup_paths
-_impacted_test_paths = planning_scope.impacted_test_paths
-
-
-def select(*args, **kwargs):
-    if (
-        "_impacted_test_paths_observer" not in kwargs
-        and _impacted_test_paths is not planning_scope.impacted_test_paths
-    ):
-        kwargs["_impacted_test_paths_observer"] = _impacted_test_paths
-    return planning_scope.select(*args, **kwargs)
-
 
 _WORKFLOW_SCRIPT_CHECK_NAMES = planning_scope.WORKFLOW_SCRIPT_CHECK_NAMES
 _resolve_hygiene_input = planning_scope.resolve_hygiene_input

@@ -17,6 +17,7 @@ from test_engineering_entry import _clean_entry_env, _entry, _fixture
 from test_native_hooks import _create_test_venv
 
 from engineering_ci import execution, plan_contract, pytest_tool, selection, weaver_tool
+from engineering_ci.planning import scope as planning_scope
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/selection-app"
@@ -159,9 +160,9 @@ def test_repository_selection_adoption_uses_audited_edges(
     monkeypatch, path, expected, escalation
 ):
     monkeypatch.setattr(
-        selection,
-        "_impacted_test_paths",
-        lambda root, changes, tests_dir, paths, *, pytest, src_root: (
+        planning_scope,
+        "impacted_test_paths",
+        lambda _root, _changes, _tests_dir, paths, **_options: (
             paths | {"tests/test_dependency_security_git.py"}
             if "tests/test_dependency_security.py" in paths
             else paths
@@ -260,9 +261,9 @@ def test_repository_native_tach_three_root_graph_covers_test_dependencies(
     if graph.status != "native_tach":
         pytest.skip(f"locked native tach unavailable: {graph.reason}")
     monkeypatch.setattr(
-        selection,
-        "_impacted_test_paths",
-        lambda root, changes, tests_dir, paths, *, pytest, src_root: (
+        planning_scope,
+        "impacted_test_paths",
+        lambda _root, _changes, _tests_dir, paths, **_options: (
             selection._reverse_closure(paths, graph.file_reverse)
         ),
     )
@@ -323,7 +324,7 @@ def test_exact_test_mapping_requires_coverage_of_current_dependents(
         ),
     )
     monkeypatch.setattr(
-        selection, "_impacted_test_paths", lambda *args, **kwargs: observed
+        planning_scope, "impacted_test_paths", lambda *args, **kwargs: observed
     )
     result = selection.select(changes(path, base), policy, root=path)
     assert result.status == ("escalated" if escalates else "targeted")
