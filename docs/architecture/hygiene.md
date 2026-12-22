@@ -44,6 +44,17 @@ Unknown keys and unsupported check names are refused. Paths are
 repository-relative; no Knowledge directory (`data/catalog/**`,
 `content/**`, `sources/**`) is built into ECI.
 
+Tach discovers the root `tach.toml` first. A declared `pyproject.toml` with
+`[tool.tach]` is supported when the root `tach.toml` is absent. Native Map,
+Hygiene Check, External Check and explicit Plan validation require the
+declared file to match that discovery. A hidden, renamed or shadowed file
+is refused before native execution. An explicitly installed Tach executable
+uses the same command and working-directory contract. Native Check evidence
+records the discovered file path and digest alongside the Hygiene policy identity.
+For `pyproject.toml`, the bound Map passes the native parser's result directly
+to Tach's Map implementation in the locked runtime. A parser error becomes a
+failed observation. Check and External Check retain their own native verdicts.
+
 ## Checks and activity
 
 | Check | Runs when | Pass | Failure |

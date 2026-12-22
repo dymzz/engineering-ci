@@ -45,6 +45,7 @@ from . import expected_checks, reconciliation
 from .authority import records as authority_records
 from .identity import time as identity_time
 from .identity import wire
+from .planning import view as planning_view
 
 UNIVERSE_KIND = "engineering-ci-required-obligations"
 UNIVERSE_VERSION = 1
@@ -233,194 +234,34 @@ def obligation_instance_ref(obligation):
 
 def _select_expected_scope(expected, ref_scope_id):
     """Return one single-Ref Expected v2 scope, never the aggregate container."""
-    if not isinstance(expected, dict):
-        raise RequiredAssessmentError("expected_invalid")
-    if expected.get("kind") != expected_checks.EXPECTED_KIND:
-        raise RequiredAssessmentError("expected_kind_invalid")
-    if expected.get("schema_version") != expected_checks.EXPECTED_V2:
-        raise RequiredAssessmentError("expected_schema_requires_v2")
-    if expected.get("projection_source") != "effective_profile":
-        raise RequiredAssessmentError("expected_projection_source_unsupported")
-    per_ref = expected.get("per_ref")
-    if per_ref is not None:
-        if ref_scope_id is None:
-            raise RequiredAssessmentError("expected_ref_scope_required")
-        if not isinstance(per_ref, (list, tuple)):
-            raise RequiredAssessmentError("expected_invalid")
-        matches = [
-            item
-            for item in per_ref
-            if isinstance(item, dict) and item.get("scope_id") == ref_scope_id
-        ]
-        if len(matches) != 1:
-            raise RequiredAssessmentError("expected_ref_scope_unknown")
-        ref = matches[0]
-        scope = {
-            "status": ref.get("status"),
-            "reason": ref.get("reason"),
-            "consumer": expected.get("consumer"),
-            "profile_ref": expected.get("profile_ref"),
-            "profile_source": expected.get("profile_source"),
-            "effective_profile": expected.get("effective_profile"),
-            "selection_rule_ref": expected.get("selection_rule_ref"),
-            "hygiene_rule_ref": expected.get("hygiene_rule_ref"),
-            "sources_rule_ref": expected.get("sources_rule_ref"),
-            "event_ref": ref.get("event_ref"),
-            "source_ref": ref.get("source"),
-            "checks": ref.get("checks", []),
-            "non_check_obligations": ref.get("non_check_obligations", []),
-            "scope_id": ref.get("scope_id"),
-            "expected_set_ref": ref.get("expected_set_ref"),
-            "consumer_completeness": "per_ref",
-            "per_ref": True,
-            "phase": expected.get("phase"),
-            "phase_status": expected.get("phase_status"),
-            "phase_proof": expected.get("phase_proof"),
-            "conflicts": ref.get("conflicts") or [],
-            "authority_status": expected.get("authority_status"),
-            "trusted_admission_status": expected.get("trusted_admission_status"),
-            "ref": {
-                key: ref[key]
-                for key in ("local_ref", "remote_ref", "ref_action", "source_ref")
-                if key in ref
-            },
-        }
-    else:
-        if ref_scope_id is not None:
-            raise RequiredAssessmentError("expected_ref_scope_unexpected")
-        scope = {
-            "status": expected.get("status"),
-            "reason": expected.get("reason"),
-            "consumer": expected.get("consumer"),
-            "profile_ref": expected.get("profile_ref"),
-            "profile_source": expected.get("profile_source"),
-            "effective_profile": expected.get("effective_profile"),
-            "selection_rule_ref": expected.get("selection_rule_ref"),
-            "hygiene_rule_ref": expected.get("hygiene_rule_ref"),
-            "sources_rule_ref": expected.get("sources_rule_ref"),
-            "event_ref": expected.get("event_ref"),
-            "source_ref": expected.get("source_ref"),
-            "checks": expected.get("checks"),
-            "non_check_obligations": expected.get("non_check_obligations", []),
-            "scope_id": expected.get("scope_id"),
-            "expected_set_ref": expected.get("expected_set_ref"),
-            "consumer_completeness": expected.get("consumer_completeness"),
-            "per_ref": False,
-            "phase": expected.get("phase"),
-            "phase_status": expected.get("phase_status"),
-            "phase_proof": expected.get("phase_proof"),
-            "conflicts": expected.get("conflicts") or [],
-            "authority_status": expected.get("authority_status"),
-            "trusted_admission_status": expected.get("trusted_admission_status"),
-            "ref": {},
-        }
-    if scope["status"] not in expected_checks.STATUSES:
-        raise RequiredAssessmentError("expected_status_invalid")
-    if not isinstance(scope["checks"], (list, tuple)):
-        raise RequiredAssessmentError("expected_checks_invalid")
-    if not isinstance(scope["event_ref"], dict):
-        raise RequiredAssessmentError("expected_event_invalid")
-    if not isinstance(scope["source_ref"], dict):
-        raise RequiredAssessmentError("expected_source_invalid")
-    if scope["source_ref"].get("snapshot") == "multi":
-        raise RequiredAssessmentError("expected_multi_ref_requires_per_ref")
-    if not isinstance(scope["selection_rule_ref"], dict):
-        raise RequiredAssessmentError("expected_selection_rule_invalid")
-    if not isinstance(scope["non_check_obligations"], (list, tuple)):
-        raise RequiredAssessmentError("expected_non_check_obligations_invalid")
-    return scope
+    return planning_view.select_expected_scope(
+        expected,
+        ref_scope_id,
+        require_v2=True,
+        error_type=RequiredAssessmentError,
+    )
 
 
 def _verify_expected_scope(scope):
     """Recompute the Expected identities and refuse tampered projections."""
-    profile = scope.get("effective_profile")
-    if not isinstance(profile, dict):
-        raise RequiredAssessmentError("expected_profile_missing")
-    try:
-        expected_checks.validate_effective_profile(profile)
-    except expected_checks.ExpectedError as error:
-        raise RequiredAssessmentError(
-            "expected_profile_invalid", native_code=error.code
-        ) from None
-    if scope.get("authority_status") not in {None, "verified", "unverified"}:
-        raise RequiredAssessmentError("expected_authority_status_invalid")
-    if scope.get("trusted_admission_status", "not_evaluated") != "not_evaluated":
-        raise RequiredAssessmentError("expected_trust_claimed")
-    profile_phase = profile.get("phase")
-    scope_phase = scope.get("phase")
-    phase_status = scope.get("phase_status")
-    if profile_phase is not None:
-        if scope_phase != profile_phase or phase_status not in {
-            "unverified",
-            "verified",
-        }:
-            raise RequiredAssessmentError("expected_phase_status_invalid")
-    elif scope_phase is not None or phase_status not in {None, "not_applicable"}:
-        raise RequiredAssessmentError("expected_phase_status_invalid")
 
-    checks = []
-    seen = set()
-    for entry in scope["checks"]:
-        if not isinstance(entry, dict):
-            raise RequiredAssessmentError("expected_check_invalid")
-        if any(key not in entry for key in _EXPECTED_ENTRY_FIELDS):
-            raise RequiredAssessmentError("expected_check_incomplete")
-        ref = _internal_ref(
-            entry.get("expected_check_ref"), "expected_check_ref_invalid"
-        )
-        if ref in seen:
-            raise RequiredAssessmentError("expected_check_ref_duplicate")
-        seen.add(ref)
-        if expected_checks.entry_identity(entry) != ref:
-            raise RequiredAssessmentError("expected_check_ref_mismatch")
-        if entry.get("event_ref") != scope["event_ref"]:
-            raise RequiredAssessmentError("expected_entry_event_mismatch")
-        if entry.get("source_ref") != scope["source_ref"]:
-            raise RequiredAssessmentError("expected_entry_source_mismatch")
-        if entry.get("selection_rule_ref") != scope["selection_rule_ref"]:
-            raise RequiredAssessmentError("expected_entry_rule_mismatch")
-        if entry.get("profile_ref") != scope["profile_ref"]:
-            raise RequiredAssessmentError("expected_entry_profile_mismatch")
-        if not isinstance(entry.get("applicability"), dict):
-            raise RequiredAssessmentError("expected_applicability_invalid")
-        if not isinstance(entry.get("name"), str) or not entry["name"]:
-            raise RequiredAssessmentError("expected_check_invalid")
-        if not isinstance(entry.get("required_by_obligations", []), list):
-            raise RequiredAssessmentError("expected_check_invalid")
-        if not isinstance(entry.get("input_refs"), list):
-            raise RequiredAssessmentError("expected_input_refs_invalid")
-        if entry.get("rule_ref") is not None:
-            _evidence_ref(
-                entry["rule_ref"], "expected_rule_ref_invalid", allow_prefix=True
-            )
-        checks.append(entry)
+    def _validate_profile(profile):
+        try:
+            expected_checks.validate_effective_profile(profile)
+        except expected_checks.ExpectedError as error:
+            raise RequiredAssessmentError(
+                "expected_profile_invalid", native_code=error.code
+            ) from None
 
-    expected_set_ref = expected_checks.set_identity(
-        checks,
-        scope.get("non_check_obligations") or (),
-        schema_version=expected_checks.EXPECTED_V2,
+    return planning_view.verify_expected_scope(
+        scope,
+        require_v2=True,
+        validate_profile_fn=_validate_profile,
+        validate_rule_ref_fn=lambda rule_ref: _evidence_ref(
+            rule_ref, "expected_rule_ref_invalid", allow_prefix=True
+        ),
+        error_type=RequiredAssessmentError,
     )
-    if expected_set_ref != _internal_ref(
-        scope.get("expected_set_ref"), "expected_set_ref_invalid"
-    ):
-        raise RequiredAssessmentError("expected_set_ref_mismatch")
-    computed_scope = expected_checks.scope_identity(
-        scope.get("consumer"),
-        scope.get("profile_ref"),
-        scope.get("profile_source"),
-        scope["event_ref"],
-        scope["source_ref"],
-        scope.get("selection_rule_ref"),
-        scope.get("hygiene_rule_ref"),
-        scope.get("sources_rule_ref"),
-        profile_sha256=profile.get("profile_sha256"),
-        evaluated_at=profile.get("evaluated_at"),
-    )
-    if computed_scope != _internal_ref(
-        scope.get("scope_id"), "expected_scope_id_invalid"
-    ):
-        raise RequiredAssessmentError("expected_scope_id_mismatch")
-    return checks
 
 
 def _normalize_profile(universe):

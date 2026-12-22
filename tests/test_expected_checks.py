@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,6 +17,7 @@ from engineering_ci import (
     expected_checks,
     hygiene,
     plan_contract,
+    reconciliation,
     selection,
     sources,
 )
@@ -386,42 +386,76 @@ def test_expected_identity_binds_event_not_local_paths(repo, tmp_path):
     )
 
 
-def test_expected_identity_tampering_is_rejected(repo):
+@pytest.mark.parametrize(
+    ("field", "value", "code", "consumers"),
+    [
+        (
+            ("checks", 0, "applicability", "status"),
+            "x",
+            "expected_check_ref_mismatch",
+            ("plan",),
+        ),
+        (
+            ("checks", 0, "rule_ref"),
+            {"name": "x"},
+            "expected_check_ref_mismatch",
+            ("plan",),
+        ),
+        (
+            ("checks", 0, "input_refs"),
+            [{"path": "x"}],
+            "expected_check_ref_mismatch",
+            ("plan",),
+        ),
+        (
+            ("checks", 0, "name"),
+            "vulture",
+            "expected_check_ref_mismatch",
+            ("reconciliation",),
+        ),
+        (
+            ("expected_set_ref",),
+            "sha256:" + "0" * 64,
+            "expected_set_ref_mismatch",
+            ("plan", "reconciliation"),
+        ),
+        (
+            ("scope_id",),
+            "sha256:" + "0" * 64,
+            "expected_scope_id_mismatch",
+            ("reconciliation",),
+        ),
+        (
+            ("event_ref", "head_ref"),
+            "refs/heads/other",
+            "expected_event_mismatch",
+            ("plan",),
+        ),
+        (
+            ("source_ref", "declared_target_tree"),
+            "0" * 40,
+            "expected_source_mismatch",
+            ("plan",),
+        ),
+    ],
+)
+def test_expected_scope_identity_matrix(repo, field, value, code, consumers):
     plan = make_plan(repo)
-    for mutate, code in (
-        (
-            lambda item: item["applicability"].__setitem__("status", "x"),
-            "expected_check_ref_mismatch",
-        ),
-        (
-            lambda item: item.__setitem__("rule_ref", {"name": "x"}),
-            "expected_check_ref_mismatch",
-        ),
-        (
-            lambda item: item["input_refs"].append({"path": "x"}),
-            "expected_check_ref_mismatch",
-        ),
-    ):
-        tampered = json.loads(json.dumps(plan))
-        mutate(tampered["expected_checks"]["checks"][0])
+    projection = plan["expected_checks"]
+    parent = projection
+    for key in field[:-1]:
+        parent = parent[key]
+    parent[field[-1]] = value
+    if "plan" in consumers:
         with pytest.raises(plan_contract.PlanError) as raised:
-            plan_contract.validate(tampered)
+            plan_contract.validate(plan)
         assert raised.value.code == code
-    tampered = json.loads(json.dumps(plan))
-    tampered["expected_checks"]["expected_set_ref"] = "sha256:" + "0" * 64
-    with pytest.raises(plan_contract.PlanError) as raised:
-        plan_contract.validate(tampered)
-    assert raised.value.code == "expected_set_ref_mismatch"
-    tampered = json.loads(json.dumps(plan))
-    tampered["expected_checks"]["event_ref"]["head_ref"] = "refs/heads/other"
-    with pytest.raises(plan_contract.PlanError) as raised:
-        plan_contract.validate(tampered)
-    assert raised.value.code == "expected_event_mismatch"
-    tampered = json.loads(json.dumps(plan))
-    tampered["expected_checks"]["source_ref"]["declared_target_tree"] = "0" * 40
-    with pytest.raises(plan_contract.PlanError) as raised:
-        plan_contract.validate(tampered)
-    assert raised.value.code == "expected_source_mismatch"
+    if "reconciliation" in consumers:
+        with pytest.raises(reconciliation.ReconciliationError) as raised:
+            reconciliation.reconcile_expected_results(
+                projection, routing=[], resolutions=[], observations=[]
+            )
+        assert raised.value.code == code
 
 
 def test_unknown_check_is_partial_and_no_legal_empty(repo):
@@ -1942,22 +1976,53 @@ def test_p1_2_in_repo_policy_mismatch_blocks_ref_and_prevents_complete(repo):
     assert raised.value.code == "expected_per_ref_status_invalid"
 
 
-def _export_tree(repo_root, tree, dest, tmp_root):
-    dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        "GIT_DIR": str(Path(repo_root) / ".git"),
-        "GIT_INDEX_FILE": str(tmp_root / f"index_{dest.name}"),
-        "GIT_WORK_TREE": str(dest),
-    }
-    subprocess.run(["git", "read-tree", tree], cwd=repo_root, env=env, check=True)
-    subprocess.run(["git", "checkout-index", "-a", "-f"], cwd=dest, env=env, check=True)
-    return dest
+def _prepare_two_ref_push_plan(
+    path: Path,
+    profile: dict,
+    ref_mutations: list[tuple[str, object]],
+    *,
+    config_rel: str = "ci-selection.toml",
+):
+    """Prepare a two-ref push repo, bind an EffectiveProfile, and produce a real Plan."""
+    config_path = path / config_rel
+    if config_rel != "ci-selection.toml":
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            (path / "ci-selection.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (path / "ci-selection.toml").unlink()
+    cfg = _attach_effective_profile_policy(config_path, profile)
+    run(path, "add", "-A")
+    run(path, "commit", "-q", "-m", f"prepare push profile at {config_rel}")
+    base = run(path, "rev-parse", "HEAD").strip()
+
+    updates = []
+    for ref_name, mutate in ref_mutations:
+        run(path, "checkout", "-q", base)
+        mutate(path)
+        run(path, "add", "-A")
+        run(path, "commit", "-q", "-m", ref_name)
+        head_commit = run(path, "rev-parse", "HEAD").strip()
+        updates.append((ref_name, head_commit, ref_name, base))
+
+    run(path, "checkout", "-q", base)
+    multi = selection.changeset_multi(path, updates)
+    sel = selection.select(multi, cfg, root=path)
+    p = selection.plan(
+        sel,
+        config=cfg,
+        config_path=config_path,
+        root=path,
+        effective_profile=profile,
+    )
+    return p, config_path
 
 
-def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_path):
-    path, base = repo
+def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(
+    repo, tmp_path, git_tree_export
+):
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -1965,55 +2030,38 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
         targets=["refs/heads/alpha", "refs/heads/beta"],
         declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
     )
-    cfg = _attach_effective_profile_policy(path, profile)
-    run(path, "add", "ci-selection.toml")
-    run(path, "commit", "-q", "-m", "attach effective profile")
-    base = run(path, "rev-parse", "HEAD").strip()
 
-    (path / "src/pkg/sub.py").write_text("VALUE = 301\n", encoding="utf-8")
-    (path / "tests/test_alpha.py").write_text(
-        "def test_alpha():\n    assert True\n", encoding="utf-8"
-    )
-    (path / "tach.toml").write_text(
-        (path / "tach.toml").read_text(encoding="utf-8")
-        + '\n[[modules]]\npath = "pkg.alpha"\ndepends_on = []\n',
-        encoding="utf-8",
-    )
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "alpha")
-    alpha_commit = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_alpha(repo_path: Path) -> None:
+        (repo_path / "src/pkg/sub.py").write_text("VALUE = 301\n", encoding="utf-8")
+        (repo_path / "tests/test_alpha.py").write_text(
+            "def test_alpha():\n    assert True\n", encoding="utf-8"
+        )
+        (repo_path / "tach.toml").write_text(
+            (repo_path / "tach.toml").read_text(encoding="utf-8")
+            + '\n[[modules]]\npath = "pkg.alpha"\ndepends_on = []\n',
+            encoding="utf-8",
+        )
 
-    run(path, "checkout", "-q", base)
-    (path / "docs/beta.md").write_text("# beta\n", encoding="utf-8")
-    (path / "tests/test_beta.py").write_text(
-        "def test_beta():\n    assert True\n", encoding="utf-8"
-    )
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "beta")
-    beta_commit = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_beta(repo_path: Path) -> None:
+        (repo_path / "docs/beta.md").write_text("# beta\n", encoding="utf-8")
+        (repo_path / "tests/test_beta.py").write_text(
+            "def test_beta():\n    assert True\n", encoding="utf-8"
+        )
 
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, _config_path = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/alpha", alpha_commit, "refs/heads/alpha", base),
-            ("refs/heads/beta", beta_commit, "refs/heads/beta", base),
+            ("refs/heads/alpha", _mutate_alpha),
+            ("refs/heads/beta", _mutate_beta),
         ],
-    )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=path / "ci-selection.toml",
-        root=path,
-        effective_profile=profile,
     )
     plan_contract.validate(p)
 
     tree_alpha = p["git"]["references"][0]["tree"]
     tree_beta = p["git"]["references"][1]["tree"]
-    export_alpha = _export_tree(path, tree_alpha, tmp_path / "export_alpha", tmp_path)
-    export_beta = _export_tree(path, tree_beta, tmp_path / "export_beta", tmp_path)
+    export_alpha = git_tree_export(path, tree_alpha, tmp_path / "export_alpha")
+    export_beta = git_tree_export(path, tree_beta, tmp_path / "export_beta")
     mats = {tree_alpha: export_alpha, tree_beta: export_beta}
 
     # Remove .git to simulate a non-ODB consumer (e.g. Dagger/export container).
@@ -2071,7 +2119,7 @@ def test_p1_3_non_odb_consumer_verifies_bound_per_ref_source_snapshot(repo, tmp_
 
 @pytest.mark.parametrize("scope", ["file", "package", "root-file", "root-collision"])
 def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
-    repo, tmp_path, scope
+    repo, tmp_path, scope, git_tree_export
 ):
     path, _ = repo
     policy = path / "ci-selection.toml"
@@ -2156,7 +2204,7 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
     assert plan_contract.validate(plan, root=path) is plan
 
     tree = ref["tree"]
-    exported = _export_tree(path, tree, tmp_path / "export_collision", tmp_path)
+    exported = git_tree_export(path, tree, tmp_path / "export_collision")
     _rmtree(path / ".git")
     sources = {tree: exported}
     assert (
@@ -2169,9 +2217,9 @@ def test_pytest_bound_plan_verifies_with_odb_and_materialized_source(
 
 
 def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
-    repo, tmp_path
+    repo, tmp_path, git_tree_export
 ):
-    path, base = repo
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -2179,43 +2227,27 @@ def test_p1_3_non_odb_consumer_rejects_missing_or_tampered_source_snapshot(
         targets=["refs/heads/one", "refs/heads/two"],
         declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
     )
-    cfg = _attach_effective_profile_policy(path, profile)
-    run(path, "add", "ci-selection.toml")
-    run(path, "commit", "-q", "-m", "attach effective profile")
-    base = run(path, "rev-parse", "HEAD").strip()
-
-    (path / "src/pkg/sub.py").write_text("VALUE = 401\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "ref-one")
-    commit_1 = run(path, "rev-parse", "HEAD").strip()
-
-    run(path, "checkout", "-q", base)
-    (path / "docs/two.md").write_text("# two\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "ref-two")
-    commit_2 = run(path, "rev-parse", "HEAD").strip()
-
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, _ = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/one", commit_1, "refs/heads/one", base),
-            ("refs/heads/two", commit_2, "refs/heads/two", base),
+            (
+                "refs/heads/one",
+                lambda r: (r / "src/pkg/sub.py").write_text(
+                    "VALUE = 401\n", encoding="utf-8"
+                ),
+            ),
+            (
+                "refs/heads/two",
+                lambda r: (r / "docs/two.md").write_text("# two\n", encoding="utf-8"),
+            ),
         ],
-    )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=path / "ci-selection.toml",
-        root=path,
-        effective_profile=profile,
     )
     tree_1 = p["git"]["references"][0]["tree"]
     tree_2 = p["git"]["references"][1]["tree"]
     mats = {
-        tree_1: _export_tree(path, tree_1, tmp_path / "export_1", tmp_path),
-        tree_2: _export_tree(path, tree_2, tmp_path / "export_2", tmp_path),
+        tree_1: git_tree_export(path, tree_1, tmp_path / "export_1"),
+        tree_2: git_tree_export(path, tree_2, tmp_path / "export_2"),
     }
     _rmtree(path / ".git")
 
@@ -2325,15 +2357,7 @@ def test_p1_1_config_identity_rejects_unbacked_in_memory_policy(repo, tmp_path):
 
 
 def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
-    path, base = repo
-    nested_dir = path / ".ci"
-    nested_dir.mkdir()
-    nested_cfg = nested_dir / "ci-selection.toml"
-    nested_cfg.write_text(
-        (path / "ci-selection.toml").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    (path / "ci-selection.toml").unlink()
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -2363,41 +2387,28 @@ def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
             "unittest",
         ],
     )
-    cfg = _attach_effective_profile_policy(nested_cfg, profile)
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "move selection config to .ci")
-    base = run(path, "rev-parse", "HEAD").strip()
 
-    (path / "src/pkg/sub.py").write_text("VALUE = 501\n", encoding="utf-8")
-    (path / "tests/test_nested_one.py").write_text(
-        "def test_nested_one():\n    assert True\n", encoding="utf-8"
-    )
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "nested-ref-one")
-    commit_one = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_one(repo_path: Path) -> None:
+        (repo_path / "src/pkg/sub.py").write_text("VALUE = 501\n", encoding="utf-8")
+        (repo_path / "tests/test_nested_one.py").write_text(
+            "def test_nested_one():\n    assert True\n", encoding="utf-8"
+        )
 
-    run(path, "checkout", "-q", base)
-    (path / "docs/nested_two.md").write_text("# nested two\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "nested-ref-two")
-    commit_two = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_two(repo_path: Path) -> None:
+        (repo_path / "docs/nested_two.md").write_text(
+            "# nested two\n", encoding="utf-8"
+        )
 
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, nested_cfg = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/nested-one", commit_one, "refs/heads/nested-one", base),
-            ("refs/heads/nested-two", commit_two, "refs/heads/nested-two", base),
+            ("refs/heads/nested-one", _mutate_one),
+            ("refs/heads/nested-two", _mutate_two),
         ],
+        config_rel=".ci/ci-selection.toml",
     )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=nested_cfg,
-        root=path,
-        effective_profile=profile,
-    )
+    nested_dir = nested_cfg.parent
     assert p["inputs"]["config"]["policy_scope"] == "repo_target_tree"
     assert Path(p["inputs"]["config"]["path"]) == nested_cfg.resolve()
     assert Path(p["git"]["repo_root"]) == path.resolve()
@@ -2428,17 +2439,9 @@ def test_p1_nested_config_real_odb_two_ref_target_trees(repo):
 
 
 def test_p1_inaccessible_odb_or_missing_target_object_requires_materialized_handoff_or_refuses(
-    repo, tmp_path
+    repo, tmp_path, git_tree_export
 ):
-    path, base = repo
-    nested_dir = path / ".ci"
-    nested_dir.mkdir()
-    nested_cfg = nested_dir / "ci-selection.toml"
-    nested_cfg.write_text(
-        (path / "ci-selection.toml").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    (path / "ci-selection.toml").unlink()
+    path, _base = repo
     profile = _sample_effective_profile(
         context="push",
         action="update",
@@ -2446,43 +2449,27 @@ def test_p1_inaccessible_odb_or_missing_target_object_requires_materialized_hand
         targets=["refs/heads/obj-one", "refs/heads/obj-two"],
         declared_checks=["whitespace", "forwarding", "docs", "vulture", "tach"],
     )
-    cfg = _attach_effective_profile_policy(nested_cfg, profile)
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "nested cfg for inaccessible ODB test")
-    base = run(path, "rev-parse", "HEAD").strip()
 
-    (path / "src/pkg/sub.py").write_text("VALUE = 601\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "obj-one")
-    commit_one = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_one(repo_path: Path) -> None:
+        (repo_path / "src/pkg/sub.py").write_text("VALUE = 601\n", encoding="utf-8")
 
-    run(path, "checkout", "-q", base)
-    (path / "docs/obj_two.md").write_text("# obj two\n", encoding="utf-8")
-    run(path, "add", "-A")
-    run(path, "commit", "-q", "-m", "obj-two")
-    commit_two = run(path, "rev-parse", "HEAD").strip()
+    def _mutate_two(repo_path: Path) -> None:
+        (repo_path / "docs/obj_two.md").write_text("# obj two\n", encoding="utf-8")
 
-    run(path, "checkout", "-q", base)
-    multi = selection.changeset_multi(
+    p, _nested_cfg = _prepare_two_ref_push_plan(
         path,
+        profile,
         [
-            ("refs/heads/obj-one", commit_one, "refs/heads/obj-one", base),
-            ("refs/heads/obj-two", commit_two, "refs/heads/obj-two", base),
+            ("refs/heads/obj-one", _mutate_one),
+            ("refs/heads/obj-two", _mutate_two),
         ],
-    )
-    sel = selection.select(multi, cfg, root=path)
-    p = selection.plan(
-        sel,
-        config=cfg,
-        config_path=nested_cfg,
-        root=path,
-        effective_profile=profile,
+        config_rel=".ci/ci-selection.toml",
     )
     tree_one = p["git"]["references"][0]["tree"]
     tree_two = p["git"]["references"][1]["tree"]
     mats = {
-        tree_one: _export_tree(path, tree_one, tmp_path / "obj_export_1", tmp_path),
-        tree_two: _export_tree(path, tree_two, tmp_path / "obj_export_2", tmp_path),
+        tree_one: git_tree_export(path, tree_one, tmp_path / "obj_export_1"),
+        tree_two: git_tree_export(path, tree_two, tmp_path / "obj_export_2"),
     }
 
     # Case 1: Git root exists, but its ODB lacks target tree objects -> falls back to materialized handoff or refuses:
@@ -2637,7 +2624,7 @@ def test_phase_profile_projects_check_and_non_check_obligations(repo):
 
 
 def test_f05_per_ref_crlf_checkout_replays_against_raw_lf_odb_materialization(
-    repo, tmp_path
+    repo, tmp_path, git_tree_export
 ):
     """F05: CRLF working tree -> LF ODB target-tree materialization verifies symmetrically."""
     import hashlib
@@ -2695,7 +2682,7 @@ def test_f05_per_ref_crlf_checkout_replays_against_raw_lf_odb_materialization(
     # Export raw LF ODB tree into a git-free directory (core.autocrlf=false)
     # and verify via the non-ODB materialized replay path (root=mat_dir has no .git).
     mat_dir = tmp_path / "raw_lf_mat"
-    _export_tree(path, target_tree, mat_dir, tmp_path)
+    git_tree_export(path, target_tree, mat_dir)
     assert (mat_dir / "ci-selection.toml").read_bytes() == lf_bytes
 
     handoff = expected_checks.verify_per_ref_source_handoff(

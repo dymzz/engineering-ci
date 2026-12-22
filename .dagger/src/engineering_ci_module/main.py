@@ -11,18 +11,16 @@ from typing import Annotated
 import dagger
 from dagger import DefaultPath, Ignore, check, dag, function, object_type
 
-from engineering_ci import pytest_tool
+from engineering_ci import native_checks, pytest_tool
 from engineering_ci.ci_check_inputs import (
     LOCAL_LINK_DIRECTORIES,
     LOCAL_LINK_ROOT_FILES,
     local_link_scan_targets,
 )
+from engineering_ci.planning import scope as planning_scope
 from engineering_ci.selection import (
-    SelectionError,
-    pytest_native_target,
     pytest_target_arguments,
     pytest_target_candidates,
-    pytest_target_source_path,
 )
 
 from . import link_check, repository, tooling
@@ -1177,8 +1175,10 @@ class EngineeringCi:
             .with_workdir("/workspace")
         )
 
-    async def _exec_uv_tool(self, source: dagger.Directory, argv: list[str]) -> dict:
-        container = self._uv_tool_container(source)
+    async def _exec_uv_tool(
+        self, source: dagger.Directory, argv: list[str], *, _bound_source=None
+    ) -> dict:
+        container = self._uv_tool_container(source, _bound_source=_bound_source)
         return await _exec_capture(container, argv)
 
     async def _run_repository_script(self, source, policy, arguments, tool_key):
@@ -1468,44 +1468,50 @@ class EngineeringCi:
         )
         return json.dumps(report, ensure_ascii=False, sort_keys=True)
 
-    @function
-    async def tach_check(
+    async def _run_tach(
         self,
-        source: _FilteredSource,
-    ) -> str:
+        source: dagger.Directory,
+        command: str | list[str] = "check",
+        *,
+        _bound_source=None,
+    ) -> dict:
+        args = [command] if isinstance(command, str) else list(command)
+        argv = [*native_checks.LOCKED_TACH_ARGV, *args]
+        result = await self._exec_uv_tool(source, argv, _bound_source=_bound_source)
+        exit_code = result["exit_code"]
+        result.update(
+            tool="tach",
+            version=native_checks.LOCKED_TACH_VERSION,
+            status="passed" if exit_code == 0 else "failed",
+            observation={
+                "execution_location": "dagger_container",
+                "freshness_policy": "native_exec_cache",
+                "process_started_at": result["process_started_at"],
+                "process_finished_at": result["process_finished_at"],
+                "argv": argv,
+                "tool_version": native_checks.LOCKED_TACH_VERSION,
+                "origin_execution_attributed": False,
+            },
+        )
+        return result
+
+    @function
+    async def tach_check(self, source: _FilteredSource) -> str:
         """Run pinned Tach inside the existing uv image; Source keeps non-Python files."""
+        result = await self._run_tach(source)
+        exit_code = result["exit_code"]
         return json.dumps(
-            await self._run_tach(source, ["check"]),
+            {
+                "tool": "tach",
+                "version": native_checks.LOCKED_TACH_VERSION,
+                "status": "passed" if exit_code == 0 else "failed",
+                "exit_code": exit_code,
+                "stdout": result["stdout"],
+                "stderr": result["stderr"],
+            },
             ensure_ascii=False,
             sort_keys=True,
         )
-
-    async def _run_tach(self, source: dagger.Directory, arguments: list[str]) -> dict:
-        container = (
-            dag.container()
-            .from_(tooling.UV_IMAGE)
-            .with_env_variable("UV_NO_MANAGED_PYTHON", "1")
-            .with_env_variable("UV_PYTHON_DOWNLOADS", "0")
-            .with_mounted_cache(
-                "/root/.cache/uv",
-                dag.cache_volume("engineering-ci-uv-native-tools"),
-            )
-            .with_directory("/workspace", self._bound_public_source(source))
-            .with_workdir("/workspace")
-        )
-        result = container.with_exec(
-            ["uvx", "--from", f"tach=={tooling.TACH_VERSION}", "tach", *arguments],
-            expect=dagger.ReturnType.ANY,
-        )
-        exit_code = await result.exit_code()
-        return {
-            "tool": "tach",
-            "version": tooling.TACH_VERSION,
-            "status": "passed" if exit_code == 0 else "failed",
-            "exit_code": exit_code,
-            "stdout": await result.stdout(),
-            "stderr": await result.stderr(),
-        }
 
     async def _lychee_container(self) -> tuple[dagger.Container, dict | None]:
         """Install pinned Lychee inside the cached uv image."""
@@ -1771,8 +1777,10 @@ class EngineeringCi:
         _targets: list[str] | None = None,
         _bound_source: dagger.Directory | None = None,
         _target_source: dagger.Directory | None = None,
+        _delivered_outputs: list[dict] | None = None,
         _repository_suite: bool = False,
         _plan_full_suite: bool = False,
+        _src_root: str | None = None,
     ) -> _PytestExecution:
         """Execute once and collect JUnit evidence even when tests fail."""
         repository_source = _repository_suite
@@ -1805,35 +1813,100 @@ class EngineeringCi:
         )
         arguments = pytest_arguments(policy, report_path)
         resolved = []
+        bound_targets_meta: list[dict] = []
         if _targets is not None:
             if not _targets:
                 raise ValueError("selected pytest targets must not be empty")
-            target_source = _target_source if _target_source is not None else delivered
+            assert delivered is not None
+            overlaid_view = (
+                _target_source is not None and _target_source is not delivered
+            )
+            base_dir = _target_source if overlaid_view else delivered
+            delivered_list = list(_delivered_outputs or ())
 
-            async def native_target(target: str) -> tuple[str, bool]:
+            async def _probe_members(
+                directory: dagger.Directory,
+                literal: str | None,
+                mapped: str | None,
+                package: str | None,
+            ) -> dict[str, str]:
+                members: dict[str, str] = {}
+                if literal is not None:
+                    if await directory.exists(
+                        literal,
+                        expected_type=dagger.ExistsType.REGULAR_TYPE,
+                        do_not_follow_symlinks=True,
+                    ):
+                        members[literal] = "file"
+                    elif await directory.exists(
+                        literal,
+                        expected_type=dagger.ExistsType.DIRECTORY_TYPE,
+                        do_not_follow_symlinks=True,
+                    ):
+                        members[literal] = "directory"
+                    elif await directory.exists(literal, do_not_follow_symlinks=True):
+                        members[literal] = "path"
+                for path in (mapped, f"{package}/__init__.py" if package else None):
+                    if path and await directory.exists(
+                        path,
+                        expected_type=dagger.ExistsType.REGULAR_TYPE,
+                        do_not_follow_symlinks=True,
+                    ):
+                        members[path] = "file"
+                if package and await directory.exists(
+                    package,
+                    expected_type=dagger.ExistsType.DIRECTORY_TYPE,
+                    do_not_follow_symlinks=True,
+                ):
+                    members[package] = "directory"
+                return members
+
+            async def native_target(target: str):
                 test_policy(target)
                 literal, mapped, package = pytest_target_candidates(target)
-                members = {}
-                if literal is not None and await target_source.exists(
-                    literal, do_not_follow_symlinks=True
-                ):
-                    members[literal] = "path"
+                actual_members = await _probe_members(
+                    delivered, literal, mapped, package
+                )
+                if overlaid_view and base_dir is not None:
+                    base_members = await _probe_members(
+                        base_dir, literal, mapped, package
+                    )
                 else:
-                    for path in (mapped, f"{package}/__init__.py" if package else None):
-                        if path and await target_source.exists(
-                            path,
-                            expected_type=dagger.ExistsType.REGULAR_TYPE,
-                            do_not_follow_symlinks=True,
-                        ):
-                            members[path] = "file"
-                argument, is_module = pytest_native_target(target, members.get)
-                if not is_module and pytest_target_source_path(argument) is None:
-                    raise SelectionError("pytest_target_source_mismatch")
-                return argument, is_module
+                    base_members = actual_members
+                intents = planning_scope.resolve_target_intents(
+                    [target],
+                    lookup=actual_members.get,
+                    declared_outputs=delivered_list,
+                )
+                bindings = planning_scope.bind_test_targets(
+                    intents,
+                    actual_members.get,
+                    base_lookup=base_members.get,
+                    bound_source=True,
+                    overlaid=overlaid_view,
+                    delivered_outputs=delivered_list,
+                )
+                return bindings[0]
 
-            resolved = await asyncio.gather(
+            bound_results = await asyncio.gather(
                 *(native_target(target) for target in _targets)
             )
+            resolved = [(b.argument, b.is_module) for b in bound_results]
+            bound_targets_meta = [
+                {
+                    "raw": b.intent.raw_target,
+                    "argument": b.argument,
+                    "is_module": b.is_module,
+                    "kind": b.kind,
+                    "resolved_path": b.resolved_path,
+                    **(
+                        {"generated_origin": b.generated_origin}
+                        if b.generated_origin is not None
+                        else {}
+                    ),
+                }
+                for b in bound_results
+            ]
             arguments.pop()
         if _matrix_runtime:
             prepared = prepared.with_new_file(
@@ -1861,6 +1934,9 @@ class EngineeringCi:
                 python="python",
                 launcher=launcher,
                 record_path=_PYTEST_LAUNCH_RECORD,
+                candidate_source=f"/workspace/{_src_root}"
+                if _src_root is not None
+                else "",
             )
         if repository_source:
             prepared = prepared.with_env_variable(
@@ -1942,6 +2018,7 @@ class EngineeringCi:
                 "pytest_module_targets": [
                     target for target, is_module in resolved if is_module
                 ],
+                "bound_targets": bound_targets_meta,
             }
             if exit_code is None:
                 verdict = pytest_tool.launch_test_result(launch)

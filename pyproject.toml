@@ -52,11 +52,17 @@ engineering-ci = "engineering_ci:main"
 include = [
     "src/engineering_ci/check_contract.py",
     "src/engineering_ci/configuration/binding.py",
+    "src/engineering_ci/configuration/selection.py",
     "src/engineering_ci/configuration/wire.py",
+    "src/engineering_ci/dependency/contract.py",
     "src/engineering_ci/hygiene.py",
     "src/engineering_ci/identity/wire.py",
     "src/engineering_ci/identity/wire_types",
     "src/engineering_ci/native_producer.py",
+    "src/engineering_ci/planning/projection.py",
+    "src/engineering_ci/planning/scope.py",
+    "src/engineering_ci/planning/verification.py",
+    "src/engineering_ci/planning/view.py",
     "src/engineering_ci/selection.py",
     "src/engineering_ci/sources.py",
 ]

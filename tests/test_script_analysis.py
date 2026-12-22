@@ -669,6 +669,66 @@ class MultiScriptWindowsArgumentTests(unittest.TestCase):
             ["first.ps1", "second.psm1"],
         )
 
+    def test_e33_analyse_rejects_non_object_diagnostics_version_drift_and_scan_mismatch(
+        self,
+    ):
+        """R8.6 (E33): powershell_analysis.analyse fails closed on non-object JSONL
+        diagnostic lines, missing/mismatched pinned version, or mismatched files_scanned."""
+        policy = powershell.paths_policy(["scripts"])
+        module_root = self.tmp / "pssa" / powershell.PSSCRIPTANALYZER_VERSION
+        good_env = {
+            "schema_version": 1,
+            "status": "ok",
+            "files_scanned": 2,
+            "psscriptanalyzer_version": powershell.PSSCRIPTANALYZER_VERSION,
+        }
+        cases = [
+            ("non_dict_string", json.dumps(good_env) + '\n"not-an-object"\n'),
+            ("non_dict_int", json.dumps(good_env) + "\n42\n"),
+            ("non_dict_list", json.dumps(good_env) + "\n[]\n"),
+            (
+                "wrong_version",
+                json.dumps({**good_env, "psscriptanalyzer_version": "1.24.0"}) + "\n",
+            ),
+            (
+                "missing_version",
+                json.dumps(
+                    {
+                        k: v
+                        for k, v in good_env.items()
+                        if k != "psscriptanalyzer_version"
+                    }
+                )
+                + "\n",
+            ),
+            ("files_scanned_low", json.dumps({**good_env, "files_scanned": 1}) + "\n"),
+            (
+                "files_scanned_bool",
+                json.dumps({**good_env, "files_scanned": True}) + "\n",
+            ),
+            (
+                "files_scanned_missing",
+                json.dumps({k: v for k, v in good_env.items() if k != "files_scanned"})
+                + "\n",
+            ),
+        ]
+        for label, stdout in cases:
+            with (
+                self.subTest(case=label),
+                patch.object(
+                    powershell, "prepare_module", return_value=(module_root, "cached")
+                ),
+                patch.object(
+                    powershell,
+                    "_run_powershell",
+                    return_value=subprocess.CompletedProcess(
+                        ["pwsh"], 0, stdout=stdout, stderr=""
+                    ),
+                ),
+                self.assertRaises(powershell.AnalysisError),
+            ):
+                powershell.analyse(self.workspace, ROOT, policy)
+
     def test_real_pwsh_powershell_invoke_accepts_repeated_path_and_rejects_untagged_arg(
         self,
     ):

@@ -598,6 +598,7 @@ def _deptry_facts(payload: object) -> tuple[list[dict], list[str], None]:
         if not _valid_deptry_diagnostic(item):
             malformed += 1
             continue
+        assert isinstance(item, dict)
         error = item["error"]
         location = item["location"]
         findings.append(

@@ -1361,9 +1361,20 @@ class SourceBoundaryTests(unittest.TestCase):
         self.assertIn("_bound_public_source", methods["_uv_tool_container"])
         self.assertIn("_bound_public_source", methods["_uv_container"])
         self.assertIn("_bound_public_source", methods["_weaver_execution"])
+        self.assertIn("self._run_tach(source)", methods["tach_check"])
+        self.assertIn(
+            "self._exec_uv_tool(source, argv, _bound_source=_bound_source)",
+            methods["_run_tach"],
+        )
+        self.assertIn(
+            "self._uv_tool_container(source, _bound_source=_bound_source)",
+            methods["_exec_uv_tool"],
+        )
         for caller, callee, source_arg in (
             ("tach_check", "_run_tach", "source"),
-            ("_run_tach", "_bound_public_source", "source"),
+            ("_run_tach", "_exec_uv_tool", "source"),
+            ("_exec_uv_tool", "_uv_tool_container", "source"),
+            ("_uv_tool_container", "_bound_public_source", "source"),
             ("tach", "tach_check", "source"),
             ("tach", "_run_tach", "boundary_source"),
         ):

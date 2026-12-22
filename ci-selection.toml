@@ -18,26 +18,8 @@ escalation_files = [
     "tests/_eci_pytest_report.py",
     "tests/_eci_pytest_scope.py",
     "tests/conftest.py",
-    # Shared test providers with importers outside the standalone Tach roots.
-    "tests/test_admission.py",
-    "tests/test_cicd_telemetry.py",
-    "tests/test_eci_pytest_report.py",
-    "tests/test_engineering_entry.py",
-    "tests/test_generated_producer_resolution.py",
-    "tests/test_github_receiver.py",
-    "tests/test_historical_reuse.py",
-    "tests/test_hooks.py",
-    "tests/test_manual_release.py",
-    "tests/test_native_hooks.py",
-    "tests/test_native_tool_contract.py",
+    # Dynamically loaded by tests/test_pytest_ci.py outside static Tach imports.
     "tests/test_pytest_report.py",
-    "tests/test_reconciliation.py",
-    "tests/test_release_manifest.py",
-    "tests/test_release_verification.py",
-    "tests/test_required_assessment.py",
-    "tests/test_required_assessment_check.py",
-    "tests/test_security_policy.py",
-    "tests/test_workflow_security_checks.py",
     "uv.lock",
 ]
 escalation_prefixes = [".github/workflows/"]
@@ -55,11 +37,9 @@ checks = [
 [module_tests]
 # Register audited test consumers. A missing mapping in the reverse closure
 # keeps the existing escalation to the discovered suite for other modules.
-"engineering_ci.dependency_security" = [
-    "tests.test_dependency_security",
-    "tests.test_dependency_security_git",
-    "tests.test_manual_release",
-]
+# Both import-based security tests are reached by native Tach and by the
+# declared reverse edge from tools.security. Release workflow uses a separate path.
+"engineering_ci.dependency_security" = ["tests.test_manual_release"]
 "engineering_ci.local_actions_handoff" = [
     "tests.test_d_f02_interop",
     "tests.test_local_actions_handoff",
@@ -100,15 +80,6 @@ tests = [
     "tests.test_weaver",
 ]
 reason = "Weaver registry and case policies consumed by validation and terminal evidence tests"
-
-[[non_code_rules]]
-exact = "tests/test_dependency_security.py"
-tests = ["tests.test_dependency_security_git"]
-reason = "Git security tests import the shared runner and project helpers from this file"
-
-# tests/_git_repo.py is intentionally unmapped. A fixed list of direct
-# importers is not the file reverse closure. Selection escalates that path
-# until the native graph owned by #184 covers test helpers.
 
 [check_scope]
 # Independent ShellCheck covers repository scripts only. Workflow inline shell

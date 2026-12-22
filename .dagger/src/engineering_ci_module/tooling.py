@@ -16,7 +16,6 @@ WEAVER_LINUX_ASSET = weaver_tool.LINUX_ASSET
 # official_registry_verified unless the Registry it read reproduces this pin.
 SEMCONV_OFFICIAL_SOURCE = dict(semconv_registry.RECORD)
 
-TACH_VERSION = "0.35.3"
 LYCHEE_VERSION = "0.24.2"
 LYCHEE_ASSET = (
     "https://github.com/lycheeverse/lychee/releases/download/"

@@ -50,6 +50,9 @@ jobs:
       version: ${{ steps.decide.outputs.version }}
       lock: ${{ steps.decide.outputs.lock }}
       candidate_status: ${{ steps.decide.outputs.candidate_status }}
+      plan_artifact_id: ${{ steps.decide.outcome == 'success' && steps.plan_bundle.outputs.artifact-id || '' }}
+      plan_sha256: ${{ steps.decide.outputs.plan_sha256 }}
+      plan_mode: ${{ steps.decide.outputs.plan_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -114,9 +117,20 @@ jobs:
           if [[ "$full" == "false" ]]; then
             while IFS= read -r -d '' path; do
               case "$path" in
-                .github/workflows/ci.yml|src/engineering_ci/ci_applicability.py|\
+                .github/workflows/ci.yml|pyproject.toml|src/engineering_ci/_io.py|\
+                src/engineering_ci/_paths.py|src/engineering_ci/check_contract.py|\
+                src/engineering_ci/ci_applicability.py|\
                 src/engineering_ci/ci_check_inputs.py|src/engineering_ci/cli/__init__.py|\
-                src/engineering_ci/selection.py|tests/test_ci_applicability.py|\
+                src/engineering_ci/cli/dispatch.py|src/engineering_ci/expected_checks.py|\
+                src/engineering_ci/git_source.py|src/engineering_ci/native_checks.py|\
+                src/engineering_ci/identity/schemas/ci_plan_bundle_manifest.v1.schema.json|\
+                src/engineering_ci/identity/wire_types/ci_plan_bundle_manifest_v1_schema.py|\
+                src/engineering_ci/plan_contract.py|src/engineering_ci/selection.py|\
+                src/engineering_ci/source_inventory.py|tach.toml|\
+                tests/test_ci_applicability.py|\
+                tests/test_stage02_plan_target_host.py|\
+                src/engineering_ci/planning/*|src/engineering_ci/dependency/*|\
+                src/engineering_ci/configuration/*|src/engineering_ci/identity/*|\
                 .dagger/src/engineering_ci_module/*)
                   force_full "self_verification_inputs"
                   break
@@ -143,13 +157,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          candidate_out="$RUNNER_TEMP/candidate-github-output.txt"
+          candidate_summary="$RUNNER_TEMP/candidate-applicability-summary.md"
           args=(
             python -m engineering_ci.cli ci-applicability
             --root .
             --event "$EVENT_NAME"
             --output "$RUNNER_TEMP/ci-applicability.json"
-            --github-output "$GITHUB_OUTPUT"
-            --summary "$GITHUB_STEP_SUMMARY"
+            --plan-bundle-dir "$RUNNER_TEMP/ci-plan-bundle"
+            --run-id "${GITHUB_RUN_ID:-}"
+            --run-attempt "${GITHUB_RUN_ATTEMPT:-}"
+            --github-output "$candidate_out"
+            --summary "$candidate_summary"
           )
           if [[ "$EVENT_NAME" == "push" ]]; then
             args+=(--snapshot push --after "$HEAD_SHA")
@@ -168,13 +187,141 @@ jobs:
           if [[ "$FORCE_FULL" != "false" ]]; then
             args+=(--full --full-reason "${FULL_REASON:-workflow_guard_unavailable}")
           fi
+          # Stage 02 / #184: actual impact decisions consume locked Tach 0.35.3
+          # native map observations (uvx pin), not declared TOML alone.
+          args+=(--use-native-tach)
           uv run --locked --no-sync "${args[@]}"
-      - name: Upload applicability decision
+          # Verify Git path coverage and forced-full intent independently of Check
+          # applicability. A rejected decision uses the existing downstream full CI fallback.
+          python3 - "$RUNNER_TEMP/applicability-changed-files.txt" \
+            "$RUNNER_TEMP/ci-applicability.json" \
+            "$RUNNER_TEMP/ci-plan-bundle/plan.json" \
+            "$RUNNER_TEMP/ci-plan-bundle/plan-bundle-manifest.json" \
+            "$candidate_out" \
+            "$GITHUB_STEP_SUMMARY" \
+            "$FORCE_FULL" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          REQUIRED_CHECKS = (
+              "lint",
+              "format-check",
+              "pyright-contracts",
+              "vulture",
+              "deptry",
+              "tach",
+              "local-links",
+              "tests",
+              "version",
+              "lock",
+          )
+          MAX_ENTRIES = 256
+          (
+              raw_file,
+              app_file,
+              plan_file,
+              manifest_file,
+              candidate_out_file,
+              summary_file,
+              force_full,
+          ) = sys.argv[1:]
+          reason = "independent_diff_check_failed"
+          try:
+              app = json.loads(Path(app_file).read_text(encoding="utf-8"))
+              manifest = json.loads(Path(manifest_file).read_text(encoding="utf-8"))
+              raw_app_checks = app["layer_3_planned_scope"]["checks"]
+              manifest_checks = manifest["checks"]
+              out_map = {}
+              for line in Path(candidate_out_file).read_text(encoding="utf-8").splitlines():
+                  if "=" in line:
+                      k, v = line.split("=", 1)
+                      out_map[k] = v
+              app_check_map = {
+                  item["name"]: item["status"] == "applicable"
+                  for item in raw_app_checks
+                  if isinstance(item, dict)
+                  and isinstance(item.get("name"), str)
+                  and item.get("status") in {"applicable", "not_applicable"}
+              }
+              checks_valid = (
+                  isinstance(raw_app_checks, list)
+                  and isinstance(manifest_checks, dict)
+                  and set(REQUIRED_CHECKS) <= set(app_check_map)
+                  and all(type(manifest_checks.get(name)) is bool for name in REQUIRED_CHECKS)
+                  and {name: app_check_map[name] for name in REQUIRED_CHECKS}
+                  == {name: manifest_checks[name] for name in REQUIRED_CHECKS}
+                  and all(
+                      out_map.get(name.replace("-", "_"))
+                      == ("true" if manifest_checks[name] else "false")
+                      for name in REQUIRED_CHECKS
+                  )
+                  and out_map.get("plan_mode") == manifest.get("plan_mode")
+              )
+              if force_full != "false":
+                  if (
+                      checks_valid
+                      and app["layer_1_trigger"].get("full_requested") is True
+                      and manifest.get("plan_mode") == "full"
+                      and all(manifest_checks[name] is True for name in REQUIRED_CHECKS)
+                  ):
+                      sys.exit(0)
+                  reason = "independent_force_full_mismatch"
+              else:
+                  raw_bytes = Path(raw_file).read_bytes()
+                  raw_paths = {p.decode("utf-8", "surrogateescape") for p in raw_bytes.split(b"\0") if p}
+                  candidate = app["layer_2_candidate"]
+                  app_listed = candidate["changed_paths"]
+                  app_paths = set(app_listed)
+                  truncated = candidate["changed_paths_truncated"]
+                  count = candidate["changed_path_count"]
+                  plan_paths = set(
+                      json.loads(Path(plan_file).read_text(encoding="utf-8"))["git"]["changed_paths"]
+                  )
+                  expected_truncated = len(raw_paths) > MAX_ENTRIES
+                  paths_exact = (
+                      isinstance(app_listed, list)
+                      and len(app_listed) == len(app_paths)
+                      and (
+                          (not expected_truncated and app_paths == raw_paths)
+                          or (
+                              expected_truncated
+                              and len(app_listed) == MAX_ENTRIES
+                              and app_paths <= raw_paths
+                          )
+                      )
+                  )
+                  if (
+                      checks_valid
+                      and type(count) is int
+                      and count == len(raw_paths)
+                      and type(truncated) is bool
+                      and truncated is expected_truncated
+                      and paths_exact
+                      and plan_paths == raw_paths
+                  ):
+                      sys.exit(0)
+                  reason = "independent_git_diff_mismatch"
+          except (KeyError, OSError, TypeError, ValueError):
+              reason = "independent_diff_check_failed"
+
+          message = f"Full CI fallback (`{reason}`). The candidate plan was rejected."
+          with Path(summary_file).open("a", encoding="utf-8") as handle:
+              handle.write(message + "\n")
+          sys.exit(message)
+          PY
+          cat "$candidate_summary" >> "$GITHUB_STEP_SUMMARY"
+          cat "$candidate_out" >> "$GITHUB_OUTPUT"
+      - name: Upload applicability evidence
+        id: plan_bundle
         if: ${{ always() && !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-applicability
-          path: ${{ runner.temp }}/ci-applicability.json
+          name: ${{ steps.decide.outcome == 'success' && 'ci-applicability' || 'ci-applicability-diagnostics' }}
+          path: |
+            ${{ runner.temp }}/applicability-changed-files.txt
+            ${{ runner.temp }}/ci-applicability.json
+            ${{ runner.temp }}/ci-plan-bundle
           if-no-files-found: ignore
           retention-days: 7
 
