@@ -555,3 +555,304 @@ def test_online_and_offline_enforce_shared_positive_decimal_job_id_contract(
             bad_id = jobs[-1]["id"]
             assert github_attempts.canonical_job_id(bad_id) is None
             assert cicd_telemetry._canonical_job_id(bad_id) is None
+
+
+def _capture_with_repo_url(
+    *, run_id: int, attempt: int, jobs: list[dict], repo_url: str
+) -> dict:
+    cap = _normalized_span_capture(
+        run_id=run_id, attempt=attempt, run_conclusion="success", jobs=jobs
+    )
+    for rs in cap.get("resourceSpans", []):
+        for attr in rs.get("resource", {}).get("attributes", []):
+            if attr.get("key") == "vcs.repository.url.full":
+                attr["value"] = {"stringValue": repo_url}
+    return cap
+
+
+def test_offline_repository_url_rejects_dual_param_ghe_cross_host_and_malformed_urls():
+    """Review 6466378038 P2 #1: fail-closed repository URL/host agreement."""
+    j1 = _job(8701, run_id=7004, attempt=2)
+    github_witness = {
+        "attempt": _attempt(run_id=7004, run_attempt=2),
+        "job_pages": [{"total_count": 1, "jobs": [j1]}],
+    }
+
+    # 1. Dual-parameter conflict (repository vs repository_url) is rejected.
+    other_cap = _capture_with_repo_url(
+        run_id=7004, attempt=2, jobs=[j1], repo_url="https://github.com/other/repo"
+    )
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_repository_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            github_witness,
+            other_cap,
+            repository="dymzz/engineering-ci",
+            repository_url="https://github.com/other/repo",
+        )
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="run_repository_mismatch"
+    ):
+        github_attempts.validate_offline_attempt_snapshot(
+            github_witness,
+            repository="dymzz/engineering-ci",
+            repository_url="https://github.com/other/repo",
+        )
+
+    # 2. Valid GitHub Enterprise (custom host + port) passes end-to-end.
+    ghe_url = "https://ghe.example.com:8443/dymzz/engineering-ci"
+    ghe_cap = _capture_with_repo_url(
+        run_id=7004, attempt=2, jobs=[j1], repo_url=ghe_url
+    )
+    ghe_witness = {
+        "attempt": _attempt(
+            run_id=7004,
+            run_attempt=2,
+            repository={
+                "full_name": "dymzz/engineering-ci",
+                "html_url": ghe_url,
+            },
+        ),
+        "job_pages": [{"total_count": 1, "jobs": [j1]}],
+    }
+    ghe_ok = cicd_telemetry.reconcile_attempt_witness_capture(
+        ghe_witness,
+        ghe_cap,
+        repository="dymzz/engineering-ci",
+        repository_url=ghe_url,
+    )
+    assert ghe_ok["ok"] is True
+    assert ghe_ok["witness_snapshot"]["repository"] == "dymzz/engineering-ci"
+    assert ghe_ok["trusted"] is False
+    assert ghe_ok["required_satisfied"] is False
+
+    # Valid GHE html_url-only witness also resolves repository without full_name.
+    ghe_html_only = copy.deepcopy(ghe_witness)
+    ghe_html_only["attempt"]["repository"] = {"html_url": ghe_url}
+    ghe_html_ok = cicd_telemetry.reconcile_attempt_witness_capture(
+        ghe_html_only, ghe_cap, repository="dymzz/engineering-ci"
+    )
+    assert ghe_html_ok["ok"] is True
+    assert ghe_html_ok["witness_snapshot"]["repository"] == "dymzz/engineering-ci"
+
+    # 3. GHE internal and external repo conflicts are rejected.
+    ghe_internal_conflict = copy.deepcopy(ghe_witness)
+    ghe_internal_conflict["attempt"]["repository"] = {
+        "full_name": "dymzz/engineering-ci",
+        "html_url": "https://ghe.example.com/other/repo",
+    }
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_repository_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(ghe_internal_conflict, ghe_cap)
+
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_repository_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            ghe_witness,
+            ghe_cap,
+            repository_url="https://ghe.example.com:8443/other/repo",
+        )
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_repository_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            ghe_html_only, ghe_cap, repository="other/repo"
+        )
+
+    # 4. Cross-host origin conflict (github.com vs GHE or different port/scheme) is rejected.
+    with pytest.raises(cicd_telemetry.TelemetryError, match="repository_host_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            github_witness,
+            ghe_cap,
+            repository_url="https://ghe.example.com/dymzz/engineering-ci",
+        )
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="repository_host_mismatch"
+    ):
+        github_attempts.validate_offline_attempt_snapshot(
+            ghe_witness,
+            repository_url="https://ghe.example.com:9443/dymzz/engineering-ci",
+        )
+
+    # 5. Top-level repository_full_name vs nested full_name conflict is rejected.
+    both_names_conflict = copy.deepcopy(github_witness)
+    both_names_conflict["attempt"]["repository_full_name"] = "other/repo"
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="run_repository_mismatch"
+    ):
+        github_attempts.validate_offline_attempt_snapshot(both_names_conflict)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "not-a-url",
+        "",
+        "ftp://github.com/dymzz/engineering-ci",
+        "https://github.com/other/repo?foo=1",
+        "https://github.com/other/repo?",
+        "https://github.com/other/repo#section",
+        "https://github.com/other/repo#",
+        "https://user:pass@github.com/dymzz/engineering-ci",
+        "https://token@ghe.example.com/dymzz/engineering-ci",
+        "https://github.com:99999/dymzz/engineering-ci",
+        "https://github.com:0/dymzz/engineering-ci",
+        "https://github.com:/dymzz/engineering-ci",
+        "https://github.com/dymzz/engineering-ci/extra",
+        "https://github.com//dymzz/engineering-ci",
+        "https://github.com/./engineering-ci",
+        "https://github.com/dymzz/..",
+        "https://github.com/dymzz/engineering-ci ",
+        "https://github.com/dymzz\\engineering-ci",
+    ],
+)
+def test_offline_repository_url_rejects_malformed_query_credentials_and_dot_segments(
+    bad_url,
+):
+    j1 = _job(8702, run_id=7004, attempt=2)
+    cap = _normalized_span_capture(
+        run_id=7004, attempt=2, run_conclusion="success", jobs=[j1]
+    )
+    witness = {
+        "attempt": _attempt(run_id=7004, run_attempt=2),
+        "job_pages": [{"total_count": 1, "jobs": [j1]}],
+    }
+
+    # Caller-supplied bad repository_url fails closed.
+    with pytest.raises(cicd_telemetry.TelemetryError, match="repository_url_invalid"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            witness, cap, repository_url=bad_url
+        )
+
+    # Witness-embedded bad html_url fails closed.
+    bad_html_witness = copy.deepcopy(witness)
+    bad_html_witness["attempt"]["repository"]["html_url"] = bad_url
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="repository_url_invalid"
+    ):
+        github_attempts.validate_offline_attempt_snapshot(bad_html_witness)
+
+
+def test_offline_missing_attempt_repository_is_never_backfilled_from_caller():
+    """Review 6466378038 P2 #2: missing offline repository cannot be filled by caller."""
+    j1 = _job(8801, run_id=7012, attempt=1, name="lint")
+    cap = _normalized_span_capture(
+        run_id=7012, attempt=1, run_conclusion="success", jobs=[j1]
+    )
+    valid_witness = {
+        "attempt": _attempt(run_id=7012, run_attempt=1),
+        "job_pages": [{"total_count": 1, "jobs": [j1]}],
+    }
+
+    # Control 1: witness with repository + matching expectation succeeds.
+    ok_res = cicd_telemetry.reconcile_attempt_witness_capture(
+        valid_witness,
+        cap,
+        repository="dymzz/engineering-ci",
+        repository_url="https://github.com/dymzz/engineering-ci",
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["witness_snapshot"]["repository"] == "dymzz/engineering-ci"
+
+    # Control 2: witness omitting repository with NO caller expectation keeps repository=None.
+    no_repo_witness = copy.deepcopy(valid_witness)
+    no_repo_witness["attempt"].pop("repository")
+    no_repo_snap = github_attempts.validate_offline_attempt_snapshot(no_repo_witness)
+    assert no_repo_snap.repository is None
+    no_repo_res = cicd_telemetry.reconcile_attempt_witness_capture(no_repo_witness, cap)
+    assert no_repo_res["ok"] is True
+    assert no_repo_res["witness_snapshot"]["repository"] is None
+
+    # Control 3: witness omitting repository WITH caller repository or repository_url is rejected.
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_repository_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            no_repo_witness, cap, repository="dymzz/engineering-ci"
+        )
+    other_cap = _capture_with_repo_url(
+        run_id=7012, attempt=1, jobs=[j1], repo_url="https://github.com/other/repo"
+    )
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_repository_mismatch"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            no_repo_witness,
+            other_cap,
+            repository_url="https://github.com/other/repo",
+        )
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="run_repository_mismatch"
+    ):
+        github_attempts.validate_offline_attempt_snapshot(
+            no_repo_witness, repository="dymzz/engineering-ci"
+        )
+
+    # Control 4: online exact-endpoint attribution still allows payload_repository=None.
+    online_membership = github_attempts.validate_attempt_membership(
+        no_repo_witness["attempt"],
+        run_id=7012,
+        run_attempt=1,
+        repository="dymzz/engineering-ci",
+    )
+    assert online_membership.repository == "dymzz/engineering-ci"
+    assert online_membership.payload_repository is None
+
+
+def test_partial_pin_validation_enforced_for_validate_attempt_jobs_pages_and_fetch():
+    """Review 6466378038 P3: partial pins (head_sha/run_id/run_attempt alone) are enforced."""
+    job_conflict = _job(
+        8901, run_id=9999, attempt=1, head_sha=OTHER_HEAD, status="completed"
+    )
+    pages = [{"total_count": 1, "jobs": [job_conflict]}]
+
+    def api_get(_path: str):
+        return pages[0]
+
+    # Single head_sha pin rejects conflicting job head_sha on both offline and online.
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_head_sha_mismatch"
+    ):
+        github_attempts.validate_attempt_jobs_pages(pages, head_sha=HEAD)
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_head_sha_mismatch"
+    ):
+        github_attempts.fetch_attempt_jobs(
+            api_get,
+            "repos/dymzz/engineering-ci/actions/runs/7011/attempts/2/jobs",
+            head_sha=HEAD,
+        )
+
+    # Single run_id pin rejects conflicting job run_id on both offline and online.
+    with pytest.raises(github_attempts.AttemptProviderError, match="job_run_mismatch"):
+        github_attempts.validate_attempt_jobs_pages(pages, run_id=7011)
+    with pytest.raises(github_attempts.AttemptProviderError, match="job_run_mismatch"):
+        github_attempts.fetch_attempt_jobs(
+            api_get,
+            "repos/dymzz/engineering-ci/actions/runs/7011/attempts/2/jobs",
+            run_id=7011,
+        )
+
+    # Single run_attempt pin rejects conflicting job run_attempt on both offline and online.
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_attempt_mismatch"
+    ):
+        github_attempts.validate_attempt_jobs_pages(pages, run_attempt=2)
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_attempt_mismatch"
+    ):
+        github_attempts.fetch_attempt_jobs(
+            api_get,
+            "repos/dymzz/engineering-ci/actions/runs/7011/attempts/2/jobs",
+            run_attempt=2,
+        )
+
+    # Matching single pins succeed cleanly.
+    ok_pages = [{"total_count": 1, "jobs": [_job(8901, run_id=7011, attempt=2)]}]
+    assert (
+        github_attempts.validate_attempt_jobs_pages(
+            ok_pages, head_sha=HEAD
+        ).completeness
+        == "complete"
+    )
+    assert (
+        github_attempts.validate_attempt_jobs_pages(ok_pages, run_id=7011).completeness
+        == "complete"
+    )
+    assert (
+        github_attempts.validate_attempt_jobs_pages(
+            ok_pages, run_attempt=2
+        ).completeness
+        == "complete"
+    )

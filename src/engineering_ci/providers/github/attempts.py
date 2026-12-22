@@ -33,11 +33,9 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_GITHUB_REPO_URL_RE = re.compile(
-    r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
-)
 SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
 GITHUB_JOB_STATUSES = frozenset(
     {"queued", "in_progress", "completed", "waiting", "requested", "pending"}
@@ -101,11 +99,59 @@ class PaginatedProviderList:
     raw_pages: tuple[Any, ...]
 
 
-def _extract_repo_from_url(url: object) -> str | None:
-    if not isinstance(url, str):
-        return None
-    match = _GITHUB_REPO_URL_RE.fullmatch(url.strip())
-    return match.group(1) if match else None
+def _validate_repository_name(
+    value: object, *, code: str = "repository_invalid"
+) -> str:
+    if (
+        not isinstance(value, str)
+        or not REPOSITORY_RE.fullmatch(value)
+        or any(part in {".", ".."} for part in value.split("/"))
+    ):
+        raise AttemptProviderError(code)
+    return value
+
+
+def parse_repository_url(
+    value: object, *, code: str = "repository_url_invalid"
+) -> tuple[str, str]:
+    """Parse a GitHub or GitHub Enterprise repository web URL into ``(origin, owner/repo)``.
+
+    Accepts ``http``/``https`` URLs with non-default hosts and explicit ports.
+    Rejects credentials, query strings, fragments, whitespace/backslashes,
+    malformed or out-of-range ports, ``.``/``..`` segments, and paths that are
+    not an exact ``/<owner>/<repo>`` repository path.
+    """
+    if not isinstance(value, str) or not value:
+        raise AttemptProviderError(code)
+    if re.search(r"[\s\\]", value) or "?" in value or "#" in value:
+        raise AttemptProviderError(code)
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+            or parts.netloc.endswith(":")
+        ):
+            raise ValueError
+        port = parts.port
+        if port is not None and port < 1:
+            raise ValueError
+    except ValueError:
+        raise AttemptProviderError(code) from None
+
+    trimmed = parts.path.removesuffix("/")
+    if not trimmed.startswith("/"):
+        raise AttemptProviderError(code)
+    segments = trimmed[1:].split("/")
+    if len(segments) != 2:
+        raise AttemptProviderError(code)
+    owner_repo = _validate_repository_name(f"{segments[0]}/{segments[1]}", code=code)
+    origin = f"{parts.scheme}://{parts.netloc.lower()}"
+    return origin, owner_repo
 
 
 def canonical_job_id(value: object) -> str | None:
@@ -387,8 +433,7 @@ def validate_attempt_membership(
     elif isinstance(payload.get("repository_full_name"), str):
         observed_repo = payload["repository_full_name"]
     if repository is not None:
-        if not REPOSITORY_RE.fullmatch(repository):
-            raise AttemptProviderError("repository_invalid")
+        _validate_repository_name(repository, code="repository_invalid")
         if observed_repo is not None and observed_repo.lower() != repository.lower():
             raise AttemptProviderError("run_repository_mismatch")
 
@@ -456,8 +501,8 @@ class JobMembershipResult:
 def validate_job_membership(
     job: object,
     *,
-    run_id: int,
-    run_attempt: int,
+    run_id: int | None = None,
+    run_attempt: int | None = None,
     head_sha: str | None = None,
     require_run_fields: bool = False,
     require_job_id: bool = False,
@@ -466,26 +511,44 @@ def validate_job_membership(
     """Validate one Job's Run/Attempt/SHA membership without skipping missing IDs."""
     if not isinstance(job, Mapping):
         raise AttemptProviderError("jobs_payload_invalid")
-    expected_run = _strict_positive_int(run_id, "run_id_invalid")
-    expected_attempt = _strict_positive_int(run_attempt, "run_attempt_invalid")
-
-    observed_run = _optional_membership_int(
-        job.get("run_id"), "job_membership_invalid", allow_string=allow_string_ids
+    expected_run = (
+        _strict_positive_int(run_id, "run_id_invalid") if run_id is not None else None
     )
-    if require_run_fields and observed_run is None:
-        raise AttemptProviderError("job_membership_invalid")
-    if observed_run is not None and observed_run != expected_run:
-        raise AttemptProviderError("job_run_mismatch")
-
-    observed_attempt = _optional_membership_int(
-        job.get("run_attempt"),
-        "job_membership_invalid",
-        allow_string=allow_string_ids,
+    expected_attempt = (
+        _strict_positive_int(run_attempt, "run_attempt_invalid")
+        if run_attempt is not None
+        else None
     )
-    if require_run_fields and observed_attempt is None:
-        raise AttemptProviderError("job_membership_invalid")
-    if observed_attempt is not None and observed_attempt != expected_attempt:
-        raise AttemptProviderError("job_attempt_mismatch")
+
+    observed_run: int | None = None
+    if expected_run is not None or require_run_fields:
+        observed_run = _optional_membership_int(
+            job.get("run_id"), "job_membership_invalid", allow_string=allow_string_ids
+        )
+        if require_run_fields and observed_run is None:
+            raise AttemptProviderError("job_membership_invalid")
+        if (
+            expected_run is not None
+            and observed_run is not None
+            and observed_run != expected_run
+        ):
+            raise AttemptProviderError("job_run_mismatch")
+
+    observed_attempt: int | None = None
+    if expected_attempt is not None or require_run_fields:
+        observed_attempt = _optional_membership_int(
+            job.get("run_attempt"),
+            "job_membership_invalid",
+            allow_string=allow_string_ids,
+        )
+        if require_run_fields and observed_attempt is None:
+            raise AttemptProviderError("job_membership_invalid")
+        if (
+            expected_attempt is not None
+            and observed_attempt is not None
+            and observed_attempt != expected_attempt
+        ):
+            raise AttemptProviderError("job_attempt_mismatch")
 
     raw_head = job.get("head_sha")
     if raw_head is not None and not isinstance(raw_head, str):
@@ -552,6 +615,14 @@ def _build_attempt_jobs_snapshot(
     require_job_ids: bool = False,
     allow_string_ids: bool = True,
 ) -> AttemptJobsSnapshot:
+    validated_run_id = (
+        _strict_positive_int(run_id, "run_id_invalid") if run_id is not None else None
+    )
+    validated_attempt = (
+        _strict_positive_int(run_attempt, "run_attempt_invalid")
+        if run_attempt is not None
+        else None
+    )
     seen_ids: set[str] = set()
     missing_id_indexes: list[int] = []
     validated_jobs: list[dict[str, Any]] = []
@@ -571,11 +642,16 @@ def _build_attempt_jobs_snapshot(
             and "head_sha" not in job
         ):
             effective_head_sha = None
-        if run_id is not None and run_attempt is not None:
+        if (
+            validated_run_id is not None
+            or validated_attempt is not None
+            or effective_head_sha is not None
+            or require_run_fields
+        ):
             membership = validate_job_membership(
                 job,
-                run_id=run_id,
-                run_attempt=run_attempt,
+                run_id=validated_run_id,
+                run_attempt=validated_attempt,
                 head_sha=effective_head_sha,
                 require_run_fields=require_run_fields,
                 require_job_id=require_job_ids,
@@ -735,39 +811,75 @@ def validate_offline_attempt_snapshot(
     if not isinstance(run_obj, dict) or not isinstance(pages, (list, tuple)):
         raise AttemptProviderError("witness_payload_invalid")
 
-    expected_repo = repository
-    if expected_repo is None and repository_url is not None:
-        expected_repo = _extract_repo_from_url(repository_url)
-
-    remote = run_obj.get("repository")
-    payload_full_name = (
-        remote.get("full_name")
-        if isinstance(remote, Mapping) and isinstance(remote.get("full_name"), str)
-        else (
-            run_obj.get("repository_full_name")
-            if isinstance(run_obj.get("repository_full_name"), str)
-            else None
-        )
-    )
-    payload_html_repo = (
-        _extract_repo_from_url(remote.get("html_url"))
-        if isinstance(remote, Mapping)
+    expected_repo_name = (
+        _validate_repository_name(repository, code="repository_invalid")
+        if repository is not None
         else None
     )
-    if payload_full_name is not None and not REPOSITORY_RE.fullmatch(payload_full_name):
+    expected_url_origin: str | None = None
+    expected_url_repo: str | None = None
+    if repository_url is not None:
+        expected_url_origin, expected_url_repo = parse_repository_url(
+            repository_url, code="repository_url_invalid"
+        )
+    if (
+        expected_repo_name is not None
+        and expected_url_repo is not None
+        and expected_repo_name.lower() != expected_url_repo.lower()
+    ):
+        raise AttemptProviderError("run_repository_mismatch")
+    caller_expected_repo = expected_repo_name or expected_url_repo
+
+    remote = run_obj.get("repository")
+    if remote is not None and not isinstance(remote, Mapping):
         raise AttemptProviderError("repository_invalid")
+
+    nested_full_name: str | None = None
+    if isinstance(remote, Mapping) and remote.get("full_name") is not None:
+        nested_full_name = _validate_repository_name(
+            remote.get("full_name"), code="repository_invalid"
+        )
+
+    top_full_name: str | None = None
+    if run_obj.get("repository_full_name") is not None:
+        top_full_name = _validate_repository_name(
+            run_obj.get("repository_full_name"), code="repository_invalid"
+        )
+
+    if (
+        nested_full_name is not None
+        and top_full_name is not None
+        and nested_full_name.lower() != top_full_name.lower()
+    ):
+        raise AttemptProviderError("run_repository_mismatch")
+    payload_full_name = nested_full_name or top_full_name
+
+    payload_html_origin: str | None = None
+    payload_html_repo: str | None = None
+    if isinstance(remote, Mapping) and remote.get("html_url") is not None:
+        payload_html_origin, payload_html_repo = parse_repository_url(
+            remote.get("html_url"), code="repository_url_invalid"
+        )
+
     if (
         payload_full_name is not None
         and payload_html_repo is not None
         and payload_full_name.lower() != payload_html_repo.lower()
     ):
         raise AttemptProviderError("run_repository_mismatch")
+
+    observed_payload_repo = payload_full_name or payload_html_repo
+    if caller_expected_repo is not None:
+        if observed_payload_repo is None:
+            raise AttemptProviderError("run_repository_mismatch")
+        if observed_payload_repo.lower() != caller_expected_repo.lower():
+            raise AttemptProviderError("run_repository_mismatch")
     if (
-        expected_repo is not None
-        and payload_html_repo is not None
-        and expected_repo.lower() != payload_html_repo.lower()
+        expected_url_origin is not None
+        and payload_html_origin is not None
+        and expected_url_origin != payload_html_origin
     ):
-        raise AttemptProviderError("run_repository_mismatch")
+        raise AttemptProviderError("repository_host_mismatch")
 
     expected_attempt: int | None = None
     if run_attempt is not None:
@@ -779,7 +891,7 @@ def validate_offline_attempt_snapshot(
         run_obj,
         run_id=run_id,
         run_attempt=expected_attempt,
-        repository=expected_repo,
+        repository=caller_expected_repo,
         head_sha=head_sha,
         allow_string_ids=allow_string_ids,
         require_payload_run_id=True,
@@ -808,9 +920,8 @@ def validate_offline_attempt_snapshot(
         require_job_ids=require_job_ids,
         allow_string_ids=True,
     )
-    resolved_repo = membership.repository or payload_html_repo
     return AttemptSnapshot(
-        repository=resolved_repo,
+        repository=observed_payload_repo,
         run_id=resolved_run_id,
         run_attempt=resolved_attempt,
         run=run_obj,
@@ -839,8 +950,7 @@ def fetch_attempt_snapshot(
     allow_string_ids: bool = False,
 ) -> AttemptSnapshot:
     """Fetch exact Attempt metadata and its exact paginated Jobs (F06/X01/#131)."""
-    if not isinstance(repository, str) or not REPOSITORY_RE.fullmatch(repository):
-        raise AttemptProviderError("repository_invalid")
+    _validate_repository_name(repository, code="repository_invalid")
     resolved_run_id = _strict_positive_int(
         run_id, "run_id_invalid", allow_string=allow_string_ids
     )
