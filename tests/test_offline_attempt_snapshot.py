@@ -215,10 +215,21 @@ def test_offline_reconcile_rejects_pagination_completeness_and_overcount_defects
         ([_job(8401), _job("8401")], "jobs_snapshot_inconsistent"),
         # Duplicate with whitespace padding.
         ([_job(8401), _job(" 8401 ")], "jobs_snapshot_inconsistent"),
-        # Invalid Job ID types.
+        # Invalid Job ID types and non-canonical representations.
         ([_job(True)], "job_id_invalid"),
+        ([_job(False)], "job_id_invalid"),
+        ([_job(1.5)], "job_id_invalid"),
         ([_job("")], "job_id_invalid"),
         ([_job("   ")], "job_id_invalid"),
+        ([_job(0)], "job_id_invalid"),
+        ([_job("0")], "job_id_invalid"),
+        ([_job(-1)], "job_id_invalid"),
+        ([_job("-1")], "job_id_invalid"),
+        ([_job("08501")], "job_id_invalid"),
+        ([_job(8501), _job("08501")], "job_id_invalid"),
+        ([_job("example")], "job_id_invalid"),
+        ([_job("+8501")], "job_id_invalid"),
+        ([_job("\u0661\u0662\u0663")], "job_id_invalid"),
         # Invalid / missing GitHub Job status (online parity).
         ([_job(8401, status="bogus")], "jobs_payload_invalid"),
         ([_job(8401, status="")], "jobs_payload_invalid"),
@@ -397,3 +408,150 @@ def test_offline_and_online_attempt_providers_share_identical_error_codes_and_me
         == offline_dup_err.value.code
         == "jobs_snapshot_inconsistent"
     )
+
+
+def test_offline_witness_missing_attempt_id_is_rejected_even_when_expected_run_id_supplied():
+    """Review 6462201051 P2 #1: offline witness must carry its own attempt.id."""
+    j1 = _job(8101, run_id=7011, attempt=1, name="lint")
+    cap = _normalized_span_capture(
+        run_id=7011, attempt=1, run_conclusion="success", jobs=[j1]
+    )
+    valid_witness = {
+        "attempt": _attempt(run_id=7011, run_attempt=1),
+        "job_pages": [{"total_count": 1, "jobs": [j1]}],
+    }
+
+    # Control 1: valid independent offline witness passes both with and without expected run_id.
+    res_no_pin = cicd_telemetry.reconcile_attempt_witness_capture(valid_witness, cap)
+    assert res_no_pin["ok"] is True
+    assert res_no_pin["witness_snapshot"]["run_id"] == 7011
+    res_with_pin = cicd_telemetry.reconcile_attempt_witness_capture(
+        valid_witness, cap, run_id=7011
+    )
+    assert res_with_pin["ok"] is True
+    assert res_with_pin["witness_snapshot"]["run_id"] == 7011
+
+    missing_id_witness = copy.deepcopy(valid_witness)
+    missing_id_witness["attempt"].pop("id")
+
+    # Control 2: missing attempt.id without expected run_id fails closed.
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_id_invalid"):
+        cicd_telemetry.reconcile_attempt_witness_capture(missing_id_witness, cap)
+    with pytest.raises(github_attempts.AttemptProviderError, match="run_id_invalid"):
+        github_attempts.validate_offline_attempt_snapshot(missing_id_witness)
+
+    # Control 3: missing attempt.id WITH matching expected run_id still fails closed offline.
+    with pytest.raises(cicd_telemetry.TelemetryError, match="run_id_invalid"):
+        cicd_telemetry.reconcile_attempt_witness_capture(
+            missing_id_witness, cap, run_id=7011
+        )
+    with pytest.raises(github_attempts.AttemptProviderError, match="run_id_invalid"):
+        github_attempts.validate_offline_attempt_snapshot(
+            missing_id_witness, run_id=7011
+        )
+
+    # Online endpoint attribution semantics remain intact when require_payload_run_id=False.
+    online_membership = github_attempts.validate_attempt_membership(
+        missing_id_witness["attempt"],
+        run_id=7011,
+        run_attempt=1,
+        repository="dymzz/engineering-ci",
+    )
+    assert online_membership.run_id == 7011
+    assert online_membership.payload_run_id is None
+
+
+@pytest.mark.parametrize(
+    ("jobs", "expected_code"),
+    [
+        # Valid int and decimal str forms succeed individually.
+        ([_job(8501)], None),
+        ([_job("8501")], None),
+        # Canonical duplicate across int and str is rejected on both online and offline.
+        ([_job(8501), _job("8501")], "jobs_snapshot_inconsistent"),
+        # Leading zero, non-decimal, zero, negative, bool, float, signed, non-ASCII rejected.
+        ([_job(8501), _job("08501")], "job_id_invalid"),
+        ([_job("08501")], "job_id_invalid"),
+        ([_job("example")], "job_id_invalid"),
+        ([_job(-1)], "job_id_invalid"),
+        ([_job("-1")], "job_id_invalid"),
+        ([_job(0)], "job_id_invalid"),
+        ([_job("0")], "job_id_invalid"),
+        ([_job("+8501")], "job_id_invalid"),
+        ([_job("\u0661\u0662\u0663")], "job_id_invalid"),
+        ([_job(True)], "job_id_invalid"),
+        ([_job(1.0)], "job_id_invalid"),
+    ],
+)
+def test_online_and_offline_enforce_shared_positive_decimal_job_id_contract(
+    jobs, expected_code
+):
+    """Review 6462201051 P2 #2: online and offline share one positive-decimal Job ID rule."""
+    attempt_payload = _attempt(run_id=7004, run_attempt=2)
+    page = {"total_count": len(jobs), "jobs": jobs}
+
+    def api_get(path: str):
+        if path.endswith("/jobs?per_page=100&page=1"):
+            return page
+        return attempt_payload
+
+    if expected_code is None:
+        online_jobs = github_attempts.fetch_attempt_jobs(
+            api_get,
+            "repos/dymzz/engineering-ci/actions/runs/7004/attempts/2/jobs",
+            run_id=7004,
+            run_attempt=2,
+            head_sha=HEAD,
+        )
+        offline_snap = github_attempts.validate_offline_attempt_snapshot(
+            {"attempt": attempt_payload, "job_pages": [page]},
+            repository="dymzz/engineering-ci",
+            run_id=7004,
+            run_attempt=2,
+            head_sha=HEAD,
+        )
+        assert online_jobs.completeness == offline_snap.completeness == "complete"
+        assert (
+            online_jobs.membership_status
+            == offline_snap.membership_status
+            == "complete"
+        )
+        # Shared helper parity with cicd_telemetry._canonical_job_id.
+        expected_canonical = str(jobs[0]["id"]).strip()
+        assert (
+            github_attempts.canonical_job_id(jobs[0]["id"])
+            == cicd_telemetry._canonical_job_id(jobs[0]["id"])
+            == expected_canonical
+        )
+    else:
+        with pytest.raises(github_attempts.AttemptProviderError) as online_jobs_err:
+            github_attempts.fetch_attempt_jobs(
+                api_get,
+                "repos/dymzz/engineering-ci/actions/runs/7004/attempts/2/jobs",
+                run_id=7004,
+                run_attempt=2,
+                head_sha=HEAD,
+            )
+        with pytest.raises(github_attempts.AttemptProviderError) as online_unpinned_err:
+            github_attempts.fetch_attempt_jobs(
+                api_get,
+                "repos/dymzz/engineering-ci/actions/runs/7004/attempts/2/jobs",
+            )
+        with pytest.raises(github_attempts.AttemptProviderError) as offline_err:
+            github_attempts.validate_offline_attempt_snapshot(
+                {"attempt": attempt_payload, "job_pages": [page]},
+                repository="dymzz/engineering-ci",
+                run_id=7004,
+                run_attempt=2,
+                head_sha=HEAD,
+            )
+        assert (
+            online_jobs_err.value.code
+            == online_unpinned_err.value.code
+            == offline_err.value.code
+            == expected_code
+        )
+        if expected_code == "job_id_invalid":
+            bad_id = jobs[-1]["id"]
+            assert github_attempts.canonical_job_id(bad_id) is None
+            assert cicd_telemetry._canonical_job_id(bad_id) is None

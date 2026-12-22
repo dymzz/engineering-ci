@@ -108,15 +108,32 @@ def _extract_repo_from_url(url: object) -> str | None:
     return match.group(1) if match else None
 
 
+def canonical_job_id(value: object) -> str | None:
+    """Return canonical positive ASCII decimal GitHub Job ID text, or ``None``.
+
+    Accepts strict positive ``int`` (excluding ``bool``) and non-leading-zero
+    ASCII decimal strings so ``8501`` and ``"8501"`` share the canonical
+    identity ``"8501"``. Rejects ``bool``, ``float``, ``0``, negative values,
+    leading zeros (e.g. ``"08501"``), signed strings, non-ASCII digits, and
+    non-decimal strings (e.g. ``"example"``).
+    """
+    if type(value) is int:
+        return str(value) if value >= 1 else None
+    if type(value) is str:
+        text = value.strip()
+        if not text or not text.isascii() or not text.isdigit() or text.startswith("0"):
+            return None
+        return text
+    return None
+
+
 def _canonical_job_id(raw_job_id: object, *, require_job_id: bool) -> str | None:
     if raw_job_id is None:
         if require_job_id:
             raise AttemptProviderError("job_id_missing")
         return None
-    if isinstance(raw_job_id, bool) or not isinstance(raw_job_id, (int, str)):
-        raise AttemptProviderError("job_id_invalid")
-    job_id_text = str(raw_job_id).strip()
-    if not job_id_text:
+    job_id_text = canonical_job_id(raw_job_id)
+    if job_id_text is None:
         raise AttemptProviderError("job_id_invalid")
     return job_id_text
 
@@ -340,6 +357,7 @@ def validate_attempt_membership(
     head_sha: str | None = None,
     allow_string_ids: bool = False,
     allow_opaque_run_id: bool = False,
+    require_payload_run_id: bool = False,
     attempt_field: str = "run_attempt",
     run_id_field: str = "id",
 ) -> AttemptMembership:
@@ -383,7 +401,7 @@ def validate_attempt_membership(
         payload_run_id = raw_run_id
     else:
         if raw_run_id is None:
-            if expected_run is None:
+            if require_payload_run_id or expected_run is None:
                 raise AttemptProviderError("run_id_invalid")
             observed_run = expected_run
         else:
@@ -764,6 +782,7 @@ def validate_offline_attempt_snapshot(
         repository=expected_repo,
         head_sha=head_sha,
         allow_string_ids=allow_string_ids,
+        require_payload_run_id=True,
     )
     assert type(membership.run_id) is int
     resolved_run_id = membership.run_id

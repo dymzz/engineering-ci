@@ -807,18 +807,7 @@ def _otlp_scope():
 
 def _canonical_job_id(value):
     """Decimal GitHub Job ID text. 129 and "129" are the same ID."""
-    if type(value) is int:
-        text = str(value)
-    elif type(value) is str:
-        text = value.strip()
-    else:
-        return None
-    if not text.isdigit() or text.startswith("0"):
-        return None
-    number = int(text)
-    if number < 1:
-        return None
-    return str(number)
+    return github_attempts.canonical_job_id(value)
 
 
 def reconcile_expected_trace(
