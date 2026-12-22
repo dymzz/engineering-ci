@@ -55,6 +55,7 @@ include = [
     "src/engineering_ci/configuration/selection.py",
     "src/engineering_ci/configuration/wire.py",
     "src/engineering_ci/dependency/contract.py",
+    "src/engineering_ci/evidence",
     "src/engineering_ci/hygiene.py",
     "src/engineering_ci/identity/wire.py",
     "src/engineering_ci/identity/wire_types",

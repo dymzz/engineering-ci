@@ -19,32 +19,32 @@ class PlanExecution:
     async def enforce(self) -> None:
         """Fail on a non-passed Report, preserving this result's artifacts."""
         from engineering_ci import execution
+        from engineering_ci.evidence import report as evidence_report
 
+        raw_report = await self.report()
         try:
-            report = json.loads(await self.report())
-        except ValueError:
-            raise RuntimeError("plan_result_invalid") from None
-        if (
-            not isinstance(report, dict)
-            or report.get("kind") != execution.REPORT_KIND
-            or type(report.get("schema_version")) is not int
-            or report["schema_version"] != execution.SCHEMA_VERSION
-        ):
-            raise RuntimeError("plan_result_invalid")
+            view = evidence_report.validate_report_exit_projection(
+                raw_report,
+                expected_kind=execution.REPORT_KIND,
+                expected_schema_version=execution.SCHEMA_VERSION,
+            )
+        except evidence_report.ReportValidationError as error:
+            raise RuntimeError(error.code) from None
+        raw_exit = await self.artifacts.file("exit-code.txt").contents()
         try:
-            original_exit = int(await self.artifacts.file("exit-code.txt").contents())
-        except ValueError:
-            raise RuntimeError("plan_result_exit_invalid") from None
-        if (
-            type(report.get("exit_code")) is not int
-            or report["exit_code"] != original_exit
-            or report.get("status") != "passed"
-            or original_exit != 0
-        ):
+            view = evidence_report.validate_report_exit_projection(
+                view.report,
+                raw_exit,
+                expected_kind=execution.REPORT_KIND,
+                expected_schema_version=execution.SCHEMA_VERSION,
+            )
+        except evidence_report.ReportValidationError as error:
+            raise RuntimeError(error.code) from None
+        if not view.passed:
             raise RuntimeError(
-                f"Plan {report.get('status', 'unknown')}: "
-                f"{report.get('reason') or 'nonzero_or_inconsistent_exit'} "
-                f"(exit {original_exit})"
+                f"Plan {view.status}: "
+                f"{view.reason or 'nonzero_or_inconsistent_exit'} "
+                f"(exit {view.observed_exit_code})"
             )
 
 

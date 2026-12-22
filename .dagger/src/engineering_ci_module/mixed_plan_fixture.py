@@ -70,18 +70,22 @@ async def observe(module, plan, source):
 
     def command(*args, **kwargs):
         started = time.time_ns()
-        completed, argv = original_command(*args, **kwargs)
+        completed, argv, execution_started, spawn_error = original_command(
+            *args, **kwargs
+        )
         commands.append(
             {
                 "argv": argv,
                 "started_at_unix_ns": started,
                 "finished_at_unix_ns": time.time_ns(),
-                "exit_code": completed.returncode,
+                "execution_started": execution_started,
+                "spawn_error": spawn_error,
+                "exit_code": completed.returncode if execution_started else None,
                 "stdout": completed.stdout,
                 "stderr": completed.stderr,
             }
         )
-        return completed, argv
+        return completed, argv, execution_started, spawn_error
 
     def check(*args, **kwargs):
         started = time.time_ns()
