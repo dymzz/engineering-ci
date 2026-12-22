@@ -5175,6 +5175,7 @@ def test_r3_1_r4_2_dagger_no_work_verification_and_overlay_delivered_target_bind
         async def exists(
             self, path, *, expected_type=None, do_not_follow_symlinks=False
         ):
+            assert isinstance(do_not_follow_symlinks, bool)
             cur_files, cur_dirs = self._materialize()
             if expected_type == _FakeExistsType.REGULAR_TYPE:
                 return path in cur_files
