@@ -1,0 +1,90 @@
+2026/12/08 17:31:53 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+▼ connect
+17:32:09 WRN failed to get stable ID, defaulting to random value error="failed to rename stable ID temp file: rename C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id1778948325 C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id: The process cannot access the file because it is being used by another process."
+
+▼ exec docker start dagger-engine-v1.0.0-beta.16
+dagger-engine-v1.0.0-beta.16
+
+▼ exec docker ps -a --format {{.Names}}
+docker-socket-proxy
+dagger-engine-v1.0.0-beta.16
+
+▼ connecting to engine
+17:32:09 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+
+▼ withExec uv sync --locked --refresh --python 3.14
+Using CPython 3.14.8 interpreter at: /usr/local/bin/python3.14
+Creating virtual environment at: .venv
+Resolved 26 packages in 15ms
+   Building engineering-ci @ file:///workspace
+warning: `build_system.requires = ["uv-build>=0.12.23,<0.13.0"]` does not contain the current uv version 0.13.0
+      Built engineering-ci @ file:///workspace
+Prepared 22 packages in 201ms
+Installed 22 packages in 337ms
+ + attrs==26.1.0
+ + coverage==7.16.2
+ + engineering-ci==0.7.0 (from file:///workspace)
+ + grpcio==1.85.1
+ + hypothesis==6.170.28
+ + iniconfig==2.3.1
+ + jsonschema==4.26.0
+ + jsonschema-specifications==2025.9.1
+ + lefthook==2.2.2
+ + opentelemetry-proto==1.45.2
+ + packaging==26.3
+ + pluggy==1.6.0
+ + protobuf==7.36.2
+ + pygments==2.21.0
+ + pytest==9.0.3
+ + pytest-cov==7.0.0
+ + pytest-reportlog==1.0.0
+ + referencing==0.37.0
+ + rpds-py==2026.9.1
+ + ruff==0.16.10
+ + sortedcontainers==2.4.0
+ + typing-extensions==4.16.0
+
+▼ withExec uvx --from 'pyright[nodejs]==1.1.414' --with nodejs-wheel==24.19.0 pyright --outputjson --project pyproject.toml --pythonpath /workspace/.venv/bin/python (expect: ANY)
+{
+    "version": "1.1.414",
+    "time": "1796722346639",
+    "generalDiagnostics": [
+        {
+            "file": "/workspace/src/engineering_ci/native_producer.py",
+            "severity": "error",
+            "message": "Type \"Literal['s']\" is not assignable to declared type \"int\"\n  \"Literal['s']\" is not assignable to \"int\"",
+            "range": {
+                "start": {
+                    "line": 314,
+                    "character": 21
+                },
+                "end": {
+                    "line": 314,
+                    "character": 24
+                }
+            },
+            "rule": "reportAssignmentType"
+        }
+    ],
+    "summary": {
+        "filesAnalyzed": 17,
+        "errorCount": 1,
+        "warningCount": 0,
+        "informationCount": 0,
+        "timeInSec": 3.675
+    }
+}
+
+
+▼ dag://?check=pyright-contracts
+{"exit_code": 1, "finding_count": 1, "findings": [{"line": 315, "message": "Type \"Literal['s']\" is not assignable to declared type \"int\"\n  \"Literal['s']\" is not assignable to \"int\"", "path": "/workspace/src/engineering_ci/native_producer.py", "rule": "reportAssignmentType", "severity": "error"}], "kind": "static_same_run_evidence", "limitations": [], "native_json_available": true, "native_summary": {"errorCount": 1, "filesAnalyzed": 17, "informationCount": 0, "timeInSec": 3.675, "warningCount": 0}, "native_truncated": false, "observed_version": "1.1.414", "omitted_findings": 0, "outcome": "findings", "pinned_version": "1.1.414", "policy": {"config": "pyproject.toml", "level": "", "python_path": "/workspace/.venv/bin/python", "python_version": "", "scan_path": ""}, "reason": "type_errors_reported", "schema_version": 1, "stderr": "", "tool": "pyright"}
+ERROR [dagger.mod]: Unhandled exception while executing function
+Traceback (most recent call last):
+  File "/src/xxh3:93721d02423932e4/.dagger/sdk/src/dagger/mod/_module.py", line 462, in call
+    result = await cast(typing.Awaitable[R], result)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/src/xxh3:93721d02423932e4/.dagger/src/engineering_ci_module/main.py", line 657, in pyright_contracts
+    raise RuntimeError(static.findings_summary(report))
+RuntimeError: pyright 1.1.414 exit 1 (findings): type_errors_reported
+- /workspace/src/engineering_ci/native_producer.py:315 [reportAssignmentType] Type "Literal['s']" is not assignable to declared type "int"
+  "Literal['s']" is not assignable to "int"

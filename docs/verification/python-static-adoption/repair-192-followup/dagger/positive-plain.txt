@@ -1,0 +1,182 @@
+2026/12/08 15:23:53 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+1   : Load check filters
+1   : Load check filters DONE [22.8s]
+
+1   : connect
+1   : [0.0s] | 15:24:16 WRN failed to get stable ID, defaulting to random value error="failed to rename stable ID temp file: rename C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id2310115392 C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id: The process cannot access the file because it is being used by another process."
+1   : [1.3s] | cloud url=https://dagger.cloud/traces/setup
+2   : ┆ starting engine
+3   : ┆ ┆ create container
+4   : ┆ ┆ ┆ exec docker start dagger-engine-v1.0.0-beta.16
+4   : ┆ ┆ ┆ [0.1s] | dagger-engine-v1.0.0-beta.16
+4   : ┆ ┆ ┆ exec docker start dagger-engine-v1.0.0-beta.16 DONE [0.1s]
+3   : ┆ ┆ create container DONE [0.3s]
+2   : ┆ starting engine DONE [0.3s]
+5   : ┆ connecting to engine
+2   : ┆ starting engine
+3   : ┆ ┆ create container
+6   : ┆ ┆ ┆ exec docker ps -a --format {{.Names}}
+6   : ┆ ┆ ┆ [0.1s] | docker-socket-proxy
+6   : ┆ ┆ ┆ [0.1s] | dagger-engine-v1.0.0-beta.16
+6   : ┆ ┆ ┆ exec docker ps -a --format {{.Names}} DONE [0.1s]
+5   : ┆ connecting to engine
+5   : ┆ [0.2s] | 15:24:18 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+5   : ┆ connecting to engine DONE [0.2s]
+7   : ┆ starting session
+7   : ┆ starting session DONE [0.2s]
+1   : connect DONE [1.9s]
+
+8   : Workspace.artifacts: Artifacts!
+9   : ┆ load module: engineering-ci
+9   : ┆ load module: engineering-ci DONE [2.4s]
+8   : Workspace.artifacts DONE [2.5s]
+
+10  : Artifacts.dimensionDefinitions: [ArtifactDimension!]!
+10  : Artifacts.dimensionDefinitions DONE [0.0s]
+
+11  : Missing.kind: ArtifactDimensionKind!
+11  : Missing.kind DONE [0.0s]
+
+12  : Missing.collectionType: String
+12  : Missing.collectionType DONE [0.0s]
+
+13  : Missing.kind: ArtifactDimensionKind!
+13  : Missing.kind DONE [0.0s]
+
+14  : Missing.collectionType: String
+14  : Missing.collectionType DONE [0.0s]
+
+15  : Missing.kind: ArtifactDimensionKind!
+15  : Missing.kind DONE [0.0s]
+
+16  : Missing.collectionType: String
+16  : Missing.collectionType DONE [0.0s]
+
+17  : Missing.kind: ArtifactDimensionKind!
+17  : Missing.kind DONE [0.0s]
+
+18  : Missing.collectionType: String
+18  : Missing.collectionType DONE [0.0s]
+
+19  : Artifacts.values(failFast: false): [ArtifactResult!]!
+20  : ┆ dag://?check=pyright-contracts
+21  : ┆ Artifact.value(arguments: "{}"): Node!
+22  : ┆ ┆ EngineeringCi.pyrightContracts(
+22  : ┆ ┆ ┆ source: Workspace.directory(
+22  : ┆ ┆ ┆ ┆ path: "/"
+22  : ┆ ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"]
+22  : ┆ ┆ ┆ ): Directory!
+22  : ┆ ┆ ): Check!
+22  : ┆ ┆ EngineeringCi.pyrightContracts DONE [0.0s]
+21  : ┆ Artifact.value DONE [5.1s]
+23  : ┆ directory: Directory!
+23  : ┆ directory CACHED [0.0s]
+24  : ┆ Directory.withDirectory(
+24  : ┆ ┆ path: "/"
+24  : ┆ ┆ source: Workspace.directory(
+24  : ┆ ┆ ┆ path: "/"
+24  : ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"]
+24  : ┆ ┆ ): Directory!
+24  : ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache"]
+24  : ┆ ): Directory!
+25  : ┆ container(platform: "linux/amd64"): Container!
+25  : ┆ container CACHED [0.0s]
+26  : ┆ Container.from(address: "ghcr.io/astral-sh/uv:python3.14-trixie-slim"): Container!
+26  : ┆ Container.from DONE [0.0s]
+27  : ┆ withExec apt-get update -qq
+27  : ┆ Container.withExec CACHED [0.0s]
+28  : ┆ withExec apt-get install -y -qq --no-install-recommends libatomic1
+28  : ┆ Container.withExec CACHED [0.0s]
+29  : ┆ withEnvVariable UV_NO_MANAGED_PYTHON=1
+29  : ┆ Container.withEnvVariable CACHED [0.0s]
+30  : ┆ withEnvVariable UV_PYTHON_DOWNLOADS=0
+30  : ┆ Container.withEnvVariable CACHED [0.0s]
+31  : ┆ Container.withMountedCache(
+31  : ┆ ┆ path: "/root/.cache/uv"
+31  : ┆ ┆ cache: cacheVolume(key: "engineering-ci-uv-python3.14", namespace: "mod(engineering-ci.)"): CacheVolume!
+31  : ┆ ): Container!
+31  : ┆ Container.withMountedCache CACHED [0.0s]
+32  : ┆ withEnvVariable UV_LINK_MODE=copy
+32  : ┆ Container.withEnvVariable CACHED [0.0s]
+33  : ┆ Container.withDirectory(
+33  : ┆ ┆ path: "/workspace"
+33  : ┆ ┆ source: Directory.withDirectory(
+33  : ┆ ┆ ┆ path: "/"
+33  : ┆ ┆ ┆ source: Workspace.directory(
+33  : ┆ ┆ ┆ ┆ path: "/"
+33  : ┆ ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"]
+33  : ┆ ┆ ┆ ): Directory!
+33  : ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache"]
+33  : ┆ ┆ ): Directory!
+33  : ┆ ): Container!
+24  : ┆ Directory.withDirectory DONE [0.2s]
+33  : ┆ Container.withDirectory DONE [0.5s]
+34  : ┆ withWorkdir /workspace
+34  : ┆ Container.withWorkdir DONE [0.0s]
+35  : ┆ withExec uv sync --locked --refresh --python 3.14
+36  : ┆ withExec uvx --from 'pyright[nodejs]==1.1.414' --with nodejs-wheel==24.19.0 pyright --outputjson --project pyproject.toml --pythonpath /workspace/.venv/bin/python (expect: ANY)
+37  : ┆ Container.stdout: String!
+35  : ┆ withExec uv sync --locked --refresh --python 3.14
+35  : ┆ [0.8s] | Using CPython 3.14.8 interpreter at: /usr/local/bin/python3.14
+35  : ┆ [0.8s] | Creating virtual environment at: .venv
+35  : ┆ [0.8s] | Resolved 26 packages in 16ms
+35  : ┆ [0.8s] |    Building engineering-ci @ file:///workspace
+35  : ┆ [0.8s] | warning: `build_system.requires = ["uv-build>=0.12.23,<0.13.0"]` does not contain the current uv version 0.13.0
+35  : ┆ [0.9s] |       Built engineering-ci @ file:///workspace
+35  : ┆ [1.7s] | Prepared 22 packages in 901ms
+35  : ┆ Container.withExec DONE [2.3s]
+35  : ┆ [2.2s] | Installed 22 packages in 490ms
+35  : ┆ [2.2s] |  + attrs==26.1.0
+35  : ┆ [2.2s] |  + coverage==7.16.2
+35  : ┆ [2.2s] |  + engineering-ci==0.7.0 (from file:///workspace)
+35  : ┆ [2.2s] |  + grpcio==1.85.1
+35  : ┆ [2.2s] |  + hypothesis==6.170.28
+35  : ┆ [2.2s] |  + iniconfig==2.3.1
+35  : ┆ [2.2s] |  + jsonschema==4.26.0
+35  : ┆ [2.2s] |  + jsonschema-specifications==2025.9.1
+35  : ┆ [2.2s] |  + lefthook==2.2.2
+35  : ┆ [2.2s] |  + opentelemetry-proto==1.45.2
+35  : ┆ [2.2s] |  + packaging==26.3
+35  : ┆ [2.2s] |  + pluggy==1.6.0
+35  : ┆ [2.2s] |  + protobuf==7.36.2
+35  : ┆ [2.2s] |  + pygments==2.21.0
+35  : ┆ [2.2s] |  + pytest==9.0.3
+35  : ┆ [2.2s] |  + pytest-cov==7.0.0
+35  : ┆ [2.2s] |  + pytest-reportlog==1.0.0
+35  : ┆ [2.2s] |  + referencing==0.37.0
+35  : ┆ [2.2s] |  + rpds-py==2026.9.1
+35  : ┆ [2.2s] |  + ruff==0.16.10
+35  : ┆ [2.2s] |  + sortedcontainers==2.4.0
+35  : ┆ [2.2s] |  + typing-extensions==4.16.0
+36  : ┆ withExec uvx --from 'pyright[nodejs]==1.1.414' --with nodejs-wheel==24.19.0 pyright --outputjson --project pyproject.toml --pythonpath /workspace/.venv/bin/python (expect: ANY)
+36  : ┆ [13.3s] | {
+36  : ┆ [13.3s] |     "version": "1.1.414",
+36  : ┆ [13.3s] |     "time": "1796714682281",
+36  : ┆ [13.3s] |     "generalDiagnostics": [],
+36  : ┆ [13.3s] |     "summary": {
+36  : ┆ [13.3s] |         "filesAnalyzed": 17,
+36  : ┆ [13.3s] |         "errorCount": 0,
+36  : ┆ [13.3s] |         "warningCount": 0,
+36  : ┆ [13.3s] |         "informationCount": 0,
+36  : ┆ [13.3s] |         "timeInSec": 4.388
+36  : ┆ [13.3s] |     }
+36  : ┆ [13.3s] | }
+36  : ┆ [13.3s] |
+36  : ┆ Container.withExec DONE [13.6s]
+37  : ┆ Container.stdout DONE [0.0s, waited on uvx --from pyright[nodejs]==1.1.414 --with node…]
+38  : ┆ Container.stderr: String!
+38  : ┆ Container.stderr DONE [0.0s]
+39  : ┆ Container.exitCode: Int!
+39  : ┆ Container.exitCode DONE [0.0s]
+20  : ┆ dag://?check=pyright-contracts
+20  : ┆ [21.5s] | {"exit_code": 0, "finding_count": 0, "findings": [], "kind": "static_same_run_evidence", "limitations": [], "native_json_available": true, "native_summary": {"errorCount": 0, "filesAnalyzed": 17, "informationCount": 0, "timeInSec": 4.388, "warningCount": 0}, "native_truncated": false, "observed_version": "1.1.414", "omitted_findings": 0, "outcome": "clean", "pinned_version": "1.1.414", "policy": {"config": "pyproject.toml", "level": "", "python_path": "/workspace/.venv/bin/python", "python_version": "", "scan_path": ""}, "reason": "no_type_errors", "schema_version": 1, "stderr": "", "tool": "pyright"}
+20  : ┆ dag://?check=pyright-contracts DONE [21.9s]
+19  : Artifacts.values DONE [21.9s]
+
+40  : Missing.value: Node
+40  : Missing.value DONE [0.0s]
+
+41  : Artifact.uri: String!
+41  : Artifact.uri DONE [0.0s]
+
+exit=0

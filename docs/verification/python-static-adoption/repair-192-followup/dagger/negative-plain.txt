@@ -1,0 +1,184 @@
+2026/12/08 15:46:48 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+1   : Load check filters
+1   : Load check filters DONE [22.6s]
+
+1   : connect
+1   : [0.0s] | 15:47:11 WRN failed to get stable ID, defaulting to random value error="failed to rename stable ID temp file: rename C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id3999087264 C:\\Users\\Aurola\\AppData\\Local\\dagger\\stable_client_id: The process cannot access the file because it is being used by another process."
+1   : [0.1s] | cloud url=https://dagger.cloud/traces/setup
+2   : ┆ starting engine
+3   : ┆ ┆ create container
+4   : ┆ ┆ ┆ exec docker start dagger-engine-v1.0.0-beta.16
+4   : ┆ ┆ ┆ [0.1s] | dagger-engine-v1.0.0-beta.16
+4   : ┆ ┆ ┆ exec docker start dagger-engine-v1.0.0-beta.16 DONE [0.1s]
+5   : ┆ ┆ ┆ exec docker ps -a --format {{.Names}}
+6   : ┆ connecting to engine
+2   : ┆ starting engine
+3   : ┆ ┆ create container
+5   : ┆ ┆ ┆ exec docker ps -a --format {{.Names}}
+5   : ┆ ┆ ┆ [0.1s] | docker-socket-proxy
+5   : ┆ ┆ ┆ [0.1s] | dagger-engine-v1.0.0-beta.16
+5   : ┆ ┆ ┆ exec docker ps -a --format {{.Names}} DONE [0.1s]
+3   : ┆ ┆ create container DONE [0.3s]
+2   : ┆ starting engine DONE [0.3s]
+6   : ┆ connecting to engine DONE [0.2s]
+7   : ┆ starting session
+6   : ┆ connecting to engine DONE [0.2s]
+6   : ┆ [0.2s] | 15:47:12 INF connected name=2b6dab109e71 client-version=v1.0.0-beta.16 server-version=v1.0.0-beta.16+2d95ef98
+7   : ┆ starting session DONE [0.3s]
+1   : connect DONE [0.9s]
+
+8   : Workspace.artifacts: Artifacts!
+9   : ┆ load module: engineering-ci
+9   : ┆ load module: engineering-ci DONE [0.6s]
+8   : Workspace.artifacts DONE [0.6s]
+
+10  : Artifacts.values(failFast: false): [ArtifactResult!]!
+11  : ┆ dag://?check=pyright-contracts
+12  : ┆ Artifact.value(arguments: "{}"): Node!
+13  : ┆ ┆ EngineeringCi.pyrightContracts(
+13  : ┆ ┆ ┆ source: Workspace.directory(
+13  : ┆ ┆ ┆ ┆ path: "/"
+13  : ┆ ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"]
+13  : ┆ ┆ ┆ ): Directory!
+13  : ┆ ┆ ): Check!
+13  : ┆ ┆ EngineeringCi.pyrightContracts DONE [0.0s]
+12  : ┆ Artifact.value DONE [7.2s]
+14  : ┆ directory: Directory!
+14  : ┆ directory CACHED [0.0s]
+15  : ┆ Directory.withDirectory(
+15  : ┆ ┆ path: "/"
+15  : ┆ ┆ source: Workspace.directory(
+15  : ┆ ┆ ┆ path: "/"
+15  : ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"]
+15  : ┆ ┆ ): Directory!
+15  : ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache"]
+15  : ┆ ): Directory!
+16  : ┆ container(platform: "linux/amd64"): Container!
+16  : ┆ container CACHED [0.0s]
+17  : ┆ Container.from(address: "ghcr.io/astral-sh/uv:python3.14-trixie-slim"): Container!
+17  : ┆ Container.from DONE [0.0s]
+18  : ┆ withExec apt-get update -qq
+18  : ┆ Container.withExec CACHED [0.0s]
+19  : ┆ withExec apt-get install -y -qq --no-install-recommends libatomic1
+19  : ┆ Container.withExec CACHED [0.0s]
+20  : ┆ withEnvVariable UV_NO_MANAGED_PYTHON=1
+20  : ┆ Container.withEnvVariable CACHED [0.0s]
+21  : ┆ withEnvVariable UV_PYTHON_DOWNLOADS=0
+21  : ┆ Container.withEnvVariable CACHED [0.0s]
+22  : ┆ Container.withMountedCache(
+22  : ┆ ┆ path: "/root/.cache/uv"
+22  : ┆ ┆ cache: cacheVolume(key: "engineering-ci-uv-python3.14", namespace: "mod(engineering-ci.)"): CacheVolume!
+22  : ┆ ): Container!
+22  : ┆ Container.withMountedCache CACHED [0.0s]
+23  : ┆ withEnvVariable UV_LINK_MODE=copy
+23  : ┆ Container.withEnvVariable CACHED [0.0s]
+24  : ┆ Container.withDirectory(
+24  : ┆ ┆ path: "/workspace"
+24  : ┆ ┆ source: Directory.withDirectory(
+24  : ┆ ┆ ┆ path: "/"
+24  : ┆ ┆ ┆ source: Workspace.directory(
+24  : ┆ ┆ ┆ ┆ path: "/"
+24  : ┆ ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache", ".env", ".env.*", ".secrets", ".aws", ".ssh", ".docker", "**/*.local.toml", ".pytest_cache", "**/.pytest_cache", ".mypy_cache", "**/.mypy_cache", ".pyright", "**/.pyright", ".tach", "**/.tach", ".lycheecache", "**/.lycheecache", ".DS_Store", "Thumbs.db", ".test-tools", "**/.test-tools", ".test-deps", "**/.test-deps", ".tmp", "**/.tmp", ".log", "**/.log", ".work", "**/.work", ".tools", "**/.tools", ".weaver-74-probe", "**/.weaver-74-probe", ".artifacts", "**/.artifacts", "dist", "build", "*.egg-info", "**/*.egg-info", "htmlcov", ".coverage*", "core-junit.xml", "core-coverage.xml", "core-coverage.json", ".codex", ".claude", ".agents", ".idea", ".vscode", "get_vesryn-log_docs.ps1", "guides", "design", "docs/**/*.md", "AGENTS.md", ".dagger/AGENTS.md", ".agent", "scripts/*.md"]
+24  : ┆ ┆ ┆ ): Directory!
+24  : ┆ ┆ ┆ exclude: [".git", ".venv", "**/.venv", "__pycache__", "**/__pycache__", ".ruff_cache", "**/.ruff_cache"]
+24  : ┆ ┆ ): Directory!
+24  : ┆ ): Container!
+15  : ┆ Directory.withDirectory DONE [0.3s]
+24  : ┆ Container.withDirectory DONE [0.5s]
+25  : ┆ withWorkdir /workspace
+25  : ┆ Container.withWorkdir DONE [0.0s]
+26  : ┆ withExec uv sync --locked --refresh --python 3.14
+26  : ┆ Container.withExec DONE [0.0s]
+27  : ┆ withExec uvx --from 'pyright[nodejs]==1.1.414' --with nodejs-wheel==24.19.0 pyright --outputjson --project pyproject.toml --pythonpath /workspace/.venv/bin/python (expect: ANY)
+27  : ┆ Container.withExec DONE [0.0s]
+28  : ┆ Container.stdout: String!
+26  : ┆ Container.withExec DONE [1.0s]
+26  : ┆ [0.7s] | Using CPython 3.14.8 interpreter at: /usr/local/bin/python3.14
+26  : ┆ [0.7s] | Creating virtual environment at: .venv
+26  : ┆ [0.7s] | Resolved 26 packages in 15ms
+26  : ┆ [0.7s] |    Building engineering-ci @ file:///workspace
+26  : ┆ [0.8s] | warning: `build_system.requires = ["uv-build>=0.12.23,<0.13.0"]` does not contain the current uv version 0.13.0
+26  : ┆ [0.8s] |       Built engineering-ci @ file:///workspace
+26  : ┆ [1.2s] | Prepared 22 packages in 435ms
+26  : ┆ [1.9s] | Installed 22 packages in 751ms
+26  : ┆ [1.9s] |  + attrs==26.1.0
+26  : ┆ [1.9s] |  + coverage==7.16.2
+26  : ┆ [1.9s] |  + engineering-ci==0.7.0 (from file:///workspace)
+26  : ┆ [1.9s] |  + grpcio==1.85.1
+26  : ┆ [1.9s] |  + hypothesis==6.170.28
+26  : ┆ [1.9s] |  + iniconfig==2.3.1
+26  : ┆ [1.9s] |  + jsonschema==4.26.0
+26  : ┆ [1.9s] |  + jsonschema-specifications==2025.9.1
+26  : ┆ [1.9s] |  + lefthook==2.2.2
+26  : ┆ [1.9s] |  + opentelemetry-proto==1.45.2
+26  : ┆ [1.9s] |  + packaging==26.3
+26  : ┆ [1.9s] |  + pluggy==1.6.0
+26  : ┆ [1.9s] |  + protobuf==7.36.2
+26  : ┆ [1.9s] |  + pygments==2.21.0
+26  : ┆ [1.9s] |  + pytest==9.0.3
+26  : ┆ [1.9s] |  + pytest-cov==7.0.0
+26  : ┆ [1.9s] |  + pytest-reportlog==1.0.0
+26  : ┆ [1.9s] |  + referencing==0.37.0
+26  : ┆ [1.9s] |  + rpds-py==2026.9.1
+26  : ┆ [1.9s] |  + ruff==0.16.10
+26  : ┆ [1.9s] |  + sortedcontainers==2.4.0
+26  : ┆ [1.9s] |  + typing-extensions==4.16.0
+27  : ┆ Container.withExec DONE [10.5s]
+27  : ┆ [10.3s] | {
+27  : ┆ [10.3s] |     "version": "1.1.414",
+27  : ┆ [10.3s] |     "time": "1796716053804",
+27  : ┆ [10.3s] |     "generalDiagnostics": [
+27  : ┆ [10.3s] |         {
+27  : ┆ [10.3s] |             "file": "/workspace/src/engineering_ci/native_producer.py",
+27  : ┆ [10.3s] |             "severity": "error",
+27  : ┆ [10.3s] |             "message": "Type \"Literal['s']\" is not assignable to declared type \"int\"\n  \"Literal['s']\" is not assignable to \"int\"",
+27  : ┆ [10.3s] |             "range": {
+27  : ┆ [10.3s] |                 "start": {
+27  : ┆ [10.3s] |                     "line": 314,
+27  : ┆ [10.3s] |                     "character": 21
+27  : ┆ [10.3s] |                 },
+27  : ┆ [10.3s] |                 "end": {
+27  : ┆ [10.3s] |                     "line": 314,
+27  : ┆ [10.3s] |                     "character": 24
+27  : ┆ [10.3s] |                 }
+27  : ┆ [10.3s] |             },
+27  : ┆ [10.3s] |             "rule": "reportAssignmentType"
+27  : ┆ [10.3s] |         }
+27  : ┆ [10.3s] |     ],
+27  : ┆ [10.3s] |     "summary": {
+27  : ┆ [10.3s] |         "filesAnalyzed": 17,
+27  : ┆ [10.3s] |         "errorCount": 1,
+27  : ┆ [10.3s] |         "warningCount": 0,
+27  : ┆ [10.3s] |         "informationCount": 0,
+27  : ┆ [10.3s] |         "timeInSec": 4.062
+27  : ┆ [10.3s] |     }
+27  : ┆ [10.3s] | }
+27  : ┆ [10.3s] |
+28  : ┆ Container.stdout DONE [0.0s, waited on uvx --from pyright[nodejs]==1.1.414 --with node…]
+29  : ┆ Container.stderr: String!
+29  : ┆ Container.stderr DONE [0.0s]
+30  : ┆ Container.exitCode: Int!
+30  : ┆ Container.exitCode DONE [0.0s]
+11  : ┆ dag://?check=pyright-contracts
+11  : ┆ [20.7s] | {"exit_code": 1, "finding_count": 1, "findings": [{"line": 315, "message": "Type \"Literal['s']\" is not assignable to declared type \"int\"\n  \"Literal['s']\" is not assignable to \"int\"", "path": "/workspace/src/engineering_ci/native_producer.py", "rule": "reportAssignmentType", "severity": "error"}], "kind": "static_same_run_evidence", "limitations": [], "native_json_available": true, "native_summary": {"errorCount": 1, "filesAnalyzed": 17, "informationCount": 0, "timeInSec": 4.062, "warningCount": 0}, "native_truncated": false, "observed_version": "1.1.414", "omitted_findings": 0, "outcome": "findings", "pinned_version": "1.1.414", "policy": {"config": "pyproject.toml", "level": "", "python_path": "/workspace/.venv/bin/python", "python_version": "", "scan_path": ""}, "reason": "type_errors_reported", "schema_version": 1, "stderr": "", "tool": "pyright"}
+11  : ┆ [20.7s] | ERROR [dagger.mod]: Unhandled exception while executing function
+11  : ┆ [20.7s] | Traceback (most recent call last):
+11  : ┆ [20.7s] |   File "/src/xxh3:7cfac239eceef8bd/.dagger/sdk/src/dagger/mod/_module.py", line 462, in call
+11  : ┆ [20.7s] |     result = await cast(typing.Awaitable[R], result)
+11  : ┆ [20.7s] |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+11  : ┆ [20.7s] |   File "/src/xxh3:7cfac239eceef8bd/.dagger/src/engineering_ci_module/main.py", line 644, in pyright_contracts
+11  : ┆ [20.7s] |     raise RuntimeError(static.findings_summary(report))
+11  : ┆ [20.7s] | RuntimeError: pyright 1.1.414 exit 1 (findings): type_errors_reported
+11  : ┆ [20.7s] | - /workspace/src/engineering_ci/native_producer.py:315 [reportAssignmentType] Type "Literal['s']" is not assignable to declared type "int"
+11  : ┆ [20.7s] |   "Literal['s']" is not assignable to "int"
+11  : ┆ dag://?check=pyright-contracts ERROR [21.1s]
+11  : ┆ ! FunctionError: pyright 1.1.414 exit 1 (findings): type_errors_reported
+- /workspace/src/engineering_ci/native_producer.py:315 [reportAssignmentType] Type "Literal['s']" is not assignable to declared type "int"
+  "Literal['s']" is not assignable to "int"
+10  : Artifacts.values DONE [21.1s]
+
+31  : Missing.value: Node
+31  : Missing.value DONE [0.0s]
+
+32  : Artifact.uri: String!
+32  : Artifact.uri DONE [0.0s]

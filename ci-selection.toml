@@ -2,6 +2,7 @@ schema_version = 1
 framework = "pytest"
 tach = "tach.toml"
 strict_modules = true
+verify_test_dependencies = true
 escalation_files = [
     ".gitattributes",
     ".python-version",
@@ -17,6 +18,8 @@ escalation_files = [
     "tests/_eci_pytest_report.py",
     "tests/_eci_pytest_scope.py",
     "tests/conftest.py",
+    # Dynamically loaded by tests/test_pytest_ci.py outside static Tach imports.
+    "tests/test_pytest_report.py",
     "uv.lock",
 ]
 escalation_prefixes = [".github/workflows/"]

@@ -1,0 +1,15 @@
+[
+    {
+        "type": "fatal",
+        "module": "nosuch",
+        "obj": "",
+        "line": 1,
+        "column": 0,
+        "endLine": null,
+        "endColumn": null,
+        "path": "nosuch",
+        "symbol": "fatal",
+        "message": "No module named nosuch",
+        "message-id": "F0001"
+    }
+]

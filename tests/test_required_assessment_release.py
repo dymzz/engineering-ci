@@ -201,16 +201,8 @@ def reject_policy(_context):
     return {"accepted": False, "status": "revoked"}
 
 
-def unverified_policy(_context):
-    return {"accepted": False, "status": "unverified"}
-
-
 def accept_provider(_context):
     return True
-
-
-def reject_provider(_context):
-    return False
 
 
 def reconcile(assessment, manifest=None, **changes):

@@ -1,0 +1,29 @@
+{
+    "version": "1.1.414",
+    "time": "1796721732662",
+    "generalDiagnostics": [
+        {
+            "file": "c:\\Users\\Aurola\\.codex\\worktrees\\eci-192-static-diagnostics-handoff\\engineering-ci\\.artifacts\\f02_config\\explicit_err\\unused.py",
+            "severity": "error",
+            "message": "Import \"os\" is not accessed",
+            "range": {
+                "start": {
+                    "line": 0,
+                    "character": 7
+                },
+                "end": {
+                    "line": 0,
+                    "character": 9
+                }
+            },
+            "rule": "reportUnusedImport"
+        }
+    ],
+    "summary": {
+        "filesAnalyzed": 1,
+        "errorCount": 1,
+        "warningCount": 0,
+        "informationCount": 0,
+        "timeInSec": 0.419
+    }
+}

@@ -337,6 +337,9 @@
     "strict_modules": {
       "type": "boolean"
     },
+    "verify_test_dependencies": {
+      "type": "boolean"
+    },
     "coverage_required": {
       "type": "boolean"
     },

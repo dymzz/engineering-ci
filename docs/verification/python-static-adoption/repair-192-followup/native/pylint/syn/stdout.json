@@ -1,0 +1,28 @@
+[
+    {
+        "type": "error",
+        "module": "c",
+        "obj": "",
+        "line": 1,
+        "column": 12,
+        "endLine": null,
+        "endColumn": null,
+        "path": "src\\c.py",
+        "symbol": "syntax-error",
+        "message": "Parsing failed: 'invalid syntax (c, line 1)'",
+        "message-id": "E0001"
+    },
+    {
+        "type": "refactor",
+        "module": "b",
+        "obj": "",
+        "line": 1,
+        "column": 0,
+        "endLine": null,
+        "endColumn": null,
+        "path": "src\\b.py",
+        "symbol": "duplicate-code",
+        "message": "Similar lines in 2 files\n==a:[1:10]\n==b:[1:10]\n    v1 = 1 * 2\n    v2 = 2 * 2\n    v3 = 3 * 2\n    v4 = 4 * 2\n    v5 = 5 * 2\n    v6 = 6 * 2\n    v7 = 7 * 2\n    v8 = 8 * 2\n    return v1 + v8",
+        "message-id": "R0801"
+    }
+]

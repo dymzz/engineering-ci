@@ -1,0 +1,6 @@
+2026/12/08 17:20:15 WARN failed to open git repository err="core.repositoryformatversion does not support extension: worktreeconfig"
+== TRACE ==  ✔ PASSED
+dagger.exe check --engineering-ci --check=pyright-contracts  24.5s
+
+== CHECKS ==  ✔ 1 passed
+✔ dag://?check=pyright-contracts 18.9s OK

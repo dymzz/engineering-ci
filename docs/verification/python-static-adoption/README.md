@@ -2,6 +2,27 @@
 
 本次对应 [#162 B1](https://github.com/dymzz/engineering-ci/issues/162)、[#167 P0a](https://github.com/dymzz/engineering-ci/issues/167) 和 [#178 工具矩阵](https://github.com/dymzz/engineering-ci/issues/178)。主线基线为 `503f2b1`，受检实现为 `0da873299a8e09611f0bc6571e18df81f09f9fc1`。原件包保存了从基线到实现提交的实际差分，执行记录可与该差分的字节摘要对账。[下载原始报告与命令](originals.zip)
 
+## #192 合并后修订（main `74c45de`）
+
+分支 `fix/eci-192-static-diagnostics-handoff`，相对已合并 [#192](https://github.com/dymzz/engineering-ci/pull/192)（最终 HEAD `4a1357b`，合并 `74c45de`）。对应 [Review 6237215649](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6237215649) 与 [Review 6241942549](https://github.com/dymzz/engineering-ci/pull/194#pullrequestreview-6241942549)。**权威原件是 ZIP**：[repair-192-followup.zip](repair-192-followup.zip)；[展开目录](repair-192-followup/) 为 LF 阅读副本。F02 探针源 `unused.py` 只保留在 ZIP。
+
+| 项 | 实际结果 | 证据性质 |
+| --- | --- | --- |
+| A1 / K01 | 完整性 limitation 保留具体 path/line/rule/message 与省略数；`level=error` 与 findings/summary 截断下仍可定位 | 隔离函数测试；复用 F04/F07/K01 |
+| F01 / K03 | 默认 report frontend 隐藏 `print()`（Run 48015198466）。`--progress=logs` 后托管 [Job 147405938735](https://github.com/dymzz/engineering-ci/actions/runs/48045560420/job/147405938735) 与本地 Verify stderr 均含 `static_same_run_evidence`（17 文件、clean） | CI Run [48045560420](https://github.com/dymzz/engineering-ci/actions/runs/48045560420)；`dagger/verify-*` |
+| F02 / B3 | 显式 unused-import=error / `--project .` exit 1；**缺 `[tool.pyright]` 表**（非空表）原生 exit 0。仓库 `pyright-contracts` 前置拒绝：外层 exit 1、扫描未启动 | 原生 + `dagger/f02-gate-missing-tool-pyright/` |
+| B2 循环 extends | 保持有效；原生 stderr/JSON 在 `native/pyright/circular-extends.*` | 原生执行 |
+| F03b / Pylint | 固定 4.1.3：syn 10 / missing 1 / nested·dash 8；另见 `originals.zip/pylint-final-provider/`。空范围/skip-file 归 #167 S4 | `native/pylint/*` |
+| F03a / F03b-R | ZIP 权威。Verify 为**部分**同次归档（`dagger/verify-archive-scope.json`）；stdout 已恢复为与 `verify-timing` 一致的原字节；6 个 pytest 子引用未入 ZIP，不以 ZIP 冒充完整 `verify report` 重放 | ZIP + scope 声明 |
+| F04 / K04 | 候选 `7baed45` / CI 合成 `50cb27e5` / Run 48045560420；AC6 成本见下。不以绿 CI 代替其他验收 | Issue/PR 交接 |
+| F05 / F06 | 展开 `unused.py` 触发 Ruff/a1 已修；测试强制 Pyright `--progress=logs` | CI 绿 + 测试 |
+
+**身份**：Verify 观察到的 git HEAD `f8d4aef`（当时工作树已含后写入 `7baed45` 的修复）；打包/当前候选见 `manifest.json` → `identities`。
+
+**AC6（#178）实测成本（不可跨环境比基线）**：[Job 147405938735](https://github.com/dymzz/engineering-ci/actions/runs/48045560420/job/147405938735) 原生分析约 3.909s、命令至报告约 13.68s；Node 58.3MiB、Pyright 5.9MiB。本地 Verify Pyright Job 87.86s、完整 Verify 511.04s。无可比历史基线，不宣称收益。
+
+定向 pytest 按实际变更；不重跑历史 173。宿主读回：`python -I -S src/engineering_ci/cli verify report --verify-dir .artifacts/verify-194-fix/verify-dd957f1e2a7e45c68ab73ddb373d06b8`（不等于 ZIP 可完整重放）。
+
 ## 复审 6226702841
 
 受审 HEAD 为 `1a6ad42`。[复审](https://github.com/dymzz/engineering-ci/pull/192#pullrequestreview-6226702841) 的 K01、F05-R、Pylint 扫描完整性和 K03 在本轮处理。以下结果来自 Windows 本地固定 Pyright `1.1.414` 与 Pylint `4.1.3` 的原生执行，以及本机固定 Dagger Engine，不是 GitHub 托管 Job 的结果。
@@ -13,7 +34,7 @@
 | Pylint | 真实重复、无重复、含语法错误目标、嵌套非 package 目录、连字符目录、缺失路径和不可解码文件均已原生执行。语法错误输出 `E0001` 且退出 `10`，缺失路径输出 `F0001` 且退出 `1`，均为既有 `failure`；其余目录均被分析。因此未发现需要改动扫描参数的遗漏。无 Python 文件的目录退出 `0` 并输出 `[]`，`# pylint: skip-file` 按原生语义跳过；JSON 报告没有分析文件数，空范围与干净结果无法区分，保留为 #167 S4 治理时的剩余判断 |
 | K03 | `guides/common-tasks.md` 已校准：Verify 保存 Lefthook 原始流和 Job 退出；失败轨迹含同次 `uvx` 原生 JSON，成功只有通过摘要。完整 Pyright JSON 来自独立 `python-pyright`，其 Source 与仓库 Check 不同，不能当作同次执行证据 |
 
-仓库 `pyright-contracts` 在改动后的适配器上仍分析 17 个文件、三类诊断为 0，Dagger 退出 `0`。在 `native_producer.py` 注入 `reportAssignmentType` 后，Dagger 退出 `1` 并显示该诊断，之后已恢复。本轮新增 7 个 `test_python_static.py` 用例：5 个在旧实现上失败、新实现通过，另 2 个（普通 stderr 不误判、Pylint 语法错误对照）是行为不变的对照。相关 pytest 173 通过，Ruff 检查和格式通过。K05、K06 保持原任务归属，未修改。K04 的 #162/#167/#178 反向引用待 PR 更新时回到这些原 Issue 记录。
+仓库 `pyright-contracts` 在改动后的适配器上仍分析 17 个文件、三类诊断为 0，Dagger 退出 `0`。在 `native_producer.py` 注入 `reportAssignmentType` 后，Dagger 退出 `1` 并显示该诊断，之后已恢复。本轮新增 7 个 `test_python_static.py` 用例：5 个在旧实现上失败、新实现通过，另 2 个（普通 stderr 不误判、Pylint 语法错误对照）是行为不变的对照。相关 pytest 173 通过，Ruff 检查和格式通过。K05、K06 保持原任务归属，未修改。K04 的 #162/#167/#178 反向引用由合并后修订 PR 在上方章节及对应 Issue 评论完成。
 
 ## 复审 6223249670
 

@@ -1,0 +1,15 @@
+[
+    {
+        "type": "refactor",
+        "module": "my-dir.a",
+        "obj": "",
+        "line": 1,
+        "column": 0,
+        "endLine": null,
+        "endColumn": null,
+        "path": "src\\my-dir\\a.py",
+        "symbol": "duplicate-code",
+        "message": "Similar lines in 2 files\n==b:[1:10]\n==my-dir.a:[1:10]\n    v1 = 1 * 2\n    v2 = 2 * 2\n    v3 = 3 * 2\n    v4 = 4 * 2\n    v5 = 5 * 2\n    v6 = 6 * 2\n    v7 = 7 * 2\n    v8 = 8 * 2\n    return v1 + v8",
+        "message-id": "R0801"
+    }
+]

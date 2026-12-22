@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import http.client
 import json
 import os
 import shutil
@@ -16,6 +15,7 @@ import urllib.request
 from concurrent import futures
 from pathlib import Path
 
+import _live_collector
 import pytest
 from google.protobuf import json_format
 from test_github_receiver import (
@@ -1229,48 +1229,21 @@ def test_live_githubreceiver_full_issue52_terminal_trusted_required_e2e():
             ["docker", "rm", "-f", container_name], capture_output=True, check=False
         )
         proc = subprocess.Popen(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--name",
-                container_name,
-                "-p",
-                "19429:19418",
-                "-e",
-                f"GITHUB_WEBHOOK_SECRET={SECRET}",
-                "-e",
-                "GITHUB_SCRAPER_ORG=dymzz",
-                "-e",
-                f"ECI_OTLP_GRPC_ENDPOINT=host.docker.internal:{grpc_port}",
-                "-v",
-                f"{cfg_dir}:/cfg:ro",
-                gr.COLLECTOR_CONTRIB_REF,
-                "--config=/cfg/live.yaml",
-            ],
+            _live_collector.docker_run_args(
+                image=gr.COLLECTOR_CONTRIB_REF,
+                cfg_dir=cfg_dir,
+                grpc_endpoint=f"host.docker.internal:{grpc_port}",
+                secret=SECRET,
+                command=("--config=/cfg/live.yaml",),
+                name=container_name,
+                publish="19429:19418",
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         try:
-            deadline = time.monotonic() + 30
-            healthy = False
-            while time.monotonic() < deadline:
-                try:
-                    with urllib.request.urlopen(
-                        "http://127.0.0.1:19429/health", timeout=2
-                    ) as resp:
-                        if resp.status == 200:
-                            healthy = True
-                            break
-                except (
-                    http.client.HTTPException,
-                    urllib.error.URLError,
-                    TimeoutError,
-                    OSError,
-                ):
-                    time.sleep(0.25)
-            assert healthy
+            assert _live_collector.wait_http_ok("http://127.0.0.1:19429/health")
 
             job1 = _sample_job(
                 job_id=9101, run_id=6101, attempt=2, name="lint", conclusion="success"

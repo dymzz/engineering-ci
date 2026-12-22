@@ -122,6 +122,7 @@ class Config:
         EffectiveProfilePolicy | list[EffectiveProfilePolicy] | None
     ) = None
     workflow_checks: WorkflowChecksConfig = field(default_factory=WorkflowChecksConfig)
+    verify_test_dependencies: bool = False
 
 
 def _selection_error_for_path(path: tuple[str | int, ...]) -> str:
@@ -325,6 +326,7 @@ def config_from_values(value: SelectionConfigWire) -> Config:
         strict_modules=strict_modules,
         coverage_required=coverage_required,
         check_scope=check_scope,
+        verify_test_dependencies=value.get("verify_test_dependencies", False),
         dependency_edges=dependency_edges,
         commit=commit_policy,
         push=push_policy,
@@ -404,6 +406,8 @@ def normalize_config(config: Config) -> SelectionConfigWire:
     }
     if not config.commit.select_tests:
         normalized["commit"] = {"select_tests": False}
+    if config.verify_test_dependencies:
+        normalized["verify_test_dependencies"] = True
     return normalized
 
 

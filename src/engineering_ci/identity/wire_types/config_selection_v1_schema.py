@@ -140,6 +140,7 @@ class SelectionConfigWire(TypedDict):
         dict[common_v1_schema.BoundedText, PrerequisiteAction]
     ]
     strict_modules: NotRequired[bool]
+    verify_test_dependencies: NotRequired[bool]
     coverage_required: NotRequired[bool]
     check_scope: NotRequired[CheckScope]
     workflow_checks: NotRequired[WorkflowChecks]

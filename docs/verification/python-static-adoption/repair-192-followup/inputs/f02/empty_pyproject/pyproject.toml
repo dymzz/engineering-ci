@@ -1,0 +1,6 @@
+[project]
+name = "probe"
+version = "0"
+requires-python = ">=3.14"
+[tool.ruff]
+target-version = "py314"

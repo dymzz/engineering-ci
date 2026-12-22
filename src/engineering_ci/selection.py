@@ -123,7 +123,28 @@ bind_test_targets = planning_scope.bind_test_targets
 observe_tach_impact_graph = planning_scope.observe_tach_impact_graph
 resolve_impact = planning_scope.resolve_impact
 evaluate_scope = planning_scope.evaluate_scope
-select = planning_scope.select
+
+_is_test_module = planning_scope.is_test_module
+_global_selection_input = planning_scope.global_selection_input
+_test_python_files = planning_scope.test_python_files
+_declared_pytest_plugins = planning_scope.declared_pytest_plugins
+_pytest_setup_is_impacted = planning_scope.pytest_setup_is_impacted
+_pytest_bound_pythonpath = planning_scope.pytest_bound_pythonpath
+_rewrite_checkout_pythonpath = planning_scope.rewrite_checkout_pythonpath
+_host_pytest_targets = planning_scope.host_pytest_targets
+_bind_pytest_checkout = planning_scope.bind_pytest_checkout
+_pytest_startup_paths = planning_scope.pytest_startup_paths
+_impacted_test_paths = planning_scope.impacted_test_paths
+
+
+def select(*args, **kwargs):
+    if (
+        "_impacted_test_paths_observer" not in kwargs
+        and _impacted_test_paths is not planning_scope.impacted_test_paths
+    ):
+        kwargs["_impacted_test_paths_observer"] = _impacted_test_paths
+    return planning_scope.select(*args, **kwargs)
+
 
 _WORKFLOW_SCRIPT_CHECK_NAMES = planning_scope.WORKFLOW_SCRIPT_CHECK_NAMES
 _resolve_hygiene_input = planning_scope.resolve_hygiene_input
@@ -1449,61 +1470,6 @@ def validate_post_completion_binding(plan, root):
     return result
 
 
-def _host_pytest_targets(
-    targets,
-    root,
-    tree,
-    *,
-    overlaid,
-    checkout=None,
-    base=None,
-    delivered_outputs=(),
-):
-    actual_root = checkout if checkout is not None else root
-    actual_lookup = (
-        _pytest_source_lookup(actual_root, None)
-        if checkout is not None
-        else _pytest_source_lookup(root, tree)
-    )
-    if base is not None:
-        base_lookup = _pytest_source_lookup(base, None)
-    elif tree:
-        base_lookup = _pytest_source_lookup(root, tree)
-    else:
-        base_lookup = actual_lookup
-    live_lookup = _pytest_source_lookup(root, None)
-    intents = planning_scope.resolve_target_intents(
-        targets,
-        lookup=actual_lookup,
-        declared_outputs=delivered_outputs,
-    )
-    bindings = planning_scope.bind_test_targets(
-        intents,
-        actual_lookup,
-        base_lookup=base_lookup,
-        live_lookup=live_lookup,
-        bound_source=bool(tree),
-        overlaid=overlaid,
-        delivered_outputs=delivered_outputs,
-    )
-    return (
-        pytest_target_arguments([(item.argument, item.is_module) for item in bindings]),
-        bindings,
-    )
-
-
-def _pytest_bound_pythonpath(pythonpath, checkout, source):
-    paths = []
-    for path in pythonpath.split(os.pathsep) if pythonpath else ():
-        member = Path(path)
-        if member.is_absolute() and (resolved := member.resolve()).is_relative_to(
-            checkout
-        ):
-            path = str(source / resolved.relative_to(checkout))
-        paths.append(path)
-    return os.pathsep.join(paths)
-
-
 def run_tests(
     modules,
     *,
@@ -1525,6 +1491,7 @@ def run_tests(
     report_root=None,
     report_directory=None,
     _already_materialized=False,
+    observe_plugins=False,
 ):
     """Run selected targets with their native framework; return the native exit."""
     modules = tuple(modules)
@@ -1585,14 +1552,7 @@ def run_tests(
                 return 4
             source_kind += "_with_generated"
             environment["ENGINEERING_CI_ARTIFACT_DIR"] = str(checkout)
-        if checkout != root:
-            for key in ("PYTHONPATH", "ECI_PYTEST_SESSION_PYTHONPATH"):
-                if key in environment:
-                    environment[key] = _pytest_bound_pythonpath(
-                        environment[key], root, checkout
-                    )
-        if tree:
-            environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        _rewrite_checkout_pythonpath(environment, root, checkout, tree)
 
         managed = False
         origin: Path | None = None
@@ -1642,10 +1602,14 @@ def run_tests(
                 if report_directory is not None
                 else None
             )
-            if resolved_report_dir is None and (
-                checkout != root
-                or report_root is not None
-                or (_already_materialized and source_checkout is not None)
+            if (
+                resolved_report_dir is None
+                and not observe_plugins
+                and (
+                    checkout != root
+                    or report_root is not None
+                    or (_already_materialized and source_checkout is not None)
+                )
             ):
                 report_anchor = (
                     Path(report_root).resolve()
@@ -1693,6 +1657,7 @@ def run_tests(
                 full_suite=full_suite,
                 junit_path=resolved_junit,
                 report_directory=resolved_report_dir,
+                observe_plugins=observe_plugins,
             )
             if capture is not None:
                 capture["bound_targets"] = [

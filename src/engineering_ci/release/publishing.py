@@ -12,6 +12,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .. import pytest_contracts
 from .._io import ReadContract, observe_bytes
 from ..github_cli import ApiError, GitHub
 from ..github_cli import require_api_success as _require_api_success
@@ -271,17 +272,36 @@ def _read_evidence(path, oversized_error):
     return observed.require_bytes().decode("utf-8")
 
 
-def require_evidence(directory):
-    # Reuse the existing raw exit/JUnit gate, not a new report verdict.
-    sys.path.insert(0, str(ROOT / ".dagger/src/engineering_ci_module"))
-    from pytest_ci import execution_exit_code
-    from pytest_report import summarize_pytest
+def _pytest_junit_gate(xml_text):
+    """Return the JUnit fields the release guard compares, or reject the file.
 
+    Counts and status come from the library parser. The full failure summary
+    stays in the Dagger module for presentation; this guard does not import it.
+    """
+    if not xml_text.strip():
+        raise ValueError("Pytest evidence missing, inconsistent, or duplicated")
+    try:
+        root = ET.fromstring(xml_text)
+        _, counts = pytest_contracts.parse_junit_suites_and_counts(root)
+    except (ET.ParseError, ValueError) as exc:
+        raise ValueError(
+            "Pytest evidence missing, inconsistent, or duplicated"
+        ) from exc
+    return {
+        "report_available": True,
+        "status": pytest_contracts.native_pytest_status(0, counts),
+        "counts": counts,
+    }
+
+
+def require_evidence(directory):
+    # Reuse the recorded exit and JUnit counts. The exported `python -S` gate
+    # keeps its own stdlib reader; this process already imports the library.
     pytest = directory / "pytest"
-    if execution_exit_code(pytest) != 0:
+    if pytest_contracts.recorded_pytest_exit_code(pytest) != 0:
         raise ValueError("Original pytest execution failed")
     report = read_json(pytest / "report.json")
-    parsed = summarize_pytest((pytest / "junit.xml").read_text(encoding="utf-8"), 0, "")
+    parsed = _pytest_junit_gate((pytest / "junit.xml").read_text(encoding="utf-8"))
     if (
         not parsed["report_available"]
         or parsed["status"] != "passed"

@@ -86,9 +86,31 @@ def _check(report, name):
     )
 
 
+_SOURCE_PYTHON = (
+    "lint",
+    "format-check",
+    "pyright-contracts",
+    "vulture",
+    "deptry",
+    "tach",
+    "tests",
+)
+
+
 def _only(*names):
     result = dict.fromkeys(
-        ["lint", "format-check", "pyright-contracts", "tests", "version", "lock"],
+        [
+            "lint",
+            "format-check",
+            "pyright-contracts",
+            "vulture",
+            "deptry",
+            "tach",
+            "local-links",
+            "tests",
+            "version",
+            "lock",
+        ],
         "not_applicable",
     )
     for name in names:
@@ -107,12 +129,13 @@ def _only(*names):
         ("scripts/README.md", "# scripts\n"),
     ],
 )
-def test_source_excluded_documentation_skips_every_check(tmp_path, relative, text):
+def test_source_excluded_documentation_runs_local_links_only(tmp_path, relative, text):
     root = _repo(tmp_path / "repo")
     _commit(root, relative, text)
     report = _report(root)
-    assert _statuses(report) == _only()
-    assert report["layer_2_candidate"]["status"] == "not_applicable"
+    assert _statuses(report) == _only("local-links")
+    assert report["layer_2_candidate"]["status"] == "applicable"
+    assert report["layer_2_candidate"]["reason"] == "applicable_checks_present"
     assert report["increment"]["status"] == "unavailable"
 
 
@@ -129,7 +152,9 @@ def test_root_markdown_is_formatted_but_not_linted(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "README.md", "# readme\n")
     report = _report(root)
-    assert _statuses(report) == _only("format-check", "pyright-contracts", "tests")
+    assert _statuses(report) == _only(
+        "format-check", "pyright-contracts", "tests", "local-links"
+    )
     assert _check(report, "lint")["reason"] == "no_check_inputs"
 
 
@@ -145,12 +170,12 @@ def test_notebook_and_nested_ruff_config_are_lint_and_format_inputs(tmp_path):
     assert _check(report, "lock")["reason"] == "check_inputs_changed"
 
 
-def test_nested_gitignore_is_a_ruff_discovery_input(tmp_path):
+def test_nested_gitignore_is_a_ruff_and_tach_discovery_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "src/.gitignore", "generated.py\n")
     report = _report(root)
     assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests"
+        "lint", "format-check", "pyright-contracts", "tach", "tests"
     )
 
 
@@ -162,9 +187,7 @@ def test_python_contract_change_runs_the_repository_source_checks(tmp_path, path
     root = _repo(tmp_path / "repo")
     _commit(root, path, "VALUE = 1\n")
     report = _report(root)
-    assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests"
-    )
+    assert _statuses(report) == _only(*_SOURCE_PYTHON)
     assert _check(report, "pyright-contracts")["reason"] == "repository_source_inputs"
     assert {
         "job": "python-ci",
@@ -177,9 +200,37 @@ def test_version_check_implementation_is_a_version_input(tmp_path):
     root = _repo(tmp_path / "repo")
     _commit(root, "src/engineering_ci/release/version.py", "VALUE = 1\n")
     report = _report(root)
-    assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests", "version"
-    )
+    assert _statuses(report) == _only(*_SOURCE_PYTHON, "version")
+
+
+@pytest.mark.parametrize(
+    ("path", "self_verification"),
+    [
+        ("tach.toml", True),
+        ("src/engineering_ci/runtime/tach.domain.toml", False),
+    ],
+)
+def test_tach_config_selects_the_graph_check(tmp_path, path, self_verification):
+    root = _repo(tmp_path / "repo")
+    _commit(root, path, "# Tach configuration change\n")
+    report = _report(root)
+    if self_verification:
+        assert set(_statuses(report).values()) == {"applicable"}
+        assert report["layer_2_candidate"]["reason"] == "self_verification_inputs"
+        tach_check = next(
+            check for check in ci_check_inputs.CI_CHECKS if check.name == "tach"
+        )
+        assert ci_check_inputs.matches_check(path, tach_check)
+    else:
+        assert _statuses(report) == _only("tach", "pyright-contracts", "tests")
+        assert _check(report, "tach")["inputs"] == [path]
+
+
+def test_vulture_whitelist_is_a_vulture_input(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "config/vulture_whitelist.py", "def _keep(name):\n    return name\n")
+    report = _report(root)
+    assert _statuses(report) == _only(*_SOURCE_PYTHON)
 
 
 def test_workspace_member_pyproject_is_a_lock_input(tmp_path):
@@ -244,9 +295,7 @@ def test_mixed_change_takes_the_union_of_applicable_checks(tmp_path):
     _commit(root, "src/engineering_ci/hygiene.py", "VALUE = 1\n")
     _commit(root, "docs/architecture/release/manifest.schema.json", "{}\n")
     report = _report(root, base="HEAD~3")
-    assert _statuses(report) == _only(
-        "lint", "format-check", "pyright-contracts", "tests"
-    )
+    assert _statuses(report) == _only(*_SOURCE_PYTHON, "local-links")
 
 
 def test_incomplete_change_set_escalates_and_never_skips(tmp_path):
@@ -342,6 +391,123 @@ def test_git_path_identity_is_preserved(tmp_path):
     assert by_name["pyright-contracts"]["status"] == "applicable"
     assert by_name["lint"]["status"] == "not_applicable"
     assert by_name["format-check"]["status"] == "not_applicable"
+
+
+def test_local_link_inputs_are_the_paths_lychee_reads():
+    assert ci_check_inputs.is_local_link_input("guides/common-tasks.md")
+    assert ci_check_inputs.is_local_link_input("README.md")
+    assert ci_check_inputs.is_local_link_input("lychee.toml")
+    assert ci_check_inputs.is_local_link_input(".lycheeignore")
+    assert ci_check_inputs.is_local_link_input(".ignore")
+    assert ci_check_inputs.is_local_link_input("docs/.ignore")
+    assert ci_check_inputs.is_local_link_input("docs/sub/.ignore")
+    assert ci_check_inputs.is_local_link_input("guides/.ignore")
+    assert ci_check_inputs.is_local_link_input(
+        "docs/verification/python-static-adoption/README.md"
+    )
+    assert not ci_check_inputs.is_local_link_input(".lychee.toml")
+    assert not ci_check_inputs.is_local_link_input("docs/lychee.toml")
+    assert not ci_check_inputs.is_local_link_input("tests/.ignore")
+    assert not ci_check_inputs.is_local_link_input(".dagger/.ignore")
+    assert not ci_check_inputs.is_local_link_input("docs-other/.ignore")
+    assert not ci_check_inputs.is_local_link_input("docs/foo.ignore")
+    assert not ci_check_inputs.is_local_link_input("guides-other/probe.md")
+    assert not ci_check_inputs.is_local_link_input("src/engineering_ci/selection.py")
+    assert not ci_check_inputs.is_local_link_input(
+        "docs/verification/python-static-adoption/repair-192-followup/dagger/positive-plain.txt"
+    )
+    targets = ci_check_inputs.local_link_scan_targets(
+        ["README.md", "lychee.toml", ".lycheeignore", ".ignore", "docs/"]
+    )
+    assert "lychee.toml" not in targets
+    assert ".lycheeignore" not in targets
+    assert ".ignore" not in targets
+
+
+@pytest.mark.parametrize(
+    ("relative", "content"),
+    [
+        ("lychee.toml", 'include_fragments = "full"\n'),
+        (".lycheeignore", "missing\\.md\n"),
+        (".ignore", "docs/ignored.md\n"),
+        ("docs/.ignore", "ignored.md\n"),
+        ("docs/sub/.ignore", "ignored.md\n"),
+    ],
+)
+def test_editing_lychee_config_selects_local_links(tmp_path, capsys, relative, content):
+    root = _repo(tmp_path / "repo")
+    _commit(root, relative, content)
+    output = tmp_path / "github-output.txt"
+    code = ci_applicability.main(
+        [
+            "--root",
+            str(root),
+            "--event",
+            "pull_request",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--github-output",
+            str(output),
+            "--json",
+        ]
+    )
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert _check(report, "local-links")["status"] == "applicable"
+    assert _check(report, "local-links")["reason"] == "check_inputs_changed"
+    assert _check(report, "lint")["status"] == "not_applicable"
+    assert _check(report, "format-check")["status"] == "not_applicable"
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert "local_links=true" in lines
+    assert "lint=false" in lines
+
+
+@pytest.mark.parametrize("relative", ["tests/.ignore", ".dagger/.ignore"])
+def test_editing_unscanned_directory_ignore_does_not_select_local_links(
+    tmp_path, capsys, relative
+):
+    root = _repo(tmp_path / "repo")
+    _commit(root, relative, "ignored.md\n")
+    output = tmp_path / "github-output.txt"
+    code = ci_applicability.main(
+        [
+            "--root",
+            str(root),
+            "--event",
+            "pull_request",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--github-output",
+            str(output),
+            "--json",
+        ]
+    )
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert _check(report, "local-links")["status"] == "not_applicable"
+    assert "local_links=false" in output.read_text(encoding="utf-8").splitlines()
+
+
+def test_editing_a_shell_script_does_not_select_local_links(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "scripts/check.sh", "echo ok\n")
+    report = _report(root)
+    assert _check(report, "local-links")["status"] == "not_applicable"
+
+
+def test_deleting_a_non_document_rechecks_local_links(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _commit(root, "scripts/check.sh", "echo ok\n")
+    _git(root, "rm", "scripts/check.sh")
+    _git(root, "commit", "-q", "-m", "delete scripts/check.sh")
+    report = _report(root)
+    assert _check(report, "local-links")["status"] == "applicable"
+    assert _check(report, "local-links")["reason"] == "deleted_paths"
+    assert _check(report, "lint")["status"] == "not_applicable"
 
 
 def test_directory_prefix_does_not_match_a_sibling_name(tmp_path):
@@ -448,6 +614,7 @@ def test_core_ci_exports_one_native_execution_and_gates_before_diagnostics():
             for prefix in ci_check_inputs.SELF_VERIFICATION_PREFIXES
         ),
         ("src/engineering_ci/selection.py.bak", "false"),
+        ("src/engineering_ci/runtime/tach.domain.toml", "false"),
         ("guides/common-tasks.md", "false"),
     ],
 )
@@ -469,7 +636,7 @@ def test_native_workflow_guard_and_classifier_outputs_are_independent(
     }
     outputs = {**classifier_outputs, **guard_outputs}
     for job, number_of_gates in (
-        ("python-ci", 5),
+        ("python-ci", 9),
         ("sync-tool-tests", 3),
         ("version-metadata", 3),
     ):
@@ -579,22 +746,41 @@ def test_job_fallback_truth_table():
 
 
 @pytest.mark.parametrize(
-    ("check", "output_name"),
-    [("lint", "lint"), ("pyright-contracts", "pyright_contracts")],
+    ("check", "output_name", "progress_logs"),
+    [
+        ("lint", "lint", False),
+        ("pyright-contracts", "pyright_contracts", True),
+        ("vulture", "vulture", True),
+        ("deptry", "deptry", True),
+        ("tach", "tach", True),
+        ("local-links", "local_links", True),
+    ],
 )
-def test_step_fallback_truth_table(check, output_name):
+def test_step_fallback_truth_table(check, output_name, progress_logs):
     workflow = WORKFLOW.read_text(encoding="utf-8")
     block = _job_block(workflow, "python-ci")
+    progress = r" --progress=logs" if progress_logs else ""
     match = re.search(
         r"^        if: \$\{\{ (.+) \}\}\n"
-        rf"        run: dagger check --engineering-ci --check={re.escape(check)}$",
+        r"(?:        #.*\n)*"
+        rf"        run: dagger check --engineering-ci --check={re.escape(check)}"
+        rf"{progress}$",
         block,
         re.MULTILINE,
     )
     assert match is not None
     checkout, install = _step_conditions(block)[:2]
     other_outputs = dict.fromkeys(
-        ("lint", "format_check", "pyright_contracts"), "false"
+        (
+            "lint",
+            "format_check",
+            "pyright_contracts",
+            "vulture",
+            "deptry",
+            "tach",
+            "local_links",
+        ),
+        "false",
     )
     del other_outputs[output_name]
     scenarios = (
@@ -745,6 +931,18 @@ def test_dagger_module_consumes_the_shared_source_contract():
     tooling = DAGGER_TOOLING.read_text(encoding="utf-8")
     assert "from engineering_ci.ci_check_inputs import" in repository
     assert "from engineering_ci.ci_check_inputs import SOURCE_NOISE" in tooling
+    assert "LINK_SOURCE_EXCLUDES" in repository
+    restored = {
+        "guides",
+        "design",
+        "docs/**/*.md",
+        "AGENTS.md",
+        ".dagger/AGENTS.md",
+        ".agent",
+        "scripts/*.md",
+    }
+    assert restored.isdisjoint(ci_check_inputs.LINK_SOURCE_EXCLUDES)
+    assert restored <= set(ci_check_inputs.SOURCE_EXCLUDES)
     assert "WORKSPACE_SCRATCH = [" not in repository
     assert "SOURCE_NOISE = [" not in tooling
 
@@ -810,12 +1008,16 @@ def test_cli_writes_planned_scope_report_and_outputs(tmp_path, capsys):
         "lint",
         "format_check",
         "pyright_contracts",
+        "vulture",
+        "deptry",
+        "tach",
         "tests",
         "version",
         "lock",
     ):
         assert f"{name}=false" in lines
-    assert "candidate_status=not_applicable" in lines
+    assert "local_links=true" in lines
+    assert "candidate_status=applicable" in lines
     assert "applicability=recorded" in lines
     assert summary.read_text(encoding="utf-8").startswith("existing\n")
     assert "### CI applicability" in summary.read_text(encoding="utf-8")
@@ -953,18 +1155,18 @@ def test_cli_identifies_loaded_contract_and_historical_target_separately(tmp_pat
 @pytest.mark.parametrize(
     ("path", "invalid_input", "mode", "check_count"),
     [
-        pytest.param("guides/common-tasks.md", None, "no_work", 0, id="doc-only"),
-        pytest.param("src/pkg/core.py", None, "selected", 4, id="python"),
+        pytest.param("guides/common-tasks.md", None, "no_work", 1, id="doc-only"),
+        pytest.param("src/pkg/core.py", None, "selected", 7, id="python"),
         pytest.param(
             "guides/common-tasks.md",
             "applicability",
             "no_work",
-            0,
+            1,
             id="app-path-missing",
         ),
-        pytest.param("src/pkg/core.py", "plan", "selected", 4, id="plan-path-missing"),
+        pytest.param("src/pkg/core.py", "plan", "selected", 7, id="plan-path-missing"),
         pytest.param(
-            "src/pkg/core.py", "unreadable", "selected", 4, id="plan-unreadable"
+            "src/pkg/core.py", "unreadable", "selected", 7, id="plan-unreadable"
         ),
     ],
 )

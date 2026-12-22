@@ -17,8 +17,9 @@ these tables was observed directly rather than taken from documentation:
 - vulture: 0 clean, 3 dead code, 1 unparsable file or missing path.
 - pyright: 0 clean, 1 type errors, 3 unparsable config, 4 missing path, and a
   `filesAnalyzed` of 0 under the tool's own exclude rules.
-- deptry: 0 clean, 1 with a structured report, 2 invalid input. deptry also
-  exits 1 from an uncaught exception, which is why the report is required.
+- deptry: 0 clean only with a valid empty JSON list, 1 with a valid non-empty
+  report, 2 invalid input. Exit 0 or 1 without that report is a failure.
+  deptry also exits 1 from an uncaught exception.
 - pylint: 0 clean, 8 for the R0801 refactor message, with 1/2/32 reserved for
   fatal, error and usage failures. A duplicate group yields exactly one R0801
   that names both members inside its message.
@@ -79,9 +80,14 @@ _PYRIGHT_CONFIG_DIAGNOSTIC = re.compile(
     r'|Ignoring path ".+" in "[^"]+" array because it is not relative\.'
     r'|Index \d+ of "[^"]+" array should be a string\.'
     r'|Config contains unrecognized setting ".+"\.'
-    r'|Config "[^"]+" (?:entry|field) .+\.)$'
+    r'|Config "[^"]+" (?:entry|field) .+\.'
+    r'|Config file ".+" could not be (?:read|parsed)\.'
+    r'|Circular reference in configuration file "extends" setting:.+)$'
 )
 MAX_CONFIG_LIMITATIONS = 10
+# Completeness-driving import diagnostics stay in limitations so level filters
+# and findings/summary truncation cannot drop the reason the run failed.
+MAX_INTEGRITY_LIMITATIONS = 10
 
 # pylint encodes the emitted message categories in the exit status. 1/2/32 are
 # fatal, error and usage error; 4/8/16 are warning, refactor and convention.
@@ -153,9 +159,14 @@ def vulture_policy(
     min_confidence: int = 0,
     exclude: str = "",
     whitelist_path: str = "",
+    extra_paths: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
-    """Vulture reports suspected dead code; an extra path acts as its whitelist."""
-    return _policy(
+    """Vulture reports suspected dead code; an extra path acts as its whitelist.
+
+    ``extra_paths`` adds further positional roots to that same command. The key
+    is omitted when empty so an existing one-path policy keeps its shape.
+    """
+    policy = _policy(
         "vulture",
         scan_path=_relative_path("scan_path", scan_path),
         min_confidence=_integer("min_confidence", min_confidence, 0, 100),
@@ -164,6 +175,11 @@ def vulture_policy(
             _relative_path("whitelist_path", whitelist_path) if whitelist_path else ""
         ),
     )
+    if extra_paths:
+        policy["extra_paths"] = [
+            _relative_path("extra_paths", item) for item in extra_paths
+        ]
+    return policy
 
 
 def pyright_policy(
@@ -260,7 +276,7 @@ def vulture_arguments(policy: dict, native_output: str = "") -> list[str]:
         args += ["--exclude", policy["exclude"]]
     if policy["whitelist_path"]:
         args.append(policy["whitelist_path"])
-    return args + [policy["scan_path"]]
+    return args + [policy["scan_path"], *policy.get("extra_paths", ())]
 
 
 def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
@@ -284,17 +300,46 @@ def pyright_arguments(policy: dict, native_output: str = "") -> list[str]:
 
 def deptry_arguments(policy: dict, native_output: str = "") -> list[str]:
     args = ["--no-ansi"]
-    if policy["config"]:
+    if policy.get("config"):
         args += ["--config", policy["config"]]
-    if policy["extend_exclude"]:
+    if policy.get("extend_exclude"):
         args += ["--extend-exclude", policy["extend_exclude"]]
-    if policy["per_rule_ignores"]:
+    if policy.get("per_rule_ignores"):
         args += ["--per-rule-ignores", policy["per_rule_ignores"]]
+    if policy.get("requirements_files"):
+        args += ["--requirements-files", policy["requirements_files"]]
+    if policy.get("known_first_party"):
+        args += ["--known-first-party", policy["known_first_party"]]
+    if policy.get("package_module_name_map"):
+        args += ["--package-module-name-map", policy["package_module_name_map"]]
     if native_output:
         # deptry only writes its structured report to a file; the same run
         # still produced the text diagnostics on stderr.
         args += ["--json-output", native_output]
     return args + [policy["scan_path"]]
+
+
+def weaver_requirements_deptry_policy() -> dict:
+    """deptry policy for the container entrypoint's own requirements file.
+
+    The module ``[project]`` table makes deptry ignore ``--requirements-files``.
+    This policy points ``--config`` at a file the check does not create, so the
+    requirements file is the dependency source, and the scan root contains only
+    the entrypoint. The pins stay in ``weaver-requirements.txt``.
+    """
+    return _policy(
+        "deptry",
+        scan_path=_relative_path("scan_path", "."),
+        config=_relative_path("config", "absent.toml"),
+        extend_exclude="",
+        per_rule_ignores="",
+        requirements_files=_relative_path("requirements_files", "requirements.txt"),
+        known_first_party=_text("known_first_party", "weaver"),
+        package_module_name_map=_text(
+            "package_module_name_map",
+            "PyYAML=yaml,grpcio=grpc,protobuf=google,opentelemetry-proto=opentelemetry",
+        ),
+    )
 
 
 def pylint_arguments(policy: dict, native_output: str = "") -> list[str]:
@@ -443,10 +488,16 @@ def _pylint_report_valid(payload: object) -> bool:
     )
 
 
+def _format_finding_location(finding: dict) -> str:
+    location = f"{finding.get('path') or '?'}:{finding.get('line') or '?'}"
+    rule = f" [{finding['rule']}]" if finding.get("rule") else ""
+    return f"{location}{rule} {finding.get('message') or ''}".rstrip()
+
+
 def _pyright_facts(payload: object) -> tuple[list[dict], list[str], str | None]:
     if not isinstance(payload, dict):
         return [], [], None
-    limitations, findings, unresolved = [], [], 0
+    limitations, findings, integrity = [], [], []
     raw_diagnostics = payload.get("generalDiagnostics")
     for item in raw_diagnostics if isinstance(raw_diagnostics, list) else ():
         if not isinstance(item, dict):
@@ -460,32 +511,37 @@ def _pyright_facts(payload: object) -> tuple[list[dict], list[str], str | None]:
         fallback_rule = (
             category if isinstance(category, str) and category else "diagnostic"
         )
-        findings.append(
-            {
-                "rule": rule or fallback_rule,
-                "path": item.get("file") if isinstance(item.get("file"), str) else "",
-                "line": raw_line + 1 if _nonneg_int(raw_line) else None,
-                "message": item.get("message")
-                if isinstance(item.get("message"), str)
-                else "",
-                "severity": item.get("severity")
-                if isinstance(item.get("severity"), str)
-                else "",
-            }
-        )
+        finding = {
+            "rule": rule or fallback_rule,
+            "path": item.get("file") if isinstance(item.get("file"), str) else "",
+            "line": raw_line + 1 if _nonneg_int(raw_line) else None,
+            "message": item.get("message")
+            if isinstance(item.get("message"), str)
+            else "",
+            "severity": item.get("severity")
+            if isinstance(item.get("severity"), str)
+            else "",
+        }
+        findings.append(finding)
         if rule in PYRIGHT_IMPORT_RULES:
-            unresolved += 1
+            integrity.append(_format_finding_location(finding))
     summary = payload.get("summary")
     if isinstance(summary, dict) and summary.get("filesAnalyzed") == 0:
         limitations.append(
             "pyright analyzed 0 files; the requested scope holds no applicable "
             "Python source under pyright's own exclude rules"
         )
-    if unresolved:
+    if integrity:
         limitations.append(
-            f"{unresolved} import(s) did not resolve in the check environment; "
+            f"{len(integrity)} import(s) did not resolve in the check environment; "
             "type results for those modules are incomplete"
         )
+        limitations.extend(integrity[:MAX_INTEGRITY_LIMITATIONS])
+        if len(integrity) > MAX_INTEGRITY_LIMITATIONS:
+            limitations.append(
+                f"{len(integrity) - MAX_INTEGRITY_LIMITATIONS} further integrity "
+                "diagnostics omitted"
+            )
     if not _pyright_report_valid(payload):
         limitations.append(
             "pyright native structured report is missing required fields or has invalid types"
@@ -740,6 +796,43 @@ def static_report(
     }
 
 
+def same_run_evidence(report: dict) -> dict:
+    """Facts from one finished scan for Verify/CI to keep with that Check.
+
+    Full native_json can exceed useful log size; the bounded findings,
+    limitations and native summary still identify the same execution's
+    configuration result, diagnostics and exit. Callers must emit this from
+    the Check that produced the report, never from a second scan.
+    """
+    native = report.get("native_json")
+    summary = native.get("summary") if isinstance(native, dict) else None
+    return {
+        "schema_version": 1,
+        "kind": "static_same_run_evidence",
+        "tool": report["tool"],
+        "pinned_version": report["pinned_version"],
+        "observed_version": report.get("observed_version"),
+        "policy": report.get("policy"),
+        "exit_code": report["exit_code"],
+        "outcome": report["outcome"],
+        "reason": report["reason"],
+        "finding_count": report["finding_count"],
+        "findings": report["findings"],
+        "omitted_findings": report["omitted_findings"],
+        "limitations": report["limitations"],
+        "native_json_available": report["native_json_available"],
+        "native_truncated": report["native_truncated"],
+        "native_summary": summary if isinstance(summary, dict) else None,
+        "stderr": report.get("stderr"),
+    }
+
+
+def require_clean(report: dict) -> None:
+    """Raise when one finished scan is not clean. This does not start a scan."""
+    if report.get("outcome") != "clean":
+        raise RuntimeError(findings_summary(report))
+
+
 def findings_summary(report: dict) -> str:
     """Compact explanation for a Dagger function that raises on demand."""
     lines = [
@@ -750,9 +843,7 @@ def findings_summary(report: dict) -> str:
     ]
     shown = report["findings"][:MAX_SUMMARY_FINDINGS]
     for item in shown:
-        location = f"{item.get('path') or '?'}:{item.get('line') or '?'}"
-        rule = f" [{item['rule']}]" if item.get("rule") else ""
-        lines.append(f"- {location}{rule} {item.get('message') or ''}".rstrip())
+        lines.append(f"- {_format_finding_location(item)}")
     # The report holds at most MAX_FINDINGS entries and this summary fewer, so
     # count against what is shown here, not against what the report dropped.
     if omitted := report["finding_count"] - len(shown):
