@@ -14,13 +14,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Final, Literal, cast
 
 from . import check_contract, git_source, native_checks
 from ._paths import (
@@ -32,6 +31,7 @@ from ._paths import (
 )
 from .configuration import binding
 from .configuration import wire as config_wire
+from .evidence import process as evidence_process
 from .identity.digest import DigestDomain, canonical_digest
 from .identity.wire_types.config_hygiene_v1_schema import (
     Docs,
@@ -212,33 +212,19 @@ def _config_from_values(value: HygieneConfigWire) -> Config:
 
 
 def _run(argv, root, data=None):
-    clean_env = {k: v for k, v in os.environ.items() if k != "SHELLCHECK_OPTS"}
     member_listing = (
         tuple(argv[:2]) in {("git", "ls-tree"), ("git", "ls-files")} and "-z" in argv
     )
-    try:
-        result = subprocess.run(
-            [str(item) for item in argv],
-            cwd=root,
-            env=clean_env,
-            input=data.encode("utf-8")
-            if member_listing and isinstance(data, str)
-            else data,
-            text=not member_listing,
-            encoding=None if member_listing else "utf-8",
-            errors=None if member_listing else "replace",
-            capture_output=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        return subprocess.CompletedProcess(
-            argv, 127, "", f"Command not found: {argv[0]}"
-        )
-    if member_listing:
-        cast(Any, result).raw_stdout = result.stdout
-        result.stdout = result.stdout.decode("utf-8", errors="replace")
-        result.stderr = result.stderr.decode("utf-8", errors="replace")
-    return result
+    outcome = evidence_process.invoke_native_process(
+        argv,
+        root,
+        data=data,
+        strip_env=("SHELLCHECK_OPTS",),
+        binary_output=member_listing,
+        missing_message_prefix="Command not found",
+    )
+    assert outcome.completed is not None
+    return outcome.completed
 
 
 def _bounded(value):
@@ -340,8 +326,40 @@ def _tool(
     else:
         run_argv = list(argv)
         executable = str(argv[0])
-    result = runner(run_argv, root, data)
+    result = evidence_process.invoke_runner(
+        runner, run_argv, root, data=data, pass_data=True
+    )
     observation = getattr(result, "observation", None)
+    launch = getattr(result, "launch_outcome", None)
+    if isinstance(launch, evidence_process.LaunchOutcome) and not launch.started:
+        payload = _result(
+            name,
+            "not_executed",
+            exit_code=None,
+            reason=launch.spawn_error or "tool_unavailable",
+            stdout=result.stdout,
+            stderr=result.stderr,
+            executable=executable,
+            observation=observation,
+        )
+        payload["execution_started"] = False
+        payload["execution_kind"] = "not_started"
+        payload["launch_status"] = launch.launch_status
+        if bound_input is not None:
+            payload["native_check_input"] = {
+                "check_name": bound_input.check_name,
+                "source_tree": bound_input.source_tree,
+                "config_ref": bound_input.config_ref,
+                "executable": bound_input.executable,
+                "argv": list(bound_input.argv),
+                "changed_paths": list(bound_input.changed_paths),
+                "deleted_paths": list(bound_input.deleted_paths),
+                "generated_input_paths": list(bound_input.generated_input_paths),
+                "complete": bound_input.complete,
+                "full": bound_input.full,
+                **bound_input.extra,
+            }
+        return payload
     summary = native_checks.reduce_native_diagnostics(
         name,
         exit_code=result.returncode,
@@ -723,8 +741,10 @@ def check_git_whitespace(root, *, base, tree=None, paths=None, runner=_run):
     """Run the native whitespace check against the worktree or a fixed tree."""
     if paths is not None and not paths:
         return _result("whitespace", "not_applicable", reason="no_changed_paths")
-    result = runner(
-        ["git", *git_source.whitespace_diff_args(base, tree=tree, paths=paths)], root
+    result = evidence_process.invoke_runner(
+        runner,
+        ["git", *git_source.whitespace_diff_args(base, tree=tree, paths=paths)],
+        root,
     )
     return whitespace_result(
         result.returncode, stdout=result.stdout, stderr=result.stderr
@@ -860,7 +880,7 @@ def _forwarding(candidates, changes, root, runner):
 
     def probe(*args):
         argv = ["git", *args]
-        completed = runner(argv, root)
+        completed = evidence_process.invoke_runner(runner, argv, root)
         record = {
             "argv": argv,
             "exit_code": completed.returncode,
@@ -1275,7 +1295,9 @@ def run(
             _result("git", "failed", reason=f"git_input_{changes.error}")
         ]
         return report
-    tracked_result = runner(["git", "ls-files", "-z"], root)
+    tracked_result = evidence_process.invoke_runner(
+        runner, ["git", "ls-files", "-z"], root
+    )
     # The tracked-file inventory is a real native input step of the docs check,
     # not a summary: keep its own exit and bounded output for the Check contract.
     report["inventory"] = {
