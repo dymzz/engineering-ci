@@ -63,6 +63,7 @@ include = [
     "src/engineering_ci/planning/scope.py",
     "src/engineering_ci/planning/verification.py",
     "src/engineering_ci/planning/view.py",
+    "src/engineering_ci/providers/github/attempts.py",
     "src/engineering_ci/selection.py",
     "src/engineering_ci/sources.py",
 ]

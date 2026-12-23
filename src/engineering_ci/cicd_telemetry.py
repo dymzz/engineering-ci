@@ -807,18 +807,7 @@ def _otlp_scope():
 
 def _canonical_job_id(value):
     """Decimal GitHub Job ID text. 129 and "129" are the same ID."""
-    if type(value) is int:
-        text = str(value)
-    elif type(value) is str:
-        text = value.strip()
-    else:
-        return None
-    if not text.isdigit() or text.startswith("0"):
-        return None
-    number = int(text)
-    if number < 1:
-        return None
-    return str(number)
+    return github_attempts.canonical_job_id(value)
 
 
 def reconcile_expected_trace(
@@ -936,59 +925,47 @@ def reconcile_attempt_witness_capture(
     raw_api_witness,
     capture,
     *,
+    repository=None,
     repository_url=None,
+    run_id=None,
+    run_attempt=None,
+    head_sha=None,
     expect_previous_attempt_link=None,
     executed_job_ids=None,
 ):
     """Validate an independent GitHub API Attempt Witness against a ``githubreceiver`` capture.
 
-    Verifies Attempt + paginated Job pages completeness (never inferring
-    Expected from the capture itself) and delegates trace/root/task/attribute
-    reconciliation to :func:`github_receiver.reconcile_github_receiver_trace`.
+    Delegates Attempt + paginated Job page completeness, Run/Attempt/Repository/SHA
+    membership, status, and canonical Job ID validation to the shared provider in
+    :func:`providers.github.attempts.validate_offline_attempt_snapshot` (never
+    inferring Expected from the capture itself), then reconciles trace/root/task
+    spans via :func:`github_receiver.reconcile_github_receiver_trace`.
+
+    Offline reconciliation preserves the diagnostic evidence boundary
+    (``github_authenticated=False``, ``trusted=False``, ``required_satisfied=False``);
+    formal admission stays governed by #187.
     """
-    if not isinstance(raw_api_witness, dict):
-        raise TelemetryError("witness_payload_invalid")
-    run_obj = raw_api_witness.get("attempt")
-    pages = raw_api_witness.get("job_pages")
-    if not isinstance(run_obj, dict) or not isinstance(pages, list):
-        raise TelemetryError("witness_payload_invalid")
-    run_id = run_obj.get("id")
-    run_attempt = run_obj.get("run_attempt")
-    if type(run_id) is bool or not isinstance(run_id, int) or run_id <= 0:
-        raise TelemetryError("run_id_invalid")
-    if (
-        type(run_attempt) is bool
-        or not isinstance(run_attempt, int)
-        or run_attempt <= 0
-    ):
-        raise TelemetryError("run_attempt_invalid")
-    declared_total = None
-    jobs = []
-    seen_job_ids = set()
-    for page in pages:
-        if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
-            raise TelemetryError("jobs_payload_invalid")
-        total = page.get("total_count")
-        if type(total) is not int or total < 0:
-            raise TelemetryError("jobs_total_count_invalid")
-        if declared_total is None:
-            declared_total = total
-        elif total != declared_total:
-            raise TelemetryError("jobs_snapshot_inconsistent")
-        for job in page["jobs"]:
-            if not isinstance(job, dict):
-                raise TelemetryError("jobs_payload_invalid")
-            _validate_job_membership(job, run_id=run_id, run_attempt=run_attempt)
-            jid = job.get("id")
-            if jid is not None:
-                if jid in seen_job_ids:
-                    raise TelemetryError("jobs_snapshot_inconsistent")
-                seen_job_ids.add(jid)
-            jobs.append(job)
-    if declared_total is not None and len(jobs) < declared_total:
-        raise TelemetryError("jobs_page_incomplete")
+    try:
+        snapshot = github_attempts.validate_offline_attempt_snapshot(
+            raw_api_witness,
+            repository=repository,
+            repository_url=repository_url,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            head_sha=head_sha,
+            require_total_count=True,
+            validate_statuses=True,
+        )
+    except github_attempts.AttemptProviderError as error:
+        raise TelemetryError(error.code) from None
+
+    run_obj = snapshot.run
+    resolved_run_id = snapshot.run_id
+    resolved_attempt = snapshot.run_attempt
+    jobs = list(snapshot.jobs)
+
     if expect_previous_attempt_link is None:
-        expect_link = bool(run_attempt > 1 and run_obj.get("previous_attempt_url"))
+        expect_link = bool(resolved_attempt > 1 and run_obj.get("previous_attempt_url"))
     else:
         expect_link = bool(expect_previous_attempt_link)
     repo_url = repository_url
@@ -997,9 +974,9 @@ def reconcile_attempt_witness_capture(
         if isinstance(html_url, str) and html_url:
             repo_url = html_url
     try:
-        return github_receiver.reconcile_github_receiver_trace(
-            run_id=run_id,
-            attempt=run_attempt,
+        reconciled = github_receiver.reconcile_github_receiver_trace(
+            run_id=resolved_run_id,
+            attempt=resolved_attempt,
             run_status=run_obj.get("status") or "",
             run_conclusion=run_obj.get("conclusion"),
             jobs=jobs,
@@ -1012,6 +989,30 @@ def reconcile_attempt_witness_capture(
         )
     except github_receiver.GitHubReceiverError as error:
         raise TelemetryError(error.code) from None
+
+    reconciled["witness_snapshot"] = {
+        "repository": snapshot.repository,
+        "run_id": snapshot.run_id,
+        "run_attempt": snapshot.run_attempt,
+        "total_count": snapshot.jobs_snapshot.total_count,
+        "page_count": snapshot.jobs_snapshot.page_count,
+        "pages_sha256": [
+            {
+                "page": page["page"],
+                "sha256": page["sha256"],
+                "job_count": page["item_count"],
+            }
+            for page in snapshot.jobs_snapshot.pages_sha256
+        ],
+        "completeness": snapshot.completeness,
+        "membership_status": snapshot.membership_status,
+        "missing_job_id_indexes": list(snapshot.missing_job_id_indexes),
+        "github_authenticated": False,
+        "offline_diagnostic": True,
+    }
+    reconciled["trusted"] = False
+    reconciled["required_satisfied"] = False
+    return reconciled
 
 
 def evaluate_receiver_production_handoff(
