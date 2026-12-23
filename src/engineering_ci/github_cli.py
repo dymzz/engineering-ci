@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
+import selectors
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import IO, Any
@@ -19,9 +22,15 @@ STEP_LOG_MAX_BYTES = 1024 * 1024
 DIAGNOSTIC_STDERR_MAX_BYTES = 64 * 1024
 COMMAND_OUTPUT_MAX_BYTES = 64 * 1024
 _READ_CHUNK_BYTES = 16 * 1024
+_POLL_IDLE_YIELDS = 3
+_POLL_INITIAL_SECONDS = 0.002
+_POLL_MAX_SECONDS = 0.01
+_CLEANUP_GRACE_SECONDS = 0.5
+_WIN_ERROR_INVALID_FUNCTION = 1
+_WIN_ERROR_INVALID_HANDLE = 6
+_WIN_ERROR_BROKEN_PIPE = 109
 
 _GH_COMMAND: tuple[str, ...] = ("gh",)
-_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 def gh_command(*parts: str) -> list[str]:
@@ -65,18 +74,6 @@ class BoundedCommandResult:
     stderr_observed_bytes: int = 0
 
 
-def _coerce_bytes(value: object) -> bytes:
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, bytearray):
-        return bytes(value)
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    raise TypeError("Subprocess output must be bytes or str")
-
-
 def _safe_kill(proc: subprocess.Popen[bytes], lock: threading.Lock) -> None:
     with lock:
         if proc.poll() is None:
@@ -84,12 +81,61 @@ def _safe_kill(proc: subprocess.Popen[bytes], lock: threading.Lock) -> None:
                 proc.kill()
 
 
-def _write_stdin_stream(stream: IO[bytes], payload: bytes) -> None:
+def _windows_peek_pipe(handle: int) -> tuple[bool, int | None]:
+    """Inspect a Windows pipe without blocking; return (eof, available_bytes)."""
+    import ctypes
+    from ctypes import wintypes
+
+    available = wintypes.DWORD(0)
+    ok = ctypes.windll.kernel32.PeekNamedPipe(
+        wintypes.HANDLE(handle),
+        None,
+        0,
+        None,
+        ctypes.byref(available),
+        None,
+    )
+    if ok:
+        return False, int(available.value)
+    err = ctypes.GetLastError()
+    if err == _WIN_ERROR_BROKEN_PIPE:
+        return True, 0
+    if err in (_WIN_ERROR_INVALID_FUNCTION, _WIN_ERROR_INVALID_HANDLE):
+        # Not a pipe handle (e.g. file or non-pipe stream): allow direct read().
+        return False, None
+    raise OSError(err, f"PeekNamedPipe failed (error {err})")
+
+
+def _stream_fd(stream: IO[bytes]) -> int | None:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
+
+
+def _windows_pipe_handle(stream: IO[bytes]) -> int | None:
+    fd = _stream_fd(stream)
+    if fd is None:
+        return None
+    import msvcrt
+
+    try:
+        return int(msvcrt.get_osfhandle(fd))
+    except OSError:
+        return None
+
+
+def _write_stdin_stream(
+    stream: IO[bytes],
+    payload: bytes,
+    stop_event: threading.Event,
+) -> None:
     try:
         view = memoryview(payload)
         written = 0
         total = len(view)
-        while written < total:
+        while written < total and not stop_event.is_set():
             count = stream.write(view[written : written + _READ_CHUNK_BYTES])
             if not count:
                 break
@@ -106,20 +152,62 @@ def _read_bounded_stream(
     stream: IO[bytes],
     *,
     max_bytes: int,
+    deadline: float,
+    stop_event: threading.Event,
     on_exceed: Callable[[], None],
     state: dict[str, Any],
 ) -> None:
     chunks: list[bytes] = []
     observed = 0
     exceeded = False
+    timed_out = False
+    error: BaseException | None = None
+    is_windows = os.name == "nt"
+    win_handle = _windows_pipe_handle(stream) if is_windows else None
+    fd = None if is_windows else _stream_fd(stream)
+    selector: selectors.BaseSelector | None = None
+    empty_polls = 0
+    poll_sleep = _POLL_INITIAL_SECONDS
     try:
-        while True:
-            remaining = (max_bytes + 1) - observed
-            if remaining <= 0:
+        if not is_windows and fd is not None:
+            selector = selectors.DefaultSelector()
+            selector.register(fd, selectors.EVENT_READ)
+        while not stop_event.is_set():
+            remaining_bytes = (max_bytes + 1) - observed
+            if remaining_bytes <= 0:
                 exceeded = True
                 on_exceed()
                 break
-            chunk = stream.read(min(_READ_CHUNK_BYTES, remaining))
+            read_size = min(_READ_CHUNK_BYTES, remaining_bytes)
+            if is_windows and win_handle is not None:
+                eof, available = _windows_peek_pipe(win_handle)
+                if eof:
+                    break
+                if available == 0:
+                    remaining_time = deadline - time.monotonic()
+                    if remaining_time <= 0:
+                        timed_out = True
+                        break
+                    empty_polls += 1
+                    if empty_polls <= _POLL_IDLE_YIELDS:
+                        time.sleep(0)
+                    else:
+                        stop_event.wait(min(poll_sleep, remaining_time))
+                        poll_sleep = min(poll_sleep * 1.5, _POLL_MAX_SECONDS)
+                    continue
+                empty_polls = 0
+                poll_sleep = _POLL_INITIAL_SECONDS
+                if available is not None:
+                    read_size = min(read_size, available)
+            elif selector is not None:
+                remaining_time = deadline - time.monotonic()
+                if remaining_time <= 0:
+                    timed_out = True
+                    break
+                events = selector.select(timeout=min(_POLL_MAX_SECONDS, remaining_time))
+                if not events:
+                    continue
+            chunk = stream.read(read_size)
             if not chunk:
                 break
             observed += len(chunk)
@@ -134,26 +222,41 @@ def _read_bounded_stream(
     except OSError:
         # Pipe closed after timeout or overflow termination.
         pass
+    except BaseException as exc:  # noqa: BLE001 - re-raised on caller thread
+        error = exc
     finally:
+        if selector is not None:
+            with contextlib.suppress(OSError):
+                selector.close()
         with contextlib.suppress(OSError):
             stream.close()
         state["data"] = b"".join(chunks)
         state["observed"] = observed
         state["exceeded"] = exceeded
+        state["timed_out"] = timed_out
+        state["error"] = error
 
 
 def _reap_and_cleanup(
     proc: subprocess.Popen[bytes],
     kill_lock: threading.Lock,
+    stop_event: threading.Event,
     threads: Sequence[threading.Thread],
+    pipes: Sequence[tuple[threading.Thread, IO[bytes] | None]],
 ) -> None:
+    stop_event.set()
     _safe_kill(proc, kill_lock)
+    cleanup_deadline = time.monotonic() + _CLEANUP_GRACE_SECONDS
+    wait_remaining = max(0.0, cleanup_deadline - time.monotonic())
     with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-        proc.wait(timeout=5)
+        proc.wait(timeout=wait_remaining)
     for worker in threads:
-        worker.join(timeout=2.0)
-    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-        if pipe is not None:
+        join_remaining = max(0.0, cleanup_deadline - time.monotonic())
+        worker.join(timeout=join_remaining)
+    # Only close pipes whose owning worker has already exited so cleanup cannot
+    # deadlock against a blocked write/read syscall on an inherited grandchild pipe.
+    for worker, pipe in pipes:
+        if pipe is not None and not worker.is_alive():
             with contextlib.suppress(OSError):
                 pipe.close()
 
@@ -171,9 +274,11 @@ def run_bounded_command(
 ) -> BoundedCommandResult:
     """Run a subprocess while enforcing byte limits incrementally on stdout/stderr.
 
-    Kills and reaps the child immediately when either captured stream exceeds its
-    byte budget or when ``timeout`` expires, without buffering unbounded output or
-    attaching raw stdout/stderr to timeout exceptions.
+    Uses one shared monotonic deadline across direct-child wait and stdout/stderr
+    pipe collection, stopping and failing with ``TimeoutExpired`` even if an
+    inherited grandchild pipe write-end stays open after the direct child exits.
+    Kills and reaps the child immediately on stream overflow or timeout without
+    buffering unbounded output or attaching raw stdout/stderr to timeout errors.
     """
     argv = list(args)
     if max_stdout_bytes is not None and (
@@ -187,44 +292,7 @@ def run_bounded_command(
     if stdout_stream is None and max_stdout_bytes is None:
         raise ValueError("max_stdout_bytes is required when capturing stdout")
 
-    # Preserve test monkeypatches on subprocess.run while enforcing byte limits.
-    if subprocess.run is not _REAL_SUBPROCESS_RUN:
-        run_kwargs: dict[str, Any] = {}
-        if input_bytes is not None:
-            run_kwargs["input"] = input_bytes
-        if stdout_stream is not None:
-            run_kwargs["stdout"] = stdout_stream
-            run_kwargs["stderr"] = subprocess.PIPE
-        else:
-            run_kwargs["capture_output"] = True
-        completed = subprocess.run(argv, check=False, timeout=timeout, **run_kwargs)
-        stdout_bytes = (
-            b"" if stdout_stream is not None else _coerce_bytes(completed.stdout)
-        )
-        stderr_bytes = _coerce_bytes(completed.stderr)
-        if max_stdout_bytes is not None and len(stdout_bytes) > max_stdout_bytes:
-            raise OutputLimitExceeded(
-                stdout_limit_message,
-                stream="stdout",
-                limit_bytes=max_stdout_bytes,
-                observed_bytes=len(stdout_bytes),
-            )
-        if len(stderr_bytes) > max_stderr_bytes:
-            raise OutputLimitExceeded(
-                stderr_limit_message,
-                stream="stderr",
-                limit_bytes=max_stderr_bytes,
-                observed_bytes=len(stderr_bytes),
-            )
-        return BoundedCommandResult(
-            args=tuple(argv),
-            returncode=completed.returncode,
-            stdout=stdout_bytes,
-            stderr=stderr_bytes,
-            stdout_observed_bytes=len(stdout_bytes),
-            stderr_observed_bytes=len(stderr_bytes),
-        )
-
+    deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
@@ -233,20 +301,36 @@ def run_bounded_command(
         bufsize=0,
     )
     kill_lock = threading.Lock()
+    stop_event = threading.Event()
     threads: list[threading.Thread] = []
-    stdout_state: dict[str, Any] = {"data": b"", "observed": 0, "exceeded": False}
-    stderr_state: dict[str, Any] = {"data": b"", "observed": 0, "exceeded": False}
+    pipe_owners: list[tuple[threading.Thread, IO[bytes] | None]] = []
+    stdout_state: dict[str, Any] = {
+        "data": b"",
+        "observed": 0,
+        "exceeded": False,
+        "timed_out": False,
+        "error": None,
+    }
+    stderr_state: dict[str, Any] = {
+        "data": b"",
+        "observed": 0,
+        "exceeded": False,
+        "timed_out": False,
+        "error": None,
+    }
 
-    def trigger_kill() -> None:
+    def trigger_stop_and_kill() -> None:
+        stop_event.set()
         _safe_kill(proc, kill_lock)
 
     if input_bytes is not None and proc.stdin is not None:
         stdin_worker = threading.Thread(
             target=_write_stdin_stream,
-            args=(proc.stdin, input_bytes),
+            args=(proc.stdin, input_bytes, stop_event),
             daemon=True,
         )
         threads.append(stdin_worker)
+        pipe_owners.append((stdin_worker, proc.stdin))
 
     if stdout_stream is None and proc.stdout is not None:
         assert max_stdout_bytes is not None
@@ -255,12 +339,15 @@ def run_bounded_command(
             kwargs={
                 "stream": proc.stdout,
                 "max_bytes": max_stdout_bytes,
-                "on_exceed": trigger_kill,
+                "deadline": deadline,
+                "stop_event": stop_event,
+                "on_exceed": trigger_stop_and_kill,
                 "state": stdout_state,
             },
             daemon=True,
         )
         threads.append(stdout_worker)
+        pipe_owners.append((stdout_worker, proc.stdout))
 
     if proc.stderr is not None:
         stderr_worker = threading.Thread(
@@ -268,33 +355,49 @@ def run_bounded_command(
             kwargs={
                 "stream": proc.stderr,
                 "max_bytes": max_stderr_bytes,
-                "on_exceed": trigger_kill,
+                "deadline": deadline,
+                "stop_event": stop_event,
+                "on_exceed": trigger_stop_and_kill,
                 "state": stderr_state,
             },
             daemon=True,
         )
         threads.append(stderr_worker)
+        pipe_owners.append((stderr_worker, proc.stderr))
 
     for worker in threads:
         worker.start()
 
     try:
-        returncode = proc.wait(timeout=timeout)
+        remaining = max(0.0, deadline - time.monotonic())
+        returncode = proc.wait(timeout=remaining)
+        for worker in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            worker.join(timeout=remaining)
+        overflow_hit = bool(stdout_state["exceeded"] or stderr_state["exceeded"])
+        if not overflow_hit and (
+            any(worker.is_alive() for worker in threads)
+            or stdout_state["timed_out"]
+            or stderr_state["timed_out"]
+        ):
+            raise subprocess.TimeoutExpired(argv, timeout)
     except subprocess.TimeoutExpired:
-        _reap_and_cleanup(proc, kill_lock, threads)
+        _reap_and_cleanup(proc, kill_lock, stop_event, threads, pipe_owners)
         # Never attach raw stdout/stderr bytes to TimeoutExpired.
         raise subprocess.TimeoutExpired(argv, timeout) from None
     except BaseException:
-        _reap_and_cleanup(proc, kill_lock, threads)
+        _reap_and_cleanup(proc, kill_lock, stop_event, threads, pipe_owners)
         raise
 
-    for worker in threads:
-        worker.join(timeout=5.0)
-    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-        if pipe is not None:
+    for worker, pipe in pipe_owners:
+        if pipe is not None and not worker.is_alive():
             with contextlib.suppress(OSError):
                 pipe.close()
 
+    if stdout_state["error"] is not None:
+        raise stdout_state["error"]
+    if stderr_state["error"] is not None:
+        raise stderr_state["error"]
     if stdout_state["exceeded"]:
         assert max_stdout_bytes is not None
         raise OutputLimitExceeded(

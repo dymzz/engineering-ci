@@ -171,6 +171,72 @@ def _write_fake_gh(tmp_path: Path) -> Path:
                 sys.stdout.buffer.write(b"\\xef\\xbb\\xbfstep output\\n")
                 sys.stdout.buffer.flush()
 
+            elif mode in (
+                "grandchild_hold_stdout",
+                "grandchild_hold_stderr",
+                "grandchild_hold_stdout_nonzero",
+                "grandchild_hold_stdout_overflow",
+            ):
+                import subprocess as _sp
+
+                delay = float(os.environ.get("ECI_FAKE_GH_HOLD_SECONDS", "4.0"))
+                gc_pid_file = os.environ.get("ECI_FAKE_GH_GC_PID_FILE")
+                exit_code = int(os.environ.get("ECI_FAKE_GH_EXIT_CODE", "0"))
+                tail = os.environ.get("ECI_FAKE_GH_TAIL", "TAIL")
+                if mode == "grandchild_hold_stdout_overflow":
+                    # Spawn a sleeper holding stdout open, emit > 1 MiB, then exit.
+                    child_code = (
+                        f"import time; time.sleep({delay!r})"
+                    )
+                    gc = _sp.Popen(
+                        [sys.executable, "-c", child_code],
+                        stdin=_sp.DEVNULL,
+                        stdout=sys.stdout,
+                        stderr=_sp.DEVNULL,
+                        close_fds=False,
+                    )
+                    if gc_pid_file:
+                        Path(gc_pid_file).write_text(str(gc.pid), encoding="ascii")
+                    chunk = b"X" * 16384
+                    for _ in range(70):
+                        try:
+                            sys.stdout.buffer.write(chunk)
+                            sys.stdout.buffer.flush()
+                        except OSError:
+                            break
+                    raise SystemExit(0)
+
+                is_stderr = mode == "grandchild_hold_stderr"
+                target = "stderr" if is_stderr else "stdout"
+                child_code = (
+                    f"import sys, time; time.sleep({delay!r}); "
+                    f"sys.{target}.buffer.write({tail.encode('utf-8')!r}); "
+                    f"sys.{target}.buffer.flush()"
+                )
+                if is_stderr:
+                    sys.stderr.buffer.write(b"HEAD:")
+                    sys.stderr.buffer.flush()
+                    gc = _sp.Popen(
+                        [sys.executable, "-c", child_code],
+                        stdin=_sp.DEVNULL,
+                        stdout=_sp.DEVNULL,
+                        stderr=sys.stderr,
+                        close_fds=False,
+                    )
+                else:
+                    sys.stdout.buffer.write(b"HEAD:")
+                    sys.stdout.buffer.flush()
+                    gc = _sp.Popen(
+                        [sys.executable, "-c", child_code],
+                        stdin=_sp.DEVNULL,
+                        stdout=sys.stdout,
+                        stderr=_sp.DEVNULL,
+                        close_fds=False,
+                    )
+                if gc_pid_file:
+                    Path(gc_pid_file).write_text(str(gc.pid), encoding="ascii")
+                raise SystemExit(exit_code)
+
             else:
                 raise SystemExit(f"unknown mode: {mode}")
             """
@@ -425,19 +491,153 @@ def test_repository_and_dispatch_enforce_bounded_io(tmp_path, monkeypatch):
     assert intent_path.exists()
 
 
-def test_monkeypatched_subprocess_run_still_enforces_utf8_byte_limit(monkeypatch):
-    # 600,008 chars (< 1 MiB chars) but 1,200,008 UTF-8 bytes (> 1 MiB bytes).
-    oversize_utf8_text = '{"s":"' + ("\u00e9" * 600_000) + '"}'
-    assert len(oversize_utf8_text) < METADATA_MAX_BYTES
-    assert len(oversize_utf8_text.encode("utf-8")) > METADATA_MAX_BYTES
+def _terminate_pid_if_alive(pid_file: Path) -> None:
+    if not pid_file.exists():
+        return
+    import signal
 
-    monkeypatch.setattr(
-        github_cli.subprocess,
-        "run",
-        lambda args, **kw: subprocess.CompletedProcess(args, 0, oversize_utf8_text, ""),
-    )
+    pid = int(pid_file.read_text(encoding="ascii").strip())
+    if _pid_exists(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 2.0
+        while _pid_exists(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def test_subprocess_run_monkeypatch_does_not_bypass_streaming_popen(
+    tmp_path, monkeypatch
+):
+    script = _write_fake_gh(tmp_path)
+    monkeypatch.setattr(github_cli, "_GH_COMMAND", (sys.executable, str(script)))
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", "utf8_multibyte_over_bytes_under_chars")
+
+    def forbid_subprocess_run(*_args, **_kwargs):
+        raise AssertionError("run_bounded_command must not fall back to subprocess.run")
+
+    monkeypatch.setattr(github_cli.subprocess, "run", forbid_subprocess_run)
     with pytest.raises(OutputLimitExceeded, match="GitHub metadata exceeds limit"):
         GitHub(REPOSITORY)("actions/runs/99")
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["grandchild_hold_stdout", "grandchild_hold_stderr"],
+)
+def test_grandchild_inherited_pipe_cannot_exceed_command_timeout(
+    tmp_path, monkeypatch, mode
+):
+    """Review 6462199049 P2: shared deadline bounds pipe collection after child exits."""
+    script = _write_fake_gh(tmp_path)
+    gc_pid_file = tmp_path / f"{mode}.gc.pid"
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", mode)
+    monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "4.0")
+    monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_file))
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as timeout_err:
+            run_bounded_command(
+                [sys.executable, str(script)],
+                max_stdout_bytes=METADATA_MAX_BYTES,
+                timeout=0.5,
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert timeout_err.value.output is None
+        assert timeout_err.value.stderr is None
+    finally:
+        _terminate_pid_if_alive(gc_pid_file)
+
+
+def test_grandchild_inherited_pipe_within_timeout_returns_complete_output_and_exit(
+    tmp_path, monkeypatch
+):
+    """Review 6462199049 P2 controls: delayed close inside timeout, non-zero, and overflow."""
+    script = _write_fake_gh(tmp_path)
+
+    # Short delayed close inside timeout returns full output.
+    gc_pid_ok = tmp_path / "ok.gc.pid"
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", "grandchild_hold_stdout")
+    monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "0.15")
+    monkeypatch.setenv("ECI_FAKE_GH_EXIT_CODE", "0")
+    monkeypatch.setenv("ECI_FAKE_GH_TAIL", "COMPLETE")
+    monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_ok))
+    try:
+        res_ok = run_bounded_command(
+            [sys.executable, str(script)],
+            max_stdout_bytes=METADATA_MAX_BYTES,
+            timeout=3.0,
+        )
+        assert res_ok.returncode == 0
+        assert res_ok.stdout == b"HEAD:COMPLETE"
+    finally:
+        _terminate_pid_if_alive(gc_pid_ok)
+
+    # Non-zero direct child exit with delayed grandchild close inside timeout is preserved.
+    gc_pid_nz = tmp_path / "nz.gc.pid"
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", "grandchild_hold_stdout_nonzero")
+    monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "0.15")
+    monkeypatch.setenv("ECI_FAKE_GH_EXIT_CODE", "7")
+    monkeypatch.setenv("ECI_FAKE_GH_TAIL", "ERRTAIL")
+    monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_nz))
+    try:
+        res_nz = run_bounded_command(
+            [sys.executable, str(script)],
+            max_stdout_bytes=METADATA_MAX_BYTES,
+            timeout=3.0,
+        )
+        assert res_nz.returncode == 7
+        assert res_nz.stdout == b"HEAD:ERRTAIL"
+    finally:
+        _terminate_pid_if_alive(gc_pid_nz)
+
+    # Overflow stops immediately even when a grandchild keeps stdout open past timeout.
+    gc_pid_ov = tmp_path / "ov.gc.pid"
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", "grandchild_hold_stdout_overflow")
+    monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "4.0")
+    monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_ov))
+    started = time.monotonic()
+    try:
+        with pytest.raises(OutputLimitExceeded) as err:
+            run_bounded_command(
+                [sys.executable, str(script)],
+                max_stdout_bytes=METADATA_MAX_BYTES,
+                timeout=3.0,
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert err.value.stream == "stdout"
+        assert err.value.observed_bytes == METADATA_MAX_BYTES + 1
+    finally:
+        _terminate_pid_if_alive(gc_pid_ov)
+
+
+def test_run_log_timeout_with_grandchild_stderr(tmp_path, monkeypatch):
+    script = _write_fake_gh(tmp_path)
+    gc_pid_file = tmp_path / "runlog.gc.pid"
+    monkeypatch.setattr(github_cli, "_GH_COMMAND", (sys.executable, str(script)))
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", "grandchild_hold_stderr")
+    monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "4.0")
+    monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_file))
+
+    started = time.monotonic()
+    try:
+        with (
+            (tmp_path / "run_timeout.log").open("wb") as handle,
+            pytest.raises(subprocess.TimeoutExpired),
+        ):
+            run_bounded_command(
+                [sys.executable, str(script)],
+                stdout_stream=handle,
+                max_stdout_bytes=None,
+                timeout=0.5,
+            )
+        assert (time.monotonic() - started) < 2.0
+    finally:
+        _terminate_pid_if_alive(gc_pid_file)
 
 
 def test_run_log_streams_to_file_and_bounds_stderr(tmp_path, monkeypatch):

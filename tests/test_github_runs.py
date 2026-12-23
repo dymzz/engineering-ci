@@ -8,20 +8,18 @@ import pytest
 from test_release_verification import API, HEAD, REPOSITORY, TAG, identity
 
 from engineering_ci.cli import download, release
-from engineering_ci.github_cli import ApiError, GitHub
+from engineering_ci.github_cli import ApiError, BoundedCommandResult, GitHub
 from engineering_ci.release import request
 
 
 def response(status=200, body=None, code=0):
     if body is None:
         body = {"workflow_run_id": 123}
-    return subprocess.CompletedProcess(
-        [],
-        code,
+    stdout = (
         f"HTTP/2.0 {status} Result\r\ncontent-type: application/json\r\n\r\n"
-        + json.dumps(body),
-        "SENSITIVE_AUTH",
-    )
+        + json.dumps(body)
+    ).encode("utf-8")
+    return BoundedCommandResult((), code, stdout, b"SENSITIVE_AUTH")
 
 
 @pytest.mark.parametrize(
@@ -43,7 +41,7 @@ def test_uncertain_post_is_never_repeated(
         calls.append(args)
         return response(status, body, code)
 
-    monkeypatch.setattr(request.subprocess, "run", run)
+    monkeypatch.setattr(request, "run_bounded_command", run)
     client = GitHub(REPOSITORY)
     path = tmp_path / "intent.json"
     with pytest.raises(request.UncertainDispatch, match=reason):
@@ -56,7 +54,9 @@ def test_uncertain_post_is_never_repeated(
 def test_200_run_is_saved_immediately_and_reused(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(
-        request.subprocess, "run", lambda args, **kw: calls.append(args) or response()
+        request,
+        "run_bounded_command",
+        lambda args, **kw: calls.append(args) or response(),
     )
     path = tmp_path / "intent.json"
     client = GitHub(REPOSITORY)
@@ -86,7 +86,7 @@ def test_post_interruption_keeps_intent_before_any_retry(
         calls.append(a)
         raise failure
 
-    monkeypatch.setattr(request.subprocess, "run", run)
+    monkeypatch.setattr(request, "run_bounded_command", run)
     with pytest.raises((request.UncertainDispatch, KeyboardInterrupt)):
         request.dispatch(GitHub(REPOSITORY), identity(), "publish", path=path)
     with pytest.raises(request.UncertainDispatch):
@@ -96,7 +96,7 @@ def test_post_interruption_keeps_intent_before_any_retry(
 
 def test_422_is_rejected_and_can_be_corrected(tmp_path, monkeypatch):
     results = iter([response(422, {"message": "TOKEN"}, 1), response()])
-    monkeypatch.setattr(request.subprocess, "run", lambda *a, **kw: next(results))
+    monkeypatch.setattr(request, "run_bounded_command", lambda *a, **kw: next(results))
     path = tmp_path / "intent.json"
     with pytest.raises(ApiError) as error:
         request.dispatch(GitHub(REPOSITORY), identity(), "publish", path=path)
@@ -110,11 +110,9 @@ def test_422_is_rejected_and_can_be_corrected(tmp_path, monkeypatch):
 
 def test_malformed_body_and_incomplete_intent_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        request.subprocess,
-        "run",
-        lambda *a, **k: subprocess.CompletedProcess(
-            [], 0, "HTTP/2.0 200 OK\n\n{broken", ""
-        ),
+        request,
+        "run_bounded_command",
+        lambda *a, **k: BoundedCommandResult((), 0, b"HTTP/2.0 200 OK\n\n{broken", b""),
     )
     path = tmp_path / "intent.json"
     with pytest.raises(request.UncertainDispatch):
@@ -127,7 +125,9 @@ def test_malformed_body_and_incomplete_intent_fail_closed(tmp_path, monkeypatch)
 def test_two_callers_send_at_most_one_post(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(
-        request.subprocess, "run", lambda args, **kw: calls.append(args) or response()
+        request,
+        "run_bounded_command",
+        lambda args, **kw: calls.append(args) or response(),
     )
 
     def invoke():
@@ -163,9 +163,9 @@ def test_download_failure_is_nonzero_and_never_posts(monkeypatch, tmp_path, caps
 
     def run(args, **kw):
         calls.append(args)
-        return subprocess.CompletedProcess(args, 7, b"", b"SENSITIVE_AUTH (HTTP 403)")
+        return BoundedCommandResult(tuple(args), 7, b"", b"SENSITIVE_AUTH (HTTP 403)")
 
-    monkeypatch.setattr("engineering_ci.github_cli.subprocess.run", run)
+    monkeypatch.setattr("engineering_ci.github_cli.run_bounded_command", run)
     assert (
         download.main(
             ["--repo", REPOSITORY, "--run", "123", "--out", str(tmp_path), "--json"]
@@ -187,10 +187,10 @@ def test_logs_for_failed_run_are_saved_by_native_gh(monkeypatch, tmp_path, capsy
 
     def call(args, **kw):
         calls.append(args)
-        kw["stdout"].write(b"failure diagnostics")
-        return subprocess.CompletedProcess(args, 0, stderr=b"")
+        kw["stdout_stream"].write(b"failure diagnostics")
+        return BoundedCommandResult(tuple(args), 0, b"", b"")
 
-    monkeypatch.setattr("engineering_ci.github_cli.subprocess.run", call)
+    monkeypatch.setattr("engineering_ci.github_cli.run_bounded_command", call)
     args = [
         "--repo",
         REPOSITORY,
@@ -243,7 +243,9 @@ def test_retired_delivery_parameters_are_not_a_compatibility_protocol(args):
 
 
 def test_nonzero_dispatch_with_run_id_keeps_identity_and_exit(tmp_path, monkeypatch):
-    monkeypatch.setattr(request.subprocess, "run", lambda *a, **k: response(code=7))
+    monkeypatch.setattr(
+        request, "run_bounded_command", lambda *a, **k: response(code=7)
+    )
     path = tmp_path / "intent.json"
     with pytest.raises(request.UncertainDispatch) as error:
         request.dispatch(GitHub(REPOSITORY), identity(), "publish", path=path)
@@ -252,7 +254,7 @@ def test_nonzero_dispatch_with_run_id_keeps_identity_and_exit(tmp_path, monkeypa
 
 
 def test_known_run_is_reported_if_record_update_fails(tmp_path, monkeypatch):
-    monkeypatch.setattr(request.subprocess, "run", lambda *a, **k: response())
+    monkeypatch.setattr(request, "run_bounded_command", lambda *a, **k: response())
 
     def fail(*a):
         raise OSError("SENSITIVE_AUTH")
@@ -277,7 +279,7 @@ def test_publish_is_one_post_and_not_reported_as_publication(
     monkeypatch.setattr(release, "GitHub", lambda _: client)
     calls = []
     monkeypatch.setattr(
-        request.subprocess, "run", lambda a, **k: calls.append(a) or response()
+        request, "run_bounded_command", lambda a, **k: calls.append(a) or response()
     )
     args = ["publish", "--repo", REPOSITORY, "--version", TAG, "--json"]
     for _ in range(2):
