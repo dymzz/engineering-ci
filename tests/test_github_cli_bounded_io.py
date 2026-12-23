@@ -85,7 +85,7 @@ def _write_fake_gh(tmp_path: Path) -> Path:
                     raise
 
             elif mode == "utf8_multibyte_over_bytes_under_chars":
-                # 600,009 chars total (under 1,048,576 chars) but 1,200,009 UTF-8 bytes
+                # 600,008 chars total (under 1,048,576 chars) but 1,200,008 UTF-8 bytes
                 # (> 1,048,576 bytes) using 2-byte UTF-8 U+00E9 ('é').
                 payload = ('{"s":"' + ("\\u00e9" * 600_000) + '"}').encode("utf-8")
                 assert len(payload.decode("utf-8")) == 600_008
@@ -176,6 +176,8 @@ def _write_fake_gh(tmp_path: Path) -> Path:
                 "grandchild_hold_stderr",
                 "grandchild_hold_stdout_nonzero",
                 "grandchild_hold_stdout_overflow",
+                "grandchild_hold_stdin_stdout_overflow",
+                "grandchild_hold_stdin_stderr_overflow",
             ):
                 import subprocess as _sp
 
@@ -183,6 +185,31 @@ def _write_fake_gh(tmp_path: Path) -> Path:
                 gc_pid_file = os.environ.get("ECI_FAKE_GH_GC_PID_FILE")
                 exit_code = int(os.environ.get("ECI_FAKE_GH_EXIT_CODE", "0"))
                 tail = os.environ.get("ECI_FAKE_GH_TAIL", "TAIL")
+                if mode in (
+                    "grandchild_hold_stdin_stdout_overflow",
+                    "grandchild_hold_stdin_stderr_overflow",
+                ):
+                    child_code = f"import time; time.sleep({delay!r})"
+                    gc = _sp.Popen(
+                        [sys.executable, "-c", child_code],
+                        stdin=sys.stdin,
+                        stdout=_sp.DEVNULL,
+                        stderr=_sp.DEVNULL,
+                        close_fds=False,
+                    )
+                    if gc_pid_file:
+                        Path(gc_pid_file).write_text(str(gc.pid), encoding="ascii")
+                    is_err = mode == "grandchild_hold_stdin_stderr_overflow"
+                    target_buf = sys.stderr.buffer if is_err else sys.stdout.buffer
+                    chunk = b"X" * 16384
+                    repeat = 6 if is_err else 70
+                    for _ in range(repeat):
+                        try:
+                            target_buf.write(chunk)
+                            target_buf.flush()
+                        except OSError:
+                            break
+                    raise SystemExit(0)
                 if mode == "grandchild_hold_stdout_overflow":
                     # Spawn a sleeper holding stdout open, emit > 1 MiB, then exit.
                     child_code = (
@@ -618,7 +645,6 @@ def test_grandchild_inherited_pipe_within_timeout_returns_complete_output_and_ex
 def test_run_log_timeout_with_grandchild_stderr(tmp_path, monkeypatch):
     script = _write_fake_gh(tmp_path)
     gc_pid_file = tmp_path / "runlog.gc.pid"
-    monkeypatch.setattr(github_cli, "_GH_COMMAND", (sys.executable, str(script)))
     monkeypatch.setenv("ECI_FAKE_GH_MODE", "grandchild_hold_stderr")
     monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "4.0")
     monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_file))
@@ -662,3 +688,176 @@ def test_run_log_streams_to_file_and_bounds_stderr(tmp_path, monkeypatch):
         client.run_log(123, 1, handle)
     assert stderr_err.value.stream == "stderr"
     assert stderr_err.value.limit_bytes == DIAGNOSTIC_STDERR_MAX_BYTES
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_stream", "expected_limit"),
+    [
+        ("grandchild_hold_stdin_stdout_overflow", "stdout", METADATA_MAX_BYTES),
+        (
+            "grandchild_hold_stdin_stderr_overflow",
+            "stderr",
+            DIAGNOSTIC_STDERR_MAX_BYTES,
+        ),
+    ],
+)
+def test_overflow_with_blocked_grandchild_stdin_uses_cleanup_grace_not_deadline(
+    tmp_path, monkeypatch, mode, expected_stream, expected_limit
+):
+    """Review 6480608170 P3 (E15-overflow-waits-stdin-worker)."""
+    script = _write_fake_gh(tmp_path)
+    gc_pid_file = tmp_path / f"{mode}.gc.pid"
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", mode)
+    monkeypatch.setenv("ECI_FAKE_GH_HOLD_SECONDS", "4.0")
+    monkeypatch.setenv("ECI_FAKE_GH_GC_PID_FILE", str(gc_pid_file))
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(OutputLimitExceeded) as err:
+            run_bounded_command(
+                [sys.executable, str(script)],
+                input_bytes=b"A" * (256 * 1024),
+                max_stdout_bytes=METADATA_MAX_BYTES,
+                max_stderr_bytes=DIAGNOSTIC_STDERR_MAX_BYTES,
+                timeout=4.0,
+            )
+        elapsed = time.monotonic() - started
+        assert err.value.stream == expected_stream
+        assert err.value.limit_bytes == expected_limit
+        assert err.value.observed_bytes == expected_limit + 1
+        assert elapsed < 2.0
+    finally:
+        _terminate_pid_if_alive(gc_pid_file)
+
+
+@pytest.mark.parametrize("raise_broken_pipe", [False, True])
+def test_reader_oserror_reraised_unless_expected_pipe_close(
+    monkeypatch, raise_broken_pipe
+):
+    """Review 6480608170 P3 (E15-reader-oserror-swallowed)."""
+
+    class _FaultyStream:
+        def __init__(self, first: bytes, exc: OSError | None) -> None:
+            self._chunks = [first]
+            self._exc = exc
+
+        def fileno(self) -> int:
+            raise ValueError("synthetic stream")
+
+        def read(self, _size: int = -1) -> bytes:
+            if self._chunks:
+                return self._chunks.pop(0)
+            if self._exc is not None:
+                exc = self._exc
+                self._exc = None
+                raise exc
+            return b""
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.stdin = None
+            err = (
+                BrokenPipeError(32, "broken pipe")
+                if raise_broken_pipe
+                else OSError(5, "simulated stream I/O error")
+            )
+            self.stdout = _FaultyStream(b"PART1:", err)
+            self.stderr = _FaultyStream(b"", None)
+
+        def poll(self) -> int:
+            return 120
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 120
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(github_cli.subprocess, "Popen", _FakeProc)
+    if raise_broken_pipe:
+        res = run_bounded_command(["fake"], max_stdout_bytes=1024, timeout=2.0)
+        assert res.returncode == 120
+        assert res.stdout == b"PART1:"
+    else:
+        with pytest.raises(OSError, match="simulated stream I/O error") as exc_info:
+            run_bounded_command(["fake"], max_stdout_bytes=1024, timeout=2.0)
+        assert exc_info.value.errno == 5
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PeekNamedPipe only")
+def test_windows_peek_pipe_error_reraised_and_signature_declared(monkeypatch):
+    """Review 6480608170 P3 + observation: WinDLL last_error/argtypes and OSError propagation."""
+    if sys.platform != "win32":
+        pytest.skip("Windows PeekNamedPipe only")
+    import ctypes
+    from ctypes import wintypes
+
+    assert github_cli._windows_peek_pipe(-1) == (False, None)
+    assert github_cli._WIN_PEEK_NAMED_PIPE is not None
+    assert github_cli._WIN_PEEK_NAMED_PIPE.argtypes is not None
+    assert len(github_cli._WIN_PEEK_NAMED_PIPE.argtypes) == 6
+    assert github_cli._WIN_PEEK_NAMED_PIPE.restype is wintypes.BOOL
+
+    def fake_peek(_handle, _buf, _size, _read, _avail, _left):
+        ctypes.set_last_error(5)
+        return 0
+
+    monkeypatch.setattr(github_cli, "_WIN_PEEK_NAMED_PIPE", fake_peek)
+    with pytest.raises(OSError, match="PeekNamedPipe failed \\(error 5\\)"):
+        github_cli._windows_peek_pipe(1234)
+
+
+def test_popen_start_failure_reaps_without_joining_unstarted_threads(monkeypatch):
+    """Review 6480608170 observation: Popen inside try cleans up if Thread.start fails."""
+    import threading
+
+    closed: list[str] = []
+    killed: list[bool] = []
+    waited: list[bool] = []
+
+    class _Stream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    class _StubProc:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.stdin = _Stream("stdin")
+            self.stdout = _Stream("stdout")
+            self.stderr = _Stream("stderr")
+            self._alive = True
+
+        def poll(self) -> int | None:
+            return None if self._alive else -9
+
+        def kill(self) -> None:
+            killed.append(True)
+            self._alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            waited.append(True)
+            self._alive = False
+            return -9
+
+    def fail_start(self) -> None:
+        raise RuntimeError("simulated thread start failure")
+
+    monkeypatch.setattr(github_cli.subprocess, "Popen", _StubProc)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    with pytest.raises(RuntimeError, match="simulated thread start failure"):
+        run_bounded_command(
+            ["fake"],
+            input_bytes=b"hello",
+            max_stdout_bytes=1024,
+            timeout=2.0,
+        )
+    assert killed == [True]
+    assert waited == [True]
+    assert set(closed) == {"stdin", "stdout", "stderr"}
