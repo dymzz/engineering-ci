@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import re
 import selectors
 import subprocess
@@ -83,6 +82,8 @@ def _safe_kill(proc: subprocess.Popen[bytes], lock: threading.Lock) -> None:
 
 def _windows_peek_pipe(handle: int) -> tuple[bool, int | None]:
     """Inspect a Windows pipe without blocking; return (eof, available_bytes)."""
+    if sys.platform != "win32":
+        return False, None
     import ctypes
     from ctypes import wintypes
 
@@ -115,6 +116,8 @@ def _stream_fd(stream: IO[bytes]) -> int | None:
 
 
 def _windows_pipe_handle(stream: IO[bytes]) -> int | None:
+    if sys.platform != "win32":
+        return None
     fd = _stream_fd(stream)
     if fd is None:
         return None
@@ -162,7 +165,7 @@ def _read_bounded_stream(
     exceeded = False
     timed_out = False
     error: BaseException | None = None
-    is_windows = os.name == "nt"
+    is_windows = sys.platform == "win32"
     win_handle = _windows_pipe_handle(stream) if is_windows else None
     fd = None if is_windows else _stream_fd(stream)
     selector: selectors.BaseSelector | None = None
