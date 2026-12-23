@@ -856,3 +856,106 @@ def test_partial_pin_validation_enforced_for_validate_attempt_jobs_pages_and_fet
         ).completeness
         == "complete"
     )
+
+
+@pytest.mark.parametrize(
+    ("job_run_id", "job_run_attempt"),
+    [
+        (0, 1),
+        (-1, 1),
+        ("0", 1),
+        ("-1", 1),
+        (1, 0),
+        (1, -1),
+        (1, "0"),
+        (1, "-1"),
+        (0, -1),
+        (None, 1),
+        (1, None),
+    ],
+)
+def test_unpinned_require_run_fields_rejects_nonpositive_and_missing_values(
+    job_run_id, job_run_attempt
+):
+    """Review 6472375635 P3: unpinned require_run_fields=True rejects <= 0 and None."""
+    job = _job(8902, run_id=job_run_id, attempt=job_run_attempt, status="completed")
+    pages = [{"total_count": 1, "jobs": [job]}]
+
+    def api_get(_path: str):
+        return pages[0]
+
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_membership_invalid"
+    ):
+        github_attempts.validate_job_membership(job, require_run_fields=True)
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_membership_invalid"
+    ):
+        github_attempts.validate_attempt_jobs_pages(pages, require_run_fields=True)
+    with pytest.raises(
+        github_attempts.AttemptProviderError, match="job_membership_invalid"
+    ):
+        github_attempts.fetch_attempt_jobs(
+            api_get,
+            "repos/dymzz/engineering-ci/actions/runs/7011/attempts/2/jobs",
+            require_run_fields=True,
+        )
+
+
+def test_require_run_fields_preserves_pinned_mismatch_codes_and_accepts_positive():
+    """Review 6472375635 P3: positive unpinned values pass; pinned <= 0 keeps mismatch codes."""
+    for valid_run, valid_attempt, exp_run, exp_attempt in (
+        (1, 1, 1, 1),
+        ("7011", "2", 7011, 2),
+    ):
+        job = _job(8903, run_id=valid_run, attempt=valid_attempt, status="completed")
+        pages = [{"total_count": 1, "jobs": [job]}]
+        member = github_attempts.validate_job_membership(job, require_run_fields=True)
+        assert (member.run_id, member.run_attempt) == (exp_run, exp_attempt)
+        snap_off = github_attempts.validate_attempt_jobs_pages(
+            pages, require_run_fields=True
+        )
+        snap_on = github_attempts.fetch_attempt_jobs(
+            lambda _path, p=pages[0]: p,
+            "repos/dymzz/engineering-ci/actions/runs/7011/attempts/2/jobs",
+            require_run_fields=True,
+        )
+        assert snap_off.completeness == snap_on.completeness == "complete"
+        assert snap_off.membership_status == snap_on.membership_status == "complete"
+
+    cases = [
+        # (job_run_id, job_run_attempt, pin_run_id, pin_attempt, expected_code)
+        (0, 1, 7011, None, "job_run_mismatch"),
+        (-1, 1, 7011, None, "job_run_mismatch"),
+        (7011, 0, 7011, None, "job_membership_invalid"),
+        (7011, 0, None, 2, "job_attempt_mismatch"),
+        (7011, -1, None, 2, "job_attempt_mismatch"),
+        (0, 2, None, 2, "job_membership_invalid"),
+        (0, 2, 7011, 2, "job_run_mismatch"),
+        (7011, -1, 7011, 2, "job_attempt_mismatch"),
+    ]
+    for job_run_id, job_attempt, pin_run, pin_attempt, expected_code in cases:
+        job = _job(8904, run_id=job_run_id, attempt=job_attempt, status="completed")
+        pages = [{"total_count": 1, "jobs": [job]}]
+        with pytest.raises(github_attempts.AttemptProviderError, match=expected_code):
+            github_attempts.validate_job_membership(
+                job,
+                run_id=pin_run,
+                run_attempt=pin_attempt,
+                require_run_fields=True,
+            )
+        with pytest.raises(github_attempts.AttemptProviderError, match=expected_code):
+            github_attempts.validate_attempt_jobs_pages(
+                pages,
+                run_id=pin_run,
+                run_attempt=pin_attempt,
+                require_run_fields=True,
+            )
+        with pytest.raises(github_attempts.AttemptProviderError, match=expected_code):
+            github_attempts.fetch_attempt_jobs(
+                lambda _path, p=pages[0]: p,
+                "repos/dymzz/engineering-ci/actions/runs/7011/attempts/2/jobs",
+                run_id=pin_run,
+                run_attempt=pin_attempt,
+                require_run_fields=True,
+            )

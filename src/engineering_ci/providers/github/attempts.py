@@ -525,7 +525,9 @@ def validate_job_membership(
         observed_run = _optional_membership_int(
             job.get("run_id"), "job_membership_invalid", allow_string=allow_string_ids
         )
-        if require_run_fields and observed_run is None:
+        if require_run_fields and (
+            observed_run is None or (expected_run is None and observed_run < 1)
+        ):
             raise AttemptProviderError("job_membership_invalid")
         if (
             expected_run is not None
@@ -541,7 +543,10 @@ def validate_job_membership(
             "job_membership_invalid",
             allow_string=allow_string_ids,
         )
-        if require_run_fields and observed_attempt is None:
+        if require_run_fields and (
+            observed_attempt is None
+            or (expected_attempt is None and observed_attempt < 1)
+        ):
             raise AttemptProviderError("job_membership_invalid")
         if (
             expected_attempt is not None
