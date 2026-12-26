@@ -2597,3 +2597,153 @@ declared_checks = ["shellcheck"]
     assert rep_pos_sc["status"] == "passed"
     assert exp_pos_sc["rule_status"] == "resolved"
     assert rep_pos_sc["native_result"]["check"]["rule_ref"] == exp_pos_sc["rule_ref"]
+
+
+def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp_path):
+    from test_release_manifest import HEAD as POLICY_RELEASE_HEAD
+
+    from engineering_ci import tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+
+    binary = tmp_path / "actionlint.bin"
+    binary.write_bytes(b"pinned-actionlint-binary")
+    binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    artifact_sha = "1" * 64
+    prepared = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/actionlint",
+            artifact_sha256=artifact_sha,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(binary),
+        executable_sha256=binary_sha,
+    )
+
+    base_adm = _write_policy_state(
+        tmp_path / "policy",
+        [
+            {
+                "rule_id": "allow-actionlint",
+                "effect": "allow",
+                "reason": "approved",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": artifact_sha,
+                },
+            }
+        ],
+        now=now,
+    )
+
+    # 1. Valid PreparedToolAsset + intact binary + matching observed platform runs cleanly.
+    ok_adm = {
+        **base_adm,
+        "assets": {"actionlint": prepared},
+        "observed_platform": "linux/x86_64",
+        "verify_executable": True,
+        "current_candidate_sha": "b" * 40,
+    }
+    ok_runner = _CountingRunner()
+    ok_report = execution.execute(
+        plan_doc, root=repo, runner=ok_runner, policy_admission=ok_adm
+    )
+    assert ok_report["status"] == "passed", ok_report
+    assert any("actionlint" in " ".join(c) for c in ok_runner.calls)
+
+    # 2. Mismatched runtime platform blocks before any subprocess invocation.
+    bad_plat_runner = _CountingRunner()
+    bad_plat_report = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=bad_plat_runner,
+        policy_admission={**ok_adm, "observed_platform": "darwin/arm64"},
+    )
+    assert bad_plat_report["status"] == "blocked"
+    bad_plat_check = next(
+        c for c in bad_plat_report["checks"] if c["name"] == "actionlint"
+    )
+    assert bad_plat_check["status"] == "not_executed"
+    assert bad_plat_check["reason"] == "asset_platform_mismatch"
+    assert not any("actionlint" in " ".join(c) for c in bad_plat_runner.calls)
+
+    # 3. Substituted binary on disk blocks before any subprocess invocation.
+    binary.write_bytes(b"substituted-actionlint-binary")
+    bad_bin_runner = _CountingRunner()
+    bad_bin_report = execution.execute(
+        plan_doc, root=repo, runner=bad_bin_runner, policy_admission=ok_adm
+    )
+    assert bad_bin_report["status"] == "blocked"
+    bad_bin_check = next(
+        c for c in bad_bin_report["checks"] if c["name"] == "actionlint"
+    )
+    assert bad_bin_check["status"] == "not_executed"
+    assert bad_bin_check["reason"] == "executable_digest_mismatch"
+    assert not any("actionlint" in " ".join(c) for c in bad_bin_runner.calls)
+
+    # 4. Wrong tool's PreparedToolAsset bound under actionlint fails closed before launch.
+    wrong_tool = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="shellcheck",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.SHELLCHECK_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/shellcheck",
+            artifact_sha256=artifact_sha,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="shellcheck/check",
+            authority="eci_local_entry",
+            tool_id="shellcheck",
+        ),
+    )
+    wrong_tool_runner = _CountingRunner()
+    wrong_tool_report = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=wrong_tool_runner,
+        policy_admission={**base_adm, "assets": {"actionlint": wrong_tool}},
+    )
+    assert wrong_tool_report["status"] == "blocked"
+    wrong_tool_check = next(
+        c for c in wrong_tool_report["checks"] if c["name"] == "actionlint"
+    )
+    assert wrong_tool_check["status"] == "not_executed"
+    assert wrong_tool_check["reason"] == "prepared_asset_binding_mismatch"
+    assert not any("actionlint" in " ".join(c) for c in wrong_tool_runner.calls)
+
+    # 5. Self-authorization against the policy's own release SHA fails closed before launch.
+    binary.write_bytes(b"pinned-actionlint-binary")
+    self_auth_runner = _CountingRunner()
+    self_auth_report = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=self_auth_runner,
+        policy_admission={**ok_adm, "current_candidate_sha": POLICY_RELEASE_HEAD},
+    )
+    assert self_auth_report["status"] == "blocked"
+    self_auth_check = next(
+        c for c in self_auth_report["checks"] if c["name"] == "actionlint"
+    )
+    assert self_auth_check["status"] == "not_executed"
+    assert self_auth_check["reason"] == "policy_self_authorization_forbidden"
+    assert not any("actionlint" in " ".join(c) for c in self_auth_runner.calls)

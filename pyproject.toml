@@ -65,8 +65,13 @@ include = [
     "src/engineering_ci/planning/verification.py",
     "src/engineering_ci/planning/view.py",
     "src/engineering_ci/providers/github/attempts.py",
+    "src/engineering_ci/release/evidence.py",
+    "src/engineering_ci/release/manifest.py",
+    "src/engineering_ci/release/version.py",
+    "src/engineering_ci/security_policy.py",
     "src/engineering_ci/selection.py",
     "src/engineering_ci/sources.py",
+    "src/engineering_ci/tool_assets.py",
 ]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"

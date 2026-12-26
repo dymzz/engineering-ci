@@ -2,120 +2,28 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
-import json
 import re
-import tomllib
 import zipfile
 from urllib.parse import quote
 
+from ..identity import wire
 from ..providers.github import attempts as github_attempts
+from . import evidence as release_evidence
 from . import manifest
-from .publishing import (
-    find_release,
-    published_evidence,
-    release_asset,
-    release_url,
-    tag_commit,
-)
 from .version import normalize
 
 
 def content(api, path, head):
-    item = api(f"contents/{path}?ref={head}")
-    if item.get("path") != path or item.get("encoding") != "base64":
-        raise ValueError("Remote version metadata identity unavailable")
-    raw = base64.b64decode("".join(item["content"].split()), validate=True)
-    if len(raw) > 1024 * 1024:
-        raise ValueError("Remote version metadata exceeds limit")
-    return raw.decode("utf-8")
+    return release_evidence.remote_content(api, path, head)
 
 
 def version_at(api, head):
-    if not manifest.SHA.fullmatch(head):
-        raise ValueError("Remote commit identity unavailable")
-    # Parse/structure failures map to missing/invalid; already-read version
-    # disagreement stays a distinct project-metadata mismatch (PR #78 P1-2).
-    try:
-        versions = _remote_versions(api, head)
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
-        raise ValueError("Remote version metadata is missing or invalid") from error
-    if len(set(versions)) != 1:
+    snapshot = release_evidence.remote_version_metadata(api, head)
+    if snapshot.version is None:
         raise ValueError("Remote version does not match all project metadata fields")
-    return versions[0]
-
-
-def _remote_versions(api, head):
-    paths = (
-        "pyproject.toml",
-        "uv.lock",
-        ".dagger/pyproject.toml",
-        ".dagger/uv.lock",
-    )
-    data = {path: tomllib.loads(content(api, path, head)) for path in paths}
-    root_project = data["pyproject.toml"]["project"]
-    module_project = data[".dagger/pyproject.toml"]["project"]
-    if root_project["name"] != "engineering-ci":
-        raise ValueError("Remote root package identity unavailable")
-    versions = [normalize(root_project["version"])]
-    root_packages = [
-        item for item in data["uv.lock"]["package"] if item["name"] == "engineering-ci"
-    ]
-    if len(root_packages) != 1:
-        raise ValueError("Remote root lock package identity unavailable")
-    versions.append(normalize(root_packages[0]["version"]))
-
-    module_name = module_project["name"]
-    if module_name not in ("engineering-ci", "engineering-ci-module"):
-        raise ValueError("Remote module package identity unavailable")
-    versions.append(normalize(module_project["version"]))
-    module_packages = [
-        item
-        for item in data[".dagger/uv.lock"]["package"]
-        if item["name"] == module_name
-    ]
-    if len(module_packages) != 1:
-        raise ValueError("Remote module lock package identity unavailable")
-    versions.append(normalize(module_packages[0]["version"]))
-
-    if module_name == "engineering-ci-module":
-        # Current package layout: both dependency declaration and lock
-        # source must identify the root project, not a registry wheel.
-        if module_project.get("dependencies", []).count("engineering-ci") != 1:
-            raise ValueError("Remote module shared dependency unavailable")
-        sources = (
-            data[".dagger/pyproject.toml"]
-            .get("tool", {})
-            .get("uv", {})
-            .get("sources", {})
-        )
-        if sources.get("engineering-ci") != {"path": ".."}:
-            raise ValueError("Remote module dependency source differs")
-        shared_packages = [
-            item
-            for item in data[".dagger/uv.lock"]["package"]
-            if item["name"] == "engineering-ci"
-        ]
-        if len(shared_packages) != 1 or shared_packages[0].get("source") != {
-            "directory": "../"
-        }:
-            raise ValueError("Remote module lock source differs")
-        module_deps = module_packages[0].get("dependencies", [])
-        if sum(item.get("name") == "engineering-ci" for item in module_deps) != 1:
-            raise ValueError("Remote module lock dependency missing")
-        requires_dist = module_packages[0].get("metadata", {}).get("requires-dist", [])
-        if (
-            sum(
-                item.get("name") == "engineering-ci" and item.get("directory") == "../"
-                for item in requires_dist
-            )
-            != 1
-        ):
-            raise ValueError("Remote module lock dependency source missing")
-        versions.append(normalize(shared_packages[0]["version"]))
-    return versions
+    return snapshot.version
 
 
 def target(api, ref, version):
@@ -171,13 +79,10 @@ def completed_run(api, repository, head, run_id, attempt, *, ref=None):
 
 
 def evidence(api, value, repository, tag, head):
-    manifest.validate(value, repository, tag, head)
-    if value["result"] != "passed":
-        raise ValueError("Required release verification did not pass")
-    workflow = value["workflow"]
-    completed_run(api, repository, head, workflow["run_id"], workflow["run_attempt"])
-    manifest.verify_original_evidence(api, value, repository, head)
-    return value
+    observed = release_evidence.read_original_release_evidence(
+        api, value, repository, tag, head, mode="validation"
+    )
+    return observed.manifest
 
 
 def manifest_artifact(api, repository, head, run_id, asset_id):
@@ -212,9 +117,17 @@ def manifest_artifact(api, repository, head, run_id, asset_id):
                 or not 0 < entries[0].file_size <= 1024 * 1024
             ):
                 raise ValueError("Invalid validation Manifest archive layout")
-            return json.loads(archive.read(entries[0]))
+            member_bytes = archive.read(entries[0])
     except (zipfile.BadZipFile, EOFError, RuntimeError) as error:
         raise ValueError("Corrupt validation Manifest archive") from error
+    try:
+        return wire.decode_document(
+            member_bytes, max_bytes=manifest.MAX_MANIFEST_BYTES
+        ).payload
+    except wire.WireError as error:
+        raise ValueError(
+            f"Corrupt validation Manifest archive: {error.code}"
+        ) from error
 
 
 def validation(
@@ -265,14 +178,16 @@ def validation(
         or value["workflow"].get("run_attempt") != attempt
     ):
         raise ValueError("Validation Manifest belongs to another Run or attempt")
-    if allow_historical_attempt:
-        manifest.validate(value, repository, tag, head)
-        if value["result"] != "passed":
-            raise ValueError("Required release verification did not pass")
-        manifest.verify_original_evidence(api, value, repository, head)
-    else:
-        evidence(api, value, repository, tag, head)
-    return value
+    observed = release_evidence.read_original_release_evidence(
+        api,
+        value,
+        repository,
+        tag,
+        head,
+        mode="historical_attempt" if allow_historical_attempt else "validation",
+        ref=identity.get("ref"),
+    )
+    return observed.manifest
 
 
 def validation_state(api, repository, identity, run_id):
@@ -314,34 +229,18 @@ def validation_state(api, repository, identity, run_id):
 
 
 def published(api, repository, tag, *, head=None):
-    release = find_release(api, tag)
-    if release is None:
+    observed = release_evidence.read_published_release(api, repository, tag, head=head)
+    if observed is None:
         return None
-    actual = tag_commit(api, tag)
-    if actual is None or head is not None and actual != head:
-        raise ValueError("Existing Release tag points to another commit")
-    if release.get("prerelease") or release.get("tag_name") != tag:
-        raise ValueError("Existing Release identity differs from the final version")
-    if "v" + version_at(api, actual) != tag:
-        raise ValueError("Published version differs from its commit metadata")
-    if release.get("draft"):
+    if observed.status == "draft":
         return {
             "status": "draft",
-            "release_url": release["html_url"],
-            "commit_sha": actual,
+            "release_url": observed.html_url,
+            "commit_sha": observed.commit_sha,
         }
-    value = release_asset(api, release)
-    if value is None:
-        raise ValueError("Published Release lacks validation evidence")
-    # A recovered Draft keeps the original verified attempt's immutable receipt.
-    published_evidence(api, value, repository, tag, actual)
-    if value["mode"] != "publication" or value["release"]["release_url"] != release_url(
-        release, repository
-    ):
-        raise ValueError("Release Manifest does not match publication")
     return {
         "status": "published",
-        "release_url": release["html_url"],
-        "commit_sha": actual,
-        "manifest": value,
+        "release_url": observed.html_url,
+        "commit_sha": observed.commit_sha,
+        "manifest": observed.manifest,
     }

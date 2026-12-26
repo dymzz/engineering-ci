@@ -37,6 +37,7 @@ from . import (
     selection,
     source_inventory,
     sources,
+    tool_assets,
     workflow_analysis,
 )
 from ._paths import source_file_present
@@ -924,6 +925,14 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
     selection_policy_revision = adm.get("selection_policy_revision")
     protected_profile = adm.get("protected_profile") or plan.get("protected_profile")
     platform = adm.get("platform") or {"os": "linux", "arch": "x86_64"}
+    observed_platform = adm.get("observed_platform")
+    observed_executables = (
+        adm.get("observed_executables")
+        if isinstance(adm.get("observed_executables"), dict)
+        else {}
+    )
+    verify_executable = bool(adm.get("verify_executable", False))
+    current_candidate_sha = adm.get("current_candidate_sha")
     assets = adm.get("assets") if isinstance(adm.get("assets"), dict) else {}
     now = adm.get("now")
 
@@ -935,13 +944,34 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "reason": "policy_admission_missing",
             }
         override = assets.get(check_name)
-        asset = dict(override) if isinstance(override, dict) else {}
-        asset.setdefault("tool_id", check_name)
-        asset.setdefault("access_id", access_id)
-        asset.setdefault("version", version)
-        asset.setdefault("platform", platform)
+        if isinstance(override, tool_assets.PreparedToolAsset):
+            if (
+                override.asset.tool_id != check_name
+                or override.access.access_id != access_id
+                or override.asset.version != version
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "prepared_asset_binding_mismatch",
+                }
+            asset = override
+        else:
+            asset = dict(override) if isinstance(override, dict) else {}
+            asset.setdefault("tool_id", check_name)
+            asset.setdefault("access_id", access_id)
+            asset.setdefault("version", version)
+            asset.setdefault("platform", platform)
+        obs_exe = observed_executables.get(check_name)
+        obs_exe_path = None
+        obs_exe_sha = None
+        if isinstance(obs_exe, (str, Path)):
+            obs_exe_path = obs_exe
+        elif isinstance(obs_exe, dict):
+            obs_exe_path = obs_exe.get("path")
+            obs_exe_sha = obs_exe.get("sha256")
         try:
-            decision = security_policy.decide(
+            verdict = security_policy.evaluate_tool_admission(
                 snapshot,
                 asset,
                 state_path=Path(state_path),
@@ -949,7 +979,13 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 selection_policy_revision=selection_policy_revision,
                 protected_profile=protected_profile,
                 now=now,
+                observed_executable_path=obs_exe_path,
+                observed_executable_sha256=obs_exe_sha,
+                observed_platform=observed_platform,
+                verify_executable=verify_executable,
+                current_candidate_sha=current_candidate_sha,
             )
+            decision = verdict.payload
         except security_policy.PolicyError as error:
             return {
                 "decision": "unknown",
