@@ -4,7 +4,6 @@ import base64
 import hashlib
 import io
 import json
-import subprocess
 import zipfile
 
 import pytest
@@ -12,7 +11,7 @@ from test_manual_release import FakeGitHub
 from test_release_manifest import HEAD, REPOSITORY, TAG, make_manifest
 
 from engineering_ci.cli import release as cli
-from engineering_ci.github_cli import ApiError, GitHub
+from engineering_ci.github_cli import ApiError, BoundedCommandResult, GitHub
 from engineering_ci.release import publishing, verification
 
 
@@ -377,12 +376,15 @@ def test_archive_paths_and_oversize_never_write_files(tmp_path):
 
 @pytest.mark.parametrize("status", [403, 503, None])
 def test_native_manifest_archive_error_is_redacted(status, monkeypatch):
-    def run(*args, **kwargs):
-        return subprocess.CompletedProcess(
-            args[0], 1, b"DO_NOT_RECORD", f"Token DO_NOT_RECORD HTTP {status}".encode()
+    def run(args, **kwargs):
+        return BoundedCommandResult(
+            tuple(args),
+            1,
+            b"DO_NOT_RECORD",
+            f"Token DO_NOT_RECORD HTTP {status}".encode(),
         )
 
-    monkeypatch.setattr("engineering_ci.github_cli.subprocess.run", run)
+    monkeypatch.setattr("engineering_ci.github_cli.run_bounded_command", run)
     with pytest.raises(ApiError) as error:
         GitHub(REPOSITORY).artifact_archive(99)
     assert error.value.status == status and "DO_NOT_RECORD" not in str(error.value)
@@ -393,10 +395,10 @@ def test_native_manifest_archive_uses_binary_gh_api(monkeypatch):
 
     def run(args, **kwargs):
         calls.append((args, kwargs))
-        return subprocess.CompletedProcess(args, 0, b"PK\x00\xff", b"")
+        return BoundedCommandResult(tuple(args), 0, b"PK\x00\xff", b"")
 
-    monkeypatch.setattr("engineering_ci.github_cli.subprocess.run", run)
+    monkeypatch.setattr("engineering_ci.github_cli.run_bounded_command", run)
     assert GitHub(REPOSITORY).artifact_archive(99) == b"PK\x00\xff"
     args, kwargs = calls[0]
     assert args == ["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/99/zip"]
-    assert kwargs["timeout"] == 60 and not kwargs.get("text")
+    assert kwargs["timeout"] == 60 and kwargs.get("stdout_stream") is None

@@ -6,7 +6,14 @@ import subprocess
 from pathlib import Path
 
 from .._io import ReadContract, commit_bytes, observe_bytes
-from ..github_cli import ApiError
+from ..github_cli import (
+    DIAGNOSTIC_STDERR_MAX_BYTES,
+    METADATA_MAX_BYTES,
+    ApiError,
+    OutputLimitExceeded,
+    gh_command,
+    run_bounded_command,
+)
 from . import RELEASE_CONFIG
 
 
@@ -79,10 +86,15 @@ def dispatch(api, identity, mode, scenario="pass", *, path=None):
             "pytest_scenario": scenario,
         },
     }
+    process_started = False
+
+    def mark_started() -> None:
+        nonlocal process_started
+        process_started = True
+
     try:
-        result = subprocess.run(
-            [
-                "gh",
+        result = run_bounded_command(
+            gh_command(
                 "api",
                 "--include",
                 "--method",
@@ -91,25 +103,29 @@ def dispatch(api, identity, mode, scenario="pass", *, path=None):
                 + f"actions/workflows/{RELEASE_CONFIG['workflow']}/dispatches",
                 "--input",
                 "-",
-            ],
-            input=json.dumps(body),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
+            ),
+            input_bytes=json.dumps(body).encode("utf-8"),
+            max_stdout_bytes=METADATA_MAX_BYTES,
+            max_stderr_bytes=DIAGNOSTIC_STDERR_MAX_BYTES,
             timeout=60,
+            stdout_limit_message="GitHub dispatch response exceeds limit",
+            on_started=mark_started,
         )
-    except (FileNotFoundError, PermissionError):
-        path.unlink()  # the process never started
-        raise
-    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-        if isinstance(error, KeyboardInterrupt):
+    except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded) as error:
+        if not process_started and isinstance(
+            error, (FileNotFoundError, PermissionError)
+        ):
+            path.unlink()
             raise
         raise UncertainDispatch("dispatch_transport_interrupted") from error
-    headers, separator, content = result.stdout.replace("\r\n", "\n").partition("\n\n")
+    raw_headers, separator, raw_content = result.stdout.replace(
+        b"\r\n", b"\n"
+    ).partition(b"\n\n")
+    headers = raw_headers.decode("utf-8", errors="replace")
+    stderr_text = result.stderr.decode("utf-8", errors="replace")
     match = re.match(r"HTTP/\S+\s+(\d{3})(?:\s|$)", headers)
     if match is None:
-        match = re.search(r"\(HTTP (\d{3})\)", result.stderr)
+        match = re.search(r"\(HTTP (\d{3})\)", stderr_text)
     status = int(match[1]) if match else None
     if status is not None and 400 <= status < 500 and status != 408:
         path.unlink()
@@ -119,9 +135,9 @@ def dispatch(api, identity, mode, scenario="pass", *, path=None):
     if status != 200 or not separator:
         raise UncertainDispatch("dispatch_response_unavailable", status)
     try:
-        value = json.loads(content)
+        value = json.loads(raw_content.decode("utf-8"))
         run_id = value.get("workflow_run_id") if isinstance(value, dict) else None
-    except ValueError:
+    except (UnicodeDecodeError, ValueError):
         run_id = None
     if type(run_id) is not int or run_id <= 0:
         raise UncertainDispatch("dispatch_response_invalid", status)
