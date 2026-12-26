@@ -570,6 +570,75 @@ def _capture_with_repo_url(
     return cap
 
 
+@pytest.mark.parametrize("name_location", ["repository", "repository_full_name"])
+@pytest.mark.parametrize(
+    ("capture_url", "expected_ok"),
+    [
+        ("https://github.example.net:8443/DYMZZ/engineering-ci", True),
+        ("https://github.example.net:8443/other/repo", False),
+        ("https://github.example.net:8443/dymzz/engineering-ci/actions", False),
+    ],
+)
+def test_offline_capture_compares_repository_full_name(
+    name_location, capture_url, expected_ok
+):
+    job = _job(8701)
+    run = _attempt(repository={"full_name": "dymzz/engineering-ci"})
+    if name_location == "repository_full_name":
+        run["repository_full_name"] = run.pop("repository")["full_name"]
+    witness = {"attempt": run, "job_pages": [{"total_count": 1, "jobs": [job]}]}
+    capture = _capture_with_repo_url(
+        run_id=7004, attempt=2, jobs=[job], repo_url=capture_url
+    )
+
+    result = cicd_telemetry.reconcile_attempt_witness_capture(witness, capture)
+
+    assert result["ok"] is expected_ok
+    if not expected_ok:
+        assert "root_repository_url_mismatch" in result["errors"]
+        assert result["mismatched_tasks"] == [
+            {"job_id": "8701", "reasons": ["repository_url_mismatch"]}
+        ]
+
+
+@pytest.mark.parametrize("job_head_sha", [HEAD, OTHER_HEAD, None])
+def test_online_attempt_and_offline_witness_agree_on_job_head_sha(job_head_sha):
+    job = _job(8701, head_sha=job_head_sha)
+    if job_head_sha is None:
+        del job["head_sha"]
+    run = _attempt()
+    page = {"total_count": 1, "jobs": [job]}
+    witness = {"attempt": run, "job_pages": [page]}
+    capture = _normalized_span_capture(
+        run_id=7004, attempt=2, run_conclusion="success", jobs=[job]
+    )
+
+    def api_get(path):
+        return page if "/jobs?" in path else run
+
+    if job_head_sha == OTHER_HEAD:
+        with pytest.raises(
+            cicd_telemetry.TelemetryError, match="job_head_sha_mismatch"
+        ):
+            cicd_telemetry.reconcile_attempt_witness_capture(witness, capture)
+        with pytest.raises(
+            cicd_telemetry.TelemetryError, match="job_head_sha_mismatch"
+        ):
+            cicd_telemetry.fetch_github_run_job(
+                "dymzz/engineering-ci", 7004, attempt=2, api_get=api_get
+            )
+        return
+
+    _, snapshot = cicd_telemetry.fetch_github_run_job(
+        "dymzz/engineering-ci", 7004, attempt=2, api_get=api_get
+    )
+    captured_witness = snapshot["raw_api_witness"]
+    assert captured_witness == witness
+    assert cicd_telemetry.reconcile_attempt_witness_capture(captured_witness, capture)[
+        "ok"
+    ]
+
+
 def test_offline_repository_url_rejects_dual_param_ghe_cross_host_and_malformed_urls():
     """Review 6466378038 P2 #1: fail-closed repository URL/host agreement."""
     j1 = _job(8701, run_id=7004, attempt=2)

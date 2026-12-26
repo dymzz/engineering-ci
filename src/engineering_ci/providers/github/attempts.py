@@ -695,6 +695,7 @@ def fetch_attempt_jobs(
     run_id: int | None = None,
     run_attempt: int | None = None,
     head_sha: str | None = None,
+    check_job_head_sha_if_present: bool = False,
     per_page: int = DEFAULT_JOBS_PAGE_SIZE,
     max_pages: int = 100,
     require_total_count: bool = True,
@@ -724,6 +725,7 @@ def fetch_attempt_jobs(
         run_id=run_id,
         run_attempt=run_attempt,
         head_sha=head_sha,
+        check_job_head_sha_if_present=check_job_head_sha_if_present,
         validate_statuses=validate_statuses,
         require_run_fields=require_run_fields,
         require_job_ids=require_job_ids,
@@ -986,7 +988,7 @@ def fetch_attempt_snapshot(
 
     attempt_path = f"{prefix}actions/runs/{resolved_run_id}/attempts/{resolved_attempt}"
     run_payload = api_get(attempt_path)
-    validate_attempt_membership(
+    membership = validate_attempt_membership(
         run_payload,
         run_id=resolved_run_id,
         run_attempt=resolved_attempt,
@@ -1001,7 +1003,8 @@ def fetch_attempt_snapshot(
         f"{attempt_path}/jobs",
         run_id=resolved_run_id,
         run_attempt=resolved_attempt,
-        head_sha=head_sha,
+        head_sha=membership.head_sha if head_sha is None else head_sha,
+        check_job_head_sha_if_present=head_sha is None,
         per_page=per_page,
         max_pages=max_job_pages,
         require_total_count=require_total_count,

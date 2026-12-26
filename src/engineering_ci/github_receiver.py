@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .identity.time import parse_instant
+from .providers.github.attempts import AttemptProviderError, parse_repository_url
 
 COLLECTOR_CONTRIB_VERSION = "0.165.0"
 COLLECTOR_CONTRIB_IMAGE = (
@@ -783,6 +784,7 @@ def reconcile_github_receiver_trace(
     executed_job_ids: Any = None,
     executed_job_witness: dict[str, Any] | None = None,
     repository_url: str | None = None,
+    repository_full_name: str | None = None,
     head_sha: str | None = None,
     expect_previous_attempt_link: bool = False,
 ) -> dict[str, Any]:
@@ -855,9 +857,10 @@ def reconcile_github_receiver_trace(
             and root["span_attrs"].get("error.type") != expected_run_err
         ):
             errors.append("root_error_type_mismatch")
-        if (
-            repository_url
-            and root["resource_attrs"].get("vcs.repository.url.full") != repository_url
+        if not _repository_matches(
+            root["resource_attrs"].get("vcs.repository.url.full"),
+            repository_url=repository_url,
+            repository_full_name=repository_full_name,
         ):
             errors.append("root_repository_url_mismatch")
         if head_sha and root["resource_attrs"].get("vcs.ref.head.revision") != head_sha:
@@ -917,6 +920,7 @@ def reconcile_github_receiver_trace(
             exp_root=exp_root,
             composite_run_id=composite_run_id,
             repository_url=repository_url,
+            repository_full_name=repository_full_name,
             head_sha=head_sha,
         )
         if reasons:
@@ -981,6 +985,23 @@ def reconcile_github_receiver_trace(
     }
 
 
+def _repository_matches(
+    observed_url: object,
+    *,
+    repository_url: str | None,
+    repository_full_name: str | None,
+) -> bool:
+    if repository_url:
+        return observed_url == repository_url
+    if repository_full_name is None:
+        return True
+    try:
+        _, observed_name = parse_repository_url(observed_url)
+    except AttemptProviderError:
+        return False
+    return observed_name.casefold() == repository_full_name.casefold()
+
+
 def _check_task_span(
     *,
     obs: dict[str, Any],
@@ -989,6 +1010,7 @@ def _check_task_span(
     exp_root: str,
     composite_run_id: str,
     repository_url: str | None,
+    repository_full_name: str | None,
     head_sha: str | None,
 ) -> list[str]:
     reasons: list[str] = []
@@ -1015,9 +1037,10 @@ def _check_task_span(
         reasons.append("task_result_mismatch")
     if exp_err is not None and s_attrs.get("error.type") != exp_err:
         reasons.append("task_error_type_mismatch")
-    if (
-        repository_url
-        and obs["resource_attrs"].get("vcs.repository.url.full") != repository_url
+    if not _repository_matches(
+        obs["resource_attrs"].get("vcs.repository.url.full"),
+        repository_url=repository_url,
+        repository_full_name=repository_full_name,
     ):
         reasons.append("repository_url_mismatch")
     if head_sha and obs["resource_attrs"].get("vcs.ref.head.revision") != head_sha:

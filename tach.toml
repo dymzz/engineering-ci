@@ -120,7 +120,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.github_receiver"
-depends_on = ["engineering_ci.identity.time"]
+depends_on = ["engineering_ci.identity.time", "engineering_ci.providers.github.attempts"]
 
 [[modules]]
 path = "engineering_ci.hook_checks"
