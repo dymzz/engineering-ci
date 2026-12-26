@@ -982,6 +982,7 @@ def reconcile_attempt_witness_capture(
             jobs=jobs,
             capture=capture,
             repository_url=repo_url,
+            repository_full_name=snapshot.repository,
             head_sha=run_obj.get("head_sha"),
             expect_previous_attempt_link=expect_link,
             run_started_at=run_obj.get("run_started_at"),
