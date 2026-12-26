@@ -709,3 +709,405 @@ def test_cli_receive_and_decide_use_the_same_protected_state(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["allowed"] is True
+
+
+class TestStage04S1WireAcceptanceAndToolAdmission:
+    def test_parse_policy_wire_preserves_distinct_digests_and_subsecond_utc_precision(
+        self, tmp_path
+    ):
+        doc = policy_document(
+            issued_at="2026-10-24T12:00:00.125Z",
+            not_before="2026-10-24T12:00:00.250Z",
+            expires_at="2026-10-24T12:00:00.750Z",
+        )
+        compact_raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        parsed = policy.parse_policy_wire(compact_raw, expected_kind="policy")
+        assert parsed.kind == policy.POLICY_KIND
+        assert parsed.raw_sha256 == policy.digest(compact_raw)
+        assert parsed.canonical_sha256 == policy.digest(policy.encode(parsed.document))
+        assert parsed.raw_sha256 != parsed.canonical_sha256
+        assert parsed.document["issued_at"] == "2026-10-24T12:00:00.125Z"
+        assert parsed.document["not_before"] == "2026-10-24T12:00:00.25Z"
+        assert parsed.document["expires_at"] == "2026-10-24T12:00:00.75Z"
+
+        # Strict wire rejects duplicate keys and non-finite numbers.
+        with pytest.raises(policy.PolicyError, match="policy_document_invalid"):
+            policy.parse_policy_wire(
+                b'{"revision": 1, "revision": 2}', expected_kind="policy"
+            )
+        with pytest.raises(policy.PolicyError, match="policy_document_invalid"):
+            policy.parse_policy_wire(b'{"revision": NaN}', expected_kind="policy")
+
+        # Same-second sub-second boundaries are honored accurately during receive and admission.
+        state = tmp_path / "state.json"
+        before = dt.datetime(2026, 10, 24, 12, 0, 0, 100_000, tzinfo=dt.UTC)
+        within = dt.datetime(2026, 10, 24, 12, 0, 0, 500_000, tzinfo=dt.UTC)
+        exact_end = dt.datetime(2026, 10, 24, 12, 0, 0, 750_000, tzinfo=dt.UTC)
+        after = dt.datetime(2026, 10, 24, 12, 0, 0, 750_001, tzinfo=dt.UTC)
+
+        with pytest.raises(policy.PolicyError, match="policy_not_yet_valid"):
+            receive(doc, state=state, now=before)
+        snapshot = receive(doc, state=state, now=within)
+        assert snapshot["verified_at"] == "2026-10-24T12:00:00.5Z"
+        assert json.loads(state.read_text(encoding="utf-8"))["accepted_at"] == (
+            "2026-10-24T12:00:00.5Z"
+        )
+
+        asset = TestDecision().asset()
+        assert (
+            policy.evaluate_tool_admission(
+                snapshot,
+                asset,
+                state_path=state,
+                selection_id="subsec",
+                protected_profile="ci-security",
+                now=before,
+            ).reason
+            == "policy_not_yet_valid"
+        )
+        admitted = policy.evaluate_tool_admission(
+            snapshot,
+            asset,
+            state_path=state,
+            selection_id="subsec",
+            protected_profile="ci-security",
+            now=exact_end,
+        )
+        assert admitted.allowed is True
+        assert admitted.evaluated_at == "2026-10-24T12:00:00.75Z"
+        expired = policy.evaluate_tool_admission(
+            snapshot,
+            asset,
+            state_path=state,
+            selection_id="subsec",
+            protected_profile="ci-security",
+            now=after,
+        )
+        assert expired.allowed is False
+        assert expired.reason == "policy_expired"
+
+    def test_evaluate_acceptance_enforces_complete_stored_identity_and_preserves_accepted_at(
+        self, tmp_path
+    ):
+        state_path = tmp_path / "state.json"
+        first_now = dt.datetime(2026, 10, 24, 12, 0, 0, tzinfo=dt.UTC)
+        later_now = dt.datetime(2026, 10, 24, 13, 0, 0, tzinfo=dt.UTC)
+        raw = policy_bytes()
+        doc = policy.load_policy(raw)
+        manifest = published_manifest()
+        envelope = policy.publish(raw, manifest, now=first_now)
+        pub_bytes = policy.encode(envelope).encode("utf-8")
+        pub_sha = policy.digest(pub_bytes)
+
+        boot = policy.evaluate_acceptance(
+            doc, envelope, pub_sha, None, now=first_now, bootstrap=True
+        )
+        assert boot.action == "bootstrap"
+        assert boot.next_state is not None
+        assert boot.next_state["accepted_at"] == "2026-10-24T12:00:00Z"
+
+        # Valid same-revision re-receipt is idempotent and must not rewrite accepted_at.
+        idem = policy.evaluate_acceptance(
+            doc, envelope, pub_sha, boot.next_state, now=later_now, bootstrap=False
+        )
+        assert idem.action == "idempotent"
+        assert idem.next_state is None
+
+        # Same revision + same policy_sha256 + same publication_sha256 but mismatched
+        # stored release identity or snapshot digest must be rejected as conflict.
+        release_conflict_state = copy.deepcopy(boot.next_state)
+        release_conflict_state["release"]["run_id"] = 999
+        with pytest.raises(policy.PolicyError, match="policy_release_conflict"):
+            policy.evaluate_acceptance(
+                doc,
+                envelope,
+                pub_sha,
+                release_conflict_state,
+                now=later_now,
+            )
+
+        snapshot_conflict_state = copy.deepcopy(boot.next_state)
+        snapshot_conflict_state["snapshot_sha256"] = "0" * 64
+        with pytest.raises(policy.PolicyError, match="policy_snapshot_conflict"):
+            policy.evaluate_acceptance(
+                doc,
+                envelope,
+                pub_sha,
+                snapshot_conflict_state,
+                now=later_now,
+            )
+
+        # Admission uses the same complete stored identity predicate.
+        snapshot = receive(state=state_path, now=first_now)
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_state["release"]["run_id"] = 999
+        state_path.write_text(policy.encode(saved_state), encoding="utf-8")
+        with pytest.raises(policy.PolicyError, match="policy_snapshot_invalid"):
+            policy.evaluate_tool_admission(
+                snapshot,
+                TestDecision().asset(),
+                state_path=state_path,
+                selection_id="release-conflict",
+                now=later_now,
+            )
+
+    def test_receive_verified_policy_rejects_raw_dict_and_self_authorization(
+        self, tmp_path
+    ):
+        from engineering_ci.release import evidence as release_evidence
+
+        raw = policy_bytes()
+        manifest = published_manifest()
+        # Historical v1 manifest legally omitting an artifact digest stays readable.
+        manifest["artifacts"][0]["digest"] = None
+        envelope = policy.publish(raw, manifest, now=NOW)
+        api = PolicyAPI(raw, envelope, manifest)
+        proof = release_evidence.read_published_release(
+            api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof is not None
+        assert proof.original_evidence is not None
+        assert proof.original_evidence.artifact_digests_complete is False
+
+        # Raw caller dict is never accepted as publication authority.
+        with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+            policy.receive_verified_policy(
+                raw,
+                envelope,
+                {"status": "published", "manifest": manifest},  # type: ignore[arg-type]
+                anchor(),
+                tmp_path / "dict-state.json",
+                now=NOW,
+                bootstrap=True,
+            )
+
+        # Current candidate SHA cannot self-authorize from its own policy release.
+        with pytest.raises(
+            policy.PolicyError, match="policy_self_authorization_forbidden"
+        ):
+            policy.receive_verified_policy(
+                raw,
+                envelope,
+                proof,
+                anchor(),
+                tmp_path / "self-auth-state.json",
+                now=NOW,
+                bootstrap=True,
+                current_candidate_sha=HEAD,
+            )
+
+        # Independent historical release proof is accepted for another candidate SHA.
+        state = tmp_path / "ok-state.json"
+        snapshot = policy.receive_verified_policy(
+            raw,
+            envelope,
+            proof,
+            anchor(),
+            state,
+            now=NOW,
+            bootstrap=True,
+            current_candidate_sha="b" * 40,
+        )
+        assert snapshot["policy"]["revision"] == 7
+
+    def test_evaluate_tool_admission_binds_prepared_asset_binary_and_platform(
+        self, tmp_path
+    ):
+        from engineering_ci import tool_assets
+
+        state = tmp_path / "state.json"
+        binary = tmp_path / "osv-scanner"
+        binary.write_bytes(b"real-osv-scanner-binary")
+        binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        artifact_sha = (
+            "ca69b3d3cd08f889a49dc0a383122f71cc528b83803671df5fd874d97485b108"
+        )
+        snapshot = receive(state=state, now=NOW)
+
+        prepared = tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id="osv-scanner",
+                tool_id_source="eci_pinned_asset",
+                version="2.6.0",
+                platform="linux/amd64",
+                source="https://github.com/google/osv-scanner/releases/download/v2.6.0/osv-scanner_linux_amd64",
+                artifact_sha256=artifact_sha,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id="osv-scanner/scan",
+                authority="eci_local_entry",
+                tool_id="osv-scanner",
+            ),
+            executable_path=str(binary),
+            executable_sha256=binary_sha,
+        )
+
+        # Valid PreparedToolAsset + intact on-disk binary + matching platform -> allow.
+        allowed = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-1",
+            protected_profile="ci-security",
+            now=NOW,
+            observed_platform="linux/x86_64",
+            verify_executable=True,
+            current_candidate_sha="b" * 40,
+        )
+        assert allowed.allowed is True
+        assert allowed.decision == "allow"
+        assert allowed.rule_id == "allow-osv-2.6.0"
+        assert allowed.executable_sha256 == binary_sha
+        assert allowed.tool_id_source == "eci_pinned_asset"
+
+        # PreparedToolAsset alone (even if caller forges admission_verified=True) never grants allow.
+        unmatched = tool_assets.PreparedToolAsset(
+            asset=tool_assets.ToolAssetRef(
+                tool_id="other-tool",
+                tool_id_source="eci_pinned_asset",
+                version="1.0.0",
+                platform="linux/amd64",
+                source="https://example.invalid/other",
+                artifact_sha256=artifact_sha,
+            ),
+            access=tool_assets.ToolAccessRef(
+                access_id="other/check",
+                authority="eci_local_entry",
+                tool_id="other-tool",
+            ),
+            tool_identity=prepared.tool_identity,
+            cache_scope="tool_install_cache",
+            executable_path=str(binary),
+            executable_sha256=binary_sha,
+            admission_ref="forged:allow",
+            admission_verified=True,
+        )
+        forged_result = policy.evaluate_tool_admission(
+            snapshot,
+            unmatched,
+            state_path=state,
+            selection_id="sel-forged",
+            protected_profile="ci-security",
+            now=NOW,
+        )
+        assert forged_result.allowed is False
+        assert forged_result.decision == "unknown"
+        assert forged_result.reason == "no_matching_rule"
+
+        # Runtime platform swap fails closed as deny.
+        swapped_platform = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-platform",
+            protected_profile="ci-security",
+            now=NOW,
+            observed_platform="darwin/arm64",
+        )
+        assert swapped_platform.allowed is False
+        assert swapped_platform.decision == "deny"
+        assert swapped_platform.reason == "asset_platform_mismatch"
+
+        # Substituting binary bytes on disk fails closed as deny.
+        binary.write_bytes(b"tampered-binary-bytes")
+        swapped_binary = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-binary",
+            protected_profile="ci-security",
+            now=NOW,
+            verify_executable=True,
+        )
+        assert swapped_binary.allowed is False
+        assert swapped_binary.decision == "deny"
+        assert swapped_binary.reason == "executable_digest_mismatch"
+
+        # Missing binary fails closed as unknown.
+        binary.unlink()
+        missing_binary = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-missing",
+            protected_profile="ci-security",
+            now=NOW,
+            verify_executable=True,
+        )
+        assert missing_binary.allowed is False
+        assert missing_binary.decision == "unknown"
+        assert missing_binary.reason == "executable_unreadable"
+
+        # Self-authorization against the policy's own release commit SHA is refused.
+        self_auth = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-self",
+            protected_profile="ci-security",
+            now=NOW,
+            current_candidate_sha=HEAD,
+        )
+        assert self_auth.allowed is False
+        assert self_auth.decision == "unknown"
+        assert self_auth.reason == "policy_self_authorization_forbidden"
+
+    def test_single_pass_reducer_preserves_deny_precedence_and_first_allow_order(
+        self, tmp_path
+    ):
+        state = tmp_path / "state.json"
+        doc = policy_document(
+            rules=[
+                {
+                    "rule_id": "allow-first",
+                    "effect": "allow",
+                    "reason": "first allow",
+                    "asset": {"tool_id": "osv-scanner", "version": "2.6.0"},
+                },
+                {
+                    "rule_id": "allow-second",
+                    "effect": "allow",
+                    "reason": "second allow",
+                    "asset": {"tool_id": "osv-scanner"},
+                },
+                {
+                    "rule_id": "deny-later",
+                    "effect": "deny",
+                    "reason": "later deny wins",
+                    "asset": {"tool_id": "osv-scanner", "version": "3.0.0"},
+                },
+            ]
+        )
+        snapshot = receive(doc, state=state, now=NOW)
+        # Matches allow-first and allow-second -> picks allow-first.
+        allow_res = policy.evaluate_tool_admission(
+            snapshot,
+            TestDecision().asset(version="2.6.0"),
+            state_path=state,
+            selection_id="order-1",
+            protected_profile="ci-security",
+            now=NOW,
+        )
+        assert allow_res.allowed is True
+        assert allow_res.rule_id == "allow-first"
+
+        # Matches allow-second before deny-later -> deny-later still wins.
+        deny_res = policy.evaluate_tool_admission(
+            snapshot,
+            TestDecision().asset(version="3.0.0"),
+            state_path=state,
+            selection_id="order-2",
+            protected_profile="ci-security",
+            now=NOW,
+        )
+        assert deny_res.allowed is False
+        assert deny_res.decision == "deny"
+        assert deny_res.rule_id == "deny-later"

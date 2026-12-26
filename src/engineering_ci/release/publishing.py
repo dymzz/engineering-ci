@@ -3,48 +3,55 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from .. import pytest_contracts
-from .._io import ReadContract, observe_bytes
 from ..github_cli import ApiError, GitHub
 from ..github_cli import require_api_success as _require_api_success
 from . import RELEASE_CONFIG
+from .evidence import (
+    SHA,
+    find_release,
+    list_release_assets,
+    optional,
+    read_json,
+    read_original_release_evidence,
+    release_url,
+    require_evidence,
+    tag_commit,
+)
+from .manifest import artifact_ids, write
+from .manifest import manifest as build_manifest
+from .registry import RELEASE_DEPENDENCIES
 from .version import ROOT, checked_version, normalize
 
 require_api_success = _require_api_success
 
-SHA = re.compile(r"^[0-9a-f]{40}$")
-
-
-def optional(api, path):
-    try:
-        return api(path)
-    except ApiError as exc:
-        if exc.status == 404:
-            return None
-        raise
-
-
-def tag_commit(api, tag):
-    ref = optional(api, f"git/ref/tags/{tag}")
-    if ref is None:
-        return None
-    obj = ref["object"]
-    for _ in range(8):
-        if obj["type"] == "commit" and SHA.fullmatch(obj["sha"]):
-            return obj["sha"]
-        if obj["type"] != "tag" or not SHA.fullmatch(obj["sha"]):
-            break
-        obj = api(f"git/tags/{obj['sha']}")["object"]
-    raise ValueError("Tag does not resolve to a commit")
+__all__ = [
+    "ROOT",
+    "SHA",
+    "ApiError",
+    "GitHub",
+    "candidate",
+    "checked_version",
+    "find_release",
+    "main",
+    "normalize",
+    "optional",
+    "publish_release",
+    "published_evidence",
+    "read_json",
+    "release_asset",
+    "release_url",
+    "request",
+    "require_api_success",
+    "require_evidence",
+    "require_jobs",
+    "tag_commit",
+]
 
 
 def request(environment, head):
@@ -81,26 +88,7 @@ def candidate(api, tag, head, publish):
     return release
 
 
-def find_release(api, tag):
-    release = optional(api, f"releases/tags/{tag}")
-    if release is not None:
-        return release
-    # The by-tag endpoint may omit drafts; authenticated list includes them.
-    for page in range(1, 21):
-        items = api(f"releases?per_page=100&page={page}")
-        matches = [item for item in items if item["tag_name"] == tag]
-        if len(matches) > 1:
-            raise ValueError("Conflicting Releases for tag")
-        if matches:
-            return matches[0]
-        if len(items) < 100:
-            return None
-    raise ValueError("Release pagination exceeds limit")
-
-
 def require_jobs(needs, head, publishing=False):
-    from .registry import RELEASE_DEPENDENCIES
-
     expected = RELEASE_DEPENDENCIES["publish" if publishing else "verified"]
     if not isinstance(needs, dict) or not expected <= needs.keys():
         raise ValueError("Missing required verification jobs")
@@ -114,36 +102,18 @@ def require_jobs(needs, head, publishing=False):
 
 
 def published_evidence(api, value, repository, tag, head):
-    from .manifest import run_context, validate, verify_original_evidence
-
-    validate(value, repository, tag, head)
-    if (
-        value["mode"] != "publication"
-        or value["result"] != "passed"
-        or not value["tools"]
-    ):
-        raise ValueError("Publication requires complete passed evidence")
-    workflow = value["workflow"]
-    run_context(
+    read_original_release_evidence(
         api,
+        value,
         repository,
+        tag,
         head,
-        workflow["run_id"],
-        workflow["run_attempt"],
-        publication=True,
+        mode="publication",
     )
-    verify_original_evidence(api, value, repository, head)
 
 
 def release_asset(api, release, recovery_head=None):
-    assets = []
-    for page in range(1, 21):
-        items = api(f"releases/{release['id']}/assets?per_page=100&page={page}")
-        assets.extend(item for item in items if item["name"] == "release-manifest.json")
-        if len(items) < 100:
-            break
-    else:
-        raise ValueError("Release asset pagination exceeds limit")
+    assets = list_release_assets(api, release["id"], names=("release-manifest.json",))
     if len(assets) > 1:
         raise ValueError("Conflicting Manifest assets")
     if assets:
@@ -182,17 +152,7 @@ def release_asset(api, release, recovery_head=None):
     return None
 
 
-def release_url(release, repository):
-    # The resource URL is stable when a Draft's browser URL changes at publication.
-    actual = release["url"]
-    if actual != f"https://api.github.com/repos/{repository}/releases/{release['id']}":
-        raise ValueError("Release resource URL mismatch")
-    return actual
-
-
 def publish_release(api, tag, head, manifest, path):
-    from .manifest import write
-
     repository = manifest["repository"]
     # Validate identity and original Actions results before any publication write.
     published_evidence(api, manifest, repository, tag, head)
@@ -260,82 +220,6 @@ def publish_release(api, tag, head, manifest, path):
     return release["html_url"], "published"
 
 
-def read_json(path):
-    text = _read_evidence(path, "Release evidence exceeds limit")
-    return json.loads(text)
-
-
-def _read_evidence(path, oversized_error):
-    observed = observe_bytes(path, ReadContract(max_bytes=10 * 1024 * 1024))
-    if observed.status == "oversized":
-        raise ValueError(oversized_error)
-    return observed.require_bytes().decode("utf-8")
-
-
-def _pytest_junit_gate(xml_text):
-    """Return the JUnit fields the release guard compares, or reject the file.
-
-    Counts and status come from the library parser. The full failure summary
-    stays in the Dagger module for presentation; this guard does not import it.
-    """
-    if not xml_text.strip():
-        raise ValueError("Pytest evidence missing, inconsistent, or duplicated")
-    try:
-        root = ET.fromstring(xml_text)
-        _, counts = pytest_contracts.parse_junit_suites_and_counts(root)
-    except (ET.ParseError, ValueError) as exc:
-        raise ValueError(
-            "Pytest evidence missing, inconsistent, or duplicated"
-        ) from exc
-    return {
-        "report_available": True,
-        "status": pytest_contracts.native_pytest_status(0, counts),
-        "counts": counts,
-    }
-
-
-def require_evidence(directory):
-    # Reuse the recorded exit and JUnit counts. The exported `python -S` gate
-    # keeps its own stdlib reader; this process already imports the library.
-    pytest = directory / "pytest"
-    if pytest_contracts.recorded_pytest_exit_code(pytest) != 0:
-        raise ValueError("Original pytest execution failed")
-    report = read_json(pytest / "report.json")
-    parsed = _pytest_junit_gate((pytest / "junit.xml").read_text(encoding="utf-8"))
-    if (
-        not parsed["report_available"]
-        or parsed["status"] != "passed"
-        or report.get("report_available") is not True
-        or report.get("counts") != parsed["counts"]
-        or report.get("status") != "passed"
-        or (pytest / "fixture-invocations.txt").read_text().strip() != "1"
-        or not (pytest / "summary.md").read_text(encoding="utf-8").strip()
-    ):
-        raise ValueError("Pytest evidence missing, inconsistent, or duplicated")
-    security = read_json(directory / "security/report.json")
-    if (
-        security.get("gate", {}).get("mode") != "enforce"
-        or security.get("status") != "passed"
-        or security.get("lock_sha256")
-        != hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
-        or security.get("gate", {}).get("passed") is not True
-        or security.get("integrity", {}).get("status") != "passed"
-        or security.get("scanner", {}).get("status") != "complete"
-    ):
-        raise ValueError("Required real-project security evidence unavailable")
-    # The root pytest exit gates execution; this checks artifact availability only.
-    xml = directory / "core/core-junit.xml"
-    suites = ET.fromstring(_read_evidence(xml, "Core JUnit exceeds limit"))
-    if not list(suites.iter("testcase")) or any(
-        list(suites.iter(kind)) for kind in ("failure", "error")
-    ):
-        raise ValueError("Core JUnit unavailable or failing")
-    coverage = read_json(directory / "core/core-coverage.json")
-    if not coverage.get("files"):
-        raise ValueError("Core coverage evidence unavailable")
-    ET.fromstring((directory / "core/core-coverage.xml").read_text(encoding="utf-8"))
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("prepare", "evidence", "verify", "publish"))
@@ -366,14 +250,12 @@ def main(argv=None):
             if args.manifest is None:
                 raise ValueError("Manifest path required")
             if args.command == "verify":
-                from .manifest import artifact_ids, manifest, write
-
                 evidence = (
                     read_json(args.directory / "facts.json")
                     if args.directory and (args.directory / "facts.json").is_file()
                     else None
                 )
-                value = manifest(
+                value = build_manifest(
                     api,
                     os.environ["GITHUB_REPOSITORY"],
                     tag,

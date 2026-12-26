@@ -402,3 +402,94 @@ def test_native_manifest_archive_uses_binary_gh_api(monkeypatch):
     args, kwargs = calls[0]
     assert args == ["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/99/zip"]
     assert kwargs["timeout"] == 60 and kwargs.get("stdout_stream") is None
+
+
+def test_read_published_release_verifies_readonly_assets_and_strict_archive():
+    from engineering_ci.release import evidence as release_evidence
+
+    class ReadOnlyAssetAPI(API):
+        def __init__(self, manifest_value, extra_assets):
+            super().__init__()
+            self.tag = HEAD
+            self.saved = manifest_value
+            self.published = {
+                "id": 10,
+                "tag_name": TAG,
+                "draft": False,
+                "prerelease": False,
+                "url": f"https://api.github.com/repos/{REPOSITORY}/releases/10",
+                "html_url": f"https://github.com/{REPOSITORY}/releases/tag/{TAG}",
+            }
+            self.extra_assets = extra_assets
+
+        def __call__(self, path, method="GET", data=None):
+            result = super().__call__(path, method, data)
+            if path.startswith("releases/10/assets?"):
+                return result + [
+                    {
+                        "id": asset_id,
+                        "name": name,
+                        "size": len(raw),
+                        "state": "uploaded",
+                        "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                    }
+                    for asset_id, (name, raw) in self.extra_assets.items()
+                ]
+            return result
+
+        def download_bytes(self, asset_id):
+            self.calls.append((f"releases/assets/{asset_id}", "GET", None))
+            return self.extra_assets[asset_id][1]
+
+    pub_manifest = make_manifest(API(), mode="publication")
+    pub_manifest["release"]["release_url"] = (
+        f"https://api.github.com/repos/{REPOSITORY}/releases/10"
+    )
+    payload_bytes = b'{"hello":"world"}\n'
+    api = ReadOnlyAssetAPI(pub_manifest, {31: ("extra.json", payload_bytes)})
+    observed = release_evidence.read_published_release(
+        api,
+        REPOSITORY,
+        TAG,
+        head=HEAD,
+        required_assets=("extra.json",),
+        allow_draft=False,
+    )
+    assert observed is not None
+    assert observed.status == "published"
+    assert observed.release_id == 10
+    assert observed.assets["extra.json"].raw_bytes == payload_bytes
+    assert (
+        observed.assets["extra.json"].sha256
+        == hashlib.sha256(payload_bytes).hexdigest()
+    )
+    assert not api.writes
+
+    with pytest.raises(release_evidence.ReleaseAssetTrustError, match="required asset"):
+        release_evidence.read_published_release(
+            api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=("missing.json",),
+            allow_draft=False,
+        )
+
+    api.published["draft"] = True
+    with pytest.raises(release_evidence.ReleaseAssetTrustError, match="draft"):
+        release_evidence.read_published_release(
+            api, REPOSITORY, TAG, head=HEAD, allow_draft=False
+        )
+
+    # Validation manifest archive decoder rejects duplicate JSON keys strictly.
+    dup_api = API()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "release-manifest.json", '{"schema_version": 1, "schema_version": 1}'
+        )
+    dup_api.archive = buf.getvalue()
+    dup_api.item["size_in_bytes"] = len(dup_api.archive)
+    dup_api.item["digest"] = "sha256:" + hashlib.sha256(dup_api.archive).hexdigest()
+    with pytest.raises(ValueError, match="document_duplicate_key"):
+        verification.manifest_artifact(dup_api, REPOSITORY, HEAD, 123, 99)

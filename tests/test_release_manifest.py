@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+from engineering_ci.release import evidence as release_evidence
 from engineering_ci.release import manifest as evidence
 from engineering_ci.release import publishing as release
 
@@ -273,10 +274,7 @@ def test_publication_evidence_must_be_a_manual_main_run():
         ),
     ],
 )
-def test_actual_tool_files_are_required_and_scoped(
-    tmp_path, monkeypatch, output, version
-):
-    monkeypatch.setattr(release, "require_evidence", lambda _: None)
+def test_actual_tool_files_are_required_and_scoped(tmp_path, output, version):
     for name in ("core", "ruff", "pytest", "security"):
         (tmp_path / name).mkdir()
     records = facts()["tools"]
@@ -293,10 +291,10 @@ def test_actual_tool_files_are_required_and_scoped(
         "\n".join(evidence.DAGGER_POLICY_CHECKS.values()) + "\n"
     )
     evidence.write(tmp_path / "security/report.json", {"scanner": {"version": "2.6.0"}})
-    assert evidence.facts(tmp_path)["tools"] == records
+    assert release_evidence.facts(tmp_path, verify=False)["tools"] == records
     (tmp_path / "pytest/dagger-version.txt").unlink()
     with pytest.raises(FileNotFoundError, match="dagger-version.txt"):
-        evidence.facts(tmp_path)
+        release_evidence.facts(tmp_path, verify=False)
 
 
 @pytest.mark.parametrize(
@@ -525,3 +523,219 @@ def test_workflow_jobs_enforces_attempt_provider_total_count_and_unique_job_ids(
     dup_id_api.jobs.append(copy.deepcopy(dup_id_api.jobs[0]))
     with pytest.raises(ValueError, match="jobs_snapshot_inconsistent"):
         evidence.workflow_jobs(dup_id_api, 123, 1, HEAD)
+
+
+def test_validate_manifest_versioned_preserves_historical_v1_and_rejects_wire_defects():
+    value = make_manifest()
+    value["release"]["release_url"] = (
+        f"https://api.github.com/repos/{REPOSITORY}/releases/10"
+    )
+    value["artifacts"][0]["digest"] = None
+    compact = json.dumps(value, separators=(",", ":")).encode("utf-8")
+
+    validated = evidence.validate_manifest_versioned(
+        compact, REPOSITORY, TAG, HEAD, published=True
+    )
+    assert validated.schema_version == 1
+    assert validated.raw_sha256 is not None
+    assert validated.raw_sha256 != validated.canonical_sha256
+    assert validated.artifact_digests_complete is False
+    assert validated.missing_artifact_digests == (value["artifacts"][0]["name"],)
+
+    with pytest.raises(ValueError, match="requires artifact digests"):
+        evidence.validate_manifest_versioned(
+            compact,
+            REPOSITORY,
+            TAG,
+            HEAD,
+            published=True,
+            require_artifact_digests=True,
+        )
+
+    # Unsupported future schema version is explicitly rejected without silent coercion.
+    v2_candidate = copy.deepcopy(value)
+    v2_candidate["schema_version"] = 2
+    with pytest.raises(ValueError, match="Unsupported Manifest schema_version: 2"):
+        evidence.validate_manifest_versioned(v2_candidate, REPOSITORY, TAG, HEAD)
+
+    # Duplicate keys, non-finite floats, and oversized bytes fail closed.
+    with pytest.raises(ValueError, match="document_duplicate_key"):
+        evidence.validate_manifest_versioned(
+            b'{"schema_version": 1, "schema_version": 1}', REPOSITORY, TAG, HEAD
+        )
+    with pytest.raises(ValueError, match="document_nonfinite_number"):
+        evidence.validate_manifest_versioned(
+            b'{"schema_version": NaN}', REPOSITORY, TAG, HEAD
+        )
+    with pytest.raises(ValueError, match="document_size_exceeded"):
+        evidence.validate_manifest_versioned(
+            compact, REPOSITORY, TAG, HEAD, max_bytes=32
+        )
+
+
+def test_read_original_release_evidence_keeps_historical_attempt_after_retry():
+    api = ManifestGitHub()
+    api.run.update(status="completed", conclusion="success")
+    value = make_manifest(api, mode="validation")
+
+    class RetriedAPI(ManifestGitHub):
+        def __call__(self, path, method="GET", data=None):
+            if path == "actions/runs/123":
+                return {
+                    **self.run,
+                    "run_attempt": 2,
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            return super().__call__(path, method, data)
+
+    retried = RetriedAPI()
+    retried.run.update(status="completed", conclusion="success")
+
+    # Validation mode rejects stale attempt mismatch against latest run.
+    with pytest.raises(ValueError, match="Run attempt changed"):
+        release_evidence.read_original_release_evidence(
+            retried, value, REPOSITORY, TAG, HEAD, mode="validation"
+        )
+
+    # Historical-attempt mode verifies exact original attempt 1 without re-selecting attempt 2.
+    observed = release_evidence.read_original_release_evidence(
+        retried, value, REPOSITORY, TAG, HEAD, mode="historical_attempt"
+    )
+    assert observed.run_id == 123
+    assert observed.run_attempt == 1
+    assert observed.verification_mode == "historical_attempt"
+    assert len(observed.artifacts) == len(evidence.ARTIFACT_NAMES)
+
+
+def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import subprocess
+    import sys
+
+    for name in ("core", "ruff", "pytest", "security"):
+        (tmp_path / name).mkdir()
+    records = facts()["tools"]
+    for scope in ("core", "ruff"):
+        evidence.write(
+            tmp_path / scope / "tool-versions.json",
+            [item for item in records if item["scope"] == scope],
+        )
+    (tmp_path / "pytest/dagger-version.txt").write_text(
+        "dagger v0.21.10 linux/amd64\n", encoding="utf-8"
+    )
+    (tmp_path / "pytest/remaining-checks.txt").write_text(
+        "\n".join(evidence.DAGGER_POLICY_CHECKS.values()) + "\n", encoding="utf-8"
+    )
+    (tmp_path / "pytest/exit-code.txt").write_text("0\n", encoding="ascii")
+    (tmp_path / "pytest/fixture-invocations.txt").write_text("1\n", encoding="ascii")
+    (tmp_path / "pytest/summary.md").write_text("passed\n", encoding="utf-8")
+    junit_xml = (
+        '<testsuites><testsuite name="s" tests="1" failures="0" errors="0" skipped="0">'
+        '<testcase classname="t" name="test_ok"/></testsuite></testsuites>'
+    )
+    (tmp_path / "pytest/junit.xml").write_text(junit_xml, encoding="utf-8")
+    evidence.write(
+        tmp_path / "pytest/report.json",
+        {
+            "report_available": True,
+            "status": "passed",
+            "counts": {
+                "tests": 1,
+                "passed": 1,
+                "failures": 0,
+                "errors": 0,
+                "skipped": 0,
+            },
+        },
+    )
+    (tmp_path / "core/core-junit.xml").write_text(junit_xml, encoding="utf-8")
+    evidence.write(tmp_path / "core/core-coverage.json", {"files": {"sample.py": {}}})
+    (tmp_path / "core/core-coverage.xml").write_text("<coverage/>", encoding="utf-8")
+    lock_sha = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
+    evidence.write(
+        tmp_path / "security/report.json",
+        {
+            "status": "passed",
+            "gate": {"mode": "enforce", "passed": True},
+            "integrity": {"status": "passed"},
+            "scanner": {"status": "complete", "version": "2.6.0"},
+            "lock_sha256": lock_sha,
+        },
+    )
+
+    security_reads = []
+    original_read = release_evidence._read_evidence_text
+
+    def counted_read(path, oversized_error):
+        if Path(path).name == "report.json" and Path(path).parent.name == "security":
+            security_reads.append(Path(path))
+        return original_read(path, oversized_error)
+
+    monkeypatch.setattr(release_evidence, "_read_evidence_text", counted_read)
+    extracted = release_evidence.facts(tmp_path, lock_sha256=lock_sha)
+    assert extracted["tools"] == records
+    assert len(security_reads) == 1
+
+    # Verify the actual release.yml stdlib-only invocation (`python -S`) succeeds without site-packages.
+    out_file = tmp_path / "out" / "facts.json"
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-m",
+            "engineering_ci.workflow_actions",
+            "manifest",
+            "facts",
+            "--directory",
+            str(tmp_path),
+            "--output",
+            str(out_file),
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(out_file.read_text(encoding="utf-8"))["tools"] == records
+
+
+def test_scc3_cut_and_read_only_dependency_boundaries():
+    import ast
+
+    def imported_names(rel_path: str) -> set[str]:
+        tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                names.add(base)
+                for alias in node.names:
+                    names.add(f"{base}.{alias.name}" if base else alias.name)
+        return names
+
+    manifest_imports = imported_names("src/engineering_ci/release/manifest.py")
+    assert not any(
+        "publishing" in name or "evidence" in name for name in manifest_imports
+    )
+
+    verification_imports = imported_names("src/engineering_ci/release/verification.py")
+    assert not any("publishing" in name for name in verification_imports)
+
+    policy_imports = imported_names("src/engineering_ci/security_policy.py")
+    assert not any(
+        "publishing" in name or "verification" in name for name in policy_imports
+    )
+
+    r4_imports = imported_names("src/engineering_ci/required_assessment_release.py")
+    assert not any(
+        "publishing" in name or "verification" in name for name in r4_imports
+    )
