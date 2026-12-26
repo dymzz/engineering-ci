@@ -86,6 +86,12 @@ def dispatch(api, identity, mode, scenario="pass", *, path=None):
             "pytest_scenario": scenario,
         },
     }
+    process_started = False
+
+    def mark_started() -> None:
+        nonlocal process_started
+        process_started = True
+
     try:
         result = run_bounded_command(
             gh_command(
@@ -103,17 +109,13 @@ def dispatch(api, identity, mode, scenario="pass", *, path=None):
             max_stderr_bytes=DIAGNOSTIC_STDERR_MAX_BYTES,
             timeout=60,
             stdout_limit_message="GitHub dispatch response exceeds limit",
+            on_started=mark_started,
         )
-    except (FileNotFoundError, PermissionError):
-        path.unlink()  # the process never started
-        raise
-    except (
-        OSError,
-        subprocess.TimeoutExpired,
-        OutputLimitExceeded,
-        KeyboardInterrupt,
-    ) as error:
-        if isinstance(error, KeyboardInterrupt):
+    except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded) as error:
+        if not process_started and isinstance(
+            error, (FileNotFoundError, PermissionError)
+        ):
+            path.unlink()
             raise
         raise UncertainDispatch("dispatch_transport_interrupted") from error
     raw_headers, separator, raw_content = result.stdout.replace(

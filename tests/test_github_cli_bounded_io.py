@@ -518,6 +518,63 @@ def test_repository_and_dispatch_enforce_bounded_io(tmp_path, monkeypatch):
     assert intent_path.exists()
 
 
+@pytest.mark.parametrize("read_error", [PermissionError, FileNotFoundError])
+def test_dispatch_response_read_failure_preserves_intent(
+    tmp_path, monkeypatch, read_error
+):
+    script = _write_fake_gh(tmp_path)
+    monkeypatch.setattr(github_cli, "_GH_COMMAND", (sys.executable, str(script)))
+    monkeypatch.setenv("ECI_FAKE_GH_MODE", "echo_stdin_json")
+    popen = subprocess.Popen
+    responses = []
+    launches = []
+
+    class FailingResponse:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self, size):
+            if data := self.stream.read(size):
+                responses.append(
+                    data
+                )  # The child echoes only after reading the request.
+                raise read_error("reading the dispatch response")
+            return data
+
+        def close(self):
+            self.stream.close()
+
+    def start_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        launches.append(child)
+        child.stdout = FailingResponse(child.stdout)
+        return child
+
+    monkeypatch.setattr(github_cli.subprocess, "Popen", start_child)
+    identity = {
+        "version": "0.7.0",
+        "tag": "v0.7.0",
+        "commit_sha": "a" * 40,
+        "ref": "refs/heads/main",
+    }
+    intent_path = tmp_path / "intent.json"
+    api = GitHub(REPOSITORY)
+
+    with pytest.raises(
+        request.UncertainDispatch, match="dispatch_transport_interrupted"
+    ):
+        request.dispatch(api, identity, "publish", path=intent_path)
+    assert responses
+    assert request.read_request(intent_path)["run_id"] is None
+
+    with pytest.raises(request.UncertainDispatch, match="dispatch_result_unknown"):
+        request.dispatch(api, identity, "publish", path=intent_path)
+    assert len(launches) == 1
+
+
 def _terminate_pid_if_alive(pid_file: Path) -> None:
     if not pid_file.exists():
         return

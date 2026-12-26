@@ -303,6 +303,7 @@ def run_bounded_command(
     stdout_stream: IO[bytes] | None = None,
     stdout_limit_message: str = "Command output exceeds byte limit",
     stderr_limit_message: str = "GitHub diagnostic stderr exceeds byte limit",
+    on_started: Callable[[], None] | None = None,
 ) -> BoundedCommandResult:
     """Run a subprocess while enforcing byte limits incrementally on stdout/stderr.
 
@@ -311,6 +312,7 @@ def run_bounded_command(
     inherited grandchild pipe write-end stays open after the direct child exits.
     Kills and reaps the child immediately on stream overflow or timeout without
     buffering unbounded output or attaching raw stdout/stderr to timeout errors.
+    Calls ``on_started`` after process creation, before starting pipe workers.
     """
     argv = list(args)
     if max_stdout_bytes is not None and (
@@ -360,6 +362,14 @@ def run_bounded_command(
             stderr=subprocess.PIPE,
             bufsize=0,
         )
+        if on_started is not None:
+            try:
+                on_started()
+            except BaseException:
+                pipe_owners.extend(
+                    (None, pipe) for pipe in (proc.stdin, proc.stdout, proc.stderr)
+                )
+                raise
         if input_bytes is not None and proc.stdin is not None:
             stdin_worker = threading.Thread(
                 target=_write_stdin_stream,
