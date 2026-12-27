@@ -888,6 +888,14 @@ def _observe_forwarding_path_error(root, observation, error):
     return "forwarding_worktree_link_unsupported"
 
 
+class _ProbeLaunchRefusal(Exception):
+    """Internal control-flow signal when a forwarding Git probe failed to launch."""
+
+    def __init__(self, refusal: evidence_process.LaunchOutcome) -> None:
+        self.refusal = refusal
+        super().__init__(refusal.spawn_error or "tool_unavailable")
+
+
 def _forwarding(candidates, changes, root, runner):
     if not candidates:
         return _result("forwarding", "not_applicable", reason="no_python_changes")
@@ -918,6 +926,8 @@ def _forwarding(candidates, changes, root, runner):
         if isinstance(native_observation, dict):
             record["observation"] = native_observation
         observation["probes"].append(record)
+        if refusal is not None:
+            raise _ProbeLaunchRefusal(refusal)
         return completed
 
     def result(status, reason=None, *, findings=(), launch_status=None):
@@ -935,264 +945,252 @@ def _forwarding(candidates, changes, root, runner):
                 entry["launch_status"] = launch_status
         return entry
 
-    def _last_probe_refusal():
-        if not observation["probes"]:
-            return None
-        last = observation["probes"][-1]
-        if last.get("execution_started") is False:
-            return last
-        return None
-
     if not isinstance(base, str) or not base.strip():
         return result("not_executed", "base_commit_missing")
-    context = probe("rev-parse", "--is-inside-work-tree", "--show-prefix")
-    context_refusal = _launch_refusal(context)
-    if context_refusal is not None:
-        observation["git_context"] = "unavailable"
-        observation["git_context_output"] = _bounded(context.stdout)
-        return result(
-            "not_executed",
-            context_refusal.spawn_error or "forwarding_git_context_unavailable",
-            launch_status=context_refusal.launch_status,
-        )
-    if context.returncode != 0 or context.stdout.strip() != "true":
-        observation["git_context"] = "unavailable"
-        observation["git_context_output"] = _bounded(context.stdout)
-        return result("not_executed", "forwarding_git_context_unavailable")
-    observation["git_context"] = "worktree_root"
 
-    if empty_base is None:
-        base_tree, base_failure = _forwarding_base_tree(
-            base.strip(), probe, observation
-        )
-        if base_failure is not None or base_tree is None:
-            refused = _last_probe_refusal()
-            if refused is not None:
-                return result(
-                    "not_executed",
-                    refused.get("spawn_error") or "tool_unavailable",
-                    launch_status=refused.get("launch_status"),
-                )
-            return result("failed", base_failure or "forwarding_base_tree_unavailable")
-    else:
-        base_tree = empty_base
-        observation["base_tree"] = base_tree
-    entries, tree_failure = _forwarding_tree_entries(base_tree, probe, observation)
-    if tree_failure is not None or entries is None:
-        refused = _last_probe_refusal()
-        if refused is not None:
-            return result(
-                "not_executed",
-                refused.get("spawn_error") or "tool_unavailable",
-                launch_status=refused.get("launch_status"),
+    try:
+        context = probe("rev-parse", "--is-inside-work-tree", "--show-prefix")
+        if context.returncode != 0 or context.stdout.strip() != "true":
+            observation["git_context"] = "unavailable"
+            observation["git_context_output"] = _bounded(context.stdout)
+            return result("not_executed", "forwarding_git_context_unavailable")
+        observation["git_context"] = "worktree_root"
+
+        if empty_base is None:
+            base_tree, base_failure = _forwarding_base_tree(
+                base.strip(), probe, observation
             )
-        return result("failed", tree_failure or "forwarding_base_tree_unavailable")
-    current_tree = getattr(changes, "execution_tree", None)
-    if current_tree is None and getattr(changes, "snapshot", None) in {
-        "commit",
-        "index",
-        "push",
-        "pr_merge",
-    }:
-        return result("failed", "current_tree_unavailable")
-    current_entries = None
-    index_links = {}
-    if current_tree:
-        if not isinstance(current_tree, str) or not _GIT_OID.fullmatch(current_tree):
-            return result("failed", "forwarding_current_tree_invalid")
-        observation["current_tree"] = current_tree
-        current_entries, tree_failure = _forwarding_tree_entries(
-            current_tree, probe, observation, side="current"
-        )
-        if tree_failure is not None:
-            return result("failed", tree_failure)
-    else:
-        index_links = _forwarding_index_links(probe)
-        if index_links is None:
-            return result("failed", "forwarding_index_listing_unavailable")
-    findings = []
-    for path in candidates:
-        # Exact tree-path membership. ``cat-file -e <tree>:<path>`` also fails
-        # when the entry exists and its blob is missing, so that exit is not
-        # proof of a new module.
-        entry = entries.get(path)
-        compared = {"path": path, "base_entry": "absent"}
-        observation["paths"].append(compared)
-        if entry is not None:
-            mode, kind, oid = entry
-            compared.update(base_entry=kind, base_mode=mode, base_object_oid=oid)
-        current_mode = None
-        current_oid = ""
-        if current_entries is not None:
-            current_entry = current_entries.get(path)
-            if current_entry is None:
-                return result("failed", "forwarding_current_tree_path_missing")
-            current_mode, _, current_oid = current_entry
-            compared.update(
-                current_git_mode=current_mode, current_object_oid=current_oid
-            )
-        elif path in index_links:
-            compared["index_mode"] = "120000"
-        linked_content = None
-        try:
-            stat_source_file(root, path)
-        except SourcePathError as error:
-            if error.kind != "link":
+            if base_failure is not None or base_tree is None:
                 return result(
-                    "failed", _observe_forwarding_path_error(root, compared, error)
+                    "failed", base_failure or "forwarding_base_tree_unavailable"
                 )
+        else:
+            base_tree = empty_base
+            observation["base_tree"] = base_tree
+        entries, tree_failure = _forwarding_tree_entries(base_tree, probe, observation)
+        if tree_failure is not None or entries is None:
+            return result("failed", tree_failure or "forwarding_base_tree_unavailable")
+        current_tree = getattr(changes, "execution_tree", None)
+        if current_tree is None and getattr(changes, "snapshot", None) in {
+            "commit",
+            "index",
+            "push",
+            "pr_merge",
+        }:
+            return result("failed", "current_tree_unavailable")
+        current_entries = None
+        index_links = {}
+        if current_tree:
+            if not isinstance(current_tree, str) or not _GIT_OID.fullmatch(
+                current_tree
+            ):
+                return result("failed", "forwarding_current_tree_invalid")
+            observation["current_tree"] = current_tree
+            current_entries, tree_failure = _forwarding_tree_entries(
+                current_tree, probe, observation, side="current"
+            )
+            if tree_failure is not None:
+                return result("failed", tree_failure)
+        else:
+            index_links = _forwarding_index_links(probe)
+            if index_links is None:
+                return result("failed", "forwarding_index_listing_unavailable")
+        findings = []
+        for path in candidates:
+            # Exact tree-path membership. ``cat-file -e <tree>:<path>`` also fails
+            # when the entry exists and its blob is missing, so that exit is not
+            # proof of a new module.
+            entry = entries.get(path)
+            compared = {"path": path, "base_entry": "absent"}
+            observation["paths"].append(compared)
+            if entry is not None:
+                mode, kind, oid = entry
+                compared.update(base_entry=kind, base_mode=mode, base_object_oid=oid)
+            current_mode = None
+            current_oid = ""
+            if current_entries is not None:
+                current_entry = current_entries.get(path)
+                if current_entry is None:
+                    return result("failed", "forwarding_current_tree_path_missing")
+                current_mode, _, current_oid = current_entry
+                compared.update(
+                    current_git_mode=current_mode, current_object_oid=current_oid
+                )
+            elif path in index_links:
+                compared["index_mode"] = "120000"
+            linked_content = None
+            try:
+                stat_source_file(root, path)
+            except SourcePathError as error:
+                if error.kind != "link":
+                    return result(
+                        "failed", _observe_forwarding_path_error(root, compared, error)
+                    )
 
-            target_identity = {}
-            link_observations = []
-            compared["current_links"] = link_observations
+                target_identity = {}
+                link_observations = []
+                compared["current_links"] = link_observations
 
-            def validate_link(component, raw_target, *, observations=link_observations):
-                link_oid = _git_blob_oid(raw_target, len(base_tree))
-                observed = {"path": component, "worktree_object_oid": link_oid}
-                observations.append(observed)
-                if current_entries is not None:
-                    tree_link = current_entries.get(component)
+                def validate_link(
+                    component, raw_target, *, observations=link_observations
+                ):
+                    link_oid = _git_blob_oid(raw_target, len(base_tree))
+                    observed = {"path": component, "worktree_object_oid": link_oid}
+                    observations.append(observed)
+                    if current_entries is not None:
+                        tree_link = current_entries.get(component)
+                        if (
+                            tree_link is None
+                            or tree_link[:2] != ("120000", "blob")
+                            or tree_link[2] != link_oid
+                        ):
+                            raise SourcePathError(
+                                "forwarding_current_link_unbound", Path(component)
+                            )
+                        if probe("cat-file", "-e", tree_link[2]).returncode != 0:
+                            raise SourcePathError(
+                                "current_content_unavailable", Path(component)
+                            )
+                        observed["tree_object_oid"] = tree_link[2]
+                    elif component in index_links:
+                        observed["index_object_oid"] = index_links[component]
+
+                def validate_target(target, *, identity=target_identity):
+                    if current_entries is None:
+                        return
+                    target_entry = current_entries.get(target)
                     if (
-                        tree_link is None
-                        or tree_link[:2] != ("120000", "blob")
-                        or tree_link[2] != link_oid
+                        target_entry is None
+                        or target_entry[0] not in _REGULAR_GIT_MODES
+                        or target_entry[1] != "blob"
                     ):
                         raise SourcePathError(
-                            "forwarding_current_link_unbound", Path(component)
+                            "forwarding_target_source_mismatch", Path(target)
                         )
-                    if probe("cat-file", "-e", tree_link[2]).returncode != 0:
+                    if probe("cat-file", "blob", target_entry[2]).returncode != 0:
                         raise SourcePathError(
-                            "current_content_unavailable", Path(component)
+                            "current_content_unavailable", Path(target)
                         )
-                    observed["tree_object_oid"] = tree_link[2]
-                elif component in index_links:
-                    observed["index_object_oid"] = index_links[component]
+                    identity["oid"] = target_entry[2]
 
-            def validate_target(target, *, identity=target_identity):
-                if current_entries is None:
-                    return
-                target_entry = current_entries.get(target)
-                if (
-                    target_entry is None
-                    or target_entry[0] not in _REGULAR_GIT_MODES
-                    or target_entry[1] != "blob"
-                ):
-                    raise SourcePathError(
-                        "forwarding_target_source_mismatch", Path(target)
+                try:
+                    linked_content, target, links = read_internal_linked_source(
+                        root,
+                        path,
+                        validate_link=validate_link,
+                        validate_target=validate_target,
                     )
-                if probe("cat-file", "blob", target_entry[2]).returncode != 0:
-                    raise SourcePathError("current_content_unavailable", Path(target))
-                identity["oid"] = target_entry[2]
-
-            try:
-                linked_content, target, links = read_internal_linked_source(
-                    root,
-                    path,
-                    validate_link=validate_link,
-                    validate_target=validate_target,
-                )
-            except SourcePathError as link_error:
-                compared["link_error"] = {
-                    "kind": link_error.kind,
-                    "component": link_error.component.as_posix(),
-                }
-                if link_error.kind in {
-                    "forwarding_current_link_unbound",
-                    "forwarding_target_source_mismatch",
-                    "current_content_unavailable",
-                }:
-                    return result("failed", link_error.kind)
-                if link_error.kind in {"link_cycle", "link_depth_exceeded"}:
-                    compared["worktree_path_status"] = link_error.kind
-                    return result("failed", f"forwarding_{link_error.kind}")
-                if link_error.kind == "link_outside_source":
+                except SourcePathError as link_error:
+                    compared["link_error"] = {
+                        "kind": link_error.kind,
+                        "component": link_error.component.as_posix(),
+                    }
+                    if link_error.kind in {
+                        "forwarding_current_link_unbound",
+                        "forwarding_target_source_mismatch",
+                        "current_content_unavailable",
+                    }:
+                        return result("failed", link_error.kind)
+                    if link_error.kind in {"link_cycle", "link_depth_exceeded"}:
+                        compared["worktree_path_status"] = link_error.kind
+                        return result("failed", f"forwarding_{link_error.kind}")
+                    if link_error.kind == "link_outside_source":
+                        compared.update(
+                            worktree_path_status="link",
+                            link_component=link_error.component.as_posix(),
+                            link_target_status="outside_source",
+                        )
+                        return result("failed", "forwarding_worktree_link_unsupported")
+                    if link_error.kind == "path_changed":
+                        compared.update(
+                            worktree_path_status="path_changed",
+                            link_component=link_error.component.as_posix(),
+                        )
+                        return result("failed", "forwarding_link_changed")
+                    return result(
+                        "failed",
+                        _observe_forwarding_path_error(root, compared, link_error),
+                    )
+                except (FileNotFoundError, NotADirectoryError):
                     compared.update(
                         worktree_path_status="link",
-                        link_component=link_error.component.as_posix(),
-                        link_target_status="outside_source",
+                        link_component=error.component.as_posix(),
+                        link_target_status="missing",
                     )
                     return result("failed", "forwarding_worktree_link_unsupported")
-                if link_error.kind == "path_changed":
-                    compared.update(
-                        worktree_path_status="path_changed",
-                        link_component=link_error.component.as_posix(),
+                except OSError:
+                    return result(
+                        "failed", _observe_forwarding_path_error(root, compared, error)
                     )
+                if not links:
                     return result("failed", "forwarding_link_changed")
-                return result(
-                    "failed", _observe_forwarding_path_error(root, compared, link_error)
-                )
-            except (FileNotFoundError, NotADirectoryError):
-                compared.update(
-                    worktree_path_status="link",
-                    link_component=error.component.as_posix(),
-                    link_target_status="missing",
-                )
-                return result("failed", "forwarding_worktree_link_unsupported")
-            except OSError:
+                compared["resolved_target_path"] = target
+                compared["worktree_file_sha256"] = hashlib.sha256(
+                    linked_content
+                ).hexdigest()
+                if current_entries is not None:
+                    target_oid = _git_blob_oid(linked_content, len(base_tree))
+                    if target_identity.get("oid") != target_oid:
+                        return result("failed", "forwarding_target_source_mismatch")
+                    compared["target_object_oid"] = target_oid
+            except OSError as error:
                 return result(
                     "failed", _observe_forwarding_path_error(root, compared, error)
                 )
-            if not links:
-                return result("failed", "forwarding_link_changed")
-            compared["resolved_target_path"] = target
-            compared["worktree_file_sha256"] = hashlib.sha256(
-                linked_content
+            if linked_content is None and (
+                (current_mode and current_mode not in _REGULAR_GIT_MODES)
+                or path in index_links
+            ):
+                return result("failed", "forwarding_current_git_mode_unsupported")
+            if current_entries is not None and linked_content is None:
+                current_blob = probe("cat-file", "blob", current_oid)
+                if current_blob.returncode != 0:
+                    return result("failed", "current_content_unavailable")
+            if entry is None:
+                continue
+            mode, _, oid = entry
+            if mode not in _REGULAR_GIT_MODES:
+                return result("failed", "forwarding_base_git_mode_unsupported")
+            present = probe("cat-file", "-e", oid)
+            if present.returncode != 0:
+                return result("failed", "base_content_unavailable")
+            previous = probe("cat-file", "-p", oid)
+            if previous.returncode != 0:
+                return result("failed", "base_content_unavailable")
+            compared["base_compared_text_sha256"] = hashlib.sha256(
+                previous.stdout.encode("utf-8")
             ).hexdigest()
-            if current_entries is not None:
-                target_oid = _git_blob_oid(linked_content, len(base_tree))
-                if target_identity.get("oid") != target_oid:
-                    return result("failed", "forwarding_target_source_mismatch")
-                compared["target_object_oid"] = target_oid
-        except OSError as error:
-            return result(
-                "failed", _observe_forwarding_path_error(root, compared, error)
-            )
-        if linked_content is None and (
-            (current_mode and current_mode not in _REGULAR_GIT_MODES)
-            or path in index_links
-        ):
-            return result("failed", "forwarding_current_git_mode_unsupported")
-        if current_entries is not None and linked_content is None:
-            current_blob = probe("cat-file", "blob", current_oid)
-            if current_blob.returncode != 0:
-                return result("failed", "current_content_unavailable")
-        if entry is None:
-            continue
-        mode, _, oid = entry
-        if mode not in _REGULAR_GIT_MODES:
-            return result("failed", "forwarding_base_git_mode_unsupported")
-        present = probe("cat-file", "-e", oid)
-        if present.returncode != 0:
-            return result("failed", "base_content_unavailable")
-        previous = probe("cat-file", "-p", oid)
-        if previous.returncode != 0:
-            return result("failed", "base_content_unavailable")
-        compared["base_compared_text_sha256"] = hashlib.sha256(
-            previous.stdout.encode("utf-8")
-        ).hexdigest()
-        try:
-            current = (
-                linked_content
-                if linked_content is not None
-                else read_source_file(root, path)
-            )
-            compared["worktree_file_sha256"] = hashlib.sha256(current).hexdigest()
-            previous_has_body = bool(ast.parse(previous.stdout).body)
-            previous_is_forwarder = _pure_reexport(previous.stdout)
-            current_is_forwarder = _pure_reexport(current.decode("utf-8"))
-        except (SyntaxError, UnicodeError):
-            return result("failed", "module_unparsable")
-        except OSError as error:
-            return result(
-                "failed", _observe_forwarding_path_error(root, compared, error)
-            )
-        if current_is_forwarder and previous_has_body and not previous_is_forwarder:
-            findings.append(
-                f"{path} became a pure re-export; review the forwarding module"
-            )
-    if findings:
-        return result("advisory", findings=findings)
-    return result("passed")
+            try:
+                current = (
+                    linked_content
+                    if linked_content is not None
+                    else read_source_file(root, path)
+                )
+                compared["worktree_file_sha256"] = hashlib.sha256(current).hexdigest()
+                previous_has_body = bool(ast.parse(previous.stdout).body)
+                previous_is_forwarder = _pure_reexport(previous.stdout)
+                current_is_forwarder = _pure_reexport(current.decode("utf-8"))
+            except (SyntaxError, UnicodeError):
+                return result("failed", "module_unparsable")
+            except OSError as error:
+                return result(
+                    "failed", _observe_forwarding_path_error(root, compared, error)
+                )
+            if current_is_forwarder and previous_has_body and not previous_is_forwarder:
+                findings.append(
+                    f"{path} became a pure re-export; review the forwarding module"
+                )
+        if findings:
+            return result("advisory", findings=findings)
+        return result("passed")
+    except _ProbeLaunchRefusal as refused:
+        if observation["git_context"] == "unverified":
+            observation["git_context"] = "unavailable"
+        return result(
+            "not_executed",
+            refused.refusal.spawn_error or "tool_unavailable",
+            launch_status=refused.refusal.launch_status,
+        )
 
 
 def _docs(

@@ -1140,6 +1140,166 @@ def test_b1_git_launch_distinguishes_missing_refused_and_real_nonzero(
     assert by_real["forwarding"]["observation"]["probes"][0]["exit_code"] == 127
 
 
+def test_b1_forwarding_single_subcommand_spawn_failure_never_misclassifies_valid_base(
+    tmp_path, monkeypatch
+):
+    from engineering_ci import selection
+
+    repo_path, base = init_selection_app(
+        tmp_path,
+        SELECTION_FIXTURE,
+        email="stage03@example.invalid",
+        name="Stage03 Test",
+    )
+    (repo_path / "src/pkg/sub.py").write_text("VALUE = 2\n", encoding="utf-8")
+    tree_oid = subprocess.run(
+        ["git", "rev-parse", f"{base}^{{tree}}"],
+        cwd=repo_path,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout.strip()
+    changes = selection.ChangeSet(
+        root=repo_path,
+        base_ref="origin/main",
+        head_ref="HEAD",
+        base_commit=base,
+        head_commit=base,
+        tree=tree_oid,
+        paths=("src/pkg/sub.py",),
+        worktree_dirty=True,
+        complete=True,
+        snapshot="worktree",
+    )
+    cfg = hygiene._parse_config_bytes(b'schema_version = 1\nchecks = ["forwarding"]\n')
+
+    # 1. Control: valid commit baseline with all Git commands available passes.
+    ok_report = hygiene.run(changes, cfg, root=repo_path)
+    assert ok_report["checks"][0]["status"] == "passed"
+
+    # 2. Real non-commit object (tree OID) when Git executes normally fails with base_not_commit.
+    non_commit_changes = selection.ChangeSet(
+        root=repo_path,
+        base_ref="origin/main",
+        head_ref="HEAD",
+        base_commit=tree_oid,
+        head_commit=base,
+        tree=tree_oid,
+        paths=("src/pkg/sub.py",),
+        worktree_dirty=True,
+        complete=True,
+        snapshot="worktree",
+    )
+    non_commit_report = hygiene.run(non_commit_changes, cfg, root=repo_path)
+    assert non_commit_report["checks"][0]["status"] == "failed"
+    assert non_commit_report["checks"][0]["reason"] == "base_not_commit"
+
+    # 3. Any single subsequent Git subcommand failing to spawn returns not_executed/executable_missing
+    #    and never falls through into fallback probes or misclassifies the baseline.
+    subcommand_matchers = [
+        (
+            "is-inside-work-tree",
+            lambda argv: "rev-parse" in argv and "--is-inside-work-tree" in argv,
+        ),
+        (
+            "peel-commit",
+            lambda argv: (
+                "rev-parse" in argv and any(arg.endswith("^{commit}") for arg in argv)
+            ),
+        ),
+        (
+            "peel-tree",
+            lambda argv: (
+                "rev-parse" in argv and any(arg.endswith("^{tree}") for arg in argv)
+            ),
+        ),
+        (
+            "ls-tree",
+            lambda argv: "ls-tree" in argv,
+        ),
+        (
+            "ls-files-stage",
+            lambda argv: "ls-files" in argv and "--stage" in argv,
+        ),
+        (
+            "cat-file-e",
+            lambda argv: "cat-file" in argv and "-e" in argv,
+        ),
+        (
+            "cat-file-p",
+            lambda argv: "cat-file" in argv and "-p" in argv,
+        ),
+    ]
+    for label, matcher in subcommand_matchers:
+
+        def _single_missing_runner(argv, root, data=None, _matcher=matcher):
+            if _matcher(list(argv)):
+
+                def _raise_missing(*_a, **_kw):
+                    raise FileNotFoundError("git not found")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(subprocess, "run", _raise_missing)
+                    return hygiene._run(argv, root, data)
+            return hygiene._run(argv, root, data)
+
+        rep = hygiene.run(changes, cfg, root=repo_path, runner=_single_missing_runner)
+        chk = rep["checks"][0]
+        assert chk["status"] == "not_executed", label
+        assert chk["exit_code"] is None, label
+        assert chk["execution_started"] is False, label
+        assert chk["reason"] == "executable_missing", label
+        assert chk["launch_status"] == "spawn_failed", label
+        last_probe = chk["observation"]["probes"][-1]
+        assert last_probe["exit_code"] is None, label
+        assert last_probe["launch_status"] == "spawn_failed", label
+        assert last_probe["spawn_error"] == "executable_missing", label
+        if label == "peel-commit":
+            # Must not fall through to fallback `cat-file -e` after spawn refusal.
+            assert not any(
+                "cat-file" in p["argv"] for p in chk["observation"]["probes"]
+            )
+
+    # 4. Real started Git subcommand returning exit 127 stays failed (never not_executed).
+    for label, matcher, expected_reason in (
+        (
+            "peel-commit-127",
+            lambda argv: (
+                "rev-parse" in argv and any(arg.endswith("^{commit}") for arg in argv)
+            ),
+            "base_not_commit",
+        ),
+        (
+            "ls-files-stage-127",
+            lambda argv: "ls-files" in argv and "--stage" in argv,
+            "forwarding_index_listing_unavailable",
+        ),
+        (
+            "cat-file-p-127",
+            lambda argv: "cat-file" in argv and "-p" in argv,
+            "base_content_unavailable",
+        ),
+    ):
+
+        def _single_exit127_runner(argv, root, data=None, _matcher=matcher):
+            if _matcher(list(argv)):
+                return subprocess.CompletedProcess(
+                    list(argv), 127, "", "real native exit 127"
+                )
+            return hygiene._run(argv, root, data)
+
+        rep127 = hygiene.run(
+            changes, cfg, root=repo_path, runner=_single_exit127_runner
+        )
+        chk127 = rep127["checks"][0]
+        assert chk127["status"] == "failed", label
+        assert chk127["reason"] == expected_reason, label
+        assert any(p["exit_code"] == 127 for p in chk127["observation"]["probes"]), (
+            label
+        )
+
+
 def test_b1_runner_arity_binds_required_three_arg_varargs_without_retry(tmp_path):
     calls: list[tuple] = []
 
