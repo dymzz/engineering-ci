@@ -98,20 +98,34 @@ _READ_OPTIONAL = (
 _EXEC_CAPTURE_SCRIPT = (
     "import base64, datetime, json, subprocess, sys\n"
     "started_at = datetime.datetime.now(datetime.UTC).isoformat()\n"
+    "execution_started = False\n"
+    "spawn_error = None\n"
+    "process_exit = None\n"
     "try:\n"
     "    proc = subprocess.run(\n"
     "        sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, check=False\n"
     "    )\n"
+    "    execution_started = True\n"
+    "    process_exit = proc.returncode\n"
     "    code, out, err = proc.returncode, proc.stdout, proc.stderr\n"
     "except FileNotFoundError:\n"
     "    code = 127\n"
+    "    spawn_error = 'executable_missing'\n"
     "    out = b''\n"
     "    name = sys.argv[1] if len(sys.argv) > 1 else ''\n"
     "    err = f'Command not found: {name}'.encode('utf-8')\n"
+    "except OSError as exc:\n"
+    "    code = 126\n"
+    "    spawn_error = 'command_spawn_failed'\n"
+    "    out = b''\n"
+    "    err = f'command execution failed: {exc}'.encode('utf-8')\n"
     "print(\n"
     "    json.dumps(\n"
     "        {\n"
     "            'exit_code': code,\n"
+    "            'process_exit': process_exit,\n"
+    "            'execution_started': execution_started,\n"
+    "            'spawn_error': spawn_error,\n"
     "            'process_started_at': started_at,\n"
     "            'process_finished_at': datetime.datetime.now(datetime.UTC).isoformat(),\n"
     "            'stdout_b64': base64.b64encode(out).decode('ascii'),\n"
@@ -134,8 +148,14 @@ async def _exec_capture(
         ["python", "-I", "-c", _EXEC_CAPTURE_SCRIPT + script_suffix, *argv]
     )
     payload = json.loads(await executed.stdout())
+    raw_process_exit = payload.get("process_exit")
     result = {
         "exit_code": int(payload["exit_code"]),
+        "process_exit": (
+            int(raw_process_exit) if type(raw_process_exit) is int else None
+        ),
+        "execution_started": bool(payload.get("execution_started", True)),
+        "spawn_error": payload.get("spawn_error"),
         "process_started_at": payload["process_started_at"],
         "process_finished_at": payload["process_finished_at"],
         "stdout": base64.b64decode(payload["stdout_b64"]).decode(

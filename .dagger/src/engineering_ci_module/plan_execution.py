@@ -38,119 +38,9 @@ def _native_failure(name, error):
 
 def _aggregate(report):
     """Summarize collected facts; source-wide refusals return before this."""
-    from engineering_ci.dependency import contract as dependency_contract
+    from engineering_ci.evidence import report as evidence_report
 
-    dependency_contract.normalize_artifact_delivery(report)
-    tests = report.get("tests") or {}
-    checks = report.get("checks") or []
-    prerequisites = report.get("prerequisites") or []
-
-    def nonzero(item, keys):
-        for key in keys:
-            value = item.get(key)
-            if type(value) is int and value != 0:
-                return value
-        return None
-
-    for children, reason in (
-        ([tests], "tests_failed"),
-        (checks, "checks_failed"),
-        (prerequisites, "prerequisites_failed"),
-    ):
-        for item in children:
-            status = item.get("status")
-            code = nonzero(item, ("gate_exit_code", "exit_code"))
-            if status in ("failed", "error", "failure") or (
-                status == "passed" and code is not None
-            ):
-                report.update(status="failed", exit_code=code or 1, reason=reason)
-                return report
-
-    for item in [tests, *checks]:
-        contract = item.get("check_contract")
-        if isinstance(contract, dict) and contract.get("status") not in {
-            "valid",
-            "not_started",
-            "unobserved",
-        }:
-            report.update(
-                status="blocked",
-                exit_code=5,
-                reason="check_contract_invalid",
-            )
-            return report
-    unauthorized = [item for item in checks if item.get("plan_authorized") is False]
-    if unauthorized:
-        report["routing_conflicts"] = [
-            {
-                "check": item.get("name"),
-                "reason": item.get("routing_conflict") or "unauthorized_check_executed",
-                "selected": item.get("selected"),
-                "status": item.get("status"),
-            }
-            for item in unauthorized
-        ]
-        report.update(
-            status="blocked",
-            exit_code=5,
-            reason=(
-                "configured_check_omitted_from_plan"
-                if all(
-                    item.get("routing_conflict") == "configured_check_omitted_from_plan"
-                    for item in unauthorized
-                )
-                else "unauthorized_check_executed"
-            ),
-        )
-        return report
-    from engineering_ci import execution as _host_execution
-
-    if any(_host_execution._unsatisfied_native(item) for item in checks):
-        report.update(
-            status="blocked",
-            exit_code=5,
-            reason="native_satisfaction_incomplete",
-        )
-        return report
-    pending = []
-    if report.get("targets") or tests.get("reason"):
-        pending.append(tests)
-    pending.extend(checks)
-    pending.extend(prerequisites)
-    for item in pending:
-        if item.get("status") not in ("passed", "advisory", "not_applicable"):
-            report.update(
-                status="blocked",
-                # A native exit from an ODB context probe does not mean the
-                # unexecuted prerequisite itself failed. Keep it in the child.
-                exit_code=nonzero(item, ("gate_exit_code",)) or 5,
-                reason=item.get("reason") or "required_checks_not_executed",
-            )
-            return report
-    for entry in report.get("artifact_closure") or ():
-        if not entry.get("verified"):
-            report.update(
-                status="blocked",
-                exit_code=5,
-                reason=entry.get("reason") or "data_artifact_missing",
-            )
-            return report
-    delivery = report.get("artifact_delivery") or {}
-    if delivery.get("status") == "blocked":
-        report.update(
-            status="blocked",
-            exit_code=5,
-            reason=delivery.get("reason") or "data_artifact_conflict",
-        )
-        return report
-    if any(item.get("metadata_status") == "unavailable" for item in checks):
-        report.update(
-            status="blocked",
-            exit_code=5,
-            reason="weaver_metadata_unavailable",
-        )
-        return report
-    report.update(status="passed", exit_code=0, reason=None)
+    evidence_report.apply_report_projection(report, projection="dagger")
     return report
 
 
@@ -1330,6 +1220,49 @@ async def _execute_dag(
                     if p_ref["kind"] == "prerequisite_action"
                     else None
                 )
+                prereq_delivery = (
+                    producer_entry.get("artifact_delivery")
+                    if isinstance(producer_entry, dict)
+                    else None
+                )
+                prereq_delivery_failed = (
+                    isinstance(prereq_delivery, dict)
+                    and prereq_delivery.get("status") == "failed"
+                )
+                if (
+                    edge["dependency_kind"] == "data"
+                    and prereq_delivery_failed
+                    and (
+                        not edge.get("requires_pass")
+                        or (producer_entry or {}).get("status") == "passed"
+                    )
+                ):
+                    delivery_reason = (
+                        prereq_delivery.get("reason")
+                        or "prerequisite_artifact_delivery_failed"
+                    )
+                    extra_detail = {
+                        k: prereq_delivery[k]
+                        for k in ("stage", "error_type", "diagnostic")
+                        if prereq_delivery.get(k) is not None
+                    }
+                    blocked, failure, closure = (
+                        dependency_contract.project_blocked_edge(
+                            producer_ref=p_ref,
+                            consumer_ref=edge["consumer_ref"],
+                            output_ref=edge.get("output_ref"),
+                            reason=delivery_reason,
+                            data=True,
+                            extra=extra_detail or None,
+                        )
+                    )
+                    block_reasons.append(delivery_reason)
+                    blocked_by.append(blocked)
+                    if failure is not None:
+                        data_failures.append(failure)
+                    if closure is not None:
+                        closure_records.append(closure)
+                    continue
                 ok, reason, closure = execution.evaluate_edge(
                     edge, producer_entry, artifact_root=producer_root
                 )
@@ -1386,7 +1319,18 @@ async def _execute_dag(
                                 delivered.append((producer_root, rel, kind, engine_obj))
                             produced_files.append((p_ref, rel, kind, engine_obj))
                 if not ok:
-                    record_edge_failure(p_ref, edge, reason)
+                    extra_detail = (
+                        {
+                            "delivery_failure": {
+                                k: prereq_delivery[k]
+                                for k in ("stage", "reason", "error_type", "diagnostic")
+                                if prereq_delivery.get(k) is not None
+                            }
+                        }
+                        if edge["dependency_kind"] == "data" and prereq_delivery_failed
+                        else None
+                    )
+                    record_edge_failure(p_ref, edge, reason, extra_detail)
             if data_failures:
                 _record_delivery_failure(
                     report, _consumer_ref_from_key(consumer_key), data_failures
@@ -1419,10 +1363,24 @@ async def _execute_dag(
                     entry, outputs = await module._run_dagger_prerequisite(
                         source, name, spec
                     )
-                    # Existing v2 closure validation still checks the actual
-                    # exported bytes; downstream objects retain native outputs.
-                    await outputs.export(str(producer_root))
-                    native_producer_outputs[str(producer_root)] = (name, outputs)
+                    if outputs is not None:
+                        try:
+                            # Existing v2 closure validation still checks the actual
+                            # exported bytes; downstream objects retain native outputs.
+                            await outputs.export(str(producer_root))
+                        except Exception as error:  # noqa: BLE001 - preserve captured native result on export failure (E17)
+                            entry["artifact_delivery"] = {
+                                "status": "failed",
+                                "stage": "export",
+                                "reason": "prerequisite_artifact_export_failed",
+                                "error_type": type(error).__name__,
+                                "diagnostic": str(error),
+                            }
+                        else:
+                            native_producer_outputs[str(producer_root)] = (
+                                name,
+                                outputs,
+                            )
                     return entry
                 entry = await asyncio.to_thread(
                     execution.run_prerequisite_action,

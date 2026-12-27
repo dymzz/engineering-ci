@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import threading
 from pathlib import Path, PurePosixPath
@@ -21,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from . import native_checks, source_inventory
 from ._io import ReadContract, observe_bytes
 from ._paths import observe_member
+from .evidence import process as evidence_process
 
 
 def repository_scan_package_sources() -> dict[str, Path]:
@@ -29,6 +29,8 @@ def repository_scan_package_sources() -> dict[str, Path]:
     return {
         "engineering_ci/_io.py": pkg_dir / "_io.py",
         "engineering_ci/_paths.py": pkg_dir / "_paths.py",
+        "engineering_ci/evidence/__init__.py": pkg_dir / "evidence" / "__init__.py",
+        "engineering_ci/evidence/process.py": pkg_dir / "evidence" / "process.py",
         "engineering_ci/git_source.py": pkg_dir / "git_source.py",
         "engineering_ci/native_checks.py": pkg_dir / "native_checks.py",
         "engineering_ci/source_inventory.py": pkg_dir / "source_inventory.py",
@@ -1157,31 +1159,22 @@ def findings_summary(report: dict) -> str:
 
 
 def default_run(argv: list[str], root: Path, data: str | None = None):
-    clean_env = {k: v for k, v in os.environ.items() if k != "SHELLCHECK_OPTS"}
-    try:
-        return subprocess.run(
-            [str(item) for item in argv],
-            cwd=root,
-            env=clean_env,
-            input=data,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        return subprocess.CompletedProcess(
-            argv, 127, "", f"Command not found: {argv[0]}"
-        )
+    outcome = evidence_process.invoke_native_process(
+        argv,
+        root,
+        data=data,
+        strip_env=("SHELLCHECK_OPTS",),
+        missing_message_prefix="Command not found",
+    )
+    assert outcome.completed is not None
+    return outcome.completed
 
 
 def _invoke(runner, argv: list[str], root: Path):
     fn = runner or default_run
-    try:
-        return fn(list(argv), root)
-    except TypeError:
-        return fn(list(argv), root, None)
+    return evidence_process.invoke_runner(
+        fn, list(argv), root, data=None, pass_data=False
+    )
 
 
 def _parse_version(text: str, expected: str) -> str | None:
@@ -1206,6 +1199,13 @@ def verify_tool_version(
         + "\n"
         + (getattr(completed, "stderr", "") or "")
     )
+    launch = getattr(completed, "launch_outcome", None)
+    if isinstance(launch, evidence_process.LaunchOutcome) and not launch.started:
+        return (
+            False,
+            None,
+            combined.strip() or (launch.spawn_error or "executable_missing"),
+        )
     if completed.returncode != 0:
         return False, None, combined.strip() or f"exit {completed.returncode}"
     observed = _parse_version(combined, expected_version)
@@ -1847,6 +1847,12 @@ def run_workflow_script_suite(
                     locations[staged.as_posix()] = source["path"]
                     argv.append(relative)
                 completed = _invoke(runner, [*prefix, *argv], root)
+                launch = getattr(completed, "launch_outcome", None)
+                if (
+                    isinstance(launch, evidence_process.LaunchOutcome)
+                    and not launch.started
+                ):
+                    return None, launch.spawn_error or "executable_missing", {}
                 staged_current = all(
                     _file_sha256(staged_root / source["path"]) == source["sha256"]
                     for source in sources

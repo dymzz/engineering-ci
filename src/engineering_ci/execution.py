@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -43,11 +42,13 @@ from ._paths import source_file_present
 from .configuration import binding
 from .configuration import selection as config_selection
 from .dependency import contract as dependency_contract
+from .evidence import process as evidence_process
+from .evidence import report as evidence_report
 from .planning import scope as planning_scope
 from .planning import view as planning_view
 
-SCHEMA_VERSION = 1
-REPORT_KIND = "engineering-ci-execution-report"
+SCHEMA_VERSION = evidence_report.REPORT_SCHEMA_VERSION
+REPORT_KIND = evidence_report.REPORT_KIND
 _HYGIENE_CHECKS = frozenset(
     {"docs", "tach", "tach_external", "vulture", "whitespace", "forwarding"}
 )
@@ -1397,67 +1398,22 @@ def _prerequisite_actions(plan, override):
     return dict(declared) if isinstance(declared, dict) else {}
 
 
-def _run_command(argv, root, *, runner=None, artifact_root=None):
-    rendered = [
-        arg.replace("{artifact_dir}", str(artifact_root))
-        if artifact_root is not None
-        else arg
-        for arg in argv
-    ]
-    if runner is not None:
-        import inspect
+invoke_native_process = evidence_process.invoke_native_process
 
-        try:
-            params = list(inspect.signature(runner).parameters.values())
-            positional = [
-                p
-                for p in params
-                if p.kind
-                in (
-                    inspect.Parameter.POSITIONAL_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                )
-            ]
-            has_varargs = any(
-                p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
-            )
-            wants_three = (
-                not has_varargs
-                and len(positional) >= 3
-                and all(p.default is inspect.Parameter.empty for p in positional[:3])
-            )
-        except (TypeError, ValueError):
-            wants_three = False
-        if wants_three:
-            return runner(list(rendered), root, None), rendered, True, None
-        return runner(list(rendered), root), rendered, True, None
-    env = None
-    if artifact_root is not None:
-        Path(artifact_root).mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
-    try:
-        completed = subprocess.run(
-            [str(item) for item in rendered],
-            cwd=root,
-            env=env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        completed = subprocess.CompletedProcess(
-            rendered, 127, "", f"missing executable: {rendered[0]}"
-        )
-        return completed, rendered, False, "executable_missing"
-    except OSError as error:
-        completed = subprocess.CompletedProcess(
-            rendered, 126, "", f"command execution failed: {error}"
-        )
-        return completed, rendered, False, "command_spawn_failed"
-    return completed, rendered, True, None
+
+def _run_command(argv, root, *, runner=None, artifact_root=None):
+    outcome = evidence_process.invoke_native_process(
+        argv,
+        root,
+        runner=runner,
+        artifact_root=artifact_root,
+    )
+    return (
+        outcome.completed,
+        list(outcome.argv),
+        outcome.started,
+        outcome.spawn_error,
+    )
 
 
 def verify_artifact_output(artifact_root, output_ref):
@@ -7186,120 +7142,7 @@ def _finalize_report(report, *, plan, root):
             ),
         )
         report["checks"].append({"name": report["framework"], **tests})
-    dependency_contract.normalize_artifact_delivery(report)
-    tests_res = report.get("tests") or {}
-    tests_failed = bool(report.get("targets") and tests_res.get("status") == "failed")
-    hygiene_or_source_failed = any(
-        item.get("status") == "failed" for item in report["checks"]
-    )
-    prereq_failed = any(
-        item.get("status") == "failed" for item in report["prerequisites"]
-    )
-    unfinished = [
-        item for item in report["checks"] if item.get("status") == "not_executed"
-    ] + [
-        item for item in report["prerequisites"] if item.get("status") == "not_executed"
-    ]
-    unresolved = [item for item in report["checks"] if item.get("status") == "unknown"]
-    if report.get("targets") and tests_res.get("status") in {"not_executed", "unknown"}:
-        unfinished.append(tests_res)
-    invalid_contract = [
-        item
-        for item in report["checks"]
-        if item.get("check_contract", {}).get("status")
-        not in {"valid", "not_started", "unobserved"}
-    ]
-    artifact_blocked = [
-        entry
-        for entry in (report.get("artifact_closure") or [])
-        if not entry.get("verified")
-    ]
-    delivery_blocked = (report.get("artifact_delivery") or {}).get(
-        "status"
-    ) == "blocked"
-    unsatisfied_native = [
-        item for item in report["checks"] if _unsatisfied_native(item)
-    ]
-    unauthorized = [
-        item for item in report["checks"] if item.get("plan_authorized") is False
-    ]
-    if unauthorized:
-        report["routing_conflicts"] = [
-            {
-                "check": item.get("name"),
-                "reason": item.get("routing_conflict") or "unauthorized_check_executed",
-                "selected": item.get("selected"),
-                "status": item.get("status"),
-            }
-            for item in unauthorized
-        ]
-    if tests_failed:
-        report["status"], report["reason"] = "failed", "tests_failed"
-        report["exit_code"] = tests_res.get("exit_code") or 1
-    elif hygiene_or_source_failed:
-        report["status"] = "failed"
-        report["exit_code"] = 1
-        report["reason"] = "checks_failed"
-    elif prereq_failed:
-        report["status"] = "failed"
-        report["exit_code"] = 1
-        report["reason"] = "prerequisites_failed"
-    elif unauthorized:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = (
-            "configured_check_omitted_from_plan"
-            if all(
-                item.get("routing_conflict") == "configured_check_omitted_from_plan"
-                for item in unauthorized
-            )
-            else "unauthorized_check_executed"
-        )
-    elif invalid_contract:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = "check_contract_invalid"
-    elif delivery_blocked:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = (report.get("artifact_delivery") or {}).get(
-            "reason"
-        ) or "data_artifact_conflict"
-    elif unsatisfied_native:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = "native_satisfaction_incomplete"
-    elif unfinished or artifact_blocked or unresolved:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        specific = (
-            tests_res.get("reason")
-            if tests_res.get("status") in {"not_executed", "unknown"}
-            and tests_res.get("reason")
-            else next(
-                (
-                    entry.get("reason")
-                    for entry in artifact_blocked
-                    if entry.get("reason")
-                ),
-                None,
-            )
-            or next(
-                (
-                    item.get("reason")
-                    for item in unfinished
-                    if item.get("blocked_by") and item.get("reason")
-                ),
-                None,
-            )
-            or next(
-                (item.get("reason") for item in unresolved if item.get("reason")), None
-            )
-        )
-        report["reason"] = specific or "required_checks_not_executed"
-    else:
-        report["status"], report["reason"] = "passed", None
-        report["exit_code"] = 0
+    evidence_report.apply_report_projection(report, projection="host")
     return report
 
 
@@ -7345,24 +7188,7 @@ def test_requirement_failure(plan):
     return gate[0] if gate is not None else None
 
 
-def _unsatisfied_native(check):
-    """True when a claimed verdict contradicts the Check's native composition.
-
-    A native PASS requires a fully satisfied composition. A not_applicable
-    verdict is clean only when no native tool of that Check actually failed;
-    a failed inventory cannot become proof that the Check did not apply.
-    """
-    decision = check.get("native_satisfaction") or {}
-    if decision.get("status") != "unsatisfied":
-        return False
-    if check.get("status") == "passed":
-        return True
-    if check.get("status") == "not_applicable":
-        return any(
-            result.get("status") == "failed"
-            for result in check.get("native_results") or ()
-        )
-    return False
+_unsatisfied_native = evidence_report.unsatisfied_native
 
 
 def execute(
@@ -7521,14 +7347,6 @@ def execute(
         return _finalize_report(report, plan=plan, root=root)
 
     gate = target_test_gate(plan) if tests else None
-    if gate is not None:
-        gate_reason, coverage_scope = gate
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = gate_reason
-        if coverage_scope is not None:
-            report["coverage"]["scope"] = coverage_scope
-        return report
 
     workflow_authority = _workflow_source_authorizer(plan, workflow_source_authority)
     config_bindings = {}
@@ -7591,7 +7409,16 @@ def execute(
     )
 
     test_refused = False
-    if tests:
+    if gate is not None:
+        gate_reason, coverage_scope = gate
+        if coverage_scope is not None:
+            report["coverage"]["scope"] = coverage_scope
+        report["tests"] = {
+            "status": "not_executed",
+            "exit_code": None,
+            "reason": gate_reason,
+        }
+    elif tests:
         test_expected_tree = (
             expected_tree
             if (
@@ -7628,8 +7455,11 @@ def execute(
         report["tests"] = {"status": "not_executed", "exit_code": 3}
 
     covered = {item["name"] for item in decorated_native}
-    if tests and report.get("tests", {}).get("observation"):
-        # A framework Check observes the existing selected-tests invocation.
+    if tests and (
+        report.get("tests", {}).get("observation") or gate is not None or test_refused
+    ):
+        # A framework Check observes the existing selected-tests invocation
+        # (or its local gate/refusal without a second synthetic check entry).
         covered.add(framework)
     remaining = [
         {
