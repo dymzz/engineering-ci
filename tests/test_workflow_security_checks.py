@@ -412,6 +412,10 @@ def test_invalid_actionlint_result_cannot_pass_inline_shellcheck(
     assert inline["native_satisfaction"]["selected_result_ids"] == []
 
 
+_HOST_PLATFORM = execution._host_platform()
+_HOST_PLATFORM_STR = f"{_HOST_PLATFORM['os']}/{_HOST_PLATFORM['arch']}"
+
+
 def _write_policy_state(tmp_path: Path, rules: list[dict], *, now: dt.datetime):
     from test_security_policy import NOW as POLICY_NOW
     from test_security_policy import policy_document, receive
@@ -426,7 +430,7 @@ def _write_policy_state(tmp_path: Path, rules: list[dict], *, now: dt.datetime):
         "selection_id": "sel-workflow-security",
         "selection_policy_revision": "rev-1",
         "protected_profile": "ci-security",
-        "platform": {"os": "linux", "arch": "x86_64"},
+        "platform": dict(_HOST_PLATFORM),
         "now": POLICY_NOW,
     }
 
@@ -826,7 +830,7 @@ def test_protected_admission_fail_closed_and_allowed(tmp_path):
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": None,
                 },
@@ -978,7 +982,7 @@ def test_p0_2_composite_admission_and_shared_cache_revocation(tmp_path):
             "tool_id": "actionlint",
             "access_id": "actionlint/check",
             "version": workflow_analysis.ACTIONLINT_VERSION,
-            "platform": {"os": "linux", "arch": "x86_64"},
+            "platform": dict(_HOST_PLATFORM),
             "source": None,
             "digest": None,
         },
@@ -1004,7 +1008,7 @@ def test_p0_2_composite_admission_and_shared_cache_revocation(tmp_path):
             "tool_id": "shellcheck",
             "access_id": "shellcheck/check",
             "version": workflow_analysis.SHELLCHECK_VERSION,
-            "platform": {"os": "linux", "arch": "x86_64"},
+            "platform": dict(_HOST_PLATFORM),
             "source": None,
             "digest": None,
         },
@@ -1064,8 +1068,26 @@ def test_p0_2_composite_admission_and_shared_cache_revocation(tmp_path):
 
     # Case C: Cached facts in shared_cache from an allowed run MUST NOT be reused when
     # policy revokes permission in a subsequent run.
+    allow_inline_al = {
+        **allow_al,
+        "rule_id": "allow-actionlint-inline",
+        "asset": {
+            **allow_al["asset"],
+            "access_id": "actionlint/shellcheck-inline",
+        },
+    }
+    allow_inline_sc = {
+        **allow_sc,
+        "rule_id": "allow-shellcheck-inline",
+        "asset": {
+            **allow_sc["asset"],
+            "access_id": "actionlint/shellcheck-inline",
+        },
+    }
     adm_allow_both = _write_policy_state(
-        tmp_path / "adm_both", [allow_al, allow_sc], now=now
+        tmp_path / "adm_both",
+        [allow_al, allow_sc, allow_inline_al, allow_inline_sc],
+        now=now,
     )
     wf_sc_item = next(
         c for c in plan_doc["check_scope"] if c["name"] == "workflow_shellcheck"
@@ -2653,7 +2675,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/actionlint",
             artifact_sha256=artifact_sha,
         ),
@@ -2677,7 +2699,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": artifact_sha,
                 },
@@ -2690,7 +2712,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
                     "tool_id": "shellcheck",
                     "access_id": "shellcheck/check",
                     "version": workflow_analysis.SHELLCHECK_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": None,
                 },
@@ -2703,7 +2725,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
     ok_adm = {
         **base_adm,
         "assets": {"actionlint": prepared},
-        "observed_platform": "linux/x86_64",
+        "observed_platform": _HOST_PLATFORM_STR,
         "verify_executable": True,
     }
     ok_runner = _CountingRunner()
@@ -2754,7 +2776,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
             tool_id="shellcheck",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.SHELLCHECK_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/shellcheck",
             artifact_sha256=artifact_sha,
         ),
@@ -2768,7 +2790,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
         "tool_id": "shellcheck",
         "access_id": "shellcheck/check",
         "version": workflow_analysis.SHELLCHECK_VERSION,
-        "platform": {"os": "linux", "arch": "x86_64"},
+        "platform": dict(_HOST_PLATFORM),
     }
     for label, spoofed_asset in (
         ("prepared", wrong_tool),
@@ -2821,7 +2843,7 @@ def test_stage04_per_launch_recheck_blocks_mid_flight_revocation_and_tampering(
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/actionlint",
             artifact_sha256=artifact_sha,
         ),
@@ -2850,7 +2872,7 @@ def test_stage04_per_launch_recheck_blocks_mid_flight_revocation_and_tampering(
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": artifact_sha,
                 },
@@ -3001,7 +3023,7 @@ def test_stage04_candidate_sha_binding_enforces_plan_head_and_blocks_self_auth(
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": None,
                 },
@@ -3177,7 +3199,7 @@ def test_stage04_protected_default_verifies_bound_executable_without_flag(tmp_pa
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/actionlint-a",
             artifact_sha256=sha_a,
         ),
@@ -3194,7 +3216,7 @@ def test_stage04_protected_default_verifies_bound_executable_without_flag(tmp_pa
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/actionlint-b",
             artifact_sha256=sha_b,
         ),
@@ -3219,7 +3241,7 @@ def test_stage04_protected_default_verifies_bound_executable_without_flag(tmp_pa
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sha_a,
                 },
@@ -3330,7 +3352,7 @@ def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
                 tool_id=tool,
                 tool_id_source="eci_pinned_asset",
                 version=version,
-                platform="linux/amd64",
+                platform=_HOST_PLATFORM_STR,
                 source=f"https://example.invalid/{tool}/{sha[:8]}",
                 artifact_sha256=sha,
             ),
@@ -3383,7 +3405,7 @@ def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": al_sha_a,
                 },
@@ -3396,7 +3418,7 @@ def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": al_sha_b,
                 },
@@ -3409,7 +3431,7 @@ def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
                     "tool_id": "shellcheck",
                     "access_id": "shellcheck/check",
                     "version": workflow_analysis.SHELLCHECK_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sc_sha_a,
                 },
@@ -3422,7 +3444,7 @@ def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
                     "tool_id": "shellcheck",
                     "access_id": "shellcheck/check",
                     "version": workflow_analysis.SHELLCHECK_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sc_sha_b,
                 },
@@ -3634,7 +3656,7 @@ def test_stage04_launch_binding_rejects_relative_and_bare_paths_across_different
                 tool_id="actionlint",
                 tool_id_source="eci_pinned_asset",
                 version=workflow_analysis.ACTIONLINT_VERSION,
-                platform="linux/amd64",
+                platform=_HOST_PLATFORM_STR,
                 source="https://example.invalid/actionlint-a",
                 artifact_sha256=sha_a,
             ),
@@ -3658,7 +3680,7 @@ def test_stage04_launch_binding_rejects_relative_and_bare_paths_across_different
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sha_a,
                 },
@@ -3853,14 +3875,14 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
         "tool_id": "actionlint",
         "access_id": "actionlint/check",
         "version": workflow_analysis.ACTIONLINT_VERSION,
-        "platform": {"os": "linux", "arch": "x86_64"},
+        "platform": dict(_HOST_PLATFORM),
         "digest": sha_a,
     }
     dict_b = {
         "tool_id": "actionlint",
         "access_id": "actionlint/check",
         "version": workflow_analysis.ACTIONLINT_VERSION,
-        "platform": {"os": "linux", "arch": "x86_64"},
+        "platform": dict(_HOST_PLATFORM),
         "digest": sha_b,
     }
     prep_a_unbound = tool_assets.bind_prepared_asset(
@@ -3868,7 +3890,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/releases/actionlint-bin",
             artifact_sha256=sha_a,
         ),
@@ -3883,7 +3905,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/releases/actionlint-bin",
             artifact_sha256=sha_a,
         ),
@@ -3905,9 +3927,9 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
                 "reason": "allow A only",
                 "asset": {
                     "tool_id": "actionlint",
-                    "access_id": "actionlint/check",
+                    "access_id": None,
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sha_a,
                 },
@@ -3918,9 +3940,9 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
                 "reason": "allow SC A only",
                 "asset": {
                     "tool_id": "shellcheck",
-                    "access_id": "shellcheck/check",
+                    "access_id": None,
                     "version": workflow_analysis.SHELLCHECK_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sc_sha_a,
                 },
@@ -4034,7 +4056,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": archive_sha,
                 },
@@ -4050,7 +4072,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/actionlint_1.7.12_linux_amd64.tar.gz",
             artifact_sha256=archive_sha,
         ),
@@ -4080,7 +4102,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
             tool_id="actionlint",
             tool_id_source="eci_pinned_asset",
             version=workflow_analysis.ACTIONLINT_VERSION,
-            platform="linux/amd64",
+            platform=_HOST_PLATFORM_STR,
             source="https://example.invalid/actionlint_1.7.12_linux_amd64.tar.gz",
             artifact_sha256=archive_sha,
         ),
@@ -4136,7 +4158,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sha_a,
                 },
@@ -4149,7 +4171,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
                     "tool_id": "actionlint",
                     "access_id": "actionlint/check",
                     "version": workflow_analysis.ACTIONLINT_VERSION,
-                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "platform": dict(_HOST_PLATFORM),
                     "source": None,
                     "digest": sha_b,
                 },
@@ -4213,7 +4235,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
         "tool_id": "shellcheck",
         "access_id": "shellcheck/check",
         "version": workflow_analysis.SHELLCHECK_VERSION,
-        "platform": {"os": "linux", "arch": "x86_64"},
+        "platform": dict(_HOST_PLATFORM),
         "digest": sc_sha_a,
     }
     r_comp = _CountingRunner()
@@ -4231,4 +4253,793 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
     assert res_comp["reason"] == "executable_digest_mismatch"
     assert not [
         c for c in r_comp.calls if c and ("actionlint" in c[0] or "shellcheck" in c[0])
+    ]
+
+
+def test_stage04_default_assets_enforce_direct_digest_deny_and_wrapper_exclusion(
+    tmp_path, monkeypatch
+):
+    import os
+    import sys
+
+    from engineering_ci import tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+
+    path_bin = tmp_path / "path_bin"
+    path_bin.mkdir()
+    al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
+    ran_marker = tmp_path / "denied_binary_ran.flag"
+
+    if sys.platform == "win32":
+        al_bytes = (
+            "@echo off\r\n"
+            f'echo RAN>>"{ran_marker}"\r\n'
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "echo []\r\n"
+            "exit /b 0\r\n"
+        ).encode("ascii")
+    else:
+        al_bytes = (
+            "#!/bin/sh\n"
+            f'printf "RAN\\n" >> "{ran_marker}"\n'
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            "printf '[]\\n'\n"
+            "exit 0\n"
+        ).encode("ascii")
+    al_exe.write_bytes(al_bytes)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    sha_actual = hashlib.sha256(al_bytes).hexdigest()
+    sha_other = "0" * 64 if sha_actual != "0" * 64 else "f" * 64
+
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{path_bin}{os.pathsep}{orig_path}")
+    monkeypatch.setenv("ECI_PREFER_PATH_TOOLS", "1")
+
+    adm_deny_actual = _write_policy_state(
+        tmp_path / "policy-deny-actual",
+        [
+            {
+                "rule_id": "allow-al-broad",
+                "effect": "allow",
+                "reason": "broad allow",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": None,
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": None,
+                },
+            },
+            {
+                "rule_id": "deny-al-actual-sha",
+                "effect": "deny",
+                "reason": "revoked binary digest",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            },
+        ],
+        now=now,
+    )
+
+    # 1. Explicit digest -> matched_deny, 0 calls.
+    explicit_dict = {
+        "tool_id": "actionlint",
+        "access_id": "actionlint/check",
+        "version": workflow_analysis.ACTIONLINT_VERSION,
+        "platform": dict(_HOST_PLATFORM),
+        "digest": sha_actual,
+    }
+    r_exp = _CountingRunner()
+    res_exp = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_exp,
+        policy_admission={**adm_deny_actual, "assets": {"actionlint": explicit_dict}},
+    )
+    assert res_exp["status"] == "not_executed"
+    assert res_exp["reason"] == "matched_deny"
+    assert not [c for c in r_exp.calls if c and "actionlint" in c[0]]
+    assert not ran_marker.exists()
+
+    # 2. Omitted `assets` (default direct PATH binary) MUST also observe file SHA and hit matched_deny (0 calls).
+    for runner_arg in (_CountingRunner(), None):
+        res_def = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=runner_arg,
+            policy_admission=adm_deny_actual,
+        )
+        assert res_def["status"] == "not_executed"
+        assert res_def["reason"] == "matched_deny"
+        if isinstance(runner_arg, _CountingRunner):
+            assert not [c for c in runner_arg.calls if c and "actionlint" in c[0]]
+        assert not ran_marker.exists()
+
+    # 3. Policy denying ONLY a different digest allows the actual direct binary cleanly (2 calls).
+    adm_deny_other = _write_policy_state(
+        tmp_path / "policy-deny-other",
+        [
+            {
+                "rule_id": "allow-al-broad",
+                "effect": "allow",
+                "reason": "broad allow",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": None,
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": None,
+                },
+            },
+            {
+                "rule_id": "deny-al-other-sha",
+                "effect": "deny",
+                "reason": "revoked other digest",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": sha_other,
+                },
+            },
+        ],
+        now=now,
+    )
+    r_other = _CountingRunner()
+    res_other = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_other,
+        policy_admission=adm_deny_other,
+    )
+    assert res_other["status"] == "passed", res_other
+    assert len([c for c in r_other.calls if c and c[0] == str(al_exe.resolve())]) == 2
+    assert ran_marker.exists()
+    ran_marker.unlink()
+
+    # 4. Archive asset allowed by archive SHA is still blocked if its unpacked binary SHA is denied.
+    archive_sha = "a" * 64
+    adm_arch_deny_exe = _write_policy_state(
+        tmp_path / "policy-arch-deny-exe",
+        [
+            {
+                "rule_id": "allow-archive",
+                "effect": "allow",
+                "reason": "allow archive",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": None,
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": archive_sha,
+                },
+            },
+            {
+                "rule_id": "deny-unpacked-binary",
+                "effect": "deny",
+                "reason": "revoked unpacked binary",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            },
+        ],
+        now=now,
+    )
+    arch_prep = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform=_HOST_PLATFORM_STR,
+            source="https://example.invalid/actionlint.tar.gz",
+            artifact_sha256=archive_sha,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(al_exe),
+        executable_sha256=sha_actual,
+    )
+    r_arch = _CountingRunner()
+    res_arch = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_arch,
+        policy_admission={**adm_arch_deny_exe, "assets": {"actionlint": arch_prep}},
+    )
+    assert res_arch["status"] == "not_executed"
+    assert res_arch["reason"] == "matched_deny"
+    assert not ran_marker.exists()
+
+    # 5. Archive asset with omitted digest/executable_sha256 cannot exclude an applicable digest-scoped
+    #    deny and fails closed without conflating archive source with a direct binary digest.
+    r_arch_unpinned = _CountingRunner()
+    res_arch_unpinned = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_arch_unpinned,
+        policy_admission={
+            **adm_deny_other,
+            "assets": {
+                "actionlint": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": "https://example.invalid/actionlint.tar.gz",
+                }
+            },
+        },
+    )
+    assert res_arch_unpinned["status"] == "not_executed"
+    assert res_arch_unpinned["reason"] == "executable_digest_unpinned"
+    assert not ran_marker.exists()
+
+    # 6. Wrapper launch (uvx, ECI_PREFER_PATH_TOOLS unset) with omitted assets cannot exclude an
+    #    applicable digest-scoped deny rule and fails closed before -version.
+    monkeypatch.delenv("ECI_PREFER_PATH_TOOLS", raising=False)
+    r_wrap = _CountingRunner()
+    res_wrap = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_wrap,
+        policy_admission=adm_deny_other,
+    )
+    assert res_wrap["status"] == "not_executed"
+    assert res_wrap["reason"] == "wrapper_executable_unverifiable"
+    assert not [c for c in r_wrap.calls if c and "actionlint" in " ".join(c)]
+
+
+def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
+    tmp_path, monkeypatch
+):
+    import os
+    import sys
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+
+    path_bin = tmp_path / "path_bin"
+    path_bin.mkdir()
+    al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
+    al_bytes = _write_runnable_actionlint_script(al_exe, scan_exit=0, scan_stdout="[]")
+    sha_actual = hashlib.sha256(al_bytes).hexdigest()
+
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{path_bin}{os.pathsep}{orig_path}")
+    monkeypatch.setenv("ECI_PREFER_PATH_TOOLS", "1")
+
+    real_plat = execution._host_platform()
+    other_plat = (
+        {"os": "linux", "arch": "x86_64"}
+        if real_plat["os"] != "linux"
+        else {"os": "windows", "arch": "x86_64"}
+    )
+
+    adm_allow_other_deny_real = _write_policy_state(
+        tmp_path / "policy-deny-real",
+        [
+            {
+                "rule_id": "allow-other-os",
+                "effect": "allow",
+                "reason": "allow other OS",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": other_plat,
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            },
+            {
+                "rule_id": "deny-real-os",
+                "effect": "deny",
+                "reason": "deny real host OS",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": real_plat,
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            },
+        ],
+        now=now,
+    )
+    adm_allow_other_deny_real.pop("platform")
+
+    adm_allow_real_deny_other = _write_policy_state(
+        tmp_path / "policy-allow-real",
+        [
+            {
+                "rule_id": "allow-real-os",
+                "effect": "allow",
+                "reason": "allow real host OS",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": real_plat,
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            },
+            {
+                "rule_id": "deny-other-os",
+                "effect": "deny",
+                "reason": "deny other OS",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": other_plat,
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            },
+        ],
+        now=now,
+    )
+    adm_allow_real_deny_other.pop("platform")
+
+    # 1. Policy allows other OS, denies real host OS: BOTH omitted & explicit real platform deny (0 calls).
+    for extra_opts in ({}, {"platform": real_plat, "observed_platform": real_plat}):
+        r1 = _CountingRunner()
+        res1 = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r1,
+            policy_admission={**adm_allow_other_deny_real, **extra_opts},
+        )
+        assert res1["status"] == "not_executed", extra_opts
+        assert res1["reason"] == "matched_deny", extra_opts
+        assert not [c for c in r1.calls if c and "actionlint" in c[0]]
+
+    # 2. Policy allows real host OS, denies other OS: BOTH omitted & explicit real platform pass (2 calls).
+    for extra_opts in ({}, {"platform": real_plat, "observed_platform": real_plat}):
+        r2 = _CountingRunner()
+        res2 = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r2,
+            policy_admission={**adm_allow_real_deny_other, **extra_opts},
+        )
+        assert res2["status"] == "passed", (extra_opts, res2)
+        assert len([c for c in r2.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+    # 3. Declaring conflicting platform (other_plat) without non-local observed_platform fails closed (0 calls).
+    r3 = _CountingRunner()
+    res3 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r3,
+        policy_admission={**adm_allow_other_deny_real, "platform": other_plat},
+    )
+    assert res3["status"] == "not_executed"
+    assert res3["reason"] == "asset_platform_mismatch"
+    assert not [c for c in r3.calls if c and "actionlint" in c[0]]
+
+    # 4. Non-local trusted observation (explicit observed_platform == other_plat) matches other_plat policy.
+    r4 = _CountingRunner()
+    res4 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r4,
+        policy_admission={
+            **adm_allow_other_deny_real,
+            "platform": other_plat,
+            "observed_platform": other_plat,
+        },
+    )
+    assert res4["status"] == "passed", res4
+    assert len([c for c in r4.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+
+def test_stage04_inline_access_enforced_across_execution_combined_scan_and_cache(
+    tmp_path, monkeypatch
+):
+    import os
+    import sys
+
+    from engineering_ci import tool_assets
+
+    inline_access = workflow_analysis.registered_workflow_access_id(
+        "workflow_shellcheck"
+    )
+    wf_def = check_contract.definition_for("workflow_shellcheck")
+    assert wf_def is not None
+    assert inline_access == wf_def.tool_requirements[0].alternatives[0].access_id
+    assert inline_access == "actionlint/shellcheck-inline"
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint", "workflow_shellcheck"),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+    wf_sc_item = next(
+        c for c in plan_doc["check_scope"] if c["name"] == "workflow_shellcheck"
+    )
+
+    path_bin = tmp_path / "path_bin"
+    path_bin.mkdir()
+    al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
+    sc_exe = path_bin / ("shellcheck.cmd" if sys.platform == "win32" else "shellcheck")
+
+    # Authentic actionlint wrapper emitting inline shellcheck debug lines when -debug is passed.
+    if sys.platform == "win32":
+        al_bytes = (
+            "@echo off\r\n"
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            'echo %* | findstr /C:"-debug" >NUL\r\n'
+            "if not errorlevel 1 (\r\n"
+            "  echo [shellcheck] Run shellcheck for step 1 1>&2\r\n"
+            "  echo [Linter] shellcheck found 0 issues 1>&2\r\n"
+            ")\r\n"
+            "echo []\r\n"
+            "exit /b 0\r\n"
+        ).encode("ascii")
+    else:
+        al_bytes = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'case " $* " in *" -debug "*)\n'
+            '  printf "[shellcheck] Run shellcheck for step 1\\n" >&2\n'
+            '  printf "[Linter] shellcheck found 0 issues\\n" >&2\n'
+            "  ;;\n"
+            "esac\n"
+            "printf '[]\\n'\n"
+            "exit 0\n"
+        ).encode("ascii")
+    al_exe.write_bytes(al_bytes)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    sha_al = hashlib.sha256(al_bytes).hexdigest()
+
+    sc_bytes = _write_runnable_shellcheck_script(sc_exe, version_exit=0)
+    sha_sc = hashlib.sha256(sc_bytes).hexdigest()
+
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{path_bin}{os.pathsep}{orig_path}")
+    monkeypatch.setenv("ECI_PREFER_PATH_TOOLS", "1")
+
+    al_asset = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform=_HOST_PLATFORM_STR,
+            source="https://example.invalid/actionlint",
+            artifact_sha256=sha_al,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(al_exe),
+        executable_sha256=sha_al,
+    )
+    sc_asset = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="shellcheck",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.SHELLCHECK_VERSION,
+            platform=_HOST_PLATFORM_STR,
+            source="https://example.invalid/shellcheck",
+            artifact_sha256=sha_sc,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="shellcheck/check",
+            authority="eci_local_entry",
+            tool_id="shellcheck",
+        ),
+        executable_path=str(sc_exe),
+        executable_sha256=sha_sc,
+    )
+    bound_assets = {"actionlint": al_asset, "shellcheck": sc_asset}
+
+    allow_al_broad = {
+        "rule_id": "allow-al",
+        "effect": "allow",
+        "reason": "allow actionlint",
+        "asset": {
+            "tool_id": "actionlint",
+            "access_id": None,
+            "version": workflow_analysis.ACTIONLINT_VERSION,
+            "platform": dict(_HOST_PLATFORM),
+            "source": None,
+            "digest": sha_al,
+        },
+    }
+    allow_sc_broad = {
+        "rule_id": "allow-sc",
+        "effect": "allow",
+        "reason": "allow shellcheck",
+        "asset": {
+            "tool_id": "shellcheck",
+            "access_id": None,
+            "version": workflow_analysis.SHELLCHECK_VERSION,
+            "platform": dict(_HOST_PLATFORM),
+            "source": None,
+            "digest": sha_sc,
+        },
+    }
+    deny_inline_al = {
+        "rule_id": "deny-inline-al",
+        "effect": "deny",
+        "reason": "deny inline actionlint",
+        "asset": {
+            "tool_id": "actionlint",
+            "access_id": inline_access,
+            "version": workflow_analysis.ACTIONLINT_VERSION,
+            "platform": dict(_HOST_PLATFORM),
+            "source": None,
+            "digest": sha_al,
+        },
+    }
+    deny_inline_sc = {
+        "rule_id": "deny-inline-sc",
+        "effect": "deny",
+        "reason": "deny inline shellcheck",
+        "asset": {
+            "tool_id": "shellcheck",
+            "access_id": inline_access,
+            "version": workflow_analysis.SHELLCHECK_VERSION,
+            "platform": dict(_HOST_PLATFORM),
+            "source": None,
+            "digest": sha_sc,
+        },
+    }
+
+    adm_allow_all = {
+        **_write_policy_state(
+            tmp_path / "pol-allow-all", [allow_al_broad, allow_sc_broad], now=now
+        ),
+        "assets": bound_assets,
+    }
+    adm_deny_inline_both = {
+        **_write_policy_state(
+            tmp_path / "pol-deny-inline-both",
+            [allow_al_broad, allow_sc_broad, deny_inline_al, deny_inline_sc],
+            now=now,
+        ),
+        "assets": bound_assets,
+    }
+    adm_deny_inline_al_only = {
+        **_write_policy_state(
+            tmp_path / "pol-deny-inline-al",
+            [allow_al_broad, allow_sc_broad, deny_inline_al],
+            now=now,
+        ),
+        "assets": bound_assets,
+    }
+    adm_deny_inline_sc_only = {
+        **_write_policy_state(
+            tmp_path / "pol-deny-inline-sc",
+            [allow_al_broad, allow_sc_broad, deny_inline_sc],
+            now=now,
+        ),
+        "assets": bound_assets,
+    }
+
+    # 1. Warm cache when inline is allowed -> executes inline step (1 step) and passes.
+    shared_cache: dict = {}
+    r_warm = _CountingRunner()
+    res_warm = execution.run_host_check(
+        plan_doc,
+        wf_sc_item,
+        root=repo,
+        runner=r_warm,
+        policy_admission=adm_allow_all,
+        shared_cache=shared_cache,
+    )
+    assert res_warm["status"] == "passed", res_warm
+    assert (
+        res_warm["native_result"]["evidence"]["coverage"]["inline_shell_steps_invoked"]
+        == 1
+    )
+
+    # 2. Switch to inline-denied policy on BOTH empty cache AND warm cache -> matched_deny, 0 calls!
+    for label, adm_denied in (
+        ("deny-both", adm_deny_inline_both),
+        ("deny-al-inline", adm_deny_inline_al_only),
+        ("deny-sc-inline", adm_deny_inline_sc_only),
+    ):
+        for cache_arg in ({}, shared_cache):
+            r_blk = _CountingRunner()
+            res_blk = execution.run_host_check(
+                plan_doc,
+                wf_sc_item,
+                root=repo,
+                runner=r_blk,
+                policy_admission=adm_denied,
+                shared_cache=cache_arg,
+            )
+            assert res_blk["status"] == "not_executed", label
+            assert res_blk["reason"] == "matched_deny", label
+            assert not [
+                c
+                for c in r_blk.calls
+                if c and ("actionlint" in c[0] or "shellcheck" in c[0])
+            ], label
+
+    # 3. Standalone actionlint remains allowed when only inline access is denied.
+    r_al_only = _CountingRunner()
+    res_al_only = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_al_only,
+        policy_admission=adm_deny_inline_both,
+    )
+    assert res_al_only["status"] == "passed", res_al_only
+    assert len([c for c in r_al_only.calls if c and c[0] == str(al_exe.resolve())]) == 2
+    assert not any("-debug" in c for c in r_al_only.calls)
+
+    # 4. Combined execution (actionlint + workflow_shellcheck) with inline denied:
+    #    actionlint runs standalone with -shellcheck= (0 inline steps), workflow_shellcheck is matched_deny.
+    r_combined = _CountingRunner()
+    rep_combined = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=r_combined,
+        policy_admission=adm_deny_inline_both,
+    )
+    by_comb = {c["name"]: c for c in rep_combined["checks"]}
+    assert by_comb["actionlint"]["status"] == "passed"
+    assert (
+        by_comb["actionlint"]["native_result"]["evidence"]["coverage"][
+            "shellcheck_inline_enabled"
+        ]
+        is False
+    )
+    assert by_comb["workflow_shellcheck"]["status"] == "not_executed"
+    assert by_comb["workflow_shellcheck"]["reason"] == "matched_deny"
+    assert not any("shellcheck" in Path(c[0]).name for c in r_combined.calls if c)
+    al_scans = [c for c in r_combined.calls if "-format" in c]
+    assert al_scans and all("-shellcheck=" in c for c in al_scans)
+
+    # 5. Component-only allow (actionlint/check + shellcheck/check, NO inline allow) fails closed on inline
+    #    while standalone actionlint still passes.
+    adm_comp_only = {
+        **_write_policy_state(
+            tmp_path / "pol-comp-only",
+            [
+                {
+                    **allow_al_broad,
+                    "asset": {
+                        **allow_al_broad["asset"],
+                        "access_id": "actionlint/check",
+                    },
+                },
+                {
+                    **allow_sc_broad,
+                    "asset": {
+                        **allow_sc_broad["asset"],
+                        "access_id": "shellcheck/check",
+                    },
+                },
+            ],
+            now=now,
+        ),
+        "assets": bound_assets,
+    }
+    r_no_inline = _CountingRunner()
+    res_no_inline = execution.run_host_check(
+        plan_doc,
+        wf_sc_item,
+        root=repo,
+        runner=r_no_inline,
+        policy_admission=adm_comp_only,
+    )
+    assert res_no_inline["status"] == "not_executed"
+    assert res_no_inline["reason"] == "no_matching_rule"
+    assert not [
+        c
+        for c in r_no_inline.calls
+        if c and ("actionlint" in c[0] or "shellcheck" in c[0])
+    ]
+
+    # 6. Component constraint still applies even when inline access itself is allowed.
+    adm_deny_sc_comp = {
+        **_write_policy_state(
+            tmp_path / "pol-deny-sc-comp",
+            [
+                allow_al_broad,
+                allow_sc_broad,
+                {
+                    "rule_id": "deny-sc-component",
+                    "effect": "deny",
+                    "reason": "deny shellcheck component",
+                    "asset": {
+                        "tool_id": "shellcheck",
+                        "access_id": "shellcheck/check",
+                        "version": workflow_analysis.SHELLCHECK_VERSION,
+                        "platform": dict(_HOST_PLATFORM),
+                        "source": None,
+                        "digest": sha_sc,
+                    },
+                },
+            ],
+            now=now,
+        ),
+        "assets": bound_assets,
+    }
+    r_comp_deny = _CountingRunner()
+    res_comp_deny = execution.run_host_check(
+        plan_doc,
+        wf_sc_item,
+        root=repo,
+        runner=r_comp_deny,
+        policy_admission=adm_deny_sc_comp,
+    )
+    assert res_comp_deny["status"] == "not_executed"
+    assert res_comp_deny["reason"] == "matched_deny"
+    assert not [
+        c
+        for c in r_comp_deny.calls
+        if c and ("actionlint" in c[0] or "shellcheck" in c[0])
     ]

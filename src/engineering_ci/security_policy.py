@@ -1711,6 +1711,30 @@ def _matches(selector: Mapping[str, Any], asset: Mapping[str, Any]) -> bool:
     )
 
 
+def _matches_ignoring_digest(
+    selector: Mapping[str, Any], asset: Mapping[str, Any]
+) -> bool:
+    for field in ("tool_id", "access_id", "version", "source"):
+        if selector[field] is not None and selector[field] != asset[field]:
+            return False
+    return not (
+        selector["platform"] is not None
+        and _canonical_platform(selector["platform"])
+        != _canonical_platform(asset["platform"])
+    )
+
+
+def _has_applicable_digest_deny(
+    rules: list[dict[str, Any]], selected: Mapping[str, Any]
+) -> bool:
+    return any(
+        rule["effect"] == "deny"
+        and rule["asset"]["digest"] is not None
+        and _matches_ignoring_digest(rule["asset"], selected)
+        for rule in rules
+    )
+
+
 def _evaluate_rules_single_pass(
     rules: list[dict[str, Any]], selected: Mapping[str, Any]
 ) -> tuple[Literal["allow", "deny", "unknown"], str, str | None]:
@@ -1772,6 +1796,8 @@ def evaluate_tool_admission(
     verify_executable: bool = False,
     current_candidate_sha: str | None = None,
     executable_base_dir: str | Path | None = None,
+    derive_digest_from_executable: bool = False,
+    require_digest_deny_exclusion: bool = False,
 ) -> ToolAdmissionDecision:
     """Evaluate protected tool admission bound to persistent state and actual asset.
 
@@ -1983,8 +2009,23 @@ def evaluate_tool_admission(
                     else:
                         pinned_sha = selected.get("digest")
                     if pinned_sha is None:
-                        decision, reason = "unknown", "executable_digest_unpinned"
-                        executable_failed = True
+                        if (
+                            derive_digest_from_executable
+                            and not verify_executable
+                            and not _is_archive_source(selected.get("source"))
+                        ):
+                            selected["digest"] = observed_sha
+                            if isinstance(asset_payload, dict) and (
+                                asset_payload.get("digest") is None
+                            ):
+                                asset_payload = {
+                                    **asset_payload,
+                                    "digest": observed_sha,
+                                }
+                            verified_exe_sha = observed_sha
+                        else:
+                            decision, reason = "unknown", "executable_digest_unpinned"
+                            executable_failed = True
                     elif observed_sha != pinned_sha:
                         decision, reason = "deny", "executable_digest_mismatch"
                         executable_failed = True
@@ -1995,6 +2036,37 @@ def evaluate_tool_admission(
                 decision, reason, rule_id = _evaluate_rules_single_pass(
                     policy_document["rules"], selected
                 )
+                if (
+                    decision == "allow"
+                    and verified_exe_sha is not None
+                    and selected.get("digest") != verified_exe_sha
+                ):
+                    exe_decision, exe_reason, exe_rule_id = _evaluate_rules_single_pass(
+                        policy_document["rules"],
+                        {**selected, "digest": verified_exe_sha},
+                    )
+                    if exe_decision == "deny":
+                        decision, reason, rule_id = (
+                            exe_decision,
+                            exe_reason,
+                            exe_rule_id,
+                        )
+                if (
+                    decision == "allow"
+                    and require_digest_deny_exclusion
+                    and selected.get("digest") is None
+                    and verified_exe_sha is None
+                    and _has_applicable_digest_deny(policy_document["rules"], selected)
+                ):
+                    decision, reason, rule_id = (
+                        "unknown",
+                        (
+                            "executable_digest_unpinned"
+                            if _is_archive_source(selected.get("source"))
+                            else "wrapper_executable_unverifiable"
+                        ),
+                        None,
+                    )
 
     evaluated_at_text = _format(now_utc)
     payload: dict[str, Any] = {

@@ -14,6 +14,7 @@ import functools
 import hashlib
 import json
 import os
+import platform as platform_mod
 import re
 import shutil
 import sys
@@ -901,6 +902,23 @@ def _load_optional_selection_config(
     return config, rule, None
 
 
+def _host_platform() -> dict[str, str]:
+    """Return the actual local host OS and architecture using canonical policy names."""
+    raw_os = sys.platform.casefold()
+    if raw_os.startswith("linux"):
+        norm_os = "linux"
+    elif raw_os == "win32":
+        norm_os = "windows"
+    elif raw_os == "darwin":
+        norm_os = "darwin"
+    else:
+        fallback_os = platform_mod.system().strip().casefold()
+        norm_os = security_policy._PLATFORM_OS_ALIASES.get(fallback_os, fallback_os)
+    raw_arch = platform_mod.machine().strip().casefold()
+    norm_arch = security_policy._PLATFORM_ARCH_ALIASES.get(raw_arch, raw_arch)
+    return {"os": norm_os, "arch": norm_arch}
+
+
 def _build_workflow_admission_fn(plan, *, policy_admission=None):
     plan_adm = plan.get("policy_admission")
     effective_profile = plan.get("effective_profile")
@@ -925,8 +943,15 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
     selection_id = adm.get("selection_id") or "workflow-script-execution"
     selection_policy_revision = adm.get("selection_policy_revision")
     protected_profile = adm.get("protected_profile") or plan.get("protected_profile")
-    platform = adm.get("platform") or {"os": "linux", "arch": "x86_64"}
-    observed_platform = adm.get("observed_platform")
+    host_platform = _host_platform()
+    declared_platform = adm.get("platform")
+    platform = host_platform if declared_platform is None else declared_platform
+    explicit_observed_platform = adm.get("observed_platform")
+    observed_platform = (
+        host_platform
+        if explicit_observed_platform is None
+        else explicit_observed_platform
+    )
     observed_executables = (
         adm.get("observed_executables")
         if isinstance(adm.get("observed_executables"), dict)
@@ -992,11 +1017,19 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "reason": "policy_candidate_mismatch",
             }
         override = assets.get(check_name)
+        inline_access_id = workflow_analysis.registered_workflow_access_id(
+            "workflow_shellcheck"
+        )
+        allowed_override_access_ids = {access_id}
+        if access_id == inline_access_id and check_name in {"actionlint", "shellcheck"}:
+            allowed_override_access_ids.add(
+                workflow_analysis.registered_workflow_access_id(check_name)
+            )
         bound_exe_path: str | None = None
         if isinstance(override, tool_assets.PreparedToolAsset):
             if (
                 override.asset.tool_id != check_name
-                or override.access.access_id != access_id
+                or override.access.access_id not in allowed_override_access_ids
                 or override.asset.version != version
             ):
                 return {
@@ -1004,7 +1037,13 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                     "allowed": False,
                     "reason": "prepared_asset_binding_mismatch",
                 }
-            asset = override
+            if override.access.access_id != access_id:
+                asset = dataclasses.replace(
+                    override,
+                    access=dataclasses.replace(override.access, access_id=access_id),
+                )
+            else:
+                asset = override
             bound_exe_path = override.executable_path
         elif override is None:
             asset = {
@@ -1016,7 +1055,10 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         elif isinstance(override, Mapping):
             if (
                 ("tool_id" in override and override["tool_id"] != check_name)
-                or ("access_id" in override and override["access_id"] != access_id)
+                or (
+                    "access_id" in override
+                    and override["access_id"] not in allowed_override_access_ids
+                )
                 or ("version" in override and override["version"] != version)
             ):
                 return {
@@ -1124,6 +1166,14 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "allowed": False,
                 "reason": "wrapper_executable_unverifiable",
             }
+        observe_direct_default = (
+            not effective_verify_executable
+            and not is_wrapper_launch
+            and not security_policy._is_archive_source(declared_asset_source)
+        )
+        need_observed_launch_path = (
+            effective_verify_executable or observe_direct_default
+        )
         if launch_executable is not None:
             resolved_launch_exe, launch_err = (
                 security_policy._resolve_trusted_executable_path(
@@ -1148,14 +1198,14 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
             if (
                 resolved_obs_exe is None
                 and resolved_bound_exe is None
-                and effective_verify_executable
+                and need_observed_launch_path
             ):
                 resolved_obs_exe = resolved_launch_exe
         elif (
             default_executable is not None
             and resolved_obs_exe is None
             and resolved_bound_exe is None
-            and effective_verify_executable
+            and need_observed_launch_path
         ):
             resolved_default_exe, default_err = (
                 security_policy._resolve_trusted_executable_path(
@@ -1184,6 +1234,11 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 verify_executable=effective_verify_executable,
                 current_candidate_sha=current_candidate_sha,
                 executable_base_dir=executable_base_dir,
+                derive_digest_from_executable=observe_direct_default,
+                require_digest_deny_exclusion=(
+                    is_wrapper_launch
+                    or security_policy._is_archive_source(declared_asset_source)
+                ),
             )
             decision = verdict.payload
         except security_policy.PolicyError as error:

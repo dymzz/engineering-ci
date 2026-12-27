@@ -1409,6 +1409,27 @@ def _parse_actionlint_shellcheck_debug(raw_stderr: str) -> dict:
 WORKFLOW_MANAGED_CHECKS = frozenset(
     {"actionlint", "workflow_shellcheck", "shellcheck", "zizmor"}
 )
+_FALLBACK_WORKFLOW_ACCESS_IDS: dict[str, str] = {
+    "actionlint": "actionlint/check",
+    "shellcheck": "shellcheck/check",
+    "workflow_shellcheck": "actionlint/shellcheck-inline",
+    "zizmor": "zizmor/check",
+}
+
+
+def registered_workflow_access_id(check_name: str) -> str:
+    """Return the check's registered tool access_id from check_contract."""
+    try:
+        from . import check_contract
+    except ImportError:
+        definition = None
+    else:
+        definition = check_contract.definition_for(check_name)
+    if definition is not None and definition.tool_requirements:
+        alternatives = definition.tool_requirements[0].alternatives
+        if alternatives:
+            return alternatives[0].access_id
+    return _FALLBACK_WORKFLOW_ACCESS_IDS[check_name]
 
 
 def _is_hex64(value: object) -> bool:
@@ -2033,6 +2054,18 @@ def run_workflow_script_suite(
         }
 
     admitted_executables: dict[str, str | None] = {}
+    al_access_id = registered_workflow_access_id("actionlint")
+    sc_access_id = registered_workflow_access_id("shellcheck")
+    inline_access_id = registered_workflow_access_id("workflow_shellcheck")
+    zz_access_id = registered_workflow_access_id("zizmor")
+
+    def inline_requirements() -> tuple[tuple[str, str, str], ...]:
+        return (
+            ("actionlint", al_access_id, ACTIONLINT_VERSION),
+            ("shellcheck", sc_access_id, SHELLCHECK_VERSION),
+            ("actionlint", inline_access_id, ACTIONLINT_VERSION),
+            ("shellcheck", inline_access_id, SHELLCHECK_VERSION),
+        )
 
     def default_tool_resolution(tool_name: str) -> tuple[str | None, tuple[str, ...]]:
         prefix, _ = _resolve_tool_prefix(tool_name, protected=True)
@@ -2056,6 +2089,9 @@ def run_workflow_script_suite(
         decisions: dict[str, dict] = {}
         first_denied = None
         for tool_name, access_id, version in requirements:
+            decision_key = (
+                tool_name if tool_name not in decisions else f"{tool_name}:{access_id}"
+            )
             if launch_executables is not None:
                 req_launch = launch_executables.get(tool_name)
                 if (
@@ -2068,7 +2104,7 @@ def run_workflow_script_suite(
                         "allowed": False,
                         "reason": "executable_path_unresolved",
                     }
-                    decisions[tool_name] = decision
+                    decisions[decision_key] = decision
                     if first_denied is None:
                         first_denied = decision
                     continue
@@ -2105,7 +2141,7 @@ def run_workflow_script_suite(
                         }
                     else:
                         admitted_executables[tool_name] = os.path.abspath(exe_path)
-            decisions[tool_name] = decision
+            decisions[decision_key] = decision
             if not decision.get("allowed") and first_denied is None:
                 first_denied = decision
         if first_denied is None:
@@ -2143,38 +2179,32 @@ def run_workflow_script_suite(
     if "actionlint" in selected_by_name:
         admissions["actionlint"] = admit_tools(
             "actionlint",
-            (("actionlint", "actionlint/check", ACTIONLINT_VERSION),),
+            (("actionlint", al_access_id, ACTIONLINT_VERSION),),
             use_defaults=True,
         )
     if "workflow_shellcheck" in selected_by_name:
         admissions["workflow_shellcheck"] = admit_tools(
             "workflow_shellcheck",
-            (
-                ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
-            ),
+            inline_requirements(),
             use_defaults=True,
         )
     elif inline_shellcheck_requested and shellcheck_inline:
         admissions["_inline_shellcheck"] = admit_tools(
             "workflow_shellcheck",
-            (
-                ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
-            ),
+            inline_requirements(),
             selected_status="selected",
             use_defaults=True,
         )
     if "shellcheck" in selected_by_name:
         admissions["shellcheck"] = admit_tools(
             "shellcheck",
-            (("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),),
+            (("shellcheck", sc_access_id, SHELLCHECK_VERSION),),
             use_defaults=True,
         )
     if "zizmor" in selected_by_name:
         admissions["zizmor"] = admit_tools(
             "zizmor",
-            (("zizmor", "zizmor/check", ZIZMOR_VERSION),),
+            (("zizmor", zz_access_id, ZIZMOR_VERSION),),
             use_defaults=True,
         )
 
@@ -2196,14 +2226,22 @@ def run_workflow_script_suite(
         return None
 
     def check_shellcheck_ready(
-        check_name: str = "shellcheck",
+        check_name: str = "shellcheck", *, inline: bool = False
     ) -> tuple[bool, str | None, str, dict | None]:
         sc_prefix, _, sc_launch_exe, _ = _resolve_bound_prefix(
             "shellcheck", admitted_executables, protected=admission_fn is not None
         )
+        sc_reqs: tuple[tuple[str, str, str], ...] = (
+            (
+                ("shellcheck", sc_access_id, SHELLCHECK_VERSION),
+                ("shellcheck", inline_access_id, SHELLCHECK_VERSION),
+            )
+            if inline
+            else (("shellcheck", sc_access_id, SHELLCHECK_VERSION),)
+        )
         blocked_sc, sc_decisions = admit_tools(
             check_name,
-            (("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),),
+            sc_reqs,
             launch_executables={"shellcheck": sc_launch_exe},
             launch_argvs={"shellcheck": tuple(sc_prefix)},
         )
@@ -2294,12 +2332,9 @@ def run_workflow_script_suite(
                 protected=True,
             )
             pre_reqs: tuple[tuple[str, str, str], ...] = (
-                (
-                    ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                    ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
-                )
+                inline_requirements()
                 if effective_want_inline
-                else (("actionlint", "actionlint/check", ACTIONLINT_VERSION),)
+                else (("actionlint", al_access_id, ACTIONLINT_VERSION),)
             )
             pre_exes = {
                 "actionlint": pre_al_exe,
@@ -2340,7 +2375,9 @@ def run_workflow_script_suite(
         sc_detail = ""
         use_shellcheck = False
         if effective_want_inline:
-            sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready(check_name)
+            sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready(
+                check_name, inline=True
+            )
             if sc_blocked is not None and check_name == "workflow_shellcheck":
                 return {
                     "prepared": False,
@@ -2356,12 +2393,9 @@ def run_workflow_script_suite(
                 protected=admission_fn is not None,
             )
             launch_reqs: tuple[tuple[str, str, str], ...] = (
-                (
-                    ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                    ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
-                )
+                inline_requirements()
                 if use_shellcheck
-                else (("actionlint", "actionlint/check", ACTIONLINT_VERSION),)
+                else (("actionlint", al_access_id, ACTIONLINT_VERSION),)
             )
             launch_exes = {
                 "actionlint": launch_exe,
@@ -2703,7 +2737,7 @@ def run_workflow_script_suite(
             }
         else:
             sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready(
-                "workflow_shellcheck"
+                "workflow_shellcheck", inline=True
             )
             if sc_blocked is not None:
                 out["workflow_shellcheck"] = sc_blocked
