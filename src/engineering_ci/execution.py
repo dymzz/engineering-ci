@@ -1044,6 +1044,15 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
             obs_exe_sha = obs_exe.get("sha256")
         if obs_exe_path is not None and bound_exe_path is None:
             bound_exe_path = obs_exe_path
+        has_bound_executable = (
+            bound_exe_path is not None
+            or (
+                isinstance(override, tool_assets.PreparedToolAsset)
+                and override.executable_sha256 is not None
+            )
+            or obs_exe_sha is not None
+        )
+        effective_verify_executable = verify_executable or has_bound_executable
         if launch_executable is not None:
             launch_path_text = str(launch_executable)
             if bound_exe_path is not None and os.path.abspath(
@@ -1054,13 +1063,17 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                     "allowed": False,
                     "reason": "executable_path_mismatch",
                 }
-            if obs_exe_path is None and bound_exe_path is None and verify_executable:
+            if (
+                obs_exe_path is None
+                and bound_exe_path is None
+                and effective_verify_executable
+            ):
                 obs_exe_path = launch_path_text
         elif (
             default_executable is not None
             and obs_exe_path is None
             and bound_exe_path is None
-            and verify_executable
+            and effective_verify_executable
         ):
             obs_exe_path = str(default_executable)
         try:
@@ -1075,7 +1088,7 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 observed_executable_path=obs_exe_path,
                 observed_executable_sha256=obs_exe_sha,
                 observed_platform=observed_platform,
-                verify_executable=verify_executable,
+                verify_executable=effective_verify_executable,
                 current_candidate_sha=current_candidate_sha,
             )
             decision = verdict.payload

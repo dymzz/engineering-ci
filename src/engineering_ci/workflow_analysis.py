@@ -2064,13 +2064,30 @@ def run_workflow_script_suite(
             use_defaults=True,
         )
 
+    def verified_tool_identity(
+        decisions: dict[str, dict], tool_name: str, launch_exe: str | None
+    ) -> tuple[str, str] | None:
+        decision = decisions.get(tool_name)
+        if not isinstance(decision, dict) or not decision.get("allowed"):
+            return None
+        exe_sha = decision.get("executable_sha256")
+        exe_path = decision.get("executable_path") or launch_exe
+        if (
+            isinstance(exe_sha, str)
+            and _is_hex64(exe_sha)
+            and isinstance(exe_path, str)
+            and exe_path
+        ):
+            return (os.path.abspath(exe_path), exe_sha)
+        return None
+
     def check_shellcheck_ready(
         check_name: str = "shellcheck",
     ) -> tuple[bool, str | None, str, dict | None]:
         sc_prefix, _, sc_launch_exe, _ = _resolve_bound_prefix(
             "shellcheck", admitted_executables
         )
-        blocked_sc, _ = admit_tools(
+        blocked_sc, sc_decisions = admit_tools(
             check_name,
             (("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),),
             launch_executables={"shellcheck": sc_launch_exe},
@@ -2078,15 +2095,27 @@ def run_workflow_script_suite(
         )
         if blocked_sc is not None:
             return False, None, "", blocked_sc
-        sc_cache_key = ("sc_ready", tuple(sc_prefix))
+        sc_cache_key: tuple | None
+        if admission_fn is None:
+            sc_cache_key = ("sc_ready", tuple(sc_prefix))
+        else:
+            sc_identity = verified_tool_identity(
+                sc_decisions, "shellcheck", sc_launch_exe
+            )
+            sc_cache_key = (
+                ("sc_ready", tuple(sc_prefix), sc_identity)
+                if sc_identity is not None
+                else None
+            )
         with cache.setdefault("_lock", threading.Lock()):
-            if sc_cache_key in cache:
+            if sc_cache_key is not None and sc_cache_key in cache:
                 ok, obs_ver, detail = cache[sc_cache_key]
                 return ok, obs_ver, detail, None
             ok, obs_ver, detail = verify_tool_version(
                 sc_prefix, ["--version"], SHELLCHECK_VERSION, root=root, runner=runner
             )
-            cache[sc_cache_key] = (ok, obs_ver, detail)
+            if sc_cache_key is not None:
+                cache[sc_cache_key] = (ok, obs_ver, detail)
             return ok, obs_ver, detail, None
 
     def ensure_actionlint_run(
@@ -2096,66 +2125,106 @@ def run_workflow_script_suite(
         check_name: str = "actionlint",
     ) -> dict:
         sources = target_sources[target_workflows]
-        bound_al = admitted_executables.get("actionlint")
-        bound_sc = admitted_executables.get("shellcheck")
-        cache_key = (
-            "actionlint",
-            root,
-            tuple(tuple(source.values()) for source in sources),
-            bool(want_inline_shellcheck),
-            actionlint_config,
-            bound_al,
-            bound_sc if want_inline_shellcheck else None,
-        )
+        sources_key = tuple(tuple(source.values()) for source in sources)
         lock = cache.setdefault("_lock", threading.Lock())
         stale = {
             "prepared": False,
             "reason": "workflow_target_changed_before_execution",
             "detail": "",
         }
-        req_before_cache: tuple[tuple[str, str, str], ...] = (
-            (
-                ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
+
+        def build_cache_key(
+            inline_enabled: bool,
+            decisions: dict[str, dict],
+            al_exe: str | None,
+            sc_exe: str | None,
+        ) -> tuple | None:
+            if admission_fn is None:
+                return (
+                    "actionlint",
+                    root,
+                    sources_key,
+                    bool(inline_enabled),
+                    actionlint_config,
+                    None,
+                    None,
+                )
+            al_id = verified_tool_identity(decisions, "actionlint", al_exe)
+            if al_id is None:
+                return None
+            sc_id: tuple[str, str] | None = None
+            if inline_enabled:
+                sc_id = verified_tool_identity(decisions, "shellcheck", sc_exe)
+                if sc_id is None:
+                    return None
+            return (
+                "actionlint",
+                root,
+                sources_key,
+                bool(inline_enabled),
+                actionlint_config,
+                al_id,
+                sc_id,
             )
-            if want_inline_shellcheck and check_name == "workflow_shellcheck"
-            else (("actionlint", "actionlint/check", ACTIONLINT_VERSION),)
-        )
-        with lock:
-            if cache_key in cache:
-                cached_al_prefix, _, cached_al_exe, cached_sc_arg = (
-                    _resolve_bound_prefix(
-                        "actionlint+shellcheck"
-                        if want_inline_shellcheck
-                        else "actionlint",
-                        admitted_executables,
-                    )
+
+        effective_want_inline = bool(want_inline_shellcheck)
+        if admission_fn is None:
+            unprotected_key = build_cache_key(effective_want_inline, {}, None, None)
+            with lock:
+                if unprotected_key is not None and unprotected_key in cache:
+                    return cache[unprotected_key] if unchanged(sources) else stale
+        else:
+            pre_prefix, _, pre_al_exe, pre_sc_arg = _resolve_bound_prefix(
+                "actionlint+shellcheck" if effective_want_inline else "actionlint",
+                admitted_executables,
+            )
+            pre_reqs: tuple[tuple[str, str, str], ...] = (
+                (
+                    ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
+                    ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
                 )
-                blocked_cached, _ = admit_tools(
-                    check_name,
-                    req_before_cache,
-                    launch_executables={
-                        "actionlint": cached_al_exe,
-                        "shellcheck": cached_sc_arg or cached_al_exe,
-                    },
-                    launch_argvs={
-                        "actionlint": tuple(cached_al_prefix),
-                        "shellcheck": tuple(cached_al_prefix),
-                    },
-                )
-                if blocked_cached is not None:
+                if effective_want_inline
+                else (("actionlint", "actionlint/check", ACTIONLINT_VERSION),)
+            )
+            pre_exes = {
+                "actionlint": pre_al_exe,
+                "shellcheck": pre_sc_arg or pre_al_exe,
+            }
+            pre_argvs = {
+                "actionlint": tuple(pre_prefix),
+                "shellcheck": tuple(pre_prefix),
+            }
+            blocked_pre, pre_decisions = admit_tools(
+                check_name,
+                pre_reqs,
+                launch_executables=pre_exes,
+                launch_argvs=pre_argvs,
+            )
+            if blocked_pre is not None:
+                al_allowed = bool(pre_decisions.get("actionlint", {}).get("allowed"))
+                if not al_allowed or check_name == "workflow_shellcheck":
                     return {
                         "prepared": False,
-                        "blocked": blocked_cached,
-                        "reason": blocked_cached["reason"],
+                        "blocked": blocked_pre,
+                        "reason": blocked_pre["reason"],
                         "detail": "",
                     }
-                return cache[cache_key] if unchanged(sources) else stale
+                effective_want_inline = False
+            pre_cache_key = build_cache_key(
+                effective_want_inline,
+                pre_decisions,
+                pre_al_exe,
+                pre_sc_arg or pre_al_exe,
+            )
+            with lock:
+                if pre_cache_key is not None and pre_cache_key in cache:
+                    return cache[pre_cache_key] if unchanged(sources) else stale
+
         sc_ok = False
         sc_ver = None
         sc_detail = ""
         use_shellcheck = False
-        if want_inline_shellcheck:
+        if effective_want_inline:
             sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready(check_name)
             if sc_blocked is not None and check_name == "workflow_shellcheck":
                 return {
@@ -2186,22 +2255,7 @@ def run_workflow_script_suite(
                 "actionlint": tuple(prefix),
                 "shellcheck": tuple(prefix),
             }
-            if cache_key in cache:
-                blocked_cached2, _ = admit_tools(
-                    check_name,
-                    launch_reqs,
-                    launch_executables=launch_exes,
-                    launch_argvs=launch_argvs,
-                )
-                if blocked_cached2 is not None:
-                    return {
-                        "prepared": False,
-                        "blocked": blocked_cached2,
-                        "reason": blocked_cached2["reason"],
-                        "detail": "",
-                    }
-                return cache[cache_key] if unchanged(sources) else stale
-            blocked_ver, _ = admit_tools(
+            blocked_ver, ver_decisions = admit_tools(
                 check_name,
                 launch_reqs,
                 launch_executables=launch_exes,
@@ -2214,6 +2268,14 @@ def run_workflow_script_suite(
                     "reason": blocked_ver["reason"],
                     "detail": "",
                 }
+            ver_cache_key = build_cache_key(
+                use_shellcheck,
+                ver_decisions,
+                launch_exe,
+                sc_exe_arg or launch_exe,
+            )
+            if ver_cache_key is not None and ver_cache_key in cache:
+                return cache[ver_cache_key] if unchanged(sources) else stale
             ok_al, obs_al, err_al = verify_tool_version(
                 prefix, ["-version"], ACTIONLINT_VERSION, root=root, runner=runner
             )
@@ -2224,15 +2286,16 @@ def run_workflow_script_suite(
                     if obs_al is None
                     else "actionlint_version_mismatch",
                     "detail": err_al,
-                    "shellcheck_prepared": sc_ok if want_inline_shellcheck else None,
+                    "shellcheck_prepared": sc_ok if effective_want_inline else None,
                     "shellcheck_version": sc_ver,
                     "shellcheck_detail": sc_detail,
                     "executable": exe_label,
                     "tool_version": obs_al,
                 }
-                cache[cache_key] = res
+                if ver_cache_key is not None:
+                    cache[ver_cache_key] = res
                 return res
-            blocked_scan, _ = admit_tools(
+            blocked_scan, scan_decisions = admit_tools(
                 check_name,
                 launch_reqs,
                 launch_executables=launch_exes,
@@ -2243,6 +2306,18 @@ def run_workflow_script_suite(
                     "prepared": False,
                     "blocked": blocked_scan,
                     "reason": blocked_scan["reason"],
+                    "detail": "",
+                }
+            scan_cache_key = build_cache_key(
+                use_shellcheck,
+                scan_decisions,
+                launch_exe,
+                sc_exe_arg or launch_exe,
+            )
+            if ver_cache_key is not None and scan_cache_key != ver_cache_key:
+                return {
+                    "prepared": False,
+                    "reason": "executable_changed_during_execution",
                     "detail": "",
                 }
             policy = actionlint_policy(
@@ -2278,16 +2353,16 @@ def run_workflow_script_suite(
                 "report": rep,
                 "executable": exe_label,
                 "tool_version": obs_al,
-                "shellcheck_requested": want_inline_shellcheck,
-                "shellcheck_prepared": sc_ok if want_inline_shellcheck else None,
+                "shellcheck_requested": effective_want_inline,
+                "shellcheck_prepared": sc_ok if effective_want_inline else None,
                 "shellcheck_version": sc_ver,
                 "shellcheck_detail": sc_detail,
                 "shellcheck_enabled": use_shellcheck,
                 "shellcheck_debug": sc_debug,
                 "target_source_problem": source_problem,
             }
-            if source_problem is None:
-                cache[cache_key] = res
+            if source_problem is None and scan_cache_key is not None:
+                cache[scan_cache_key] = res
             return res
 
     out: dict[str, dict] = {}

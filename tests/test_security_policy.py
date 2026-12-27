@@ -1257,6 +1257,41 @@ class TestStage04S1WireAcceptanceAndToolAdmission:
                     proof.original_evidence, verification_mode="historical_attempt"
                 ),
             ),
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence, raw_sha256="f" * 64
+                ),
+            ),
+            dataclasses.replace(
+                proof,
+                assets={
+                    **proof.assets,
+                    "security-policy.json": dataclasses.replace(
+                        proof.assets["security-policy.json"], name="other-policy.json"
+                    ),
+                },
+            ),
+            dataclasses.replace(
+                proof,
+                assets={
+                    **proof.assets,
+                    "security-policy.publication.json": dataclasses.replace(
+                        proof.assets["security-policy.publication.json"],
+                        asset_id=proof.assets["security-policy.json"].asset_id,
+                    ),
+                },
+            ),
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence,
+                    jobs=(
+                        {**proof.original_evidence.jobs[0], "run_attempt": 2},
+                        *proof.original_evidence.jobs[1:],
+                    ),
+                ),
+            ),
             dataclasses.replace(proof, repository="other/repo"),
             dataclasses.replace(proof, release_id=999),
             dataclasses.replace(
@@ -1285,6 +1320,34 @@ class TestStage04S1WireAcceptanceAndToolAdmission:
                 )
             assert not state.exists()
 
+        # Existing accepted state bytes must remain unchanged when a contradictory proof is rejected.
+        existing_state = tmp_path / "existing-state.json"
+        prior_doc = policy_document(revision=6)
+        prior_raw = policy_bytes(prior_doc)
+        prior_pub = policy.publish(prior_raw, manifest, now=NOW)
+        policy.receive(
+            prior_raw,
+            prior_pub,
+            manifest,
+            anchor(),
+            existing_state,
+            now=NOW,
+            bootstrap=True,
+            api=PolicyAPI(prior_raw, prior_pub, manifest),
+        )
+        prior_bytes = existing_state.read_bytes()
+        for mutated in contradictions[:6]:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    envelope,
+                    mutated,
+                    anchor(),
+                    existing_state,
+                    now=NOW,
+                )
+            assert existing_state.read_bytes() == prior_bytes
+
         # Contradictory proof returned by a custom published_reader is also refused via receive().
         with pytest.raises(policy.PolicyError, match="publication_untrusted"):
             policy.receive(
@@ -1292,10 +1355,9 @@ class TestStage04S1WireAcceptanceAndToolAdmission:
                 envelope,
                 manifest,
                 anchor(),
-                state,
+                existing_state,
                 now=NOW,
-                bootstrap=True,
                 api=api,
                 published_reader=lambda *a, **kw: contradictions[0],
             )
-        assert not state.exists()
+        assert existing_state.read_bytes() == prior_bytes

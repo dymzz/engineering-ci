@@ -3086,3 +3086,488 @@ def test_stage04_candidate_sha_binding_enforces_plan_head_and_blocks_self_auth(
     )
     assert ok_report["status"] == "passed", ok_report
     assert any("-format" in c for c in ok_runner.calls)
+
+
+def _write_runnable_actionlint_script(
+    path: Path, *, scan_exit: int = 0, scan_stdout: str = "[]"
+) -> bytes:
+    import sys
+
+    if sys.platform == "win32":
+        content = (
+            "@echo off\r\n"
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            f"echo {scan_stdout}\r\n"
+            f"exit /b {scan_exit}\r\n"
+        ).encode("ascii")
+    else:
+        content = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            f"printf '%s\\n' '{scan_stdout}'\n"
+            f"exit {scan_exit}\n"
+        ).encode("ascii")
+    path.write_bytes(content)
+    if sys.platform != "win32":
+        path.chmod(0o755)
+    return content
+
+
+def _write_runnable_shellcheck_script(path: Path, *, version_exit: int = 0) -> bytes:
+    import sys
+
+    if sys.platform == "win32":
+        content = (
+            "@echo off\r\n"
+            'if "%~1"=="--version" (\r\n'
+            f"  echo version: {workflow_analysis.SHELLCHECK_VERSION}\r\n"
+            f"  exit /b {version_exit}\r\n"
+            ")\r\n"
+            'echo {"comments":[]}\r\n'
+            "exit /b 0\r\n"
+        ).encode("ascii")
+    else:
+        content = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            f'  printf "version: %s\\n" "{workflow_analysis.SHELLCHECK_VERSION}"\n'
+            f"  exit {version_exit}\n"
+            "fi\n"
+            "printf '{\"comments\":[]}\\n'\n"
+            "exit 0\n"
+        ).encode("ascii")
+    path.write_bytes(content)
+    if sys.platform != "win32":
+        path.chmod(0o755)
+    return content
+
+
+def test_stage04_protected_default_verifies_bound_executable_without_flag(tmp_path):
+    import sys
+
+    from engineering_ci import tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+
+    exe_path = tmp_path / (
+        "actionlint-slot.cmd" if sys.platform == "win32" else "actionlint-slot"
+    )
+    bytes_a = _write_runnable_actionlint_script(exe_path, scan_exit=0, scan_stdout="[]")
+    sha_a = hashlib.sha256(bytes_a).hexdigest()
+    bytes_b = _write_runnable_actionlint_script(exe_path, scan_exit=6, scan_stdout="[]")
+    sha_b = hashlib.sha256(bytes_b).hexdigest()
+    assert sha_a != sha_b
+
+    asset_a = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/actionlint-a",
+            artifact_sha256=sha_a,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(exe_path),
+        executable_sha256=sha_a,
+    )
+    asset_b = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/actionlint-b",
+            artifact_sha256=sha_b,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(exe_path),
+        executable_sha256=sha_b,
+    )
+
+    # Policy allows ONLY program A (pinned by digest=sha_a).
+    adm_only_a = _write_policy_state(
+        tmp_path / "policy-a",
+        [
+            {
+                "rule_id": "allow-a",
+                "effect": "allow",
+                "reason": "allow A only",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sha_a,
+                },
+            }
+        ],
+        now=now,
+    )
+
+    # 1. Disk currently holds B; caller supplies A's metadata and OMITS verify_executable -> blocked, 0 calls!
+    r1 = _CountingRunner()
+    c1 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r1,
+        policy_admission={**adm_only_a, "assets": {"actionlint": asset_a}},
+    )
+    assert c1["status"] == "not_executed"
+    assert c1["reason"] == "executable_digest_mismatch"
+    assert not [c for c in r1.calls if c and c[0] == str(exe_path)]
+
+    # 2. Same with explicit verify_executable=True -> blocked, 0 calls.
+    r2 = _CountingRunner()
+    c2 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r2,
+        policy_admission={
+            **adm_only_a,
+            "assets": {"actionlint": asset_a},
+            "verify_executable": True,
+        },
+    )
+    assert c2["status"] == "not_executed"
+    assert c2["reason"] == "executable_digest_mismatch"
+    assert not [c for c in r2.calls if c and c[0] == str(exe_path)]
+
+    # 3. Caller supplies B's metadata with disk B -> no_matching_rule, 0 calls.
+    r3 = _CountingRunner()
+    c3 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r3,
+        policy_admission={**adm_only_a, "assets": {"actionlint": asset_b}},
+    )
+    assert c3["status"] == "not_executed"
+    assert c3["reason"] == "no_matching_rule"
+    assert not [c for c in r3.calls if c and c[0] == str(exe_path)]
+
+    # 4. Restore A on disk with A's metadata (verify_executable omitted) -> runs 2 calls and passes.
+    exe_path.write_bytes(bytes_a)
+    r4 = _CountingRunner()
+    c4 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r4,
+        policy_admission={**adm_only_a, "assets": {"actionlint": asset_a}},
+    )
+    assert c4["status"] == "passed", c4
+    assert len([c for c in r4.calls if c and c[0] == str(exe_path)]) == 2
+
+
+def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
+    import sys
+
+    from engineering_ci import tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint", "shellcheck"),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+        shells={"scripts/ok.sh": "#!/bin/sh\necho ok\n"},
+    )
+    plan_doc, _ = _build_plan_and_expected(
+        repo, [".github/workflows/ci.yml", "scripts/ok.sh"]
+    )
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+    sc_item = next(c for c in plan_doc["check_scope"] if c["name"] == "shellcheck")
+
+    al_slot = tmp_path / (
+        "actionlint-cache.cmd" if sys.platform == "win32" else "actionlint-cache"
+    )
+    al_bytes_a = _write_runnable_actionlint_script(
+        al_slot, scan_exit=0, scan_stdout="[]"
+    )
+    al_sha_a = hashlib.sha256(al_bytes_a).hexdigest()
+    al_bytes_b = _write_runnable_actionlint_script(
+        al_slot, scan_exit=6, scan_stdout="[]"
+    )
+    al_sha_b = hashlib.sha256(al_bytes_b).hexdigest()
+
+    sc_slot = tmp_path / (
+        "shellcheck-cache.cmd" if sys.platform == "win32" else "shellcheck-cache"
+    )
+    sc_bytes_a = _write_runnable_shellcheck_script(sc_slot, version_exit=0)
+    sc_sha_a = hashlib.sha256(sc_bytes_a).hexdigest()
+    sc_bytes_b = _write_runnable_shellcheck_script(sc_slot, version_exit=2)
+    sc_sha_b = hashlib.sha256(sc_bytes_b).hexdigest()
+
+    def _mk_asset(tool, access, version, slot, sha):
+        return tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id=tool,
+                tool_id_source="eci_pinned_asset",
+                version=version,
+                platform="linux/amd64",
+                source=f"https://example.invalid/{tool}/{sha[:8]}",
+                artifact_sha256=sha,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id=access,
+                authority="eci_local_entry",
+                tool_id=tool,
+            ),
+            executable_path=str(slot),
+            executable_sha256=sha,
+        )
+
+    al_a = _mk_asset(
+        "actionlint",
+        "actionlint/check",
+        workflow_analysis.ACTIONLINT_VERSION,
+        al_slot,
+        al_sha_a,
+    )
+    al_b = _mk_asset(
+        "actionlint",
+        "actionlint/check",
+        workflow_analysis.ACTIONLINT_VERSION,
+        al_slot,
+        al_sha_b,
+    )
+    sc_a = _mk_asset(
+        "shellcheck",
+        "shellcheck/check",
+        workflow_analysis.SHELLCHECK_VERSION,
+        sc_slot,
+        sc_sha_a,
+    )
+    sc_b = _mk_asset(
+        "shellcheck",
+        "shellcheck/check",
+        workflow_analysis.SHELLCHECK_VERSION,
+        sc_slot,
+        sc_sha_b,
+    )
+
+    adm_both = _write_policy_state(
+        tmp_path / "policy-both",
+        [
+            {
+                "rule_id": "allow-al-a",
+                "effect": "allow",
+                "reason": "allow A",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": al_sha_a,
+                },
+            },
+            {
+                "rule_id": "allow-al-b",
+                "effect": "allow",
+                "reason": "allow B",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": al_sha_b,
+                },
+            },
+            {
+                "rule_id": "allow-sc-a",
+                "effect": "allow",
+                "reason": "allow SC A",
+                "asset": {
+                    "tool_id": "shellcheck",
+                    "access_id": "shellcheck/check",
+                    "version": workflow_analysis.SHELLCHECK_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sc_sha_a,
+                },
+            },
+            {
+                "rule_id": "allow-sc-b",
+                "effect": "allow",
+                "reason": "allow SC B",
+                "asset": {
+                    "tool_id": "shellcheck",
+                    "access_id": "shellcheck/check",
+                    "version": workflow_analysis.SHELLCHECK_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sc_sha_b,
+                },
+            },
+        ],
+        now=now,
+    )
+    adm_deny = _write_policy_state(
+        tmp_path / "policy-deny",
+        [
+            {
+                "rule_id": "deny-all",
+                "effect": "deny",
+                "reason": "revoked",
+                "asset": {"tool_id": "actionlint"},
+            }
+        ],
+        now=now,
+    )
+
+    shared_cache: dict = {}
+
+    # 1. A on empty cache -> 2 calls, passed / 0.
+    al_slot.write_bytes(al_bytes_a)
+    r_a1 = _CountingRunner()
+    res_a1 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_a1,
+        policy_admission={
+            **adm_both,
+            "assets": {"actionlint": al_a},
+            "verify_executable": True,
+        },
+        shared_cache=shared_cache,
+    )
+    assert res_a1["status"] == "passed"
+    assert len([c for c in r_a1.calls if c and c[0] == str(al_slot)]) == 2
+
+    # 2. Same verified A reuses A's cache -> 0 calls, passed / 0.
+    r_a2 = _CountingRunner()
+    res_a2 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_a2,
+        policy_admission={
+            **adm_both,
+            "assets": {"actionlint": al_a},
+            "verify_executable": True,
+        },
+        shared_cache=shared_cache,
+    )
+    assert res_a2["status"] == "passed"
+    assert not [c for c in r_a2.calls if c and c[0] == str(al_slot)]
+
+    # 3. Swap disk at SAME path to approved B with B's valid metadata -> cache MUST MISS, runs B (2 calls, failed / 6).
+    al_slot.write_bytes(al_bytes_b)
+    r_b = _CountingRunner()
+    res_b = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_b,
+        policy_admission={
+            **adm_both,
+            "assets": {"actionlint": al_b},
+            "verify_executable": True,
+        },
+        shared_cache=shared_cache,
+    )
+    assert res_b["status"] == "failed"
+    assert res_b["native_result"]["native_exit_code"] == 6
+    assert len([c for c in r_b.calls if c and c[0] == str(al_slot)]) == 2
+
+    # 4. Revoked policy with warm cache still denies before cache reuse -> 0 calls, not_executed.
+    r_revoked = _CountingRunner()
+    res_revoked = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_revoked,
+        policy_admission={
+            **adm_deny,
+            "assets": {"actionlint": al_b},
+            "verify_executable": True,
+        },
+        shared_cache=shared_cache,
+    )
+    assert res_revoked["status"] == "not_executed"
+    assert res_revoked["reason"] == "matched_deny"
+    assert not [c for c in r_revoked.calls if c and c[0] == str(al_slot)]
+
+    # 5. ShellCheck readiness cache also binds verified executable identity at the same path.
+    sc_cache: dict = {}
+    sc_slot.write_bytes(sc_bytes_a)
+    r_sc1 = _CountingRunner()
+    res_sc1 = execution.run_host_check(
+        plan_doc,
+        sc_item,
+        root=repo,
+        runner=r_sc1,
+        policy_admission={
+            **adm_both,
+            "assets": {"shellcheck": sc_a},
+            "verify_executable": True,
+        },
+        shared_cache=sc_cache,
+    )
+    assert res_sc1["status"] == "passed"
+    assert any("--version" in c for c in r_sc1.calls if c and c[0] == str(sc_slot))
+
+    # Same SC A reuses readiness cache (0 --version calls, only scan call).
+    r_sc2 = _CountingRunner()
+    res_sc2 = execution.run_host_check(
+        plan_doc,
+        sc_item,
+        root=repo,
+        runner=r_sc2,
+        policy_admission={
+            **adm_both,
+            "assets": {"shellcheck": sc_a},
+            "verify_executable": True,
+        },
+        shared_cache=sc_cache,
+    )
+    assert res_sc2["status"] == "passed"
+    assert not any("--version" in c for c in r_sc2.calls if c and c[0] == str(sc_slot))
+
+    # Swap SC at SAME path to approved SC B (whose --version fails exit 2) -> readiness cache MUST MISS!
+    sc_slot.write_bytes(sc_bytes_b)
+    r_sc3 = _CountingRunner()
+    res_sc3 = execution.run_host_check(
+        plan_doc,
+        sc_item,
+        root=repo,
+        runner=r_sc3,
+        policy_admission={
+            **adm_both,
+            "assets": {"shellcheck": sc_b},
+            "verify_executable": True,
+        },
+        shared_cache=sc_cache,
+    )
+    assert res_sc3["status"] == "not_executed"
+    assert res_sc3["reason"] == "shellcheck_unprepared"
+    assert any("--version" in c for c in r_sc3.calls if c and c[0] == str(sc_slot))

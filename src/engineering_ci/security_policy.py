@@ -1300,6 +1300,89 @@ def _verify_published_release_proof(
     ):
         raise PolicyError("publication_untrusted")
 
+    if published_release.manifest_raw_sha256 != original.raw_sha256:
+        raise PolicyError("publication_untrusted")
+    if published_release.manifest_raw_sha256 is not None and (
+        not isinstance(published_release.manifest_raw_sha256, str)
+        or not HEX64.fullmatch(published_release.manifest_raw_sha256)
+    ):
+        raise PolicyError("publication_untrusted")
+
+    if not isinstance(original.jobs, tuple) or not original.jobs:
+        raise PolicyError("publication_untrusted")
+    seen_job_ids: set[int] = set()
+    for job in original.jobs:
+        if not isinstance(job, Mapping):
+            raise PolicyError("publication_untrusted")
+        job_id = job.get("id")
+        if (
+            type(job_id) is not int
+            or job_id <= 0
+            or job_id in seen_job_ids
+            or type(job.get("run_id")) is not int
+            or job.get("run_id") != expected_run_id
+            or type(job.get("run_attempt")) is not int
+            or job.get("run_attempt") != expected_attempt
+            or job.get("head_sha") != expected_sha
+        ):
+            raise PolicyError("publication_untrusted")
+        seen_job_ids.add(job_id)
+    for check_key, source in release_manifest.CHECKS.items():
+        if (
+            release_manifest.check_record(original.jobs, *source)
+            != expected_manifest["checks"][check_key]
+        ):
+            raise PolicyError("publication_untrusted")
+
+    expected_manifest_artifacts = expected_manifest["artifacts"]
+    if not isinstance(original.artifacts, tuple) or len(original.artifacts) != len(
+        expected_manifest_artifacts
+    ):
+        raise PolicyError("publication_untrusted")
+    expected_art_by_name = {item["name"]: item for item in expected_manifest_artifacts}
+    seen_orig_art_names: set[str] = set()
+    seen_orig_art_ids: set[int] = set()
+    for art in original.artifacts:
+        if not isinstance(art, Mapping):
+            raise PolicyError("publication_untrusted")
+        art_name = art.get("name")
+        art_id = art.get("id")
+        if (
+            not isinstance(art_name, str)
+            or art_name in seen_orig_art_names
+            or art_name not in expected_art_by_name
+            or type(art_id) is not int
+            or art_id <= 0
+            or art_id in seen_orig_art_ids
+        ):
+            raise PolicyError("publication_untrusted")
+        exp_art = expected_art_by_name[art_name]
+        if art_id != exp_art["id"] or art.get("url") != exp_art["url"]:
+            raise PolicyError("publication_untrusted")
+        if exp_art.get("digest") is not None and art.get("digest") != exp_art["digest"]:
+            raise PolicyError("publication_untrusted")
+        seen_orig_art_names.add(art_name)
+        seen_orig_art_ids.add(art_id)
+
+    if bool(original.artifact_digests_complete) != (
+        len(original.missing_artifact_digests) == 0
+    ):
+        raise PolicyError("publication_untrusted")
+
+    if not isinstance(published_release.assets, Mapping):
+        raise PolicyError("publication_untrusted")
+    seen_asset_ids: set[int] = set()
+    for key, item in published_release.assets.items():
+        if (
+            not isinstance(item, release_evidence.PublishedReleaseAsset)
+            or item.name != key
+            or type(item.asset_id) is not int
+            or item.asset_id <= 0
+            or item.asset_id in seen_asset_ids
+        ):
+            raise PolicyError("publication_untrusted")
+        seen_asset_ids.add(item.asset_id)
+
     expected_assets = {
         "security-policy.json": raw,
         "security-policy.publication.json": publication_bytes,
@@ -1310,7 +1393,9 @@ def _verify_published_release_proof(
             raise PolicyError("publication_untrusted")
         expected_sha_bytes = digest(expected_bytes)
         if (
-            asset.asset_id <= 0
+            asset.name != name
+            or type(asset.asset_id) is not int
+            or asset.asset_id <= 0
             or asset.state != "uploaded"
             or asset.size != len(expected_bytes)
             or asset.raw_bytes != expected_bytes
@@ -1734,9 +1819,13 @@ def evaluate_tool_admission(
                     decision, reason = "deny", "executable_path_mismatch"
                     executable_failed = True
 
-                if not executable_failed and (
-                    observed_executable_path is not None or verify_executable
-                ):
+                has_bound_executable = (
+                    exe_path is not None
+                    or expected_exe_sha is not None
+                    or observed_executable_path is not None
+                    or verify_executable
+                )
+                if not executable_failed and has_bound_executable:
                     target_path = (
                         Path(observed_executable_path)
                         if observed_executable_path is not None
