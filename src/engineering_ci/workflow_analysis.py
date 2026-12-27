@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import threading
 from pathlib import Path, PurePosixPath
@@ -22,6 +21,7 @@ from pathlib import Path, PurePosixPath
 from . import native_checks, source_inventory
 from ._io import ReadContract, observe_bytes
 from ._paths import observe_member
+from .evidence import process as evidence_process
 
 
 def repository_scan_package_sources() -> dict[str, Path]:
@@ -30,6 +30,8 @@ def repository_scan_package_sources() -> dict[str, Path]:
     return {
         "engineering_ci/_io.py": pkg_dir / "_io.py",
         "engineering_ci/_paths.py": pkg_dir / "_paths.py",
+        "engineering_ci/evidence/__init__.py": pkg_dir / "evidence" / "__init__.py",
+        "engineering_ci/evidence/process.py": pkg_dir / "evidence" / "process.py",
         "engineering_ci/git_source.py": pkg_dir / "git_source.py",
         "engineering_ci/native_checks.py": pkg_dir / "native_checks.py",
         "engineering_ci/source_inventory.py": pkg_dir / "source_inventory.py",
@@ -1158,31 +1160,22 @@ def findings_summary(report: dict) -> str:
 
 
 def default_run(argv: list[str], root: Path, data: str | None = None):
-    clean_env = {k: v for k, v in os.environ.items() if k != "SHELLCHECK_OPTS"}
-    try:
-        return subprocess.run(
-            [str(item) for item in argv],
-            cwd=root,
-            env=clean_env,
-            input=data,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        return subprocess.CompletedProcess(
-            argv, 127, "", f"Command not found: {argv[0]}"
-        )
+    outcome = evidence_process.invoke_native_process(
+        argv,
+        root,
+        data=data,
+        strip_env=("SHELLCHECK_OPTS",),
+        missing_message_prefix="Command not found",
+    )
+    assert outcome.completed is not None
+    return outcome.completed
 
 
 def _invoke(runner, argv: list[str], root: Path):
     fn = runner or default_run
-    try:
-        return fn(list(argv), root)
-    except TypeError:
-        return fn(list(argv), root, None)
+    return evidence_process.invoke_runner(
+        fn, list(argv), root, data=None, pass_data=False
+    )
 
 
 def _parse_version(text: str, expected: str) -> str | None:
@@ -1207,6 +1200,13 @@ def verify_tool_version(
         + "\n"
         + (getattr(completed, "stderr", "") or "")
     )
+    launch = getattr(completed, "launch_outcome", None)
+    if isinstance(launch, evidence_process.LaunchOutcome) and not launch.started:
+        return (
+            False,
+            None,
+            combined.strip() or (launch.spawn_error or "executable_missing"),
+        )
     if completed.returncode != 0:
         return False, None, combined.strip() or f"exit {completed.returncode}"
     observed = _parse_version(combined, expected_version)
@@ -1215,13 +1215,48 @@ def verify_tool_version(
     return True, observed, ""
 
 
+def _which_from_absolute_path(cmd: str) -> str | None:
+    """Resolve a bare command strictly from absolute PATH entries, never cwd."""
+    if not cmd or "/" in cmd or "\\" in cmd:
+        return None
+    raw_path = os.environ.get("PATH") or ""
+    dirs = [
+        entry.strip('"')
+        for entry in raw_path.split(os.pathsep)
+        if entry.strip('"') and Path(entry.strip('"')).is_absolute()
+    ]
+    if os.name == "nt":
+        pathext = [
+            ext.lower()
+            for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(
+                os.pathsep
+            )
+            if ext
+        ]
+        has_ext = Path(cmd).suffix.lower() in pathext
+        candidates = [cmd] if has_ext else [cmd, *(cmd + ext for ext in pathext)]
+        for directory in dirs:
+            for name in candidates:
+                full = os.path.join(directory, name)
+                if os.path.isfile(full):
+                    return os.path.abspath(full)
+        return None
+    for directory in dirs:
+        full = os.path.join(directory, cmd)
+        if os.path.isfile(full) and os.access(full, os.X_OK):
+            return os.path.abspath(full)
+    return None
+
+
 def _resolve_launch_executable(prefix: list[str]) -> str | None:
     if not prefix:
         return None
     head = str(prefix[0])
-    if Path(head).is_absolute() or "/" in head or "\\" in head:
-        return head
-    return shutil.which(head)
+    if Path(head).is_absolute():
+        return os.path.abspath(head)
+    if "/" in head or "\\" in head:
+        return None
+    return _which_from_absolute_path(head)
 
 
 def _call_admission(
@@ -1254,30 +1289,63 @@ def _call_admission(
 
 
 def _resolve_bound_prefix(
-    tool: str, admitted_executables: dict[str, str | None]
+    tool: str,
+    admitted_executables: dict[str, str | None],
+    *,
+    protected: bool = False,
 ) -> tuple[list[str], str, str | None, str]:
-    """Resolve actual launch argv/executable honoring admitted executable_path bindings."""
+    """Resolve actual launch argv/executable honoring admitted absolute executable paths."""
     if tool in ("actionlint", "shellcheck", "zizmor"):
         bound = admitted_executables.get(tool)
         if bound:
-            return [bound], bound, bound, ""
+            abs_bound = os.path.abspath(bound) if Path(bound).is_absolute() else None
+            if abs_bound is not None:
+                return [abs_bound], abs_bound, abs_bound, ""
+            return [bound], bound, None, ""
         prefix, label = _resolve_tool_prefix(tool)
-        return prefix, label, _resolve_launch_executable(prefix), ""
+        launch_exe = _resolve_launch_executable(prefix)
+        if protected and launch_exe is not None:
+            return [launch_exe, *prefix[1:]], label, launch_exe, ""
+        return prefix, label, launch_exe, ""
     if tool == "actionlint+shellcheck":
         bound_al = admitted_executables.get("actionlint")
         bound_sc = admitted_executables.get("shellcheck")
+        abs_al = (
+            os.path.abspath(bound_al)
+            if bound_al and Path(bound_al).is_absolute()
+            else None
+        )
+        abs_sc = (
+            os.path.abspath(bound_sc)
+            if bound_sc and Path(bound_sc).is_absolute()
+            else None
+        )
         if bound_al:
-            return [bound_al], bound_al, bound_al, bound_sc or ""
+            if abs_al is not None:
+                return [abs_al], abs_al, abs_al, abs_sc or ""
+            return [bound_al], bound_al, None, abs_sc or ""
         if bound_sc:
             prefix, label = _resolve_tool_prefix("actionlint")
+            launch_exe = _resolve_launch_executable(prefix)
+            resolved_prefix = (
+                [launch_exe, *prefix[1:]]
+                if protected and launch_exe is not None
+                else prefix
+            )
             return (
-                prefix,
+                resolved_prefix,
                 f"{label}+shellcheck",
-                _resolve_launch_executable(prefix),
-                bound_sc,
+                launch_exe,
+                abs_sc or "",
             )
         prefix, label = _resolve_tool_prefix("actionlint+shellcheck")
-        return prefix, label, _resolve_launch_executable(prefix), ""
+        launch_exe = _resolve_launch_executable(prefix)
+        resolved_prefix = (
+            [launch_exe, *prefix[1:]]
+            if protected and launch_exe is not None
+            else prefix
+        )
+        return resolved_prefix, label, launch_exe, ""
     raise ValueError(f"Unsupported tool: {tool}")
 
 
@@ -1914,6 +1982,12 @@ def run_workflow_script_suite(
                     locations[staged.as_posix()] = source["path"]
                     argv.append(relative)
                 completed = _invoke(runner, [*prefix, *argv], root)
+                launch = getattr(completed, "launch_outcome", None)
+                if (
+                    isinstance(launch, evidence_process.LaunchOutcome)
+                    and not launch.started
+                ):
+                    return None, launch.spawn_error or "executable_missing", {}
                 staged_current = all(
                     _file_sha256(staged_root / source["path"]) == source["sha256"]
                     for source in sources
@@ -1970,6 +2044,22 @@ def run_workflow_script_suite(
         decisions: dict[str, dict] = {}
         first_denied = None
         for tool_name, access_id, version in requirements:
+            if launch_executables is not None:
+                req_launch = launch_executables.get(tool_name)
+                if (
+                    req_launch is None
+                    or not isinstance(req_launch, str)
+                    or not Path(req_launch).is_absolute()
+                ):
+                    decision = {
+                        "decision": "deny",
+                        "allowed": False,
+                        "reason": "executable_path_unresolved",
+                    }
+                    decisions[tool_name] = decision
+                    if first_denied is None:
+                        first_denied = decision
+                    continue
             decision = _call_admission(
                 admission_fn,
                 tool_name,
@@ -1987,12 +2077,22 @@ def run_workflow_script_suite(
                     launch_argvs.get(tool_name) if launch_argvs is not None else None
                 ),
             )
-            decisions[tool_name] = decision
             if decision.get("allowed"):
                 exe_path = decision.get("executable_path")
-                if isinstance(exe_path, str) and exe_path:
-                    admitted_executables[tool_name] = exe_path
-            elif first_denied is None:
+                if exe_path is not None:
+                    if (
+                        not isinstance(exe_path, str)
+                        or not Path(exe_path).is_absolute()
+                    ):
+                        decision = {
+                            "decision": "deny",
+                            "allowed": False,
+                            "reason": "executable_path_not_absolute",
+                        }
+                    else:
+                        admitted_executables[tool_name] = os.path.abspath(exe_path)
+            decisions[tool_name] = decision
+            if not decision.get("allowed") and first_denied is None:
                 first_denied = decision
         if first_denied is None:
             return None, decisions
@@ -2076,7 +2176,7 @@ def run_workflow_script_suite(
             isinstance(exe_sha, str)
             and _is_hex64(exe_sha)
             and isinstance(exe_path, str)
-            and exe_path
+            and Path(exe_path).is_absolute()
         ):
             return (os.path.abspath(exe_path), exe_sha)
         return None
@@ -2085,7 +2185,7 @@ def run_workflow_script_suite(
         check_name: str = "shellcheck",
     ) -> tuple[bool, str | None, str, dict | None]:
         sc_prefix, _, sc_launch_exe, _ = _resolve_bound_prefix(
-            "shellcheck", admitted_executables
+            "shellcheck", admitted_executables, protected=admission_fn is not None
         )
         blocked_sc, sc_decisions = admit_tools(
             check_name,
@@ -2177,6 +2277,7 @@ def run_workflow_script_suite(
             pre_prefix, _, pre_al_exe, pre_sc_arg = _resolve_bound_prefix(
                 "actionlint+shellcheck" if effective_want_inline else "actionlint",
                 admitted_executables,
+                protected=True,
             )
             pre_reqs: tuple[tuple[str, str, str], ...] = (
                 (
@@ -2238,6 +2339,7 @@ def run_workflow_script_suite(
             prefix, exe_label, launch_exe, sc_exe_arg = _resolve_bound_prefix(
                 "actionlint+shellcheck" if use_shellcheck else "actionlint",
                 admitted_executables,
+                protected=admission_fn is not None,
             )
             launch_reqs: tuple[tuple[str, str, str], ...] = (
                 (
@@ -2781,7 +2883,9 @@ def run_workflow_script_suite(
                 }
             if sc_ok and sc_blocked is None:
                 sc_prefix, standalone_exe, sc_launch_exe, _ = _resolve_bound_prefix(
-                    "shellcheck", admitted_executables
+                    "shellcheck",
+                    admitted_executables,
+                    protected=admission_fn is not None,
                 )
                 blocked_sc_scan, _ = admit_tools(
                     "shellcheck",
@@ -2885,7 +2989,7 @@ def run_workflow_script_suite(
             }
         else:
             zz_prefix, zz_exe, zz_launch_exe, _ = _resolve_bound_prefix(
-                "zizmor", admitted_executables
+                "zizmor", admitted_executables, protected=admission_fn is not None
             )
             zz_completed = None
             zz_problem = None

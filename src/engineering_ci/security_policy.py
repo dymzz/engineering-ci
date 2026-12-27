@@ -1252,7 +1252,17 @@ def _verify_published_release_proof(
     expected_url = expected_release["release_url"]
     expected_run_id = expected_workflow["run_id"]
     expected_attempt = expected_workflow["run_attempt"]
-    expected_canonical_sha = digest(release_manifest.encode(expected_manifest))
+    try:
+        revalidated = release_manifest.validate_manifest_versioned(
+            expected_manifest,
+            expected_repo,
+            expected_tag,
+            expected_sha,
+            published=True,
+        )
+    except (ValueError, TypeError):
+        raise PolicyError("publication_untrusted") from None
+    expected_canonical_sha = revalidated.canonical_sha256
 
     candidate_sha = _validate_candidate_sha(current_candidate_sha)
     if candidate_sha is not None and (
@@ -1276,16 +1286,53 @@ def _verify_published_release_proof(
         raise PolicyError("publication_untrusted")
 
     version_meta = published_release.version_metadata
+    if not isinstance(
+        version_meta, release_evidence.release_version.VersionMetadataSnapshot
+    ):
+        raise PolicyError("publication_untrusted")
     if (
-        version_meta is None
-        or not bool(getattr(version_meta, "consistent", False))
-        or getattr(version_meta, "version", None) != expected_version
+        type(version_meta.consistent) is not bool
+        or version_meta.consistent is not True
+        or version_meta.version != expected_version
+        or version_meta.root_project_name != "engineering-ci"
+    ):
+        raise PolicyError("publication_untrusted")
+    if version_meta.layout == "current_split_module":
+        if version_meta.module_project_name != "engineering-ci-module":
+            raise PolicyError("publication_untrusted")
+        expected_entry_keys = {
+            "./pyproject.toml",
+            "./uv.lock",
+            ".dagger/pyproject.toml",
+            ".dagger/uv.lock",
+            ".dagger/uv.lock:engineering-ci",
+        }
+    elif version_meta.layout == "historical_same_name_module":
+        if version_meta.module_project_name != "engineering-ci":
+            raise PolicyError("publication_untrusted")
+        expected_entry_keys = {
+            "./pyproject.toml",
+            "./uv.lock",
+            ".dagger/pyproject.toml",
+            ".dagger/uv.lock",
+        }
+    else:
+        raise PolicyError("publication_untrusted")
+    if (
+        not isinstance(version_meta.entries, Mapping)
+        or set(version_meta.entries) != expected_entry_keys
+        or any(
+            not isinstance(val, str) or val != expected_version
+            for val in version_meta.entries.values()
+        )
     ):
         raise PolicyError("publication_untrusted")
 
     original = published_release.original_evidence
     if (
         not isinstance(original, release_evidence.OriginalReleaseEvidence)
+        or type(original.schema_version) is not int
+        or original.schema_version != revalidated.schema_version
         or original.verification_mode != "publication"
         or original.mode != "publication"
         or original.repository != expected_repo
@@ -1364,8 +1411,13 @@ def _verify_published_release_proof(
         seen_orig_art_names.add(art_name)
         seen_orig_art_ids.add(art_id)
 
-    if bool(original.artifact_digests_complete) != (
-        len(original.missing_artifact_digests) == 0
+    if (
+        type(original.artifact_digests_complete) is not bool
+        or original.artifact_digests_complete
+        is not revalidated.artifact_digests_complete
+        or not isinstance(original.missing_artifact_digests, tuple)
+        or any(not isinstance(name, str) for name in original.missing_artifact_digests)
+        or original.missing_artifact_digests != revalidated.missing_artifact_digests
     ):
         raise PolicyError("publication_untrusted")
 
@@ -1659,6 +1711,35 @@ def _evaluate_rules_single_pass(
     return "unknown", "no_matching_rule", None
 
 
+def _resolve_trusted_executable_path(
+    raw_path: str | Path, *, base_dir: str | Path | None = None
+) -> tuple[str | None, str | None]:
+    """Resolve an executable path once to a single absolute path without trusting cwd."""
+    text = str(raw_path)
+    if not text or any(ch in text for ch in "\0\r\n"):
+        return None, "executable_path_invalid"
+    candidate = Path(text)
+    if candidate.is_absolute():
+        return os.path.abspath(text), None
+    if base_dir is None:
+        return None, "executable_path_not_absolute"
+    base_text = str(base_dir)
+    if not base_text or any(ch in base_text for ch in "\0\r\n"):
+        return None, "executable_base_dir_invalid"
+    base_path = Path(base_text)
+    if not base_path.is_absolute():
+        return None, "executable_base_dir_not_absolute"
+    abs_base = os.path.abspath(base_text)
+    abs_target = os.path.abspath(os.path.join(abs_base, text))
+    try:
+        common = os.path.commonpath([abs_base, abs_target])
+    except ValueError:
+        return None, "executable_path_outside_base"
+    if common != abs_base or abs_target == abs_base:
+        return None, "executable_path_outside_base"
+    return abs_target, None
+
+
 def evaluate_tool_admission(
     snapshot: Mapping[str, Any],
     asset: tool_assets.PreparedToolAsset | Mapping[str, Any],
@@ -1673,6 +1754,7 @@ def evaluate_tool_admission(
     observed_platform: Mapping[str, str] | str | None = None,
     verify_executable: bool = False,
     current_candidate_sha: str | None = None,
+    executable_base_dir: str | Path | None = None,
 ) -> ToolAdmissionDecision:
     """Evaluate protected tool admission bound to persistent state and actual asset.
 
@@ -1810,34 +1892,55 @@ def evaluate_tool_admission(
                         raise PolicyError("asset_invalid")
                     observed_sha = observed_executable_sha256
 
+                resolved_exe_path: str | None = None
+                if exe_path is not None:
+                    resolved_exe_path, path_err = _resolve_trusted_executable_path(
+                        exe_path, base_dir=executable_base_dir
+                    )
+                    if path_err is not None:
+                        decision, reason = "deny", path_err
+                        executable_failed = True
+                        exe_path = None
+                    else:
+                        exe_path = resolved_exe_path
+
+                resolved_obs_path: str | None = None
+                if not executable_failed and observed_executable_path is not None:
+                    resolved_obs_path, obs_err = _resolve_trusted_executable_path(
+                        observed_executable_path, base_dir=executable_base_dir
+                    )
+                    if obs_err is not None:
+                        decision, reason = "deny", obs_err
+                        executable_failed = True
+
                 if (
-                    observed_executable_path is not None
-                    and exe_path is not None
-                    and os.path.abspath(str(observed_executable_path))
-                    != os.path.abspath(exe_path)
+                    not executable_failed
+                    and resolved_obs_path is not None
+                    and resolved_exe_path is not None
+                    and resolved_obs_path != resolved_exe_path
                 ):
                     decision, reason = "deny", "executable_path_mismatch"
                     executable_failed = True
 
                 has_bound_executable = (
-                    exe_path is not None
+                    resolved_exe_path is not None
                     or expected_exe_sha is not None
-                    or observed_executable_path is not None
+                    or resolved_obs_path is not None
                     or verify_executable
                 )
                 if not executable_failed and has_bound_executable:
-                    target_path = (
-                        Path(observed_executable_path)
-                        if observed_executable_path is not None
-                        else (Path(exe_path) if exe_path is not None else None)
+                    final_exe_path = (
+                        resolved_obs_path
+                        if resolved_obs_path is not None
+                        else resolved_exe_path
                     )
-                    if target_path is None:
+                    if final_exe_path is None:
                         decision, reason = "unknown", "executable_path_missing"
                         executable_failed = True
                     else:
-                        exe_path = str(target_path)
+                        exe_path = final_exe_path
                         observed_file = observe_bytes(
-                            target_path,
+                            Path(final_exe_path),
                             ReadContract(follow_symlinks=False, include_bytes=False),
                         )
                         if (

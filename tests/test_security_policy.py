@@ -1361,3 +1361,188 @@ class TestStage04S1WireAcceptanceAndToolAdmission:
                 published_reader=lambda *a, **kw: contradictions[0],
             )
         assert existing_state.read_bytes() == prior_bytes
+
+    def test_receive_verified_policy_rejects_manifest_digest_completeness_schema_and_version_contradictions(
+        self, tmp_path
+    ):
+        import dataclasses
+
+        from engineering_ci.release import evidence as release_evidence
+
+        def _seed_rev6(state_file: Path, manifest_doc: dict) -> bytes:
+            prior_doc = policy_document(revision=6)
+            prior_raw = policy_bytes(prior_doc)
+            prior_pub = policy.publish(prior_raw, manifest_doc, now=NOW)
+            policy.receive(
+                prior_raw,
+                prior_pub,
+                manifest_doc,
+                anchor(),
+                state_file,
+                now=NOW,
+                bootstrap=True,
+                api=PolicyAPI(prior_raw, prior_pub, manifest_doc),
+            )
+            return state_file.read_bytes()
+
+        # Part 1: historical v1 Manifest legally missing `core-tests` artifact digest.
+        raw = policy_bytes()
+        missing_manifest = published_manifest()
+        for item in missing_manifest["artifacts"]:
+            if item["name"] == "core-tests":
+                item["digest"] = None
+        missing_env = policy.publish(raw, missing_manifest, now=NOW)
+        missing_api = PolicyAPI(raw, missing_env, missing_manifest)
+        proof_missing = release_evidence.read_published_release(
+            missing_api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof_missing is not None and proof_missing.original_evidence is not None
+        assert proof_missing.original_evidence.artifact_digests_complete is False
+        assert proof_missing.original_evidence.missing_artifact_digests == (
+            "core-tests",
+        )
+
+        # Contradictory missing-digest claims must fail closed without mutating rev 6 state.
+        state_missing = tmp_path / "state-missing.json"
+        prior_missing_bytes = _seed_rev6(state_missing, missing_manifest)
+        missing_contradictions = [
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=True,
+                    missing_artifact_digests=(),
+                ),
+            ),
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=False,
+                    missing_artifact_digests=("dependency-security",),
+                ),
+            ),
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=True,
+                    missing_artifact_digests=("core-tests",),
+                ),
+            ),
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=0,  # type: ignore[arg-type]
+                ),
+            ),
+        ]
+        for mutated in missing_contradictions:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    missing_env,
+                    mutated,
+                    anchor(),
+                    state_missing,
+                    now=NOW,
+                )
+            assert state_missing.read_bytes() == prior_missing_bytes
+
+        # Accurate historical proof naming `core-tests` advances 6 -> 7 cleanly.
+        accepted_missing = policy.receive_verified_policy(
+            raw,
+            missing_env,
+            proof_missing,
+            anchor(),
+            state_missing,
+            now=NOW,
+        )
+        assert accepted_missing["policy"]["revision"] == 7
+
+        # Part 2: complete v1 Manifest rejects nested schema_version and version_metadata contradictions.
+        full_manifest = published_manifest()
+        full_env = policy.publish(raw, full_manifest, now=NOW)
+        full_api = PolicyAPI(raw, full_env, full_manifest)
+        proof_full = release_evidence.read_published_release(
+            full_api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof_full is not None and proof_full.original_evidence is not None
+        state_full = tmp_path / "state-full.json"
+        prior_full_bytes = _seed_rev6(state_full, full_manifest)
+
+        bad_lock_entries = dict(proof_full.version_metadata.entries)
+        bad_lock_entries["./uv.lock"] = "9.9.9"
+        bad_dagger_entries = dict(proof_full.version_metadata.entries)
+        bad_dagger_entries[".dagger/uv.lock:engineering-ci"] = "9.9.9"
+        incomplete_entries = dict(proof_full.version_metadata.entries)
+        incomplete_entries.pop("./uv.lock")
+
+        full_contradictions = [
+            dataclasses.replace(
+                proof_full,
+                original_evidence=dataclasses.replace(
+                    proof_full.original_evidence, schema_version=2
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                original_evidence=dataclasses.replace(
+                    proof_full.original_evidence,
+                    schema_version=True,  # type: ignore[arg-type]
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata, entries=bad_lock_entries
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata, entries=bad_dagger_entries
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata, entries=incomplete_entries
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata,
+                    consistent=1,  # type: ignore[arg-type]
+                ),
+            ),
+        ]
+        for mutated in full_contradictions:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    full_env,
+                    mutated,
+                    anchor(),
+                    state_full,
+                    now=NOW,
+                )
+            assert state_full.read_bytes() == prior_full_bytes

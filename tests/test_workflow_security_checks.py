@@ -3571,3 +3571,217 @@ def test_stage04_shared_cache_binds_verified_executable_identity(tmp_path):
     assert res_sc3["status"] == "not_executed"
     assert res_sc3["reason"] == "shellcheck_unprepared"
     assert any("--version" in c for c in r_sc3.calls if c and c[0] == str(sc_slot))
+
+
+def test_stage04_launch_binding_rejects_relative_and_bare_paths_across_different_cwds(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    from engineering_ci import tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    caller_dir = tmp_path / "caller"
+    caller_dir.mkdir()
+    repo, _ = _init_repo(
+        tmp_path / "project",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    assert caller_dir.resolve() != repo.resolve()
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+
+    tool_name = "same-tool.cmd" if sys.platform == "win32" else "same-tool"
+    b_marker = tmp_path / "unapproved_b_executed.flag"
+    a_path = caller_dir / tool_name
+    b_path = repo / tool_name
+
+    bytes_a = _write_runnable_actionlint_script(a_path, scan_exit=0, scan_stdout="[]")
+    sha_a = hashlib.sha256(bytes_a).hexdigest()
+
+    # Program B (in repo root with identical filename) records a sentinel if ever launched.
+    if sys.platform == "win32":
+        b_content = (
+            "@echo off\r\n"
+            f'echo B_RAN>>"{b_marker}"\r\n'
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "echo []\r\n"
+            "exit /b 6\r\n"
+        ).encode("ascii")
+    else:
+        b_content = (
+            "#!/bin/sh\n"
+            f'printf "B_RAN\\n" >> "{b_marker}"\n'
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            "printf '[]\\n'\n"
+            "exit 6\n"
+        ).encode("ascii")
+    b_path.write_bytes(b_content)
+    if sys.platform != "win32":
+        b_path.chmod(0o755)
+
+    def _asset_for(exe_text: str) -> tool_assets.PreparedToolAsset:
+        return tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id="actionlint",
+                tool_id_source="eci_pinned_asset",
+                version=workflow_analysis.ACTIONLINT_VERSION,
+                platform="linux/amd64",
+                source="https://example.invalid/actionlint-a",
+                artifact_sha256=sha_a,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id="actionlint/check",
+                authority="eci_local_entry",
+                tool_id="actionlint",
+            ),
+            executable_path=exe_text,
+            executable_sha256=sha_a,
+        )
+
+    adm_only_a = _write_policy_state(
+        tmp_path / "policy-cwd",
+        [
+            {
+                "rule_id": "allow-a-only",
+                "effect": "allow",
+                "reason": "allow A only",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sha_a,
+                },
+            }
+        ],
+        now=now,
+    )
+
+    monkeypatch.chdir(caller_dir)
+
+    # 1. Absolute path to approved A in caller_dir runs A twice and passes (both default & explicit verify).
+    for verify_opt in ({}, {"verify_executable": True}):
+        r_a = _CountingRunner()
+        res_a = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r_a,
+            policy_admission={
+                **adm_only_a,
+                **verify_opt,
+                "assets": {"actionlint": _asset_for(str(a_path))},
+            },
+        )
+        assert res_a["status"] == "passed", res_a
+        assert len([c for c in r_a.calls if c and c[0] == str(a_path.resolve())]) == 2
+        assert not b_marker.exists()
+
+    # 2. Absolute path to unapproved B in repo fails closed before launch (0 calls to B).
+    for verify_opt in ({}, {"verify_executable": True}):
+        r_b = _CountingRunner()
+        res_b = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r_b,
+            policy_admission={
+                **adm_only_a,
+                **verify_opt,
+                "assets": {"actionlint": _asset_for(str(b_path))},
+            },
+        )
+        assert res_b["status"] == "not_executed"
+        assert res_b["reason"] == "executable_digest_mismatch"
+        assert not [c for c in r_b.calls if c and tool_name in c[0]]
+        assert not b_marker.exists()
+
+    # 3. Relative path (./same-tool) and bare filename (same-tool) without explicit trusted base
+    #    MUST be rejected BEFORE launch (using BOTH CountingRunner and native default_run runner=None).
+    for rel_input in (f"./{tool_name}", tool_name):
+        for verify_opt in ({}, {"verify_executable": True}):
+            for runner_arg in (_CountingRunner(), None):
+                res_rel = execution.run_host_check(
+                    plan_doc,
+                    al_item,
+                    root=repo,
+                    runner=runner_arg,
+                    policy_admission={
+                        **adm_only_a,
+                        **verify_opt,
+                        "assets": {"actionlint": _asset_for(rel_input)},
+                    },
+                )
+                assert res_rel["status"] == "not_executed", (rel_input, verify_opt)
+                assert res_rel["reason"] == "executable_path_not_absolute", rel_input
+                if isinstance(runner_arg, _CountingRunner):
+                    assert not [c for c in runner_arg.calls if c and tool_name in c[0]]
+                assert not b_marker.exists()
+
+    # 4. Relative path and bare filename WITH explicit trusted executable_base_dir=caller_dir
+    #    resolve ONCE to absolute A, pass absolute A to argv[0] & cache, and NEVER run B.
+    shared_cache: dict = {}
+    for idx, rel_input in enumerate((f"./{tool_name}", tool_name)):
+        r_trusted = _CountingRunner()
+        res_trusted = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r_trusted,
+            policy_admission={
+                **adm_only_a,
+                "executable_base_dir": str(caller_dir),
+                "assets": {"actionlint": _asset_for(rel_input)},
+            },
+            shared_cache=shared_cache,
+        )
+        assert res_trusted["status"] == "passed", res_trusted
+        if idx == 0:
+            tool_calls = [c for c in r_trusted.calls if c and tool_name in c[0]]
+            assert len(tool_calls) == 2
+            assert all(c[0] == str(a_path.resolve()) for c in tool_calls)
+        else:
+            assert not [c for c in r_trusted.calls if c and tool_name in c[0]]
+        assert not b_marker.exists()
+
+    # 5. Native default runner (runner=None) with explicit trusted base also executes A cleanly and never B.
+    res_native = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=None,
+        policy_admission={
+            **adm_only_a,
+            "executable_base_dir": str(caller_dir),
+            "assets": {"actionlint": _asset_for(tool_name)},
+        },
+    )
+    assert res_native["status"] == "passed", res_native
+    assert not b_marker.exists()
+
+    # 6. Path traversal escaping executable_base_dir fails closed before launch.
+    escape_rel = f"../project/repo/{tool_name}"
+    res_escape = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=None,
+        policy_admission={
+            **adm_only_a,
+            "executable_base_dir": str(caller_dir),
+            "assets": {"actionlint": _asset_for(escape_rel)},
+        },
+    )
+    assert res_escape["status"] == "not_executed"
+    assert res_escape["reason"] == "executable_path_outside_base"
+    assert not b_marker.exists()

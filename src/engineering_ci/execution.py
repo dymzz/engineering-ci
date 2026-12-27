@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -44,11 +43,13 @@ from ._paths import source_file_present
 from .configuration import binding
 from .configuration import selection as config_selection
 from .dependency import contract as dependency_contract
+from .evidence import process as evidence_process
+from .evidence import report as evidence_report
 from .planning import scope as planning_scope
 from .planning import view as planning_view
 
-SCHEMA_VERSION = 1
-REPORT_KIND = "engineering-ci-execution-report"
+SCHEMA_VERSION = evidence_report.REPORT_SCHEMA_VERSION
+REPORT_KIND = evidence_report.REPORT_KIND
 _HYGIENE_CHECKS = frozenset(
     {"docs", "tach", "tach_external", "vulture", "whitespace", "forwarding"}
 )
@@ -932,6 +933,7 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         else {}
     )
     verify_executable = bool(adm.get("verify_executable", False))
+    executable_base_dir = adm.get("executable_base_dir")
     git_block = plan.get("git")
     plan_head_raw = (
         git_block.get("head_commit") if isinstance(git_block, Mapping) else None
@@ -1044,8 +1046,43 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
             obs_exe_sha = obs_exe.get("sha256")
         if obs_exe_path is not None and bound_exe_path is None:
             bound_exe_path = obs_exe_path
+        resolved_bound_exe: str | None = None
+        if bound_exe_path is not None:
+            resolved_bound_exe, bound_err = (
+                security_policy._resolve_trusted_executable_path(
+                    bound_exe_path, base_dir=executable_base_dir
+                )
+            )
+            if bound_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": bound_err,
+                }
+        resolved_obs_exe: str | None = None
+        if obs_exe_path is not None:
+            resolved_obs_exe, obs_err = (
+                security_policy._resolve_trusted_executable_path(
+                    obs_exe_path, base_dir=executable_base_dir
+                )
+            )
+            if obs_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": obs_err,
+                }
+            if (
+                resolved_bound_exe is not None
+                and resolved_obs_exe != resolved_bound_exe
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "executable_path_mismatch",
+                }
         has_bound_executable = (
-            bound_exe_path is not None
+            resolved_bound_exe is not None
             or (
                 isinstance(override, tool_assets.PreparedToolAsset)
                 and override.executable_sha256 is not None
@@ -1054,28 +1091,50 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         )
         effective_verify_executable = verify_executable or has_bound_executable
         if launch_executable is not None:
-            launch_path_text = str(launch_executable)
-            if bound_exe_path is not None and os.path.abspath(
-                launch_path_text
-            ) != os.path.abspath(bound_exe_path):
+            resolved_launch_exe, launch_err = (
+                security_policy._resolve_trusted_executable_path(
+                    launch_executable, base_dir=None
+                )
+            )
+            if launch_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": launch_err,
+                }
+            if (
+                resolved_bound_exe is not None
+                and resolved_launch_exe != resolved_bound_exe
+            ):
                 return {
                     "decision": "deny",
                     "allowed": False,
                     "reason": "executable_path_mismatch",
                 }
             if (
-                obs_exe_path is None
-                and bound_exe_path is None
+                resolved_obs_exe is None
+                and resolved_bound_exe is None
                 and effective_verify_executable
             ):
-                obs_exe_path = launch_path_text
+                resolved_obs_exe = resolved_launch_exe
         elif (
             default_executable is not None
-            and obs_exe_path is None
-            and bound_exe_path is None
+            and resolved_obs_exe is None
+            and resolved_bound_exe is None
             and effective_verify_executable
         ):
-            obs_exe_path = str(default_executable)
+            resolved_default_exe, default_err = (
+                security_policy._resolve_trusted_executable_path(
+                    default_executable, base_dir=None
+                )
+            )
+            if default_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": default_err,
+                }
+            resolved_obs_exe = resolved_default_exe
         try:
             verdict = security_policy.evaluate_tool_admission(
                 snapshot,
@@ -1085,11 +1144,12 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 selection_policy_revision=selection_policy_revision,
                 protected_profile=protected_profile,
                 now=now,
-                observed_executable_path=obs_exe_path,
+                observed_executable_path=resolved_obs_exe,
                 observed_executable_sha256=obs_exe_sha,
                 observed_platform=observed_platform,
                 verify_executable=effective_verify_executable,
                 current_candidate_sha=current_candidate_sha,
+                executable_base_dir=executable_base_dir,
             )
             decision = verdict.payload
         except security_policy.PolicyError as error:
@@ -1544,67 +1604,22 @@ def _prerequisite_actions(plan, override):
     return dict(declared) if isinstance(declared, dict) else {}
 
 
-def _run_command(argv, root, *, runner=None, artifact_root=None):
-    rendered = [
-        arg.replace("{artifact_dir}", str(artifact_root))
-        if artifact_root is not None
-        else arg
-        for arg in argv
-    ]
-    if runner is not None:
-        import inspect
+invoke_native_process = evidence_process.invoke_native_process
 
-        try:
-            params = list(inspect.signature(runner).parameters.values())
-            positional = [
-                p
-                for p in params
-                if p.kind
-                in (
-                    inspect.Parameter.POSITIONAL_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                )
-            ]
-            has_varargs = any(
-                p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
-            )
-            wants_three = (
-                not has_varargs
-                and len(positional) >= 3
-                and all(p.default is inspect.Parameter.empty for p in positional[:3])
-            )
-        except (TypeError, ValueError):
-            wants_three = False
-        if wants_three:
-            return runner(list(rendered), root, None), rendered, True, None
-        return runner(list(rendered), root), rendered, True, None
-    env = None
-    if artifact_root is not None:
-        Path(artifact_root).mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
-    try:
-        completed = subprocess.run(
-            [str(item) for item in rendered],
-            cwd=root,
-            env=env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        completed = subprocess.CompletedProcess(
-            rendered, 127, "", f"missing executable: {rendered[0]}"
-        )
-        return completed, rendered, False, "executable_missing"
-    except OSError as error:
-        completed = subprocess.CompletedProcess(
-            rendered, 126, "", f"command execution failed: {error}"
-        )
-        return completed, rendered, False, "command_spawn_failed"
-    return completed, rendered, True, None
+
+def _run_command(argv, root, *, runner=None, artifact_root=None):
+    outcome = evidence_process.invoke_native_process(
+        argv,
+        root,
+        runner=runner,
+        artifact_root=artifact_root,
+    )
+    return (
+        outcome.completed,
+        list(outcome.argv),
+        outcome.started,
+        outcome.spawn_error,
+    )
 
 
 def verify_artifact_output(artifact_root, output_ref):
@@ -7333,120 +7348,7 @@ def _finalize_report(report, *, plan, root):
             ),
         )
         report["checks"].append({"name": report["framework"], **tests})
-    dependency_contract.normalize_artifact_delivery(report)
-    tests_res = report.get("tests") or {}
-    tests_failed = bool(report.get("targets") and tests_res.get("status") == "failed")
-    hygiene_or_source_failed = any(
-        item.get("status") == "failed" for item in report["checks"]
-    )
-    prereq_failed = any(
-        item.get("status") == "failed" for item in report["prerequisites"]
-    )
-    unfinished = [
-        item for item in report["checks"] if item.get("status") == "not_executed"
-    ] + [
-        item for item in report["prerequisites"] if item.get("status") == "not_executed"
-    ]
-    unresolved = [item for item in report["checks"] if item.get("status") == "unknown"]
-    if report.get("targets") and tests_res.get("status") in {"not_executed", "unknown"}:
-        unfinished.append(tests_res)
-    invalid_contract = [
-        item
-        for item in report["checks"]
-        if item.get("check_contract", {}).get("status")
-        not in {"valid", "not_started", "unobserved"}
-    ]
-    artifact_blocked = [
-        entry
-        for entry in (report.get("artifact_closure") or [])
-        if not entry.get("verified")
-    ]
-    delivery_blocked = (report.get("artifact_delivery") or {}).get(
-        "status"
-    ) == "blocked"
-    unsatisfied_native = [
-        item for item in report["checks"] if _unsatisfied_native(item)
-    ]
-    unauthorized = [
-        item for item in report["checks"] if item.get("plan_authorized") is False
-    ]
-    if unauthorized:
-        report["routing_conflicts"] = [
-            {
-                "check": item.get("name"),
-                "reason": item.get("routing_conflict") or "unauthorized_check_executed",
-                "selected": item.get("selected"),
-                "status": item.get("status"),
-            }
-            for item in unauthorized
-        ]
-    if tests_failed:
-        report["status"], report["reason"] = "failed", "tests_failed"
-        report["exit_code"] = tests_res.get("exit_code") or 1
-    elif hygiene_or_source_failed:
-        report["status"] = "failed"
-        report["exit_code"] = 1
-        report["reason"] = "checks_failed"
-    elif prereq_failed:
-        report["status"] = "failed"
-        report["exit_code"] = 1
-        report["reason"] = "prerequisites_failed"
-    elif unauthorized:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = (
-            "configured_check_omitted_from_plan"
-            if all(
-                item.get("routing_conflict") == "configured_check_omitted_from_plan"
-                for item in unauthorized
-            )
-            else "unauthorized_check_executed"
-        )
-    elif invalid_contract:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = "check_contract_invalid"
-    elif delivery_blocked:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = (report.get("artifact_delivery") or {}).get(
-            "reason"
-        ) or "data_artifact_conflict"
-    elif unsatisfied_native:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = "native_satisfaction_incomplete"
-    elif unfinished or artifact_blocked or unresolved:
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        specific = (
-            tests_res.get("reason")
-            if tests_res.get("status") in {"not_executed", "unknown"}
-            and tests_res.get("reason")
-            else next(
-                (
-                    entry.get("reason")
-                    for entry in artifact_blocked
-                    if entry.get("reason")
-                ),
-                None,
-            )
-            or next(
-                (
-                    item.get("reason")
-                    for item in unfinished
-                    if item.get("blocked_by") and item.get("reason")
-                ),
-                None,
-            )
-            or next(
-                (item.get("reason") for item in unresolved if item.get("reason")), None
-            )
-        )
-        report["reason"] = specific or "required_checks_not_executed"
-    else:
-        report["status"], report["reason"] = "passed", None
-        report["exit_code"] = 0
+    evidence_report.apply_report_projection(report, projection="host")
     return report
 
 
@@ -7492,24 +7394,7 @@ def test_requirement_failure(plan):
     return gate[0] if gate is not None else None
 
 
-def _unsatisfied_native(check):
-    """True when a claimed verdict contradicts the Check's native composition.
-
-    A native PASS requires a fully satisfied composition. A not_applicable
-    verdict is clean only when no native tool of that Check actually failed;
-    a failed inventory cannot become proof that the Check did not apply.
-    """
-    decision = check.get("native_satisfaction") or {}
-    if decision.get("status") != "unsatisfied":
-        return False
-    if check.get("status") == "passed":
-        return True
-    if check.get("status") == "not_applicable":
-        return any(
-            result.get("status") == "failed"
-            for result in check.get("native_results") or ()
-        )
-    return False
+_unsatisfied_native = evidence_report.unsatisfied_native
 
 
 def execute(
@@ -7668,14 +7553,6 @@ def execute(
         return _finalize_report(report, plan=plan, root=root)
 
     gate = target_test_gate(plan) if tests else None
-    if gate is not None:
-        gate_reason, coverage_scope = gate
-        report["status"] = "blocked"
-        report["exit_code"] = 5
-        report["reason"] = gate_reason
-        if coverage_scope is not None:
-            report["coverage"]["scope"] = coverage_scope
-        return report
 
     workflow_authority = _workflow_source_authorizer(plan, workflow_source_authority)
     config_bindings = {}
@@ -7738,7 +7615,16 @@ def execute(
     )
 
     test_refused = False
-    if tests:
+    if gate is not None:
+        gate_reason, coverage_scope = gate
+        if coverage_scope is not None:
+            report["coverage"]["scope"] = coverage_scope
+        report["tests"] = {
+            "status": "not_executed",
+            "exit_code": None,
+            "reason": gate_reason,
+        }
+    elif tests:
         test_expected_tree = (
             expected_tree
             if (
@@ -7775,8 +7661,11 @@ def execute(
         report["tests"] = {"status": "not_executed", "exit_code": 3}
 
     covered = {item["name"] for item in decorated_native}
-    if tests and report.get("tests", {}).get("observation"):
-        # A framework Check observes the existing selected-tests invocation.
+    if tests and (
+        report.get("tests", {}).get("observation") or gate is not None or test_refused
+    ):
+        # A framework Check observes the existing selected-tests invocation
+        # (or its local gate/refusal without a second synthetic check entry).
         covered.add(framework)
     remaining = [
         {
