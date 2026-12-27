@@ -40,11 +40,14 @@ class PlanExecution:
             )
         except evidence_report.ReportValidationError as error:
             raise RuntimeError(error.code) from None
-        if not view.passed:
+        if not view.passed or view.facts_contradict_passed:
+            reason = (
+                "report_facts_contradict_passed"
+                if view.facts_contradict_passed
+                else (view.reason or "nonzero_or_inconsistent_exit")
+            )
             raise RuntimeError(
-                f"Plan {view.status}: "
-                f"{view.reason or 'nonzero_or_inconsistent_exit'} "
-                f"(exit {view.observed_exit_code})"
+                f"Plan {view.status}: {reason} (exit {view.observed_exit_code})"
             )
 
 

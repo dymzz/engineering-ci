@@ -737,6 +737,14 @@ def _whitespace(changes, root, runner, paths=None):
     )
 
 
+def _launch_refusal(completed):
+    """Return the failed LaunchOutcome when a subprocess never started, else None."""
+    launch = getattr(completed, "launch_outcome", None)
+    if isinstance(launch, evidence_process.LaunchOutcome) and not launch.started:
+        return launch
+    return None
+
+
 def check_git_whitespace(root, *, base, tree=None, paths=None, runner=_run):
     """Run the native whitespace check against the worktree or a fixed tree."""
     if paths is not None and not paths:
@@ -746,6 +754,21 @@ def check_git_whitespace(root, *, base, tree=None, paths=None, runner=_run):
         ["git", *git_source.whitespace_diff_args(base, tree=tree, paths=paths)],
         root,
     )
+    refusal = _launch_refusal(result)
+    if refusal is not None:
+        payload = _result(
+            "whitespace",
+            "not_executed",
+            exit_code=None,
+            reason=refusal.spawn_error or "tool_unavailable",
+            stdout=result.stdout,
+            stderr=result.stderr,
+            executable="git",
+        )
+        payload["execution_started"] = False
+        payload["execution_kind"] = "not_started"
+        payload["launch_status"] = refusal.launch_status
+        return payload
     return whitespace_result(
         result.returncode, stdout=result.stdout, stderr=result.stderr
     )
@@ -881,18 +904,23 @@ def _forwarding(candidates, changes, root, runner):
     def probe(*args):
         argv = ["git", *args]
         completed = evidence_process.invoke_runner(runner, argv, root)
+        refusal = _launch_refusal(completed)
         record = {
             "argv": argv,
-            "exit_code": completed.returncode,
+            "exit_code": None if refusal is not None else completed.returncode,
             "stderr": _bounded(completed.stderr),
         }
+        if refusal is not None:
+            record["execution_started"] = False
+            record["launch_status"] = refusal.launch_status
+            record["spawn_error"] = refusal.spawn_error
         native_observation = getattr(completed, "observation", None)
         if isinstance(native_observation, dict):
             record["observation"] = native_observation
         observation["probes"].append(record)
         return completed
 
-    def result(status, reason=None, *, findings=()):
+    def result(status, reason=None, *, findings=(), launch_status=None):
         entry = _result(
             "forwarding",
             status,
@@ -903,11 +931,30 @@ def _forwarding(candidates, changes, root, runner):
         )
         if status == "not_executed":
             entry.update(execution_started=False, execution_kind="not_started")
+            if launch_status is not None:
+                entry["launch_status"] = launch_status
         return entry
+
+    def _last_probe_refusal():
+        if not observation["probes"]:
+            return None
+        last = observation["probes"][-1]
+        if last.get("execution_started") is False:
+            return last
+        return None
 
     if not isinstance(base, str) or not base.strip():
         return result("not_executed", "base_commit_missing")
     context = probe("rev-parse", "--is-inside-work-tree", "--show-prefix")
+    context_refusal = _launch_refusal(context)
+    if context_refusal is not None:
+        observation["git_context"] = "unavailable"
+        observation["git_context_output"] = _bounded(context.stdout)
+        return result(
+            "not_executed",
+            context_refusal.spawn_error or "forwarding_git_context_unavailable",
+            launch_status=context_refusal.launch_status,
+        )
     if context.returncode != 0 or context.stdout.strip() != "true":
         observation["git_context"] = "unavailable"
         observation["git_context_output"] = _bounded(context.stdout)
@@ -919,12 +966,26 @@ def _forwarding(candidates, changes, root, runner):
             base.strip(), probe, observation
         )
         if base_failure is not None or base_tree is None:
+            refused = _last_probe_refusal()
+            if refused is not None:
+                return result(
+                    "not_executed",
+                    refused.get("spawn_error") or "tool_unavailable",
+                    launch_status=refused.get("launch_status"),
+                )
             return result("failed", base_failure or "forwarding_base_tree_unavailable")
     else:
         base_tree = empty_base
         observation["base_tree"] = base_tree
     entries, tree_failure = _forwarding_tree_entries(base_tree, probe, observation)
     if tree_failure is not None or entries is None:
+        refused = _last_probe_refusal()
+        if refused is not None:
+            return result(
+                "not_executed",
+                refused.get("spawn_error") or "tool_unavailable",
+                launch_status=refused.get("launch_status"),
+            )
         return result("failed", tree_failure or "forwarding_base_tree_unavailable")
     current_tree = getattr(changes, "execution_tree", None)
     if current_tree is None and getattr(changes, "snapshot", None) in {
@@ -1298,24 +1359,29 @@ def run(
     tracked_result = evidence_process.invoke_runner(
         runner, ["git", "ls-files", "-z"], root
     )
+    tracked_refusal = _launch_refusal(tracked_result)
     # The tracked-file inventory is a real native input step of the docs check,
-    # not a summary: keep its own exit and bounded output for the Check contract.
+    # not a summary: keep its own launch/exit status and bounded output.
     report["inventory"] = {
         "tool": "git",
         "access": "ls-files",
         "argv": ["git", "ls-files", "-z"],
-        "exit_code": tracked_result.returncode,
+        "exit_code": None if tracked_refusal is not None else tracked_result.returncode,
         "stdout": _bounded(tracked_result.stdout),
         "stderr": _bounded(tracked_result.stderr),
     }
+    if tracked_refusal is not None:
+        report["inventory"]["execution_started"] = False
+        report["inventory"]["launch_status"] = tracked_refusal.launch_status
+        report["inventory"]["spawn_error"] = tracked_refusal.spawn_error
     if isinstance(getattr(tracked_result, "observation", None), dict):
         report["inventory"]["observation"] = tracked_result.observation
+    inventory_ok = tracked_refusal is None and tracked_result.returncode == 0
     tracked = (
         {path for path in tracked_result.stdout.split("\0") if path}
-        if tracked_result.returncode == 0
+        if inventory_ok
         else set()
     )
-    inventory_ok = tracked_result.returncode == 0
     applicability = check_applicability(
         changes,
         config,

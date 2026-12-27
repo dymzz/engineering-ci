@@ -29,6 +29,7 @@ from ..identity import wire as identity_wire
 
 REPORT_KIND: Final = "engineering-ci-execution-report"
 REPORT_SCHEMA_VERSION: Final = 1
+MAX_REPORT_BYTES: Final = 16 * 1024 * 1024
 
 _VALID_CONTRACT_STATUSES: Final = frozenset({"valid", "not_started", "unobserved"})
 _NON_BLOCKING_STATUSES: Final = frozenset({"passed", "advisory", "not_applicable"})
@@ -451,18 +452,18 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
     for item in checks:
         failed, code = _item_failed(item)
         if failed:
-            failed_checks.append(dict(item))
-            if first_check_exit is None:
+            if not failed_checks:
                 first_check_exit = code
+            failed_checks.append(dict(item))
 
     failed_prereqs: list[dict[str, Any]] = []
     first_prereq_exit: int | None = None
     for item in prerequisites:
         failed, code = _item_failed(item)
         if failed:
-            failed_prereqs.append(dict(item))
-            if first_prereq_exit is None:
+            if not failed_prereqs:
                 first_prereq_exit = code
+            failed_prereqs.append(dict(item))
 
     unauthorized = [item for item in checks if item.get("plan_authorized") is False]
     routing_conflicts = tuple(
@@ -860,8 +861,15 @@ def validate_report_exit_projection(
     """
     if isinstance(raw_report, (str, bytes)):
         try:
-            parsed = json.loads(raw_report)
-        except ValueError as error:
+            raw_bytes = (
+                raw_report.encode("utf-8")
+                if isinstance(raw_report, str)
+                else raw_report
+            )
+            parsed = identity_wire.decode_document(
+                raw_bytes, max_bytes=MAX_REPORT_BYTES
+            ).payload
+        except (UnicodeEncodeError, identity_wire.WireError) as error:
             raise ReportValidationError("plan_result_invalid") from error
     elif isinstance(raw_report, Mapping):
         parsed = dict(raw_report)
@@ -899,14 +907,15 @@ def validate_report_exit_projection(
         exit_consistent = report_exit_valid
 
     facts = reduce_report_facts(parsed)
-    passed = (
+    root_claims_passed = (
         status == "passed"
         and report_exit_valid
         and report_exit == 0
         and exit_consistent
         and (observed_exit is None or observed_exit == 0)
     )
-    facts_contradict_passed = passed and facts.has_blocking_or_failure
+    facts_contradict_passed = root_claims_passed and facts.has_blocking_or_failure
+    passed = root_claims_passed and not facts_contradict_passed
 
     return ExecutionReportView(
         report=parsed,

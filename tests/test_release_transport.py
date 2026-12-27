@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import shutil
-import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,20 +12,22 @@ from unittest.mock import patch
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+from engineering_ci import github_cli
+from engineering_ci.github_cli import BoundedCommandResult
 from engineering_ci.release import publishing as release
 
 
 @pytest.mark.parametrize("operation", ["upload", "download", "metadata", "step_log"])
 def test_permission_errors_keep_status_and_redact_responses(operation, tmp_path):
-    result = subprocess.CompletedProcess(
-        [],
+    result = BoundedCommandResult(
+        (),
         1,
         stdout=b'{"token":"SENSITIVE_RESPONSE"}',
         stderr=b"gh: SENSITIVE_RESPONSE (HTTP 403)",
     )
     client = release.GitHub("example/ci")
     with (
-        patch.object(release.subprocess, "run", return_value=result) as process,
+        patch.object(github_cli, "run_bounded_command", return_value=result) as process,
         pytest.raises(release.ApiError) as error,
     ):
         if operation == "upload":
@@ -45,10 +46,10 @@ def test_permission_errors_keep_status_and_redact_responses(operation, tmp_path)
 
 def test_job_step_log_selects_exact_job_and_step():
     client = release.GitHub("example/ci")
-    result = subprocess.CompletedProcess(
-        [], 0, stdout=b"\xef\xbb\xbfstep log\n", stderr=b""
-    )
-    with patch.object(release.subprocess, "run", return_value=result) as process:
+    result = BoundedCommandResult((), 0, stdout=b"\xef\xbb\xbfstep log\n", stderr=b"")
+    with patch.object(
+        github_cli, "run_bounded_command", return_value=result
+    ) as process:
         assert client.job_step_log(123, 9) == "step log\n"
     assert process.call_args.args[0] == [
         "gh",
@@ -59,14 +60,14 @@ def test_job_step_log_selects_exact_job_and_step():
 
 def test_empty_delete_is_supported_but_empty_or_null_get_is_not_missing():
     client = release.GitHub("example/ci")
-    result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-    with patch.object(release.subprocess, "run", return_value=result):
+    result = BoundedCommandResult((), 0, stdout=b"", stderr=b"")
+    with patch.object(github_cli, "run_bounded_command", return_value=result):
         assert client("releases/assets/20", "DELETE") is None
         with pytest.raises(ValueError):
             client("releases/tags/v0.4.9")
-    result.stdout = "null"
+    null_result = BoundedCommandResult((), 0, stdout=b"null", stderr=b"")
     with (
-        patch.object(release.subprocess, "run", return_value=result),
+        patch.object(github_cli, "run_bounded_command", return_value=null_result),
         pytest.raises(TypeError, match="object or array"),
     ):
         client("releases/tags/v0.4.9")

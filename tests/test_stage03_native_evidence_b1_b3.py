@@ -1051,3 +1051,321 @@ def test_b3_host_target_test_gate_preserves_independent_checks(
     assert [(c["name"], c["status"]) for c in report["checks"]] == [
         ("whitespace", "passed")
     ]
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up regressions (B1-git-launch, B1-runner-arity,
+# B1-stdin-bytes, B3-strict-wire, B3-first-failure)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_git_launch_distinguishes_missing_refused_and_real_nonzero(
+    tmp_path, monkeypatch
+):
+    from engineering_ci import selection
+
+    repo_path, base = init_selection_app(
+        tmp_path,
+        SELECTION_FIXTURE,
+        email="stage03@example.invalid",
+        name="Stage03 Test",
+    )
+    (repo_path / "src/pkg/sub.py").write_text("VALUE = 2\n", encoding="utf-8")
+    changes = selection.ChangeSet(
+        root=repo_path,
+        base_ref="origin/main",
+        head_ref="HEAD",
+        base_commit=base,
+        head_commit=base,
+        tree="0" * 40,
+        paths=("src/pkg/sub.py",),
+        worktree_dirty=True,
+        complete=True,
+        snapshot="worktree",
+    )
+    cfg = hygiene._parse_config_bytes(
+        b'schema_version = 1\nchecks = ["whitespace", "forwarding"]\n'
+    )
+
+    # 1. Missing executable (FileNotFoundError -> spawn_failed, exit_code=None)
+    monkeypatch.setenv("PATH", "")
+    missing_report = hygiene.run(changes, cfg, root=repo_path)
+    assert missing_report["inventory"]["exit_code"] is None
+    assert missing_report["inventory"]["execution_started"] is False
+    assert missing_report["inventory"]["spawn_error"] == "executable_missing"
+    by_name = {item["name"]: item for item in missing_report["checks"]}
+    assert by_name["whitespace"]["status"] == "not_executed"
+    assert by_name["whitespace"]["exit_code"] is None
+    assert by_name["whitespace"]["execution_started"] is False
+    assert by_name["whitespace"]["reason"] == "executable_missing"
+    assert by_name["forwarding"]["status"] == "not_executed"
+    assert by_name["forwarding"]["execution_started"] is False
+    assert by_name["forwarding"]["reason"] == "executable_missing"
+    assert by_name["forwarding"]["observation"]["probes"][0]["exit_code"] is None
+    assert (
+        by_name["forwarding"]["observation"]["probes"][0]["spawn_error"]
+        == "executable_missing"
+    )
+
+    # 2. Spawn refusal (PermissionError -> spawn_failed, exit_code=None)
+    def refused_run(argv, root, data=None):
+        def _deny(*_a, **_kw):
+            raise PermissionError("access denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", _deny)
+            return hygiene._run(argv, root, data)
+
+    refused_report = hygiene.run(changes, cfg, root=repo_path, runner=refused_run)
+    assert refused_report["inventory"]["exit_code"] is None
+    assert refused_report["inventory"]["spawn_error"] == "command_spawn_failed"
+    by_refused = {item["name"]: item for item in refused_report["checks"]}
+    assert by_refused["whitespace"]["status"] == "not_executed"
+    assert by_refused["whitespace"]["exit_code"] is None
+    assert by_refused["whitespace"]["reason"] == "command_spawn_failed"
+    assert by_refused["forwarding"]["status"] == "not_executed"
+    assert by_refused["forwarding"]["reason"] == "command_spawn_failed"
+    assert by_refused["forwarding"]["observation"]["probes"][0]["exit_code"] is None
+
+    # 3. Actual started process returning exit 127 stays a real native exit 127.
+    def real_exit_127_runner(argv, root, data=None):
+        return subprocess.CompletedProcess(list(argv), 127, "", "real native 127")
+
+    real_report = hygiene.run(changes, cfg, root=repo_path, runner=real_exit_127_runner)
+    assert real_report["inventory"]["exit_code"] == 127
+    by_real = {item["name"]: item for item in real_report["checks"]}
+    assert by_real["whitespace"]["status"] == "failed"
+    assert by_real["whitespace"]["exit_code"] == 127
+    assert by_real["whitespace"]["reason"] == "git_diff_failed"
+    assert by_real["forwarding"]["observation"]["probes"][0]["exit_code"] == 127
+
+
+def test_b1_runner_arity_binds_required_three_arg_varargs_without_retry(tmp_path):
+    calls: list[tuple] = []
+
+    def varargs_three_runner(argv, root, data, *extra):
+        calls.append((tuple(argv), root, data, extra))
+        return subprocess.CompletedProcess(list(argv), 0, "ok", "")
+
+    assert evidence_process.resolve_runner_arity(varargs_three_runner) == 3
+    res = workflow_analysis._invoke(varargs_three_runner, ["tool", "--flag"], tmp_path)
+    assert res.returncode == 0
+    assert calls == [(("tool", "--flag"), tmp_path, None, ())]
+
+    boom_calls: list[int] = []
+
+    def boom_varargs_three(argv, root, data, *extra):
+        boom_calls.append(1)
+        raise TypeError("internal failure in 3-arg varargs runner")
+
+    with pytest.raises(TypeError, match="internal failure in 3-arg varargs runner"):
+        workflow_analysis._invoke(boom_varargs_three, ["tool"], tmp_path)
+    assert boom_calls == [1]
+
+
+def test_b1_stdin_bytes_and_text_combinations(tmp_path):
+    reader_script = (
+        "import sys; raw = sys.stdin.buffer.read(); "
+        "sys.stdout.write(f'len={len(raw)}:{raw.decode(\"utf-8\")}\\n')"
+    )
+    cmd = [sys.executable, "-c", reader_script]
+
+    # 1. bytes stdin + default text output (binary_output=False) completes without hang/TypeError.
+    bytes_text = evidence_process.invoke_native_process(
+        cmd, tmp_path, data=b"hello", binary_output=False
+    )
+    assert bytes_text.started is True
+    assert bytes_text.process_exit == 0
+    assert bytes_text.stdout == "len=5:hello\n"
+    assert bytes_text.raw_stdout is None
+
+    # 2. str stdin + text output.
+    str_text = evidence_process.invoke_native_process(
+        cmd, tmp_path, data="hello", binary_output=False
+    )
+    assert str_text.started is True
+    assert str_text.process_exit == 0
+    assert str_text.stdout == "len=5:hello\n"
+
+    # 3. bytes stdin + binary output.
+    bytes_bin = evidence_process.invoke_native_process(
+        cmd, tmp_path, data=b"hello", binary_output=True
+    )
+    assert bytes_bin.started is True
+    assert bytes_bin.process_exit == 0
+    assert bytes_bin.raw_stdout is not None
+    assert b"len=5:hello" in bytes_bin.raw_stdout
+
+    # 4. Unsupported stdin payload type fails before process launch.
+    with pytest.raises(TypeError, match="stdin data must be str, bytes, or None"):
+        evidence_process.invoke_native_process(
+            cmd,
+            tmp_path,
+            data=12345,  # type: ignore[arg-type]
+        )
+
+
+def test_b3_strict_wire_rejects_duplicate_keys_and_contradictory_passed_in_enforce(
+    monkeypatch, tmp_path
+):
+    from test_plan_result import MemoryDirectory, MemoryFile
+
+    monkeypatch.chdir(tmp_path)
+    stub = types.ModuleType("dagger")
+    stub.Directory = MemoryDirectory
+    stub.File = MemoryFile
+    stub.Container = object
+    stub.Platform = str
+    stub.field = dataclasses.field
+    stub.function = lambda fn: fn
+    stub.object_type = dataclasses.dataclass
+    stub.dag = types.SimpleNamespace(directory=MemoryDirectory)
+    monkeypatch.setitem(sys.modules, "dagger", stub)
+    plan_result_mod = _load_dagger_module(
+        monkeypatch, "plan_result", package_name="stage03_b3_strict_wire"
+    )
+
+    # 1. Duplicate JSON key on root exit_code is rejected by both reader and enforce().
+    dup_json = (
+        '{"kind": "engineering-ci-execution-report", "schema_version": 1, '
+        '"status": "passed", "exit_code": 23, "exit_code": 0, '
+        '"tests": {"status": "not_executed"}, "checks": [], "prerequisites": []}'
+    )
+    with pytest.raises(
+        evidence_report.ReportValidationError, match="plan_result_invalid"
+    ):
+        evidence_report.read_execution_report(dup_json, raw_exit_code="0\n")
+
+    dup_exec = plan_result_mod.PlanExecution(
+        MemoryDirectory({"report.json": dup_json, "exit-code.txt": "0\n"})
+    )
+    with pytest.raises(RuntimeError, match="plan_result_invalid"):
+        asyncio.run(dup_exec.enforce())
+
+    # 2. Valid clean passed report passes both reader and enforce().
+    clean_payload = {
+        "kind": evidence_report.REPORT_KIND,
+        "schema_version": 1,
+        "status": "passed",
+        "exit_code": 0,
+        "tests": {"status": "not_executed"},
+        "checks": [_valid_check("docs", "passed", exit_code=0)],
+        "prerequisites": [],
+    }
+    clean_view = evidence_report.read_execution_report(
+        json.dumps(clean_payload), raw_exit_code="0\n"
+    )
+    assert clean_view.passed is True
+    assert clean_view.facts_contradict_passed is False
+    clean_exec = plan_result_mod.PlanExecution(
+        MemoryDirectory(
+            {"report.json": json.dumps(clean_payload), "exit-code.txt": "0\n"}
+        )
+    )
+    asyncio.run(clean_exec.enforce())
+
+    # 3. Exit-file conflict fails closed.
+    conflict_view = evidence_report.read_execution_report(
+        json.dumps(clean_payload), raw_exit_code="1\n"
+    )
+    assert conflict_view.passed is False
+    assert conflict_view.exit_code_consistent is False
+
+    # 4. Contradictory child failure or sync delivery failure fails both reader.passed and enforce().
+    for label, contradictory_payload in (
+        (
+            "child-check-failed",
+            {
+                **clean_payload,
+                "checks": [_valid_check("docs", "failed", exit_code=2)],
+            },
+        ),
+        (
+            "prereq-sync-failed",
+            {
+                **clean_payload,
+                "prerequisites": [
+                    {
+                        "name": "gen",
+                        "status": "passed",
+                        "exit_code": 0,
+                        "artifact_delivery": {
+                            "status": "failed",
+                            "stage": "sync",
+                            "reason": "prerequisite_artifact_sync_failed",
+                        },
+                    }
+                ],
+            },
+        ),
+    ):
+        view = evidence_report.read_execution_report(
+            json.dumps(contradictory_payload), raw_exit_code="0\n"
+        )
+        assert view.facts_contradict_passed is True, label
+        assert view.passed is False, label
+        bad_exec = plan_result_mod.PlanExecution(
+            MemoryDirectory(
+                {
+                    "report.json": json.dumps(contradictory_payload),
+                    "exit-code.txt": "0\n",
+                }
+            )
+        )
+        with pytest.raises(RuntimeError, match="report_facts_contradict_passed"):
+            asyncio.run(bad_exec.enforce())
+
+
+def test_b3_first_failure_position_determines_dagger_exit_projection():
+    # First failed check has exit_code=None, second has 23 -> must project 1 (not 23).
+    checks_none_then_23 = {
+        "targets": [],
+        "tests": {"status": "not_executed"},
+        "checks": [
+            _valid_check("docs", "failed", exit_code=None),
+            _valid_check("vulture", "failed", exit_code=23),
+        ],
+        "prerequisites": [],
+    }
+    evidence_report.apply_report_projection(checks_none_then_23, projection="dagger")
+    assert checks_none_then_23["status"] == "failed"
+    assert checks_none_then_23["exit_code"] == 1
+
+    # First failed check has exit_code=7, second has 23 -> projects 7.
+    checks_7_then_23 = {
+        "targets": [],
+        "tests": {"status": "not_executed"},
+        "checks": [
+            _valid_check("docs", "failed", exit_code=7),
+            _valid_check("vulture", "failed", exit_code=23),
+        ],
+        "prerequisites": [],
+    }
+    evidence_report.apply_report_projection(checks_7_then_23, projection="dagger")
+    assert checks_7_then_23["exit_code"] == 7
+
+    # Same first-failure rule for prerequisites.
+    prereqs_none_then_23 = {
+        "targets": [],
+        "tests": {"status": "not_executed"},
+        "checks": [],
+        "prerequisites": [
+            {"name": "gen1", "status": "failed", "exit_code": None},
+            {"name": "gen2", "status": "failed", "exit_code": 23},
+        ],
+    }
+    evidence_report.apply_report_projection(prereqs_none_then_23, projection="dagger")
+    assert prereqs_none_then_23["status"] == "failed"
+    assert prereqs_none_then_23["exit_code"] == 1
+
+    prereqs_7_then_23 = {
+        "targets": [],
+        "tests": {"status": "not_executed"},
+        "checks": [],
+        "prerequisites": [
+            {"name": "gen1", "status": "failed", "exit_code": 7},
+            {"name": "gen2", "status": "failed", "exit_code": 23},
+        ],
+    }
+    evidence_report.apply_report_projection(prereqs_7_then_23, projection="dagger")
+    assert prereqs_7_then_23["exit_code"] == 7

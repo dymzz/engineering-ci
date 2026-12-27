@@ -52,36 +52,36 @@ def resolve_runner_arity(
 ) -> Literal[2, 3]:
     """Determine before invocation whether ``runner`` should receive 2 or 3 positional args.
 
-    Inspects ``runner`` prior to calling it so an internal ``TypeError`` raised
-    inside ``runner`` is never misclassified as a signature mismatch and never
-    triggers a second execution.
+    Inspects ``runner`` via ``Signature.bind`` prior to calling it so required
+    3-arg runners with trailing ``*extra`` varargs bind 3 arguments and an
+    internal ``TypeError`` raised inside ``runner`` is never misclassified as a
+    signature mismatch or retried.
     """
     try:
-        params = list(inspect.signature(runner).parameters.values())
+        sig = inspect.signature(runner)
     except (TypeError, ValueError):
         return 3 if pass_data else 2
-    positional = [
-        param
-        for param in params
-        if param.kind
-        in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
-    ]
-    has_varargs = any(
-        param.kind == inspect.Parameter.VAR_POSITIONAL for param in params
-    )
+
+    def _can_bind(arity: int) -> bool:
+        try:
+            sig.bind(*((None,) * arity))
+        except TypeError:
+            return False
+        return True
+
+    can_bind_two = _can_bind(2)
+    can_bind_three = _can_bind(3)
     if pass_data:
-        if has_varargs or len(positional) >= 3:
+        if can_bind_three:
             return 3
+        if can_bind_two:
+            return 2
+        return 3
+    if can_bind_two:
         return 2
-    wants_three = (
-        not has_varargs
-        and len(positional) >= 3
-        and all(param.default is inspect.Parameter.empty for param in positional[:3])
-    )
-    return 3 if wants_three else 2
+    if can_bind_three:
+        return 3
+    return 2
 
 
 def invoke_runner(
@@ -193,8 +193,12 @@ def invoke_native_process(
             Path(artifact_root).mkdir(parents=True, exist_ok=True)
             run_env["ENGINEERING_CI_ARTIFACT_DIR"] = str(artifact_root)
 
+    if data is not None and not isinstance(data, (str, bytes)):
+        raise TypeError("stdin data must be str, bytes, or None")
+
+    use_bytes_io = binary_output or isinstance(data, bytes)
     stdin_payload: str | bytes | None = data
-    if binary_output and isinstance(data, str):
+    if use_bytes_io and isinstance(data, str):
         stdin_payload = data.encode("utf-8")
 
     try:
@@ -203,9 +207,9 @@ def invoke_native_process(
             cwd=root,
             env=run_env,
             input=stdin_payload,
-            text=not binary_output,
-            encoding=None if binary_output else "utf-8",
-            errors=None if binary_output else "replace",
+            text=not use_bytes_io,
+            encoding=None if use_bytes_io else "utf-8",
+            errors=None if use_bytes_io else "replace",
             capture_output=True,
             check=False,
         )
@@ -228,8 +232,8 @@ def invoke_native_process(
         return outcome
 
     raw_stdout_bytes: bytes | None = None
-    if binary_output:
-        raw_stdout_bytes = (
+    if use_bytes_io:
+        stdout_bytes = (
             completed.stdout
             if isinstance(completed.stdout, bytes)
             else os.fsencode(str(completed.stdout or ""))
@@ -239,9 +243,22 @@ def invoke_native_process(
             if isinstance(completed.stderr, bytes)
             else os.fsencode(str(completed.stderr or ""))
         )
-        cast(Any, completed).raw_stdout = raw_stdout_bytes
-        cast(Any, completed).stdout = raw_stdout_bytes.decode("utf-8", errors="replace")
-        cast(Any, completed).stderr = stderr_bytes.decode("utf-8", errors="replace")
+        if binary_output:
+            raw_stdout_bytes = stdout_bytes
+            cast(Any, completed).raw_stdout = raw_stdout_bytes
+            cast(Any, completed).stdout = stdout_bytes.decode("utf-8", errors="replace")
+            cast(Any, completed).stderr = stderr_bytes.decode("utf-8", errors="replace")
+        else:
+            cast(Any, completed).stdout = (
+                stdout_bytes.decode("utf-8", errors="replace")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+            cast(Any, completed).stderr = (
+                stderr_bytes.decode("utf-8", errors="replace")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
 
     outcome = LaunchOutcome(
         launch_status="completed",
