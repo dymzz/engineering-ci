@@ -305,6 +305,17 @@ def _platform(value: Any) -> dict[str, str] | None:
     }
 
 
+def _canonical_platform(value: Mapping[str, str] | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    raw_os = value["os"]
+    raw_arch = value["arch"]
+    return {
+        "os": _PLATFORM_OS_ALIASES.get(raw_os.casefold(), raw_os),
+        "arch": _PLATFORM_ARCH_ALIASES.get(raw_arch.casefold(), raw_arch),
+    }
+
+
 def _coerce_platform(
     value: Any, *, code: str = "asset_invalid"
 ) -> dict[str, str] | None:
@@ -1232,14 +1243,63 @@ def _verify_published_release_proof(
         or published_release.original_evidence is None
     ):
         raise PolicyError("publication_untrusted")
+    expected_repo = expected_manifest["repository"]
+    expected_release = expected_manifest["release"]
+    expected_workflow = expected_manifest["workflow"]
+    expected_tag = expected_release["tag"]
+    expected_version = expected_release["version"]
+    expected_sha = expected_release["commit_sha"]
+    expected_url = expected_release["release_url"]
+    expected_run_id = expected_workflow["run_id"]
+    expected_attempt = expected_workflow["run_attempt"]
+    expected_canonical_sha = digest(release_manifest.encode(expected_manifest))
+
     candidate_sha = _validate_candidate_sha(current_candidate_sha)
-    if (
-        candidate_sha is not None
-        and published_release.commit_sha.lower() == candidate_sha
+    if candidate_sha is not None and (
+        published_release.commit_sha.lower() == candidate_sha
+        or expected_sha.lower() == candidate_sha
     ):
         raise PolicyError("policy_self_authorization_forbidden")
-    if published_release.manifest != expected_manifest:
+
+    if (
+        published_release.repository != expected_repo
+        or published_release.tag != expected_tag
+        or published_release.commit_sha != expected_sha
+        or type(published_release.release_id) is not int
+        or published_release.release_id <= 0
+        or published_release.release_url != expected_url
+        or published_release.release_url
+        != f"https://api.github.com/repos/{expected_repo}/releases/{published_release.release_id}"
+        or published_release.manifest != expected_manifest
+        or published_release.manifest_canonical_sha256 != expected_canonical_sha
+    ):
         raise PolicyError("publication_untrusted")
+
+    version_meta = published_release.version_metadata
+    if (
+        version_meta is None
+        or not bool(getattr(version_meta, "consistent", False))
+        or getattr(version_meta, "version", None) != expected_version
+    ):
+        raise PolicyError("publication_untrusted")
+
+    original = published_release.original_evidence
+    if (
+        not isinstance(original, release_evidence.OriginalReleaseEvidence)
+        or original.verification_mode != "publication"
+        or original.mode != "publication"
+        or original.repository != expected_repo
+        or original.tag != expected_tag
+        or original.head_sha != expected_sha
+        or type(original.run_id) is not int
+        or original.run_id != expected_run_id
+        or type(original.run_attempt) is not int
+        or original.run_attempt != expected_attempt
+        or original.manifest != expected_manifest
+        or original.canonical_sha256 != expected_canonical_sha
+    ):
+        raise PolicyError("publication_untrusted")
+
     expected_assets = {
         "security-policy.json": raw,
         "security-policy.publication.json": publication_bytes,
@@ -1248,16 +1308,16 @@ def _verify_published_release_proof(
         asset = published_release.assets.get(name)
         if not isinstance(asset, release_evidence.PublishedReleaseAsset):
             raise PolicyError("publication_untrusted")
-        expected_sha = digest(expected_bytes)
+        expected_sha_bytes = digest(expected_bytes)
         if (
             asset.asset_id <= 0
             or asset.state != "uploaded"
             or asset.size != len(expected_bytes)
             or asset.raw_bytes != expected_bytes
-            or asset.sha256 != expected_sha
+            or asset.sha256 != expected_sha_bytes
         ):
             raise PolicyError("publication_untrusted")
-        if asset.digest is not None and asset.digest != "sha256:" + expected_sha:
+        if asset.digest is not None and asset.digest != "sha256:" + expected_sha_bytes:
             raise PolicyError("publication_untrusted")
 
 
@@ -1491,7 +1551,9 @@ def _matches(selector: Mapping[str, Any], asset: Mapping[str, Any]) -> bool:
         if selector[field] is not None and selector[field] != asset[field]:
             return False
     return not (
-        selector["platform"] is not None and selector["platform"] != asset["platform"]
+        selector["platform"] is not None
+        and _canonical_platform(selector["platform"])
+        != _canonical_platform(asset["platform"])
     )
 
 
@@ -1647,10 +1709,9 @@ def evaluate_tool_admission(
                 actual_platform = _coerce_platform(
                     observed_platform, code="asset_invalid"
                 )
-                if (
-                    selected["platform"] is None
-                    or actual_platform != selected["platform"]
-                ):
+                if selected["platform"] is None or _canonical_platform(
+                    actual_platform
+                ) != _canonical_platform(selected["platform"]):
                     decision, reason = "deny", "asset_platform_mismatch"
                     platform_failed = True
 
@@ -1664,7 +1725,18 @@ def evaluate_tool_admission(
                         raise PolicyError("asset_invalid")
                     observed_sha = observed_executable_sha256
 
-                if observed_executable_path is not None or verify_executable:
+                if (
+                    observed_executable_path is not None
+                    and exe_path is not None
+                    and os.path.abspath(str(observed_executable_path))
+                    != os.path.abspath(exe_path)
+                ):
+                    decision, reason = "deny", "executable_path_mismatch"
+                    executable_failed = True
+
+                if not executable_failed and (
+                    observed_executable_path is not None or verify_executable
+                ):
                     target_path = (
                         Path(observed_executable_path)
                         if observed_executable_path is not None

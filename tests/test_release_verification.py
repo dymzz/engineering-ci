@@ -493,3 +493,49 @@ def test_read_published_release_verifies_readonly_assets_and_strict_archive():
     dup_api.item["digest"] = "sha256:" + hashlib.sha256(dup_api.archive).hexdigest()
     with pytest.raises(ValueError, match="document_duplicate_key"):
         verification.manifest_artifact(dup_api, REPOSITORY, HEAD, 123, 99)
+
+
+def test_validation_historical_attempt_single_fetch_rejects_drifting_responses():
+    identity = {"commit_sha": HEAD, "tag": TAG, "ref": "main"}
+
+    class DriftingValidationAPI(API):
+        def __init__(self, responses):
+            self._responses = None
+            self.attempt_calls = 0
+            super().__init__()
+            self._responses = list(responses)
+            self.attempt_calls = 0
+
+        def __call__(self, path, method="GET", data=None):
+            if path == "actions/runs/123/attempts/1" and self._responses is not None:
+                self.attempt_calls += 1
+                idx = min(self.attempt_calls - 1, len(self._responses) - 1)
+                return self._responses[idx]
+            return super().__call__(path, method, data)
+
+    good = {
+        **API()("actions/runs/123/attempts/1"),
+        "status": "completed",
+        "conclusion": "success",
+    }
+    attempt2_success = {**good, "run_attempt": 2}
+    attempt1_failure = {**good, "run_attempt": 1, "conclusion": "failure"}
+
+    drift_api = DriftingValidationAPI([attempt2_success, attempt1_failure])
+    with pytest.raises(ValueError, match="verified release identity"):
+        verification.validation(
+            drift_api,
+            REPOSITORY,
+            identity,
+            123,
+            attempt=1,
+            allow_historical_attempt=True,
+        )
+    assert drift_api.attempt_calls == 1
+
+    good_api = DriftingValidationAPI([good])
+    verified = verification.validation(
+        good_api, REPOSITORY, identity, 123, attempt=1, allow_historical_attempt=True
+    )
+    assert verified["workflow"]["run_attempt"] == 1
+    assert good_api.attempt_calls == 1

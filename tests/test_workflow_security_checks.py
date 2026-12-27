@@ -2599,9 +2599,40 @@ declared_checks = ["shellcheck"]
     assert rep_pos_sc["native_result"]["check"]["rule_ref"] == exp_pos_sc["rule_ref"]
 
 
-def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp_path):
-    from test_release_manifest import HEAD as POLICY_RELEASE_HEAD
+def _make_runnable_actionlint_wrapper(
+    directory: Path, name: str = "actionlint-pinned"
+) -> Path:
+    import sys
 
+    if sys.platform == "win32":
+        wrapper = directory / f"{name}.cmd"
+        wrapper.write_text(
+            "@echo off\r\n"
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "echo []\r\n"
+            "exit /b 0\r\n",
+            encoding="ascii",
+        )
+    else:
+        wrapper = directory / name
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'printf "[]\\n"\n'
+            "exit 0\n",
+            encoding="ascii",
+        )
+        wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp_path):
     from engineering_ci import tool_assets
 
     now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
@@ -2613,9 +2644,9 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
     plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
     plan_doc["protected_profile"] = "ci-security"
 
-    binary = tmp_path / "actionlint.bin"
-    binary.write_bytes(b"pinned-actionlint-binary")
-    binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    wrapper = _make_runnable_actionlint_wrapper(tmp_path)
+    original_bytes = wrapper.read_bytes()
+    binary_sha = hashlib.sha256(original_bytes).hexdigest()
     artifact_sha = "1" * 64
     prepared = tool_assets.bind_prepared_asset(
         tool_assets.ToolAssetRef(
@@ -2631,7 +2662,7 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
             authority="eci_local_entry",
             tool_id="actionlint",
         ),
-        executable_path=str(binary),
+        executable_path=str(wrapper),
         executable_sha256=binary_sha,
     )
 
@@ -2650,25 +2681,41 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
                     "source": None,
                     "digest": artifact_sha,
                 },
-            }
+            },
+            {
+                "rule_id": "allow-shellcheck-only",
+                "effect": "allow",
+                "reason": "approved shellcheck",
+                "asset": {
+                    "tool_id": "shellcheck",
+                    "access_id": "shellcheck/check",
+                    "version": workflow_analysis.SHELLCHECK_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": None,
+                },
+            },
         ],
         now=now,
     )
 
-    # 1. Valid PreparedToolAsset + intact binary + matching observed platform runs cleanly.
+    # 1. Valid PreparedToolAsset + intact runnable executable actually spawns that verified argv[0] (not uvx).
     ok_adm = {
         **base_adm,
         "assets": {"actionlint": prepared},
         "observed_platform": "linux/x86_64",
         "verify_executable": True,
-        "current_candidate_sha": "b" * 40,
     }
     ok_runner = _CountingRunner()
     ok_report = execution.execute(
         plan_doc, root=repo, runner=ok_runner, policy_admission=ok_adm
     )
     assert ok_report["status"] == "passed", ok_report
-    assert any("actionlint" in " ".join(c) for c in ok_runner.calls)
+    wrapper_calls = [c for c in ok_runner.calls if c and c[0] == str(wrapper)]
+    assert len(wrapper_calls) == 2
+    assert any("-version" in c for c in wrapper_calls)
+    assert any("-format" in c for c in wrapper_calls)
+    assert not any(c and c[0] == "uvx" for c in ok_runner.calls)
 
     # 2. Mismatched runtime platform blocks before any subprocess invocation.
     bad_plat_runner = _CountingRunner()
@@ -2686,8 +2733,8 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
     assert bad_plat_check["reason"] == "asset_platform_mismatch"
     assert not any("actionlint" in " ".join(c) for c in bad_plat_runner.calls)
 
-    # 3. Substituted binary on disk blocks before any subprocess invocation.
-    binary.write_bytes(b"substituted-actionlint-binary")
+    # 3. Substituted executable bytes on disk block before any subprocess invocation.
+    wrapper.write_bytes(b"substituted-actionlint-binary")
     bad_bin_runner = _CountingRunner()
     bad_bin_report = execution.execute(
         plan_doc, root=repo, runner=bad_bin_runner, policy_admission=ok_adm
@@ -2699,8 +2746,9 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
     assert bad_bin_check["status"] == "not_executed"
     assert bad_bin_check["reason"] == "executable_digest_mismatch"
     assert not any("actionlint" in " ".join(c) for c in bad_bin_runner.calls)
+    wrapper.write_bytes(original_bytes)
 
-    # 4. Wrong tool's PreparedToolAsset bound under actionlint fails closed before launch.
+    # 4. Wrong tool's PreparedToolAsset AND spoofed dict asset under actionlint fail closed before launch.
     wrong_tool = tool_assets.bind_prepared_asset(
         tool_assets.ToolAssetRef(
             tool_id="shellcheck",
@@ -2716,34 +2764,325 @@ def test_stage04_protected_consumer_binds_prepared_asset_binary_and_platform(tmp
             tool_id="shellcheck",
         ),
     )
-    wrong_tool_runner = _CountingRunner()
-    wrong_tool_report = execution.execute(
-        plan_doc,
-        root=repo,
-        runner=wrong_tool_runner,
-        policy_admission={**base_adm, "assets": {"actionlint": wrong_tool}},
-    )
-    assert wrong_tool_report["status"] == "blocked"
-    wrong_tool_check = next(
-        c for c in wrong_tool_report["checks"] if c["name"] == "actionlint"
-    )
-    assert wrong_tool_check["status"] == "not_executed"
-    assert wrong_tool_check["reason"] == "prepared_asset_binding_mismatch"
-    assert not any("actionlint" in " ".join(c) for c in wrong_tool_runner.calls)
+    spoofed_dict = {
+        "tool_id": "shellcheck",
+        "access_id": "shellcheck/check",
+        "version": workflow_analysis.SHELLCHECK_VERSION,
+        "platform": {"os": "linux", "arch": "x86_64"},
+    }
+    for label, spoofed_asset in (
+        ("prepared", wrong_tool),
+        ("dict", spoofed_dict),
+    ):
+        spoof_runner = _CountingRunner()
+        spoof_report = execution.execute(
+            plan_doc,
+            root=repo,
+            runner=spoof_runner,
+            policy_admission={**base_adm, "assets": {"actionlint": spoofed_asset}},
+        )
+        assert spoof_report["status"] == "blocked", label
+        spoof_check = next(
+            c for c in spoof_report["checks"] if c["name"] == "actionlint"
+        )
+        assert spoof_check["status"] == "not_executed", label
+        assert spoof_check["reason"] == "prepared_asset_binding_mismatch", label
+        assert not any("actionlint" in " ".join(c) for c in spoof_runner.calls), label
 
-    # 5. Self-authorization against the policy's own release SHA fails closed before launch.
-    binary.write_bytes(b"pinned-actionlint-binary")
-    self_auth_runner = _CountingRunner()
-    self_auth_report = execution.execute(
+
+def test_stage04_per_launch_recheck_blocks_mid_flight_revocation_and_tampering(
+    tmp_path,
+):
+    from test_security_policy import (
+        PolicyAPI,
+        anchor,
+        policy_bytes,
+        policy_document,
+        published_manifest,
+    )
+
+    from engineering_ci import security_policy, tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+
+    wrapper = _make_runnable_actionlint_wrapper(tmp_path)
+    original_bytes = wrapper.read_bytes()
+    binary_sha = hashlib.sha256(original_bytes).hexdigest()
+    artifact_sha = "2" * 64
+    prepared = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/actionlint",
+            artifact_sha256=artifact_sha,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(wrapper),
+        executable_sha256=binary_sha,
+    )
+
+    state_file = tmp_path / "policy" / "state.json"
+    rev7_doc = policy_document(
+        revision=7,
+        minimum_revision=1,
+        issued_at="2026-10-01T00:00:00Z",
+        not_before="2026-10-01T00:00:00Z",
+        expires_at="2026-12-31T00:00:00Z",
+        rules=[
+            {
+                "rule_id": "allow-actionlint-rev7",
+                "effect": "allow",
+                "reason": "approved rev 7",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": artifact_sha,
+                },
+            }
+        ],
+    )
+    manifest7 = published_manifest()
+    raw7 = policy_bytes(rev7_doc)
+    pub7 = security_policy.publish(raw7, manifest7, now=now)
+    snap7 = security_policy.receive(
+        raw7,
+        pub7,
+        manifest7,
+        anchor(),
+        state_file,
+        now=now,
+        bootstrap=True,
+        api=PolicyAPI(raw7, pub7, manifest7),
+    )
+
+    # 1. Advance persistent policy state from rev 7 (allow) to rev 8 (deny) right after -version probe.
+    rev8_doc = policy_document(
+        revision=8,
+        minimum_revision=1,
+        issued_at="2026-10-02T00:00:00Z",
+        not_before="2026-10-01T00:00:00Z",
+        expires_at="2026-12-31T00:00:00Z",
+        rules=[
+            {
+                "rule_id": "deny-actionlint-rev8",
+                "effect": "deny",
+                "reason": "revoked in rev 8",
+                "asset": {"tool_id": "actionlint"},
+            }
+        ],
+    )
+    raw8 = policy_bytes(rev8_doc)
+    pub8 = security_policy.publish(raw8, manifest7, now=now)
+
+    def revoke_after_version(argv):
+        res = hygiene._run(argv, repo, None)
+        security_policy.receive(
+            raw8,
+            pub8,
+            manifest7,
+            anchor(),
+            state_file,
+            now=now,
+            api=PolicyAPI(raw8, pub8, manifest7),
+        )
+        return res
+
+    revoke_runner = _CountingRunner(
+        overrides={(lambda argv: "-version" in argv): revoke_after_version}
+    )
+    revoke_report = execution.execute(
         plan_doc,
         root=repo,
-        runner=self_auth_runner,
-        policy_admission={**ok_adm, "current_candidate_sha": POLICY_RELEASE_HEAD},
+        runner=revoke_runner,
+        policy_admission={
+            "snapshot": snap7,
+            "state_path": str(state_file),
+            "selection_id": "mid-flight-revoke",
+            "protected_profile": "ci-security",
+            "assets": {"actionlint": prepared},
+            "verify_executable": True,
+            "now": now,
+        },
     )
-    assert self_auth_report["status"] == "blocked"
-    self_auth_check = next(
-        c for c in self_auth_report["checks"] if c["name"] == "actionlint"
+    assert revoke_report["status"] == "blocked"
+    revoke_check = next(c for c in revoke_report["checks"] if c["name"] == "actionlint")
+    assert revoke_check["status"] == "not_executed"
+    assert revoke_check["execution_started"] is False
+    assert revoke_check["reason"] == "policy_superseded"
+    wrapper_calls = [c for c in revoke_runner.calls if c and c[0] == str(wrapper)]
+    assert len(wrapper_calls) == 1 and "-version" in wrapper_calls[0]
+    assert not any("-format" in c for c in wrapper_calls)
+
+    # 2. Tampering with the executable on disk after -version probe also blocks scan launch.
+    state_tamper = tmp_path / "policy-tamper" / "state.json"
+    snap_tamper = security_policy.receive(
+        raw7,
+        pub7,
+        manifest7,
+        anchor(),
+        state_tamper,
+        now=now,
+        bootstrap=True,
+        api=PolicyAPI(raw7, pub7, manifest7),
     )
-    assert self_auth_check["status"] == "not_executed"
-    assert self_auth_check["reason"] == "policy_self_authorization_forbidden"
-    assert not any("actionlint" in " ".join(c) for c in self_auth_runner.calls)
+
+    def tamper_after_version(argv):
+        res = hygiene._run(argv, repo, None)
+        wrapper.write_bytes(b"tampered-between-version-and-scan")
+        return res
+
+    tamper_runner = _CountingRunner(
+        overrides={(lambda argv: "-version" in argv): tamper_after_version}
+    )
+    tamper_report = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=tamper_runner,
+        policy_admission={
+            "snapshot": snap_tamper,
+            "state_path": str(state_tamper),
+            "selection_id": "mid-flight-tamper",
+            "protected_profile": "ci-security",
+            "assets": {"actionlint": prepared},
+            "verify_executable": True,
+            "now": now,
+        },
+    )
+    assert tamper_report["status"] == "blocked"
+    tamper_check = next(c for c in tamper_report["checks"] if c["name"] == "actionlint")
+    assert tamper_check["status"] == "not_executed"
+    assert tamper_check["reason"] == "executable_digest_mismatch"
+    tamper_calls = [c for c in tamper_runner.calls if c and c[0] == str(wrapper)]
+    assert len(tamper_calls) == 1 and "-version" in tamper_calls[0]
+    wrapper.write_bytes(original_bytes)
+
+
+def test_stage04_candidate_sha_binding_enforces_plan_head_and_blocks_self_auth(
+    tmp_path,
+):
+    import copy
+
+    from engineering_ci import security_policy
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, repo_head = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    assert plan_doc["git"]["head_commit"] == repo_head
+
+    base_adm = _write_policy_state(
+        tmp_path / "policy",
+        [
+            {
+                "rule_id": "allow-actionlint",
+                "effect": "allow",
+                "reason": "approved",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": None,
+                },
+            }
+        ],
+        now=now,
+    )
+
+    # Bind policy snapshot & persistent state release commit_sha to this repo's real HEAD.
+    self_snap = copy.deepcopy(base_adm["snapshot"])
+    self_snap["release"]["commit_sha"] = repo_head
+    self_state_path = tmp_path / "self-policy-state.json"
+    saved_state = json.loads(Path(base_adm["state_path"]).read_text(encoding="utf-8"))
+    saved_state["release"]["commit_sha"] = repo_head
+    saved_state["snapshot_sha256"] = security_policy._snapshot_digest(self_snap)
+    self_state_path.write_text(security_policy.encode(saved_state), encoding="utf-8")
+    self_adm = {
+        **base_adm,
+        "snapshot": self_snap,
+        "state_path": str(self_state_path),
+    }
+
+    # 1. Omitting current_candidate_sha binds plan["git"]["head_commit"] and blocks self-authorization.
+    omitted_runner = _CountingRunner()
+    omitted_report = execution.execute(
+        plan_doc, root=repo, runner=omitted_runner, policy_admission=self_adm
+    )
+    assert omitted_report["status"] == "blocked", omitted_report
+    omitted_check = next(
+        c for c in omitted_report["checks"] if c["name"] == "actionlint"
+    )
+    assert omitted_check["status"] == "not_executed"
+    assert omitted_check["reason"] == "policy_self_authorization_forbidden"
+    assert not any("actionlint" in " ".join(c) for c in omitted_runner.calls)
+
+    # 2. Matching explicit current_candidate_sha also blocks self-authorization.
+    same_runner = _CountingRunner()
+    same_report = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=same_runner,
+        policy_admission={**self_adm, "current_candidate_sha": repo_head},
+    )
+    assert same_report["status"] == "blocked", same_report
+    same_check = next(c for c in same_report["checks"] if c["name"] == "actionlint")
+    assert same_check["status"] == "not_executed"
+    assert same_check["reason"] == "policy_self_authorization_forbidden"
+    assert not any("actionlint" in " ".join(c) for c in same_runner.calls)
+
+    # 3. Explicit current_candidate_sha contradicting plan["git"]["head_commit"] fails closed.
+    spoof_sha = "b" * 40 if repo_head != "b" * 40 else "c" * 40
+    mismatch_runner = _CountingRunner()
+    mismatch_report = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=mismatch_runner,
+        policy_admission={**self_adm, "current_candidate_sha": spoof_sha},
+    )
+    assert mismatch_report["status"] == "blocked", mismatch_report
+    mismatch_check = next(
+        c for c in mismatch_report["checks"] if c["name"] == "actionlint"
+    )
+    assert mismatch_check["status"] == "not_executed"
+    assert mismatch_check["reason"] == "policy_candidate_mismatch"
+    assert not any("actionlint" in " ".join(c) for c in mismatch_runner.calls)
+
+    # 4. Distinct historical policy release commit SHA (plan head != policy commit) passes cleanly.
+    ok_runner = _CountingRunner(
+        overrides={
+            (lambda argv: "-version" in argv): (
+                lambda argv: subprocess.CompletedProcess(
+                    argv, 0, f"{workflow_analysis.ACTIONLINT_VERSION}\n", ""
+                )
+            ),
+            (lambda argv: "-format" in argv): (
+                lambda argv: subprocess.CompletedProcess(argv, 0, "[]\n", "")
+            ),
+        }
+    )
+    ok_report = execution.execute(
+        plan_doc, root=repo, runner=ok_runner, policy_admission=base_adm
+    )
+    assert ok_report["status"] == "passed", ok_report
+    assert any("-format" in c for c in ok_runner.calls)

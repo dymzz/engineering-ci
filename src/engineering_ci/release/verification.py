@@ -153,9 +153,12 @@ def validation(
             )
         except github_attempts.AttemptProviderError as error:
             raise ValueError("Invalid Run attempt identity") from error
+    run_attempt_payload = None
     if allow_historical_attempt:
         run_attempt_payload = api(f"actions/runs/{run_id}/attempts/{attempt}")
-        manifest.run_context(api, repository, head, run_id, attempt)
+        manifest.run_context(
+            api, repository, head, run_id, attempt, run=run_attempt_payload
+        )
         if (
             run_attempt_payload.get("status") != "completed"
             or run_attempt_payload.get("conclusion") != "success"
@@ -186,6 +189,7 @@ def validation(
         head,
         mode="historical_attempt" if allow_historical_attempt else "validation",
         ref=identity.get("ref"),
+        run_attempt=run_attempt_payload if allow_historical_attempt else None,
     )
     return observed.manifest
 

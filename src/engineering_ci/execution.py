@@ -932,18 +932,65 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         else {}
     )
     verify_executable = bool(adm.get("verify_executable", False))
-    current_candidate_sha = adm.get("current_candidate_sha")
+    git_block = plan.get("git")
+    plan_head_raw = (
+        git_block.get("head_commit") if isinstance(git_block, Mapping) else None
+    )
+    plan_head_invalid = False
+    plan_head_sha: str | None = None
+    if plan_head_raw is not None:
+        if isinstance(plan_head_raw, str) and security_policy.SHA.fullmatch(
+            plan_head_raw.lower()
+        ):
+            plan_head_sha = plan_head_raw.lower()
+        else:
+            plan_head_invalid = True
+    explicit_candidate_raw = adm.get("current_candidate_sha")
+    candidate_mismatch = False
+    if explicit_candidate_raw is not None:
+        if (
+            isinstance(explicit_candidate_raw, str)
+            and security_policy.SHA.fullmatch(explicit_candidate_raw.lower())
+            and plan_head_sha is not None
+            and explicit_candidate_raw.lower() != plan_head_sha
+        ):
+            candidate_mismatch = True
+        current_candidate_sha = explicit_candidate_raw
+    else:
+        current_candidate_sha = plan_head_sha
     assets = adm.get("assets") if isinstance(adm.get("assets"), dict) else {}
     now = adm.get("now")
 
-    def admit(check_name, access_id, version):
+    def admit(
+        check_name,
+        access_id,
+        version,
+        *,
+        launch_executable=None,
+        default_executable=None,
+        launch_argv=None,
+    ):
+        _ = launch_argv
         if not isinstance(snapshot, dict) or not state_path:
             return {
                 "decision": "unknown",
                 "allowed": False,
                 "reason": "policy_admission_missing",
             }
+        if plan_head_invalid:
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": "policy_candidate_invalid",
+            }
+        if candidate_mismatch:
+            return {
+                "decision": "deny",
+                "allowed": False,
+                "reason": "policy_candidate_mismatch",
+            }
         override = assets.get(check_name)
+        bound_exe_path: str | None = None
         if isinstance(override, tool_assets.PreparedToolAsset):
             if (
                 override.asset.tool_id != check_name
@@ -956,20 +1003,66 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                     "reason": "prepared_asset_binding_mismatch",
                 }
             asset = override
-        else:
-            asset = dict(override) if isinstance(override, dict) else {}
-            asset.setdefault("tool_id", check_name)
-            asset.setdefault("access_id", access_id)
-            asset.setdefault("version", version)
+            bound_exe_path = override.executable_path
+        elif override is None:
+            asset = {
+                "tool_id": check_name,
+                "access_id": access_id,
+                "version": version,
+                "platform": platform,
+            }
+        elif isinstance(override, Mapping):
+            if (
+                ("tool_id" in override and override["tool_id"] != check_name)
+                or ("access_id" in override and override["access_id"] != access_id)
+                or ("version" in override and override["version"] != version)
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "prepared_asset_binding_mismatch",
+                }
+            asset = dict(override)
+            asset["tool_id"] = check_name
+            asset["access_id"] = access_id
+            asset["version"] = version
             asset.setdefault("platform", platform)
+        else:
+            return {
+                "decision": "deny",
+                "allowed": False,
+                "reason": "asset_invalid",
+            }
         obs_exe = observed_executables.get(check_name)
         obs_exe_path = None
         obs_exe_sha = None
         if isinstance(obs_exe, (str, Path)):
-            obs_exe_path = obs_exe
-        elif isinstance(obs_exe, dict):
-            obs_exe_path = obs_exe.get("path")
+            obs_exe_path = str(obs_exe)
+        elif isinstance(obs_exe, Mapping):
+            raw_obs_path = obs_exe.get("path")
+            obs_exe_path = str(raw_obs_path) if raw_obs_path is not None else None
             obs_exe_sha = obs_exe.get("sha256")
+        if obs_exe_path is not None and bound_exe_path is None:
+            bound_exe_path = obs_exe_path
+        if launch_executable is not None:
+            launch_path_text = str(launch_executable)
+            if bound_exe_path is not None and os.path.abspath(
+                launch_path_text
+            ) != os.path.abspath(bound_exe_path):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "executable_path_mismatch",
+                }
+            if obs_exe_path is None and bound_exe_path is None and verify_executable:
+                obs_exe_path = launch_path_text
+        elif (
+            default_executable is not None
+            and obs_exe_path is None
+            and bound_exe_path is None
+            and verify_executable
+        ):
+            obs_exe_path = str(default_executable)
         try:
             verdict = security_policy.evaluate_tool_admission(
                 snapshot,
@@ -999,7 +1092,12 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "reason": decision.get("reason") or "policy_admission_denied",
                 "rule_id": decision.get("rule_id"),
             }
-        return decision
+        result = dict(decision)
+        if verdict.executable_path is not None:
+            result["executable_path"] = verdict.executable_path
+        if verdict.executable_sha256 is not None:
+            result["executable_sha256"] = verdict.executable_sha256
+        return result
 
     return admit
 

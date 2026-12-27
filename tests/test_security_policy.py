@@ -1111,3 +1111,191 @@ class TestStage04S1WireAcceptanceAndToolAdmission:
         assert deny_res.allowed is False
         assert deny_res.decision == "deny"
         assert deny_res.rule_id == "deny-later"
+
+    def test_platform_alias_normalization_consistent_across_rules_and_assets(
+        self, tmp_path
+    ):
+        from engineering_ci import tool_assets
+
+        state = tmp_path / "state.json"
+        doc = policy_document(
+            rules=[
+                {
+                    "rule_id": "allow-osv-any",
+                    "effect": "allow",
+                    "reason": "broad allow",
+                    "asset": {"tool_id": "osv-scanner", "version": "2.6.0"},
+                },
+                {
+                    "rule_id": "deny-linux-amd64",
+                    "effect": "deny",
+                    "reason": "deny linux amd64 alias",
+                    "asset": {
+                        "tool_id": "osv-scanner",
+                        "version": "2.6.0",
+                        "platform": {"os": "linux", "arch": "amd64"},
+                    },
+                },
+            ]
+        )
+        raw = policy_bytes(doc)
+        assert b'"amd64"' in raw
+        snapshot = receive(doc, state=state, now=NOW)
+        # Raw stored rule representation stays untouched (no silent policy mutation).
+        assert snapshot["policy"]["rules"][1]["asset"]["platform"] == {
+            "os": "linux",
+            "arch": "amd64",
+        }
+
+        prepared_amd64 = tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id="osv-scanner",
+                tool_id_source="eci_pinned_asset",
+                version="2.6.0",
+                platform="linux/amd64",
+                source="https://example.invalid/osv",
+                artifact_sha256="a" * 64,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id="osv-scanner/scan",
+                authority="eci_local_entry",
+                tool_id="osv-scanner",
+            ),
+        )
+        for label, asset in (
+            (
+                "dict-amd64",
+                TestDecision().asset(platform={"os": "linux", "arch": "amd64"}),
+            ),
+            (
+                "dict-x86_64",
+                TestDecision().asset(platform={"os": "linux", "arch": "x86_64"}),
+            ),
+            ("str-amd64", TestDecision().asset(platform="linux/amd64")),
+            ("prepared-amd64", prepared_amd64),
+        ):
+            verdict = policy.evaluate_tool_admission(
+                snapshot,
+                asset,
+                state_path=state,
+                selection_id=f"alias-{label}",
+                protected_profile="ci-security",
+                now=NOW,
+            )
+            assert verdict.allowed is False, label
+            assert verdict.decision == "deny", label
+            assert verdict.rule_id == "deny-linux-amd64", label
+
+        # Allow rule with x86_64 matches dict amd64, string linux/amd64 and observed linux/amd64.
+        allow_state = tmp_path / "allow-state.json"
+        allow_doc = policy_document(
+            rules=[
+                {
+                    "rule_id": "allow-x86_64",
+                    "effect": "allow",
+                    "reason": "allow x86_64",
+                    "asset": {
+                        "tool_id": "osv-scanner",
+                        "version": "2.6.0",
+                        "platform": {"os": "linux", "arch": "x86_64"},
+                    },
+                }
+            ]
+        )
+        allow_snapshot = receive(allow_doc, state=allow_state, now=NOW)
+        for asset in (
+            TestDecision().asset(platform={"os": "linux", "arch": "amd64"}),
+            TestDecision().asset(platform="linux/amd64"),
+            prepared_amd64,
+        ):
+            ok = policy.evaluate_tool_admission(
+                allow_snapshot,
+                asset,
+                state_path=allow_state,
+                selection_id="alias-allow",
+                protected_profile="ci-security",
+                now=NOW,
+                observed_platform="linux/amd64",
+            )
+            assert ok.allowed is True
+            assert ok.rule_id == "allow-x86_64"
+
+    def test_receive_verified_policy_rejects_proof_metadata_and_nested_evidence_contradictions(
+        self, tmp_path
+    ):
+        import dataclasses
+
+        from engineering_ci.release import evidence as release_evidence
+
+        raw = policy_bytes()
+        manifest = published_manifest()
+        envelope = policy.publish(raw, manifest, now=NOW)
+        api = PolicyAPI(raw, envelope, manifest)
+        proof = release_evidence.read_published_release(
+            api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof is not None and proof.original_evidence is not None
+
+        contradictions = [
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence, run_attempt=2
+                ),
+            ),
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence, verification_mode="historical_attempt"
+                ),
+            ),
+            dataclasses.replace(proof, repository="other/repo"),
+            dataclasses.replace(proof, release_id=999),
+            dataclasses.replace(
+                proof,
+                release_url=f"https://api.github.com/repos/{REPOSITORY}/releases/999",
+            ),
+            dataclasses.replace(proof, manifest_canonical_sha256="0" * 64),
+            dataclasses.replace(
+                proof,
+                version_metadata=dataclasses.replace(
+                    proof.version_metadata, consistent=False
+                ),
+            ),
+        ]
+        state = tmp_path / "unchanged-state.json"
+        for mutated in contradictions:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    envelope,
+                    mutated,
+                    anchor(),
+                    state,
+                    now=NOW,
+                    bootstrap=True,
+                )
+            assert not state.exists()
+
+        # Contradictory proof returned by a custom published_reader is also refused via receive().
+        with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+            policy.receive(
+                raw,
+                envelope,
+                manifest,
+                anchor(),
+                state,
+                now=NOW,
+                bootstrap=True,
+                api=api,
+                published_reader=lambda *a, **kw: contradictions[0],
+            )
+        assert not state.exists()

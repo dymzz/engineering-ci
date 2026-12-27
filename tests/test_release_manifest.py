@@ -608,6 +608,57 @@ def test_read_original_release_evidence_keeps_historical_attempt_after_retry():
     assert len(observed.artifacts) == len(evidence.ARTIFACT_NAMES)
 
 
+def test_historical_attempt_fetches_attempt_once_and_rejects_drifting_responses():
+    base_api = ManifestGitHub()
+    base_api.run.update(status="completed", conclusion="success")
+    value = make_manifest(base_api, mode="validation")
+
+    class CountingDriftingAPI(ManifestGitHub):
+        def __init__(self, responses):
+            super().__init__()
+            self.run.update(status="completed", conclusion="success")
+            self._responses = list(responses)
+            self.attempt_calls = 0
+
+        def __call__(self, path, method="GET", data=None):
+            if path == "actions/runs/123/attempts/1":
+                self.attempt_calls += 1
+                idx = min(self.attempt_calls - 1, len(self._responses) - 1)
+                return self._responses[idx]
+            return super().__call__(path, method, data)
+
+    # 1. Valid single-fetch historical_attempt calls attempts/1 exactly once.
+    good_attempt = {
+        **base_api("actions/runs/123/attempts/1"),
+        "status": "completed",
+        "conclusion": "success",
+    }
+    good_api = CountingDriftingAPI([good_attempt])
+    observed = release_evidence.read_original_release_evidence(
+        good_api, value, REPOSITORY, TAG, HEAD, mode="historical_attempt"
+    )
+    assert observed.run_attempt == 1
+    assert good_api.attempt_calls == 1
+
+    # 2. Drift: call 1 returns Attempt 2 success, call 2 returns Attempt 1 failure -> single fetch & rejected.
+    attempt2_success = {**good_attempt, "run_attempt": 2}
+    attempt1_failure = {**good_attempt, "run_attempt": 1, "conclusion": "failure"}
+    drift_api = CountingDriftingAPI([attempt2_success, attempt1_failure])
+    with pytest.raises(ValueError, match="verified release identity"):
+        release_evidence.read_original_release_evidence(
+            drift_api, value, REPOSITORY, TAG, HEAD, mode="historical_attempt"
+        )
+    assert drift_api.attempt_calls == 1
+
+    # 3. Reverse drift: call 1 returns Attempt 1 failure, call 2 returns Attempt 1 success -> single fetch & rejected.
+    reverse_api = CountingDriftingAPI([attempt1_failure, good_attempt])
+    with pytest.raises(ValueError, match="did not complete successfully"):
+        release_evidence.read_original_release_evidence(
+            reverse_api, value, REPOSITORY, TAG, HEAD, mode="historical_attempt"
+        )
+    assert reverse_api.attempt_calls == 1
+
+
 def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatch):
     import hashlib
     import os

@@ -361,6 +361,7 @@ def run_context(
     attempt: int,
     *,
     publication: bool = False,
+    run: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not REPOSITORY.fullmatch(repository) or not SHA.fullmatch(head):
         raise ValueError("Invalid release identity")
@@ -371,11 +372,11 @@ def run_context(
         or attempt <= 0
     ):
         raise ValueError("Invalid workflow identity")
-    run = api(f"actions/runs/{run_id}/attempts/{attempt}")
+    observed = api(f"actions/runs/{run_id}/attempts/{attempt}") if run is None else run
     expected_url = f"https://github.com/{repository}/actions/runs/{run_id}"
     try:
         github_attempts.validate_attempt_membership(
-            run,
+            observed,
             run_id=run_id,
             run_attempt=attempt,
             repository=repository,
@@ -385,12 +386,12 @@ def run_context(
     except github_attempts.AttemptProviderError as error:
         raise ValueError("Workflow does not match verified release identity") from error
     if (
-        run.get("event") != "workflow_dispatch"
-        or run.get("repository", {}).get("full_name") != repository
-        or run.get("html_url") != expected_url
-        or run.get("path", "").split("@")[0]
+        observed.get("event") != "workflow_dispatch"
+        or observed.get("repository", {}).get("full_name") != repository
+        or observed.get("html_url") != expected_url
+        or observed.get("path", "").split("@")[0]
         != f".github/workflows/{RELEASE_CONFIG['workflow']}"
-        or (publication and run.get("head_branch") != RELEASE_CONFIG["branch"])
+        or (publication and observed.get("head_branch") != RELEASE_CONFIG["branch"])
     ):
         raise ValueError("Workflow does not match verified release identity")
     return {

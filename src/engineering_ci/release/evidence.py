@@ -492,6 +492,7 @@ def read_original_release_evidence(
     require_published_url: bool = False,
     require_artifact_digests: bool = False,
     ref: str | None = None,
+    run_attempt: Mapping[str, Any] | None = None,
 ) -> OriginalReleaseEvidence:
     """Validate Manifest first, then verify original Actions Run attempt and artifacts.
 
@@ -546,8 +547,14 @@ def read_original_release_evidence(
                 "Verification Run did not complete successfully for this commit"
             )
     elif mode == "historical_attempt":
-        run_attempt_payload = api(f"actions/runs/{run_id}/attempts/{attempt}")
-        release_manifest.run_context(api, repository, head, run_id, attempt)
+        run_attempt_payload = (
+            api(f"actions/runs/{run_id}/attempts/{attempt}")
+            if run_attempt is None
+            else run_attempt
+        )
+        release_manifest.run_context(
+            api, repository, head, run_id, attempt, run=run_attempt_payload
+        )
         if (
             not isinstance(run_attempt_payload, Mapping)
             or run_attempt_payload.get("status") != "completed"
