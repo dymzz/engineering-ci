@@ -1268,6 +1268,7 @@ def _call_admission(
     launch_executable: str | None = None,
     default_executable: str | None = None,
     launch_argv: tuple[str, ...] | None = None,
+    default_argv: tuple[str, ...] | None = None,
 ) -> dict:
     try:
         sig = inspect.signature(fn)
@@ -1285,6 +1286,8 @@ def _call_admission(
         extra["default_executable"] = default_executable
     if accepts_kwargs or "launch_argv" in params:
         extra["launch_argv"] = launch_argv
+    if accepts_kwargs or "default_argv" in params:
+        extra["default_argv"] = default_argv
     return fn(tool_name, access_id, version, **extra)
 
 
@@ -1302,7 +1305,7 @@ def _resolve_bound_prefix(
             if abs_bound is not None:
                 return [abs_bound], abs_bound, abs_bound, ""
             return [bound], bound, None, ""
-        prefix, label = _resolve_tool_prefix(tool)
+        prefix, label = _resolve_tool_prefix(tool, protected=protected)
         launch_exe = _resolve_launch_executable(prefix)
         if protected and launch_exe is not None:
             return [launch_exe, *prefix[1:]], label, launch_exe, ""
@@ -1325,7 +1328,7 @@ def _resolve_bound_prefix(
                 return [abs_al], abs_al, abs_al, abs_sc or ""
             return [bound_al], bound_al, None, abs_sc or ""
         if bound_sc:
-            prefix, label = _resolve_tool_prefix("actionlint")
+            prefix, label = _resolve_tool_prefix("actionlint", protected=protected)
             launch_exe = _resolve_launch_executable(prefix)
             resolved_prefix = (
                 [launch_exe, *prefix[1:]]
@@ -1338,7 +1341,14 @@ def _resolve_bound_prefix(
                 launch_exe,
                 abs_sc or "",
             )
-        prefix, label = _resolve_tool_prefix("actionlint+shellcheck")
+        if protected and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1":
+            path_al = _which_from_absolute_path("actionlint")
+            path_sc = _which_from_absolute_path("shellcheck")
+            if path_al is not None and path_sc is not None:
+                return [path_al], "actionlint+shellcheck", path_al, path_sc
+        prefix, label = _resolve_tool_prefix(
+            "actionlint+shellcheck", protected=protected
+        )
         launch_exe = _resolve_launch_executable(prefix)
         resolved_prefix = (
             [launch_exe, *prefix[1:]]
@@ -1349,26 +1359,24 @@ def _resolve_bound_prefix(
     raise ValueError(f"Unsupported tool: {tool}")
 
 
-def _resolve_tool_prefix(tool: str) -> tuple[list[str], str]:
+def _resolve_tool_prefix(
+    tool: str, *, protected: bool = False
+) -> tuple[list[str], str]:
     """Return pinned runner argv and display executable name."""
+    prefer_path = os.environ.get("ECI_PREFER_PATH_TOOLS") == "1"
+    which_fn = _which_from_absolute_path if protected else shutil.which
     if tool == "actionlint":
-        if (
-            shutil.which("actionlint")
-            and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1"
-        ):
+        if prefer_path and which_fn("actionlint"):
             return ["actionlint"], "actionlint"
         return runner_prefix("actionlint"), "uvx:actionlint"
     if tool == "shellcheck":
-        if (
-            shutil.which("shellcheck")
-            and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1"
-        ):
+        if prefer_path and which_fn("shellcheck"):
             return ["shellcheck"], "shellcheck"
         return runner_prefix("shellcheck"), "uvx:shellcheck"
     if tool == "actionlint+shellcheck":
         return runner_prefix("actionlint+shellcheck"), "uvx:actionlint+shellcheck"
     if tool == "zizmor":
-        if shutil.which("zizmor") and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1":
+        if prefer_path and which_fn("zizmor"):
             return ["zizmor"], "zizmor"
         return runner_prefix("zizmor"), "uvx:zizmor"
     raise ValueError(f"Unsupported tool: {tool}")
@@ -2026,9 +2034,13 @@ def run_workflow_script_suite(
 
     admitted_executables: dict[str, str | None] = {}
 
-    def default_tool_executable(tool_name: str) -> str | None:
-        prefix, _ = _resolve_tool_prefix(tool_name)
-        return _resolve_launch_executable(prefix)
+    def default_tool_resolution(tool_name: str) -> tuple[str | None, tuple[str, ...]]:
+        prefix, _ = _resolve_tool_prefix(tool_name, protected=True)
+        resolved_exe = _resolve_launch_executable(prefix)
+        resolved_prefix = (
+            [resolved_exe, *prefix[1:]] if resolved_exe is not None else prefix
+        )
+        return resolved_exe, tuple(resolved_prefix)
 
     def admit_tools(
         check_name: str,
@@ -2060,6 +2072,9 @@ def run_workflow_script_suite(
                     if first_denied is None:
                         first_denied = decision
                     continue
+            def_exe, def_argv = (
+                default_tool_resolution(tool_name) if use_defaults else (None, None)
+            )
             decision = _call_admission(
                 admission_fn,
                 tool_name,
@@ -2070,12 +2085,11 @@ def run_workflow_script_suite(
                     if launch_executables is not None
                     else None
                 ),
-                default_executable=(
-                    default_tool_executable(tool_name) if use_defaults else None
-                ),
+                default_executable=def_exe,
                 launch_argv=(
                     launch_argvs.get(tool_name) if launch_argvs is not None else None
                 ),
+                default_argv=def_argv,
             )
             if decision.get("allowed"):
                 exe_path = decision.get("executable_path")
@@ -2293,7 +2307,7 @@ def run_workflow_script_suite(
             }
             pre_argvs = {
                 "actionlint": tuple(pre_prefix),
-                "shellcheck": tuple(pre_prefix),
+                "shellcheck": (pre_sc_arg,) if pre_sc_arg else tuple(pre_prefix),
             }
             blocked_pre, pre_decisions = admit_tools(
                 check_name,
@@ -2355,7 +2369,7 @@ def run_workflow_script_suite(
             }
             launch_argvs = {
                 "actionlint": tuple(prefix),
-                "shellcheck": tuple(prefix),
+                "shellcheck": (sc_exe_arg,) if sc_exe_arg else tuple(prefix),
             }
             blocked_ver, ver_decisions = admit_tools(
                 check_name,

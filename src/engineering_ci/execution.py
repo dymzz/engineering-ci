@@ -971,8 +971,8 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         launch_executable=None,
         default_executable=None,
         launch_argv=None,
+        default_argv=None,
     ):
-        _ = launch_argv
         if not isinstance(snapshot, dict) or not state_path:
             return {
                 "decision": "unknown",
@@ -1081,15 +1081,49 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                     "allowed": False,
                     "reason": "executable_path_mismatch",
                 }
+        declared_asset_digest = (
+            override.asset.artifact_sha256
+            if isinstance(override, tool_assets.PreparedToolAsset)
+            else asset.get("digest")
+        )
+        declared_asset_source = (
+            override.asset.source
+            if isinstance(override, tool_assets.PreparedToolAsset)
+            else asset.get("source")
+        )
+        has_declared_digest = declared_asset_digest is not None
+        has_explicit_exe_sha = (
+            isinstance(override, tool_assets.PreparedToolAsset)
+            and override.executable_sha256 is not None
+        ) or obs_exe_sha is not None
         has_bound_executable = (
             resolved_bound_exe is not None
-            or (
-                isinstance(override, tool_assets.PreparedToolAsset)
-                and override.executable_sha256 is not None
-            )
-            or obs_exe_sha is not None
+            or has_explicit_exe_sha
+            or has_declared_digest
         )
         effective_verify_executable = verify_executable or has_bound_executable
+        effective_argv = launch_argv if launch_argv is not None else default_argv
+        is_wrapper_launch = (
+            resolved_bound_exe is None
+            and isinstance(effective_argv, (tuple, list))
+            and len(effective_argv) > 1
+        )
+        if (
+            effective_verify_executable
+            and not has_explicit_exe_sha
+            and security_policy._is_archive_source(declared_asset_source)
+        ):
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": "executable_digest_unpinned",
+            }
+        if effective_verify_executable and is_wrapper_launch:
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": "wrapper_executable_unverifiable",
+            }
         if launch_executable is not None:
             resolved_launch_exe, launch_err = (
                 security_policy._resolve_trusted_executable_path(

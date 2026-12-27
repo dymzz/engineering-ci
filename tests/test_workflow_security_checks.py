@@ -3785,3 +3785,450 @@ def test_stage04_launch_binding_rejects_relative_and_bare_paths_across_different
     assert res_escape["status"] == "not_executed"
     assert res_escape["reason"] == "executable_path_outside_base"
     assert not b_marker.exists()
+
+
+def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from engineering_ci import tool_assets
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint", "workflow_shellcheck"),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+    wf_sc_item = next(
+        c for c in plan_doc["check_scope"] if c["name"] == "workflow_shellcheck"
+    )
+
+    path_bin = tmp_path / "path_bin"
+    path_bin.mkdir()
+    al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
+    sc_exe = path_bin / ("shellcheck.cmd" if sys.platform == "win32" else "shellcheck")
+    b_marker = tmp_path / "path_unapproved_b.flag"
+
+    bytes_a = _write_runnable_actionlint_script(al_exe, scan_exit=0, scan_stdout="[]")
+    sha_a = hashlib.sha256(bytes_a).hexdigest()
+
+    if sys.platform == "win32":
+        bytes_b = (
+            "@echo off\r\n"
+            f'echo B_RAN>>"{b_marker}"\r\n'
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "echo []\r\n"
+            "exit /b 6\r\n"
+        ).encode("ascii")
+    else:
+        bytes_b = (
+            "#!/bin/sh\n"
+            f'printf "B_RAN\\n" >> "{b_marker}"\n'
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            "printf '[]\\n'\n"
+            "exit 6\n"
+        ).encode("ascii")
+    sha_b = hashlib.sha256(bytes_b).hexdigest()
+    assert sha_a != sha_b
+
+    sc_bytes_a = _write_runnable_shellcheck_script(sc_exe, version_exit=0)
+    sc_sha_a = hashlib.sha256(sc_bytes_a).hexdigest()
+    sc_bytes_b = _write_runnable_shellcheck_script(sc_exe, version_exit=2)
+    sc_sha_b = hashlib.sha256(sc_bytes_b).hexdigest()
+    assert sc_sha_a != sc_sha_b
+    sc_exe.write_bytes(sc_bytes_a)
+    if sys.platform != "win32":
+        sc_exe.chmod(0o755)
+
+    dict_a = {
+        "tool_id": "actionlint",
+        "access_id": "actionlint/check",
+        "version": workflow_analysis.ACTIONLINT_VERSION,
+        "platform": {"os": "linux", "arch": "x86_64"},
+        "digest": sha_a,
+    }
+    dict_b = {
+        "tool_id": "actionlint",
+        "access_id": "actionlint/check",
+        "version": workflow_analysis.ACTIONLINT_VERSION,
+        "platform": {"os": "linux", "arch": "x86_64"},
+        "digest": sha_b,
+    }
+    prep_a_unbound = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/releases/actionlint-bin",
+            artifact_sha256=sha_a,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+    )
+    prep_a_bound = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/releases/actionlint-bin",
+            artifact_sha256=sha_a,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(al_exe),
+        executable_sha256=sha_a,
+    )
+
+    adm_only_a = _write_policy_state(
+        tmp_path / "policy-only-a",
+        [
+            {
+                "rule_id": "allow-a-only",
+                "effect": "allow",
+                "reason": "allow A only",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sha_a,
+                },
+            },
+            {
+                "rule_id": "allow-sc-a-only",
+                "effect": "allow",
+                "reason": "allow SC A only",
+                "asset": {
+                    "tool_id": "shellcheck",
+                    "access_id": "shellcheck/check",
+                    "version": workflow_analysis.SHELLCHECK_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sc_sha_a,
+                },
+            },
+        ],
+        now=now,
+    )
+
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{path_bin}{os.pathsep}{orig_path}")
+    monkeypatch.setenv("ECI_PREFER_PATH_TOOLS", "1")
+
+    # 1. Disk has approved A: bound PreparedToolAsset, dict-only, and unbound PreparedToolAsset all run A (2 calls) & pass.
+    al_exe.write_bytes(bytes_a)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    for label, asset in (
+        ("bound", prep_a_bound),
+        ("dict-a", dict_a),
+        ("unbound-prep-a", prep_a_unbound),
+    ):
+        for verify_opt in ({}, {"verify_executable": True}):
+            runner_ok = _CountingRunner()
+            res_ok = execution.run_host_check(
+                plan_doc,
+                al_item,
+                root=repo,
+                runner=runner_ok,
+                policy_admission={
+                    **adm_only_a,
+                    **verify_opt,
+                    "assets": {"actionlint": asset},
+                },
+            )
+            assert res_ok["status"] == "passed", (label, verify_opt, res_ok)
+            assert (
+                len([c for c in runner_ok.calls if c and c[0] == str(al_exe.resolve())])
+                == 2
+            ), label
+            assert not b_marker.exists()
+
+    # Also verify real default runner (runner=None) with dict-only & unbound PreparedToolAsset on A.
+    for asset in (dict_a, prep_a_unbound):
+        res_def_a = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=None,
+            policy_admission={**adm_only_a, "assets": {"actionlint": asset}},
+        )
+        assert res_def_a["status"] == "passed", res_def_a
+        assert not b_marker.exists()
+
+    # 2. Swap PATH binary to unapproved B: ALL three A inputs MUST fail closed with 0 launches (omitted & explicit verify).
+    al_exe.write_bytes(bytes_b)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    for label, asset in (
+        ("bound", prep_a_bound),
+        ("dict-a", dict_a),
+        ("unbound-prep-a", prep_a_unbound),
+    ):
+        for verify_opt in ({}, {"verify_executable": True}):
+            for runner_arg in (_CountingRunner(), None):
+                res_bad = execution.run_host_check(
+                    plan_doc,
+                    al_item,
+                    root=repo,
+                    runner=runner_arg,
+                    policy_admission={
+                        **adm_only_a,
+                        **verify_opt,
+                        "assets": {"actionlint": asset},
+                    },
+                )
+                assert res_bad["status"] == "not_executed", (label, verify_opt)
+                assert res_bad["reason"] == "executable_digest_mismatch", (
+                    label,
+                    verify_opt,
+                )
+                if isinstance(runner_arg, _CountingRunner):
+                    assert not [
+                        c for c in runner_arg.calls if c and "actionlint" in c[0]
+                    ]
+                assert not b_marker.exists()
+
+    # 3. B's own dict asset on disk B fails policy matching with no_matching_rule and 0 launches.
+    r_b_self = _CountingRunner()
+    res_b_self = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_b_self,
+        policy_admission={**adm_only_a, "assets": {"actionlint": dict_b}},
+    )
+    assert res_b_self["status"] == "not_executed"
+    assert res_b_self["reason"] == "no_matching_rule"
+    assert not [c for c in r_b_self.calls if c and "actionlint" in c[0]]
+    assert not b_marker.exists()
+
+    # 4. Archive source identity vs extracted binary identity must remain distinct.
+    archive_sha = "a" * 64
+    adm_archive = _write_policy_state(
+        tmp_path / "policy-archive",
+        [
+            {
+                "rule_id": "allow-archive",
+                "effect": "allow",
+                "reason": "allow archive",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": archive_sha,
+                },
+            }
+        ],
+        now=now,
+    )
+    al_exe.write_bytes(bytes_a)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    archive_without_exe_sha = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/actionlint_1.7.12_linux_amd64.tar.gz",
+            artifact_sha256=archive_sha,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+    )
+    r_arch_unpinned = _CountingRunner()
+    res_arch_unpinned = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_arch_unpinned,
+        policy_admission={
+            **adm_archive,
+            "assets": {"actionlint": archive_without_exe_sha},
+        },
+    )
+    assert res_arch_unpinned["status"] == "not_executed"
+    assert res_arch_unpinned["reason"] == "executable_digest_unpinned"
+    assert not [c for c in r_arch_unpinned.calls if c and "actionlint" in c[0]]
+
+    archive_with_exe_sha = tool_assets.bind_prepared_asset(
+        tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform="linux/amd64",
+            source="https://example.invalid/actionlint_1.7.12_linux_amd64.tar.gz",
+            artifact_sha256=archive_sha,
+        ),
+        tool_assets.ToolAccessRef(
+            access_id="actionlint/check",
+            authority="eci_local_entry",
+            tool_id="actionlint",
+        ),
+        executable_path=str(al_exe),
+        executable_sha256=sha_a,
+    )
+    r_arch_ok = _CountingRunner()
+    res_arch_ok = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_arch_ok,
+        policy_admission={
+            **adm_archive,
+            "assets": {"actionlint": archive_with_exe_sha},
+        },
+    )
+    assert res_arch_ok["status"] == "passed", res_arch_ok
+    assert len([c for c in r_arch_ok.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+    # 5. Wrapper launch (uvx, ECI_PREFER_PATH_TOOLS unset) with digest-pinned asset and no bound executable
+    #    refuses before -version because wrapper identity does not verify the wrapped tool bytes.
+    monkeypatch.delenv("ECI_PREFER_PATH_TOOLS", raising=False)
+    for asset in (dict_a, prep_a_unbound):
+        r_wrap = _CountingRunner()
+        res_wrap = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r_wrap,
+            policy_admission={**adm_only_a, "assets": {"actionlint": asset}},
+        )
+        assert res_wrap["status"] == "not_executed"
+        assert res_wrap["reason"] == "wrapper_executable_unverifiable"
+        assert not [c for c in r_wrap.calls if c and "actionlint" in " ".join(c)]
+
+    # 6. Restore ECI_PREFER_PATH_TOOLS=1: verify same-program cache reuse, swap invalidation,
+    #    and composite workflow_shellcheck dependency mismatch blocking.
+    monkeypatch.setenv("ECI_PREFER_PATH_TOOLS", "1")
+    adm_both_ab = _write_policy_state(
+        tmp_path / "policy-ab",
+        [
+            {
+                "rule_id": "allow-a",
+                "effect": "allow",
+                "reason": "allow A",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sha_a,
+                },
+            },
+            {
+                "rule_id": "allow-b",
+                "effect": "allow",
+                "reason": "allow B",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": {"os": "linux", "arch": "x86_64"},
+                    "source": None,
+                    "digest": sha_b,
+                },
+            },
+        ],
+        now=now,
+    )
+    shared_cache: dict = {}
+    al_exe.write_bytes(bytes_a)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    r_c1 = _CountingRunner()
+    res_c1 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_c1,
+        policy_admission={**adm_both_ab, "assets": {"actionlint": dict_a}},
+        shared_cache=shared_cache,
+    )
+    assert res_c1["status"] == "passed"
+    assert len([c for c in r_c1.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+    # Same digest-pinned dict A hits cache (0 calls).
+    r_c2 = _CountingRunner()
+    res_c2 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_c2,
+        policy_admission={**adm_both_ab, "assets": {"actionlint": dict_a}},
+        shared_cache=shared_cache,
+    )
+    assert res_c2["status"] == "passed"
+    assert not [c for c in r_c2.calls if c and c[0] == str(al_exe.resolve())]
+
+    # Swap PATH binary to approved B with dict B -> cache MUST miss and run B (exit 6).
+    al_exe.write_bytes(bytes_b)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+    r_c3 = _CountingRunner()
+    res_c3 = execution.run_host_check(
+        plan_doc,
+        al_item,
+        root=repo,
+        runner=r_c3,
+        policy_admission={**adm_both_ab, "assets": {"actionlint": dict_b}},
+        shared_cache=shared_cache,
+    )
+    assert res_c3["status"] == "failed"
+    assert res_c3["native_result"]["native_exit_code"] == 6
+    assert len([c for c in r_c3.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+    # Composite workflow_shellcheck blocks before launch when PATH shellcheck bytes mismatch digest.
+    al_exe.write_bytes(bytes_a)
+    sc_exe.write_bytes(sc_bytes_b)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
+        sc_exe.chmod(0o755)
+    dict_sc_a = {
+        "tool_id": "shellcheck",
+        "access_id": "shellcheck/check",
+        "version": workflow_analysis.SHELLCHECK_VERSION,
+        "platform": {"os": "linux", "arch": "x86_64"},
+        "digest": sc_sha_a,
+    }
+    r_comp = _CountingRunner()
+    res_comp = execution.run_host_check(
+        plan_doc,
+        wf_sc_item,
+        root=repo,
+        runner=r_comp,
+        policy_admission={
+            **adm_only_a,
+            "assets": {"actionlint": dict_a, "shellcheck": dict_sc_a},
+        },
+    )
+    assert res_comp["status"] == "not_executed"
+    assert res_comp["reason"] == "executable_digest_mismatch"
+    assert not [
+        c for c in r_comp.calls if c and ("actionlint" in c[0] or "shellcheck" in c[0])
+    ]

@@ -99,6 +99,23 @@ _PLATFORM_ARCH_ALIASES: dict[str, str] = {
     "arm64": "arm64",
     "aarch64": "arm64",
 }
+_ARCHIVE_SOURCE_SUFFIXES: tuple[str, ...] = (
+    ".tar.gz",
+    ".tgz",
+    ".zip",
+    ".tar.xz",
+    ".tar.bz2",
+    ".tar",
+    ".whl",
+    ".7z",
+)
+
+
+def _is_archive_source(source: object) -> bool:
+    if not isinstance(source, str) or not source:
+        return False
+    clean = source.strip().split("?", 1)[0].split("#", 1)[0].lower()
+    return clean.endswith(_ARCHIVE_SOURCE_SUFFIXES)
 
 
 class PolicyError(ValueError):
@@ -1959,7 +1976,12 @@ def evaluate_tool_admission(
                             observed_sha = observed_file.sha256
 
                 if not executable_failed and observed_sha is not None:
-                    pinned_sha = expected_exe_sha or selected.get("digest")
+                    if expected_exe_sha is not None:
+                        pinned_sha: str | None = expected_exe_sha
+                    elif _is_archive_source(selected.get("source")):
+                        pinned_sha = None
+                    else:
+                        pinned_sha = selected.get("digest")
                     if pinned_sha is None:
                         decision, reason = "unknown", "executable_digest_unpinned"
                         executable_failed = True
