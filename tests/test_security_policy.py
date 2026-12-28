@@ -709,3 +709,840 @@ def test_cli_receive_and_decide_use_the_same_protected_state(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["allowed"] is True
+
+
+class TestStage04S1WireAcceptanceAndToolAdmission:
+    def test_parse_policy_wire_preserves_distinct_digests_and_subsecond_utc_precision(
+        self, tmp_path
+    ):
+        doc = policy_document(
+            issued_at="2026-10-24T12:00:00.125Z",
+            not_before="2026-10-24T12:00:00.250Z",
+            expires_at="2026-10-24T12:00:00.750Z",
+        )
+        compact_raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        parsed = policy.parse_policy_wire(compact_raw, expected_kind="policy")
+        assert parsed.kind == policy.POLICY_KIND
+        assert parsed.raw_sha256 == policy.digest(compact_raw)
+        assert parsed.canonical_sha256 == policy.digest(policy.encode(parsed.document))
+        assert parsed.raw_sha256 != parsed.canonical_sha256
+        assert parsed.document["issued_at"] == "2026-10-24T12:00:00.125Z"
+        assert parsed.document["not_before"] == "2026-10-24T12:00:00.25Z"
+        assert parsed.document["expires_at"] == "2026-10-24T12:00:00.75Z"
+
+        # Strict wire rejects duplicate keys and non-finite numbers.
+        with pytest.raises(policy.PolicyError, match="policy_document_invalid"):
+            policy.parse_policy_wire(
+                b'{"revision": 1, "revision": 2}', expected_kind="policy"
+            )
+        with pytest.raises(policy.PolicyError, match="policy_document_invalid"):
+            policy.parse_policy_wire(b'{"revision": NaN}', expected_kind="policy")
+
+        # Same-second sub-second boundaries are honored accurately during receive and admission.
+        state = tmp_path / "state.json"
+        before = dt.datetime(2026, 10, 24, 12, 0, 0, 100_000, tzinfo=dt.UTC)
+        within = dt.datetime(2026, 10, 24, 12, 0, 0, 500_000, tzinfo=dt.UTC)
+        exact_end = dt.datetime(2026, 10, 24, 12, 0, 0, 750_000, tzinfo=dt.UTC)
+        after = dt.datetime(2026, 10, 24, 12, 0, 0, 750_001, tzinfo=dt.UTC)
+
+        with pytest.raises(policy.PolicyError, match="policy_not_yet_valid"):
+            receive(doc, state=state, now=before)
+        snapshot = receive(doc, state=state, now=within)
+        assert snapshot["verified_at"] == "2026-10-24T12:00:00.5Z"
+        assert json.loads(state.read_text(encoding="utf-8"))["accepted_at"] == (
+            "2026-10-24T12:00:00.5Z"
+        )
+
+        asset = TestDecision().asset()
+        assert (
+            policy.evaluate_tool_admission(
+                snapshot,
+                asset,
+                state_path=state,
+                selection_id="subsec",
+                protected_profile="ci-security",
+                now=before,
+            ).reason
+            == "policy_not_yet_valid"
+        )
+        admitted = policy.evaluate_tool_admission(
+            snapshot,
+            asset,
+            state_path=state,
+            selection_id="subsec",
+            protected_profile="ci-security",
+            now=exact_end,
+        )
+        assert admitted.allowed is True
+        assert admitted.evaluated_at == "2026-10-24T12:00:00.75Z"
+        expired = policy.evaluate_tool_admission(
+            snapshot,
+            asset,
+            state_path=state,
+            selection_id="subsec",
+            protected_profile="ci-security",
+            now=after,
+        )
+        assert expired.allowed is False
+        assert expired.reason == "policy_expired"
+
+    def test_evaluate_acceptance_enforces_complete_stored_identity_and_preserves_accepted_at(
+        self, tmp_path
+    ):
+        state_path = tmp_path / "state.json"
+        first_now = dt.datetime(2026, 10, 24, 12, 0, 0, tzinfo=dt.UTC)
+        later_now = dt.datetime(2026, 10, 24, 13, 0, 0, tzinfo=dt.UTC)
+        raw = policy_bytes()
+        doc = policy.load_policy(raw)
+        manifest = published_manifest()
+        envelope = policy.publish(raw, manifest, now=first_now)
+        pub_bytes = policy.encode(envelope).encode("utf-8")
+        pub_sha = policy.digest(pub_bytes)
+
+        boot = policy.evaluate_acceptance(
+            doc, envelope, pub_sha, None, now=first_now, bootstrap=True
+        )
+        assert boot.action == "bootstrap"
+        assert boot.next_state is not None
+        assert boot.next_state["accepted_at"] == "2026-10-24T12:00:00Z"
+
+        # Valid same-revision re-receipt is idempotent and must not rewrite accepted_at.
+        idem = policy.evaluate_acceptance(
+            doc, envelope, pub_sha, boot.next_state, now=later_now, bootstrap=False
+        )
+        assert idem.action == "idempotent"
+        assert idem.next_state is None
+
+        # Same revision + same policy_sha256 + same publication_sha256 but mismatched
+        # stored release identity or snapshot digest must be rejected as conflict.
+        release_conflict_state = copy.deepcopy(boot.next_state)
+        release_conflict_state["release"]["run_id"] = 999
+        with pytest.raises(policy.PolicyError, match="policy_release_conflict"):
+            policy.evaluate_acceptance(
+                doc,
+                envelope,
+                pub_sha,
+                release_conflict_state,
+                now=later_now,
+            )
+
+        snapshot_conflict_state = copy.deepcopy(boot.next_state)
+        snapshot_conflict_state["snapshot_sha256"] = "0" * 64
+        with pytest.raises(policy.PolicyError, match="policy_snapshot_conflict"):
+            policy.evaluate_acceptance(
+                doc,
+                envelope,
+                pub_sha,
+                snapshot_conflict_state,
+                now=later_now,
+            )
+
+        # Admission uses the same complete stored identity predicate.
+        snapshot = receive(state=state_path, now=first_now)
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_state["release"]["run_id"] = 999
+        state_path.write_text(policy.encode(saved_state), encoding="utf-8")
+        with pytest.raises(policy.PolicyError, match="policy_snapshot_invalid"):
+            policy.evaluate_tool_admission(
+                snapshot,
+                TestDecision().asset(),
+                state_path=state_path,
+                selection_id="release-conflict",
+                now=later_now,
+            )
+
+    def test_receive_verified_policy_rejects_raw_dict_and_self_authorization(
+        self, tmp_path
+    ):
+        from engineering_ci.release import evidence as release_evidence
+
+        raw = policy_bytes()
+        manifest = published_manifest()
+        # Historical v1 manifest legally omitting an artifact digest stays readable.
+        manifest["artifacts"][0]["digest"] = None
+        envelope = policy.publish(raw, manifest, now=NOW)
+        api = PolicyAPI(raw, envelope, manifest)
+        proof = release_evidence.read_published_release(
+            api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof is not None
+        assert proof.original_evidence is not None
+        assert proof.original_evidence.artifact_digests_complete is False
+
+        # Raw caller dict is never accepted as publication authority.
+        with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+            policy.receive_verified_policy(
+                raw,
+                envelope,
+                {"status": "published", "manifest": manifest},  # type: ignore[arg-type]
+                anchor(),
+                tmp_path / "dict-state.json",
+                now=NOW,
+                bootstrap=True,
+            )
+
+        # Current candidate SHA cannot self-authorize from its own policy release.
+        with pytest.raises(
+            policy.PolicyError, match="policy_self_authorization_forbidden"
+        ):
+            policy.receive_verified_policy(
+                raw,
+                envelope,
+                proof,
+                anchor(),
+                tmp_path / "self-auth-state.json",
+                now=NOW,
+                bootstrap=True,
+                current_candidate_sha=HEAD,
+            )
+
+        # Independent historical release proof is accepted for another candidate SHA.
+        state = tmp_path / "ok-state.json"
+        snapshot = policy.receive_verified_policy(
+            raw,
+            envelope,
+            proof,
+            anchor(),
+            state,
+            now=NOW,
+            bootstrap=True,
+            current_candidate_sha="b" * 40,
+        )
+        assert snapshot["policy"]["revision"] == 7
+
+    def test_evaluate_tool_admission_binds_prepared_asset_binary_and_platform(
+        self, tmp_path
+    ):
+        from engineering_ci import tool_assets
+
+        state = tmp_path / "state.json"
+        binary = tmp_path / "osv-scanner"
+        binary.write_bytes(b"real-osv-scanner-binary")
+        binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        artifact_sha = (
+            "ca69b3d3cd08f889a49dc0a383122f71cc528b83803671df5fd874d97485b108"
+        )
+        snapshot = receive(state=state, now=NOW)
+
+        prepared = tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id="osv-scanner",
+                tool_id_source="eci_pinned_asset",
+                version="2.6.0",
+                platform="linux/amd64",
+                source="https://github.com/google/osv-scanner/releases/download/v2.6.0/osv-scanner_linux_amd64",
+                artifact_sha256=artifact_sha,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id="osv-scanner/scan",
+                authority="eci_local_entry",
+                tool_id="osv-scanner",
+            ),
+            executable_path=str(binary),
+            executable_sha256=binary_sha,
+        )
+
+        # Valid PreparedToolAsset + intact on-disk binary + matching platform -> allow.
+        allowed = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-1",
+            protected_profile="ci-security",
+            now=NOW,
+            observed_platform="linux/x86_64",
+            verify_executable=True,
+            current_candidate_sha="b" * 40,
+        )
+        assert allowed.allowed is True
+        assert allowed.decision == "allow"
+        assert allowed.rule_id == "allow-osv-2.6.0"
+        assert allowed.executable_sha256 == binary_sha
+        assert allowed.tool_id_source == "eci_pinned_asset"
+
+        # PreparedToolAsset alone (even if caller forges admission_verified=True) never grants allow.
+        unmatched = tool_assets.PreparedToolAsset(
+            asset=tool_assets.ToolAssetRef(
+                tool_id="other-tool",
+                tool_id_source="eci_pinned_asset",
+                version="1.0.0",
+                platform="linux/amd64",
+                source="https://example.invalid/other",
+                artifact_sha256=artifact_sha,
+            ),
+            access=tool_assets.ToolAccessRef(
+                access_id="other/check",
+                authority="eci_local_entry",
+                tool_id="other-tool",
+            ),
+            tool_identity=prepared.tool_identity,
+            cache_scope="tool_install_cache",
+            executable_path=str(binary),
+            executable_sha256=binary_sha,
+            admission_ref="forged:allow",
+            admission_verified=True,
+        )
+        forged_result = policy.evaluate_tool_admission(
+            snapshot,
+            unmatched,
+            state_path=state,
+            selection_id="sel-forged",
+            protected_profile="ci-security",
+            now=NOW,
+        )
+        assert forged_result.allowed is False
+        assert forged_result.decision == "unknown"
+        assert forged_result.reason == "no_matching_rule"
+
+        # Runtime platform swap fails closed as deny.
+        swapped_platform = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-platform",
+            protected_profile="ci-security",
+            now=NOW,
+            observed_platform="darwin/arm64",
+        )
+        assert swapped_platform.allowed is False
+        assert swapped_platform.decision == "deny"
+        assert swapped_platform.reason == "asset_platform_mismatch"
+
+        # Substituting binary bytes on disk fails closed as deny.
+        binary.write_bytes(b"tampered-binary-bytes")
+        swapped_binary = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-binary",
+            protected_profile="ci-security",
+            now=NOW,
+            verify_executable=True,
+        )
+        assert swapped_binary.allowed is False
+        assert swapped_binary.decision == "deny"
+        assert swapped_binary.reason == "executable_digest_mismatch"
+
+        # Missing binary fails closed as unknown.
+        binary.unlink()
+        missing_binary = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-missing",
+            protected_profile="ci-security",
+            now=NOW,
+            verify_executable=True,
+        )
+        assert missing_binary.allowed is False
+        assert missing_binary.decision == "unknown"
+        assert missing_binary.reason == "executable_unreadable"
+
+        # Self-authorization against the policy's own release commit SHA is refused.
+        self_auth = policy.evaluate_tool_admission(
+            snapshot,
+            prepared,
+            state_path=state,
+            selection_id="sel-self",
+            protected_profile="ci-security",
+            now=NOW,
+            current_candidate_sha=HEAD,
+        )
+        assert self_auth.allowed is False
+        assert self_auth.decision == "unknown"
+        assert self_auth.reason == "policy_self_authorization_forbidden"
+
+    def test_single_pass_reducer_preserves_deny_precedence_and_first_allow_order(
+        self, tmp_path
+    ):
+        state = tmp_path / "state.json"
+        doc = policy_document(
+            rules=[
+                {
+                    "rule_id": "allow-first",
+                    "effect": "allow",
+                    "reason": "first allow",
+                    "asset": {"tool_id": "osv-scanner", "version": "2.6.0"},
+                },
+                {
+                    "rule_id": "allow-second",
+                    "effect": "allow",
+                    "reason": "second allow",
+                    "asset": {"tool_id": "osv-scanner"},
+                },
+                {
+                    "rule_id": "deny-later",
+                    "effect": "deny",
+                    "reason": "later deny wins",
+                    "asset": {"tool_id": "osv-scanner", "version": "3.0.0"},
+                },
+            ]
+        )
+        snapshot = receive(doc, state=state, now=NOW)
+        # Matches allow-first and allow-second -> picks allow-first.
+        allow_res = policy.evaluate_tool_admission(
+            snapshot,
+            TestDecision().asset(version="2.6.0"),
+            state_path=state,
+            selection_id="order-1",
+            protected_profile="ci-security",
+            now=NOW,
+        )
+        assert allow_res.allowed is True
+        assert allow_res.rule_id == "allow-first"
+
+        # Matches allow-second before deny-later -> deny-later still wins.
+        deny_res = policy.evaluate_tool_admission(
+            snapshot,
+            TestDecision().asset(version="3.0.0"),
+            state_path=state,
+            selection_id="order-2",
+            protected_profile="ci-security",
+            now=NOW,
+        )
+        assert deny_res.allowed is False
+        assert deny_res.decision == "deny"
+        assert deny_res.rule_id == "deny-later"
+
+    def test_platform_alias_normalization_consistent_across_rules_and_assets(
+        self, tmp_path
+    ):
+        from engineering_ci import tool_assets
+
+        state = tmp_path / "state.json"
+        doc = policy_document(
+            rules=[
+                {
+                    "rule_id": "allow-osv-any",
+                    "effect": "allow",
+                    "reason": "broad allow",
+                    "asset": {"tool_id": "osv-scanner", "version": "2.6.0"},
+                },
+                {
+                    "rule_id": "deny-linux-amd64",
+                    "effect": "deny",
+                    "reason": "deny linux amd64 alias",
+                    "asset": {
+                        "tool_id": "osv-scanner",
+                        "version": "2.6.0",
+                        "platform": {"os": "linux", "arch": "amd64"},
+                    },
+                },
+            ]
+        )
+        raw = policy_bytes(doc)
+        assert b'"amd64"' in raw
+        snapshot = receive(doc, state=state, now=NOW)
+        # Raw stored rule representation stays untouched (no silent policy mutation).
+        assert snapshot["policy"]["rules"][1]["asset"]["platform"] == {
+            "os": "linux",
+            "arch": "amd64",
+        }
+
+        prepared_amd64 = tool_assets.bind_prepared_asset(
+            tool_assets.ToolAssetRef(
+                tool_id="osv-scanner",
+                tool_id_source="eci_pinned_asset",
+                version="2.6.0",
+                platform="linux/amd64",
+                source="https://example.invalid/osv",
+                artifact_sha256="a" * 64,
+            ),
+            tool_assets.ToolAccessRef(
+                access_id="osv-scanner/scan",
+                authority="eci_local_entry",
+                tool_id="osv-scanner",
+            ),
+        )
+        for label, asset in (
+            (
+                "dict-amd64",
+                TestDecision().asset(platform={"os": "linux", "arch": "amd64"}),
+            ),
+            (
+                "dict-x86_64",
+                TestDecision().asset(platform={"os": "linux", "arch": "x86_64"}),
+            ),
+            ("str-amd64", TestDecision().asset(platform="linux/amd64")),
+            ("prepared-amd64", prepared_amd64),
+        ):
+            verdict = policy.evaluate_tool_admission(
+                snapshot,
+                asset,
+                state_path=state,
+                selection_id=f"alias-{label}",
+                protected_profile="ci-security",
+                now=NOW,
+            )
+            assert verdict.allowed is False, label
+            assert verdict.decision == "deny", label
+            assert verdict.rule_id == "deny-linux-amd64", label
+
+        # Allow rule with x86_64 matches dict amd64, string linux/amd64 and observed linux/amd64.
+        allow_state = tmp_path / "allow-state.json"
+        allow_doc = policy_document(
+            rules=[
+                {
+                    "rule_id": "allow-x86_64",
+                    "effect": "allow",
+                    "reason": "allow x86_64",
+                    "asset": {
+                        "tool_id": "osv-scanner",
+                        "version": "2.6.0",
+                        "platform": {"os": "linux", "arch": "x86_64"},
+                    },
+                }
+            ]
+        )
+        allow_snapshot = receive(allow_doc, state=allow_state, now=NOW)
+        for asset in (
+            TestDecision().asset(platform={"os": "linux", "arch": "amd64"}),
+            TestDecision().asset(platform="linux/amd64"),
+            prepared_amd64,
+        ):
+            ok = policy.evaluate_tool_admission(
+                allow_snapshot,
+                asset,
+                state_path=allow_state,
+                selection_id="alias-allow",
+                protected_profile="ci-security",
+                now=NOW,
+                observed_platform="linux/amd64",
+            )
+            assert ok.allowed is True
+            assert ok.rule_id == "allow-x86_64"
+
+    def test_receive_verified_policy_rejects_proof_metadata_and_nested_evidence_contradictions(
+        self, tmp_path
+    ):
+        import dataclasses
+
+        from engineering_ci.release import evidence as release_evidence
+
+        raw = policy_bytes()
+        manifest = published_manifest()
+        envelope = policy.publish(raw, manifest, now=NOW)
+        api = PolicyAPI(raw, envelope, manifest)
+        proof = release_evidence.read_published_release(
+            api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof is not None and proof.original_evidence is not None
+
+        contradictions = [
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence, run_attempt=2
+                ),
+            ),
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence, verification_mode="historical_attempt"
+                ),
+            ),
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence, raw_sha256="f" * 64
+                ),
+            ),
+            dataclasses.replace(
+                proof,
+                assets={
+                    **proof.assets,
+                    "security-policy.json": dataclasses.replace(
+                        proof.assets["security-policy.json"], name="other-policy.json"
+                    ),
+                },
+            ),
+            dataclasses.replace(
+                proof,
+                assets={
+                    **proof.assets,
+                    "security-policy.publication.json": dataclasses.replace(
+                        proof.assets["security-policy.publication.json"],
+                        asset_id=proof.assets["security-policy.json"].asset_id,
+                    ),
+                },
+            ),
+            dataclasses.replace(
+                proof,
+                original_evidence=dataclasses.replace(
+                    proof.original_evidence,
+                    jobs=(
+                        {**proof.original_evidence.jobs[0], "run_attempt": 2},
+                        *proof.original_evidence.jobs[1:],
+                    ),
+                ),
+            ),
+            dataclasses.replace(proof, repository="other/repo"),
+            dataclasses.replace(proof, release_id=999),
+            dataclasses.replace(
+                proof,
+                release_url=f"https://api.github.com/repos/{REPOSITORY}/releases/999",
+            ),
+            dataclasses.replace(proof, manifest_canonical_sha256="0" * 64),
+            dataclasses.replace(
+                proof,
+                version_metadata=dataclasses.replace(
+                    proof.version_metadata, consistent=False
+                ),
+            ),
+        ]
+        state = tmp_path / "unchanged-state.json"
+        for mutated in contradictions:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    envelope,
+                    mutated,
+                    anchor(),
+                    state,
+                    now=NOW,
+                    bootstrap=True,
+                )
+            assert not state.exists()
+
+        # Existing accepted state bytes must remain unchanged when a contradictory proof is rejected.
+        existing_state = tmp_path / "existing-state.json"
+        prior_doc = policy_document(revision=6)
+        prior_raw = policy_bytes(prior_doc)
+        prior_pub = policy.publish(prior_raw, manifest, now=NOW)
+        policy.receive(
+            prior_raw,
+            prior_pub,
+            manifest,
+            anchor(),
+            existing_state,
+            now=NOW,
+            bootstrap=True,
+            api=PolicyAPI(prior_raw, prior_pub, manifest),
+        )
+        prior_bytes = existing_state.read_bytes()
+        for mutated in contradictions[:6]:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    envelope,
+                    mutated,
+                    anchor(),
+                    existing_state,
+                    now=NOW,
+                )
+            assert existing_state.read_bytes() == prior_bytes
+
+        # Contradictory proof returned by a custom published_reader is also refused via receive().
+        with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+            policy.receive(
+                raw,
+                envelope,
+                manifest,
+                anchor(),
+                existing_state,
+                now=NOW,
+                api=api,
+                published_reader=lambda *a, **kw: contradictions[0],
+            )
+        assert existing_state.read_bytes() == prior_bytes
+
+    def test_receive_verified_policy_rejects_manifest_digest_completeness_schema_and_version_contradictions(
+        self, tmp_path
+    ):
+        import dataclasses
+
+        from engineering_ci.release import evidence as release_evidence
+
+        def _seed_rev6(state_file: Path, manifest_doc: dict) -> bytes:
+            prior_doc = policy_document(revision=6)
+            prior_raw = policy_bytes(prior_doc)
+            prior_pub = policy.publish(prior_raw, manifest_doc, now=NOW)
+            policy.receive(
+                prior_raw,
+                prior_pub,
+                manifest_doc,
+                anchor(),
+                state_file,
+                now=NOW,
+                bootstrap=True,
+                api=PolicyAPI(prior_raw, prior_pub, manifest_doc),
+            )
+            return state_file.read_bytes()
+
+        # Part 1: historical v1 Manifest legally missing `core-tests` artifact digest.
+        raw = policy_bytes()
+        missing_manifest = published_manifest()
+        for item in missing_manifest["artifacts"]:
+            if item["name"] == "core-tests":
+                item["digest"] = None
+        missing_env = policy.publish(raw, missing_manifest, now=NOW)
+        missing_api = PolicyAPI(raw, missing_env, missing_manifest)
+        proof_missing = release_evidence.read_published_release(
+            missing_api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof_missing is not None and proof_missing.original_evidence is not None
+        assert proof_missing.original_evidence.artifact_digests_complete is False
+        assert proof_missing.original_evidence.missing_artifact_digests == (
+            "core-tests",
+        )
+
+        # Contradictory missing-digest claims must fail closed without mutating rev 6 state.
+        state_missing = tmp_path / "state-missing.json"
+        prior_missing_bytes = _seed_rev6(state_missing, missing_manifest)
+        missing_contradictions = [
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=True,
+                    missing_artifact_digests=(),
+                ),
+            ),
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=False,
+                    missing_artifact_digests=("dependency-security",),
+                ),
+            ),
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=True,
+                    missing_artifact_digests=("core-tests",),
+                ),
+            ),
+            dataclasses.replace(
+                proof_missing,
+                original_evidence=dataclasses.replace(
+                    proof_missing.original_evidence,
+                    artifact_digests_complete=0,  # type: ignore[arg-type]
+                ),
+            ),
+        ]
+        for mutated in missing_contradictions:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    missing_env,
+                    mutated,
+                    anchor(),
+                    state_missing,
+                    now=NOW,
+                )
+            assert state_missing.read_bytes() == prior_missing_bytes
+
+        # Accurate historical proof naming `core-tests` advances 6 -> 7 cleanly.
+        accepted_missing = policy.receive_verified_policy(
+            raw,
+            missing_env,
+            proof_missing,
+            anchor(),
+            state_missing,
+            now=NOW,
+        )
+        assert accepted_missing["policy"]["revision"] == 7
+
+        # Part 2: complete v1 Manifest rejects nested schema_version and version_metadata contradictions.
+        full_manifest = published_manifest()
+        full_env = policy.publish(raw, full_manifest, now=NOW)
+        full_api = PolicyAPI(raw, full_env, full_manifest)
+        proof_full = release_evidence.read_published_release(
+            full_api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=(
+                "security-policy.json",
+                "security-policy.publication.json",
+            ),
+            allow_draft=False,
+        )
+        assert proof_full is not None and proof_full.original_evidence is not None
+        state_full = tmp_path / "state-full.json"
+        prior_full_bytes = _seed_rev6(state_full, full_manifest)
+
+        bad_lock_entries = dict(proof_full.version_metadata.entries)
+        bad_lock_entries["./uv.lock"] = "9.9.9"
+        bad_dagger_entries = dict(proof_full.version_metadata.entries)
+        bad_dagger_entries[".dagger/uv.lock:engineering-ci"] = "9.9.9"
+        incomplete_entries = dict(proof_full.version_metadata.entries)
+        incomplete_entries.pop("./uv.lock")
+
+        full_contradictions = [
+            dataclasses.replace(
+                proof_full,
+                original_evidence=dataclasses.replace(
+                    proof_full.original_evidence, schema_version=2
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                original_evidence=dataclasses.replace(
+                    proof_full.original_evidence,
+                    schema_version=True,  # type: ignore[arg-type]
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata, entries=bad_lock_entries
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata, entries=bad_dagger_entries
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata, entries=incomplete_entries
+                ),
+            ),
+            dataclasses.replace(
+                proof_full,
+                version_metadata=dataclasses.replace(
+                    proof_full.version_metadata,
+                    consistent=1,  # type: ignore[arg-type]
+                ),
+            ),
+        ]
+        for mutated in full_contradictions:
+            with pytest.raises(policy.PolicyError, match="publication_untrusted"):
+                policy.receive_verified_policy(
+                    raw,
+                    full_env,
+                    mutated,
+                    anchor(),
+                    state_full,
+                    now=NOW,
+                )
+            assert state_full.read_bytes() == prior_full_bytes

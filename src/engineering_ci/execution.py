@@ -14,6 +14,7 @@ import functools
 import hashlib
 import json
 import os
+import platform as platform_mod
 import re
 import shutil
 import sys
@@ -36,6 +37,7 @@ from . import (
     selection,
     source_inventory,
     sources,
+    tool_assets,
     workflow_analysis,
 )
 from ._paths import source_file_present
@@ -900,6 +902,23 @@ def _load_optional_selection_config(
     return config, rule, None
 
 
+def _host_platform() -> dict[str, str]:
+    """Return the actual local host OS and architecture using canonical policy names."""
+    raw_os = sys.platform.casefold()
+    if raw_os.startswith("linux"):
+        norm_os = "linux"
+    elif raw_os == "win32":
+        norm_os = "windows"
+    elif raw_os == "darwin":
+        norm_os = "darwin"
+    else:
+        fallback_os = platform_mod.system().strip().casefold()
+        norm_os = security_policy._PLATFORM_OS_ALIASES.get(fallback_os, fallback_os)
+    raw_arch = platform_mod.machine().strip().casefold()
+    norm_arch = security_policy._PLATFORM_ARCH_ALIASES.get(raw_arch, raw_arch)
+    return {"os": norm_os, "arch": norm_arch}
+
+
 def _build_workflow_admission_fn(plan, *, policy_admission=None):
     plan_adm = plan.get("policy_admission")
     effective_profile = plan.get("effective_profile")
@@ -924,25 +943,327 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
     selection_id = adm.get("selection_id") or "workflow-script-execution"
     selection_policy_revision = adm.get("selection_policy_revision")
     protected_profile = adm.get("protected_profile") or plan.get("protected_profile")
-    platform = adm.get("platform") or {"os": "linux", "arch": "x86_64"}
+    host_platform = _host_platform()
+    declared_platform = adm.get("platform")
+    platform = host_platform if declared_platform is None else declared_platform
+    explicit_observed_platform = adm.get("observed_platform")
+    observed_platform_error: str | None = None
+    observed_platform_mismatch = False
+    if explicit_observed_platform is not None:
+        try:
+            coerced_observed = security_policy._coerce_platform(
+                explicit_observed_platform, code="asset_invalid"
+            )
+        except security_policy.PolicyError as error:
+            observed_platform_error = error.code
+        else:
+            if coerced_observed is None or security_policy._canonical_platform(
+                coerced_observed
+            ) != security_policy._canonical_platform(host_platform):
+                observed_platform_mismatch = True
+    observed_platform = host_platform
+    observed_executables = (
+        adm.get("observed_executables")
+        if isinstance(adm.get("observed_executables"), dict)
+        else {}
+    )
+    verify_executable = bool(adm.get("verify_executable", False))
+    executable_base_dir = adm.get("executable_base_dir")
+    git_block = plan.get("git")
+    plan_head_raw = (
+        git_block.get("head_commit") if isinstance(git_block, Mapping) else None
+    )
+    plan_head_invalid = False
+    plan_head_sha: str | None = None
+    if plan_head_raw is not None:
+        if isinstance(plan_head_raw, str) and security_policy.SHA.fullmatch(
+            plan_head_raw.lower()
+        ):
+            plan_head_sha = plan_head_raw.lower()
+        else:
+            plan_head_invalid = True
+    explicit_candidate_raw = adm.get("current_candidate_sha")
+    candidate_mismatch = False
+    if explicit_candidate_raw is not None:
+        if (
+            isinstance(explicit_candidate_raw, str)
+            and security_policy.SHA.fullmatch(explicit_candidate_raw.lower())
+            and plan_head_sha is not None
+            and explicit_candidate_raw.lower() != plan_head_sha
+        ):
+            candidate_mismatch = True
+        current_candidate_sha = explicit_candidate_raw
+    else:
+        current_candidate_sha = plan_head_sha
     assets = adm.get("assets") if isinstance(adm.get("assets"), dict) else {}
     now = adm.get("now")
 
-    def admit(check_name, access_id, version):
-        if not isinstance(snapshot, dict) or not state_path:
+    def admit(
+        check_name,
+        access_id,
+        version,
+        *,
+        launch_executable=None,
+        default_executable=None,
+        launch_argv=None,
+        default_argv=None,
+    ):
+        if (
+            not isinstance(snapshot, dict)
+            or not isinstance(state_path, (str, Path))
+            or not str(state_path)
+        ):
             return {
                 "decision": "unknown",
                 "allowed": False,
                 "reason": "policy_admission_missing",
             }
+        if plan_head_invalid:
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": "policy_candidate_invalid",
+            }
+        if candidate_mismatch:
+            return {
+                "decision": "deny",
+                "allowed": False,
+                "reason": "policy_candidate_mismatch",
+            }
+        if observed_platform_error is not None:
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": observed_platform_error,
+            }
+        if observed_platform_mismatch:
+            return {
+                "decision": "deny",
+                "allowed": False,
+                "reason": "asset_platform_mismatch",
+            }
         override = assets.get(check_name)
-        asset = dict(override) if isinstance(override, dict) else {}
-        asset.setdefault("tool_id", check_name)
-        asset.setdefault("access_id", access_id)
-        asset.setdefault("version", version)
-        asset.setdefault("platform", platform)
+        inline_access_id = workflow_analysis.registered_workflow_access_id(
+            "workflow_shellcheck"
+        )
+        allowed_override_access_ids = {access_id}
+        if access_id == inline_access_id and check_name in {"actionlint", "shellcheck"}:
+            allowed_override_access_ids.add(
+                workflow_analysis.registered_workflow_access_id(check_name)
+            )
+        bound_exe_path: str | None = None
+        if isinstance(override, tool_assets.PreparedToolAsset):
+            if (
+                not isinstance(override.asset.tool_id, str)
+                or override.asset.tool_id != check_name
+                or not isinstance(override.access.access_id, str)
+                or override.access.access_id not in allowed_override_access_ids
+                or not isinstance(override.asset.version, str)
+                or override.asset.version != version
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "prepared_asset_binding_mismatch",
+                }
+            if override.access.access_id != access_id:
+                asset = dataclasses.replace(
+                    override,
+                    access=dataclasses.replace(override.access, access_id=access_id),
+                )
+            else:
+                asset = override
+            bound_exe_path = override.executable_path
+        elif override is None:
+            asset = {
+                "tool_id": check_name,
+                "access_id": access_id,
+                "version": version,
+                "platform": platform,
+            }
+        elif isinstance(override, Mapping):
+            raw_tool_id = override.get("tool_id") if "tool_id" in override else None
+            raw_access_id = (
+                override.get("access_id") if "access_id" in override else None
+            )
+            raw_version = override.get("version") if "version" in override else None
+            if (
+                (
+                    "tool_id" in override
+                    and (not isinstance(raw_tool_id, str) or raw_tool_id != check_name)
+                )
+                or (
+                    "access_id" in override
+                    and (
+                        not isinstance(raw_access_id, str)
+                        or raw_access_id not in allowed_override_access_ids
+                    )
+                )
+                or (
+                    "version" in override
+                    and (not isinstance(raw_version, str) or raw_version != version)
+                )
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "prepared_asset_binding_mismatch",
+                }
+            asset = dict(override)
+            asset["tool_id"] = check_name
+            asset["access_id"] = access_id
+            asset["version"] = version
+            asset.setdefault("platform", platform)
+        else:
+            return {
+                "decision": "deny",
+                "allowed": False,
+                "reason": "asset_invalid",
+            }
+        obs_exe = observed_executables.get(check_name)
+        obs_exe_path = None
+        obs_exe_sha = None
+        if isinstance(obs_exe, (str, Path)):
+            obs_exe_path = str(obs_exe)
+        elif isinstance(obs_exe, Mapping):
+            raw_obs_path = obs_exe.get("path")
+            obs_exe_path = str(raw_obs_path) if raw_obs_path is not None else None
+            obs_exe_sha = obs_exe.get("sha256")
+        if obs_exe_path is not None and bound_exe_path is None:
+            bound_exe_path = obs_exe_path
+        resolved_bound_exe: str | None = None
+        if bound_exe_path is not None:
+            resolved_bound_exe, bound_err = (
+                security_policy._resolve_trusted_executable_path(
+                    bound_exe_path, base_dir=executable_base_dir
+                )
+            )
+            if bound_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": bound_err,
+                }
+        resolved_obs_exe: str | None = None
+        if obs_exe_path is not None:
+            resolved_obs_exe, obs_err = (
+                security_policy._resolve_trusted_executable_path(
+                    obs_exe_path, base_dir=executable_base_dir
+                )
+            )
+            if obs_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": obs_err,
+                }
+            if (
+                resolved_bound_exe is not None
+                and resolved_obs_exe != resolved_bound_exe
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "executable_path_mismatch",
+                }
+        declared_asset_digest = (
+            override.asset.artifact_sha256
+            if isinstance(override, tool_assets.PreparedToolAsset)
+            else asset.get("digest")
+        )
+        declared_asset_source = (
+            override.asset.source
+            if isinstance(override, tool_assets.PreparedToolAsset)
+            else asset.get("source")
+        )
+        has_declared_digest = declared_asset_digest is not None
+        has_explicit_exe_sha = (
+            isinstance(override, tool_assets.PreparedToolAsset)
+            and override.executable_sha256 is not None
+        ) or obs_exe_sha is not None
+        has_bound_executable = (
+            resolved_bound_exe is not None
+            or has_explicit_exe_sha
+            or has_declared_digest
+        )
+        effective_verify_executable = verify_executable or has_bound_executable
+        effective_argv = launch_argv if launch_argv is not None else default_argv
+        is_wrapper_launch = (
+            resolved_bound_exe is None
+            and isinstance(effective_argv, (tuple, list))
+            and len(effective_argv) > 1
+        )
+        if (
+            effective_verify_executable
+            and not has_explicit_exe_sha
+            and security_policy._is_archive_source(declared_asset_source)
+        ):
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": "executable_digest_unpinned",
+            }
+        if effective_verify_executable and is_wrapper_launch:
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": "wrapper_executable_unverifiable",
+            }
+        observe_direct_default = (
+            not effective_verify_executable
+            and not is_wrapper_launch
+            and not security_policy._is_archive_source(declared_asset_source)
+        )
+        need_observed_launch_path = (
+            effective_verify_executable or observe_direct_default
+        )
+        if launch_executable is not None:
+            resolved_launch_exe, launch_err = (
+                security_policy._resolve_trusted_executable_path(
+                    launch_executable, base_dir=None
+                )
+            )
+            if launch_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": launch_err,
+                }
+            if (
+                resolved_bound_exe is not None
+                and resolved_launch_exe != resolved_bound_exe
+            ):
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": "executable_path_mismatch",
+                }
+            if (
+                resolved_obs_exe is None
+                and resolved_bound_exe is None
+                and need_observed_launch_path
+            ):
+                resolved_obs_exe = resolved_launch_exe
+        elif (
+            default_executable is not None
+            and resolved_obs_exe is None
+            and resolved_bound_exe is None
+            and need_observed_launch_path
+        ):
+            resolved_default_exe, default_err = (
+                security_policy._resolve_trusted_executable_path(
+                    default_executable, base_dir=None
+                )
+            )
+            if default_err is not None:
+                return {
+                    "decision": "deny",
+                    "allowed": False,
+                    "reason": default_err,
+                }
+            resolved_obs_exe = resolved_default_exe
         try:
-            decision = security_policy.decide(
+            verdict = security_policy.evaluate_tool_admission(
                 snapshot,
                 asset,
                 state_path=Path(state_path),
@@ -950,7 +1271,19 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 selection_policy_revision=selection_policy_revision,
                 protected_profile=protected_profile,
                 now=now,
+                observed_executable_path=resolved_obs_exe,
+                observed_executable_sha256=obs_exe_sha,
+                observed_platform=observed_platform,
+                verify_executable=effective_verify_executable,
+                current_candidate_sha=current_candidate_sha,
+                executable_base_dir=executable_base_dir,
+                derive_digest_from_executable=observe_direct_default,
+                require_digest_deny_exclusion=(
+                    is_wrapper_launch
+                    or security_policy._is_archive_source(declared_asset_source)
+                ),
             )
+            decision = verdict.payload
         except security_policy.PolicyError as error:
             return {
                 "decision": "unknown",
@@ -964,7 +1297,12 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "reason": decision.get("reason") or "policy_admission_denied",
                 "rule_id": decision.get("rule_id"),
             }
-        return decision
+        result = dict(decision)
+        if verdict.executable_path is not None:
+            result["executable_path"] = verdict.executable_path
+        if verdict.executable_sha256 is not None:
+            result["executable_sha256"] = verdict.executable_sha256
+        return result
 
     return admit
 

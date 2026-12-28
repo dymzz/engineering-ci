@@ -26,10 +26,9 @@ from . import required_assessment
 from .github_cli import ApiError
 from .identity import time as identity_time
 from .providers.github import attempts as github_attempts
+from .release import evidence as release_evidence
 from .release import manifest as release_manifest
-from .release import publishing as release_publishing
 from .release import registry as release_registry
-from .release import verification as release_verification
 
 RECONCILIATION_KIND = "engineering-ci-required-assessment-release"
 RECONCILIATION_VERSION = 1
@@ -179,10 +178,14 @@ def _load_manifest_v1(value, *, repository, tag, head):
     if not isinstance(value, dict):
         raise RequiredAssessmentReleaseError("release_manifest_invalid")
     try:
-        release_manifest.validate(value, repository, tag, head)
+        validated = release_manifest.validate_manifest_versioned(
+            value, repository, tag, head
+        )
     except ValueError as error:
         raise RequiredAssessmentReleaseError("release_manifest_v1_invalid") from error
-    return copy.deepcopy(value)
+    if validated.schema_version != MANIFEST_SCHEMA_VERSION:
+        raise RequiredAssessmentReleaseError("release_manifest_v1_invalid")
+    return copy.deepcopy(validated.manifest)
 
 
 def _bind_manifest_run(manifest, context):
@@ -533,46 +536,40 @@ def _provider_failure(exc):
     raise exc
 
 
-def manifest_provider_from_verification(api):
-    """Adapter: reuse ``verification.evidence`` — do not invent a second verifier."""
+def _manifest_provider_adapter(api, *, mode, source):
+    """Parameterized adapter reusing ``REL.evidence:read_original_release_evidence``."""
 
     def authority(context):
         manifest = context["manifest"]
         publish = context["publish_context"]
         try:
-            release_verification.evidence(
+            release_evidence.read_original_release_evidence(
                 api,
                 manifest,
                 publish["repository"],
                 publish["tag"],
                 publish["head_sha"],
+                mode=mode,
             )
         except (ApiError, ValueError) as exc:
             return _provider_failure(exc)
-        return _NativeProviderRead("verification.evidence")
+        return _NativeProviderRead(source)
 
     return authority
+
+
+def manifest_provider_from_verification(api):
+    """Adapter: reuse ``REL.evidence`` validation read — do not invent a second verifier."""
+    return _manifest_provider_adapter(
+        api, mode="validation", source="verification.evidence"
+    )
 
 
 def manifest_provider_from_publication(api):
-    """Adapter: reuse ``publishing.published_evidence`` for publication Manifests."""
-
-    def authority(context):
-        manifest = context["manifest"]
-        publish = context["publish_context"]
-        try:
-            release_publishing.published_evidence(
-                api,
-                manifest,
-                publish["repository"],
-                publish["tag"],
-                publish["head_sha"],
-            )
-        except (ApiError, ValueError) as exc:
-            return _provider_failure(exc)
-        return _NativeProviderRead("publishing.published_evidence")
-
-    return authority
+    """Adapter: reuse ``REL.evidence`` publication read for publication Manifests."""
+    return _manifest_provider_adapter(
+        api, mode="publication", source="publishing.published_evidence"
+    )
 
 
 def _provider_basis(manifest, context, *, provider_authority, handoff_authority):

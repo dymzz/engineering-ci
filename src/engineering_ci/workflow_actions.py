@@ -20,7 +20,10 @@ def main(argv=None):
     if operation == "release":
         from .release.publishing import main as invoke
     elif operation == "manifest":
-        from .release.manifest import main as invoke
+        if len(args) > 1 and args[1] == "facts":
+            from .release.evidence import main as invoke
+        else:
+            from .release.manifest import main as invoke
     elif operation == "powershell":
         from .powershell_analysis import main as invoke
     else:

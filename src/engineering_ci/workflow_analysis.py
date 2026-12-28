@@ -9,6 +9,7 @@ receipts or bypassing Check identities.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -1214,26 +1215,168 @@ def verify_tool_version(
     return True, observed, ""
 
 
-def _resolve_tool_prefix(tool: str) -> tuple[list[str], str]:
+def _which_from_absolute_path(cmd: str) -> str | None:
+    """Resolve a bare command strictly from absolute PATH entries, never cwd."""
+    if not cmd or "/" in cmd or "\\" in cmd:
+        return None
+    raw_path = os.environ.get("PATH") or ""
+    dirs = [
+        entry.strip('"')
+        for entry in raw_path.split(os.pathsep)
+        if entry.strip('"') and Path(entry.strip('"')).is_absolute()
+    ]
+    if os.name == "nt":
+        pathext = [
+            ext.lower()
+            for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(
+                os.pathsep
+            )
+            if ext
+        ]
+        has_ext = Path(cmd).suffix.lower() in pathext
+        candidates = [cmd] if has_ext else [cmd, *(cmd + ext for ext in pathext)]
+        for directory in dirs:
+            for name in candidates:
+                full = os.path.join(directory, name)
+                if os.path.isfile(full):
+                    return os.path.abspath(full)
+        return None
+    for directory in dirs:
+        full = os.path.join(directory, cmd)
+        if os.path.isfile(full) and os.access(full, os.X_OK):
+            return os.path.abspath(full)
+    return None
+
+
+def _resolve_launch_executable(prefix: list[str]) -> str | None:
+    if not prefix:
+        return None
+    head = str(prefix[0])
+    if Path(head).is_absolute():
+        return os.path.abspath(head)
+    if "/" in head or "\\" in head:
+        return None
+    return _which_from_absolute_path(head)
+
+
+def _call_admission(
+    fn,
+    tool_name: str,
+    access_id: str,
+    version: str,
+    *,
+    launch_executable: str | None = None,
+    default_executable: str | None = None,
+    launch_argv: tuple[str, ...] | None = None,
+    default_argv: tuple[str, ...] | None = None,
+) -> dict:
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        params = {}
+        accepts_kwargs = False
+    extra: dict[str, object] = {}
+    if accepts_kwargs or "launch_executable" in params:
+        extra["launch_executable"] = launch_executable
+    if accepts_kwargs or "default_executable" in params:
+        extra["default_executable"] = default_executable
+    if accepts_kwargs or "launch_argv" in params:
+        extra["launch_argv"] = launch_argv
+    if accepts_kwargs or "default_argv" in params:
+        extra["default_argv"] = default_argv
+    return fn(tool_name, access_id, version, **extra)
+
+
+def _resolve_bound_prefix(
+    tool: str,
+    admitted_executables: dict[str, str | None],
+    *,
+    protected: bool = False,
+) -> tuple[list[str], str, str | None, str]:
+    """Resolve actual launch argv/executable honoring admitted absolute executable paths."""
+    if tool in ("actionlint", "shellcheck", "zizmor"):
+        bound = admitted_executables.get(tool)
+        if bound:
+            abs_bound = os.path.abspath(bound) if Path(bound).is_absolute() else None
+            if abs_bound is not None:
+                return [abs_bound], abs_bound, abs_bound, ""
+            return [bound], bound, None, ""
+        prefix, label = _resolve_tool_prefix(tool, protected=protected)
+        launch_exe = _resolve_launch_executable(prefix)
+        if protected and launch_exe is not None:
+            return [launch_exe, *prefix[1:]], label, launch_exe, ""
+        return prefix, label, launch_exe, ""
+    if tool == "actionlint+shellcheck":
+        bound_al = admitted_executables.get("actionlint")
+        bound_sc = admitted_executables.get("shellcheck")
+        abs_al = (
+            os.path.abspath(bound_al)
+            if bound_al and Path(bound_al).is_absolute()
+            else None
+        )
+        abs_sc = (
+            os.path.abspath(bound_sc)
+            if bound_sc and Path(bound_sc).is_absolute()
+            else None
+        )
+        if bound_al:
+            if abs_al is not None:
+                return [abs_al], abs_al, abs_al, abs_sc or ""
+            return [bound_al], bound_al, None, abs_sc or ""
+        if bound_sc:
+            prefix, label = _resolve_tool_prefix("actionlint", protected=protected)
+            launch_exe = _resolve_launch_executable(prefix)
+            resolved_prefix = (
+                [launch_exe, *prefix[1:]]
+                if protected and launch_exe is not None
+                else prefix
+            )
+            return (
+                resolved_prefix,
+                f"{label}+shellcheck",
+                launch_exe,
+                abs_sc or "",
+            )
+        if protected and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1":
+            path_al = _which_from_absolute_path("actionlint")
+            path_sc = _which_from_absolute_path("shellcheck")
+            if path_al is not None and path_sc is not None:
+                return [path_al], "actionlint+shellcheck", path_al, path_sc
+        prefix, label = _resolve_tool_prefix(
+            "actionlint+shellcheck", protected=protected
+        )
+        launch_exe = _resolve_launch_executable(prefix)
+        resolved_prefix = (
+            [launch_exe, *prefix[1:]]
+            if protected and launch_exe is not None
+            else prefix
+        )
+        return resolved_prefix, label, launch_exe, ""
+    raise ValueError(f"Unsupported tool: {tool}")
+
+
+def _resolve_tool_prefix(
+    tool: str, *, protected: bool = False
+) -> tuple[list[str], str]:
     """Return pinned runner argv and display executable name."""
+    prefer_path = os.environ.get("ECI_PREFER_PATH_TOOLS") == "1"
+    which_fn = _which_from_absolute_path if protected else shutil.which
     if tool == "actionlint":
-        if (
-            shutil.which("actionlint")
-            and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1"
-        ):
+        if prefer_path and which_fn("actionlint"):
             return ["actionlint"], "actionlint"
         return runner_prefix("actionlint"), "uvx:actionlint"
     if tool == "shellcheck":
-        if (
-            shutil.which("shellcheck")
-            and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1"
-        ):
+        if prefer_path and which_fn("shellcheck"):
             return ["shellcheck"], "shellcheck"
         return runner_prefix("shellcheck"), "uvx:shellcheck"
     if tool == "actionlint+shellcheck":
         return runner_prefix("actionlint+shellcheck"), "uvx:actionlint+shellcheck"
     if tool == "zizmor":
-        if shutil.which("zizmor") and os.environ.get("ECI_PREFER_PATH_TOOLS") == "1":
+        if prefer_path and which_fn("zizmor"):
             return ["zizmor"], "zizmor"
         return runner_prefix("zizmor"), "uvx:zizmor"
     raise ValueError(f"Unsupported tool: {tool}")
@@ -1266,6 +1409,27 @@ def _parse_actionlint_shellcheck_debug(raw_stderr: str) -> dict:
 WORKFLOW_MANAGED_CHECKS = frozenset(
     {"actionlint", "workflow_shellcheck", "shellcheck", "zizmor"}
 )
+_FALLBACK_WORKFLOW_ACCESS_IDS: dict[str, str] = {
+    "actionlint": "actionlint/check",
+    "shellcheck": "shellcheck/check",
+    "workflow_shellcheck": "actionlint/shellcheck-inline",
+    "zizmor": "zizmor/check",
+}
+
+
+def registered_workflow_access_id(check_name: str) -> str:
+    """Return the check's registered tool access_id from check_contract."""
+    try:
+        from . import check_contract
+    except ImportError:
+        definition = None
+    else:
+        definition = check_contract.definition_for(check_name)
+    if definition is not None and definition.tool_requirements:
+        alternatives = definition.tool_requirements[0].alternatives
+        if alternatives:
+            return alternatives[0].access_id
+    return _FALLBACK_WORKFLOW_ACCESS_IDS[check_name]
 
 
 def _is_hex64(value: object) -> bool:
@@ -1889,19 +2053,95 @@ def run_workflow_script_suite(
             "access_id": access_id,
         }
 
+    admitted_executables: dict[str, str | None] = {}
+    al_access_id = registered_workflow_access_id("actionlint")
+    sc_access_id = registered_workflow_access_id("shellcheck")
+    inline_access_id = registered_workflow_access_id("workflow_shellcheck")
+    zz_access_id = registered_workflow_access_id("zizmor")
+
+    def inline_requirements() -> tuple[tuple[str, str, str], ...]:
+        return (
+            ("actionlint", al_access_id, ACTIONLINT_VERSION),
+            ("shellcheck", sc_access_id, SHELLCHECK_VERSION),
+            ("actionlint", inline_access_id, ACTIONLINT_VERSION),
+            ("shellcheck", inline_access_id, SHELLCHECK_VERSION),
+        )
+
+    def default_tool_resolution(tool_name: str) -> tuple[str | None, tuple[str, ...]]:
+        prefix, _ = _resolve_tool_prefix(tool_name, protected=True)
+        resolved_exe = _resolve_launch_executable(prefix)
+        resolved_prefix = (
+            [resolved_exe, *prefix[1:]] if resolved_exe is not None else prefix
+        )
+        return resolved_exe, tuple(resolved_prefix)
+
     def admit_tools(
         check_name: str,
         requirements: tuple[tuple[str, str, str], ...],
         *,
         selected_status: str | None = None,
+        launch_executables: dict[str, str | None] | None = None,
+        launch_argvs: dict[str, tuple[str, ...]] | None = None,
+        use_defaults: bool = False,
     ) -> tuple[dict | None, dict[str, dict]]:
         if admission_fn is None:
             return None, {}
         decisions: dict[str, dict] = {}
         first_denied = None
         for tool_name, access_id, version in requirements:
-            decision = admission_fn(tool_name, access_id, version)
-            decisions[tool_name] = decision
+            decision_key = (
+                tool_name if tool_name not in decisions else f"{tool_name}:{access_id}"
+            )
+            if launch_executables is not None:
+                req_launch = launch_executables.get(tool_name)
+                if (
+                    req_launch is None
+                    or not isinstance(req_launch, str)
+                    or not Path(req_launch).is_absolute()
+                ):
+                    decision = {
+                        "decision": "deny",
+                        "allowed": False,
+                        "reason": "executable_path_unresolved",
+                    }
+                    decisions[decision_key] = decision
+                    if first_denied is None:
+                        first_denied = decision
+                    continue
+            def_exe, def_argv = (
+                default_tool_resolution(tool_name) if use_defaults else (None, None)
+            )
+            decision = _call_admission(
+                admission_fn,
+                tool_name,
+                access_id,
+                version,
+                launch_executable=(
+                    launch_executables.get(tool_name)
+                    if launch_executables is not None
+                    else None
+                ),
+                default_executable=def_exe,
+                launch_argv=(
+                    launch_argvs.get(tool_name) if launch_argvs is not None else None
+                ),
+                default_argv=def_argv,
+            )
+            if decision.get("allowed"):
+                exe_path = decision.get("executable_path")
+                if exe_path is not None:
+                    if (
+                        not isinstance(exe_path, str)
+                        or not Path(exe_path).is_absolute()
+                    ):
+                        decision = {
+                            "decision": "deny",
+                            "allowed": False,
+                            "reason": "executable_path_not_absolute",
+                        }
+                    else:
+                        admitted_executables[tool_name] = os.path.abspath(exe_path)
+            decisions[decision_key] = decision
             if not decision.get("allowed") and first_denied is None:
                 first_denied = decision
         if first_denied is None:
@@ -1939,80 +2179,253 @@ def run_workflow_script_suite(
     if "actionlint" in selected_by_name:
         admissions["actionlint"] = admit_tools(
             "actionlint",
-            (("actionlint", "actionlint/check", ACTIONLINT_VERSION),),
+            (("actionlint", al_access_id, ACTIONLINT_VERSION),),
+            use_defaults=True,
         )
     if "workflow_shellcheck" in selected_by_name:
         admissions["workflow_shellcheck"] = admit_tools(
             "workflow_shellcheck",
-            (
-                ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
-            ),
+            inline_requirements(),
+            use_defaults=True,
         )
     elif inline_shellcheck_requested and shellcheck_inline:
         admissions["_inline_shellcheck"] = admit_tools(
             "workflow_shellcheck",
-            (
-                ("actionlint", "actionlint/check", ACTIONLINT_VERSION),
-                ("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),
-            ),
+            inline_requirements(),
             selected_status="selected",
+            use_defaults=True,
         )
     if "shellcheck" in selected_by_name:
         admissions["shellcheck"] = admit_tools(
             "shellcheck",
-            (("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),),
+            (("shellcheck", sc_access_id, SHELLCHECK_VERSION),),
+            use_defaults=True,
         )
     if "zizmor" in selected_by_name:
         admissions["zizmor"] = admit_tools(
             "zizmor",
-            (("zizmor", "zizmor/check", ZIZMOR_VERSION),),
+            (("zizmor", zz_access_id, ZIZMOR_VERSION),),
+            use_defaults=True,
         )
 
-    def check_shellcheck_ready() -> tuple[bool, str | None, str]:
+    def verified_tool_identity(
+        decisions: dict[str, dict], tool_name: str, launch_exe: str | None
+    ) -> tuple[str, str] | None:
+        decision = decisions.get(tool_name)
+        if not isinstance(decision, dict) or not decision.get("allowed"):
+            return None
+        exe_sha = decision.get("executable_sha256")
+        exe_path = decision.get("executable_path") or launch_exe
+        if (
+            isinstance(exe_sha, str)
+            and _is_hex64(exe_sha)
+            and isinstance(exe_path, str)
+            and Path(exe_path).is_absolute()
+        ):
+            return (os.path.abspath(exe_path), exe_sha)
+        return None
+
+    def check_shellcheck_ready(
+        check_name: str = "shellcheck", *, inline: bool = False
+    ) -> tuple[bool, str | None, str, dict | None]:
+        sc_prefix, _, sc_launch_exe, _ = _resolve_bound_prefix(
+            "shellcheck", admitted_executables, protected=admission_fn is not None
+        )
+        sc_reqs: tuple[tuple[str, str, str], ...] = (
+            (
+                ("shellcheck", sc_access_id, SHELLCHECK_VERSION),
+                ("shellcheck", inline_access_id, SHELLCHECK_VERSION),
+            )
+            if inline
+            else (("shellcheck", sc_access_id, SHELLCHECK_VERSION),)
+        )
+        blocked_sc, sc_decisions = admit_tools(
+            check_name,
+            sc_reqs,
+            launch_executables={"shellcheck": sc_launch_exe},
+            launch_argvs={"shellcheck": tuple(sc_prefix)},
+        )
+        if blocked_sc is not None:
+            return False, None, "", blocked_sc
+        sc_cache_key: tuple | None
+        if admission_fn is None:
+            sc_cache_key = ("sc_ready", tuple(sc_prefix))
+        else:
+            sc_identity = verified_tool_identity(
+                sc_decisions, "shellcheck", sc_launch_exe
+            )
+            sc_cache_key = (
+                ("sc_ready", tuple(sc_prefix), sc_identity)
+                if sc_identity is not None
+                else None
+            )
         with cache.setdefault("_lock", threading.Lock()):
-            if "sc_ready" in cache:
-                return cache["sc_ready"]
-            sc_prefix, _ = _resolve_tool_prefix("shellcheck")
+            if sc_cache_key is not None and sc_cache_key in cache:
+                ok, obs_ver, detail = cache[sc_cache_key]
+                return ok, obs_ver, detail, None
             ok, obs_ver, detail = verify_tool_version(
                 sc_prefix, ["--version"], SHELLCHECK_VERSION, root=root, runner=runner
             )
-            cache["sc_ready"] = (ok, obs_ver, detail)
-            return cache["sc_ready"]
+            if sc_cache_key is not None:
+                cache[sc_cache_key] = (ok, obs_ver, detail)
+            return ok, obs_ver, detail, None
 
     def ensure_actionlint_run(
-        target_workflows: tuple[str, ...], want_inline_shellcheck: bool
+        target_workflows: tuple[str, ...],
+        want_inline_shellcheck: bool,
+        *,
+        check_name: str = "actionlint",
     ) -> dict:
         sources = target_sources[target_workflows]
-        cache_key = (
-            "actionlint",
-            root,
-            tuple(tuple(source.values()) for source in sources),
-            bool(want_inline_shellcheck),
-            actionlint_config,
-        )
+        sources_key = tuple(tuple(source.values()) for source in sources)
         lock = cache.setdefault("_lock", threading.Lock())
         stale = {
             "prepared": False,
             "reason": "workflow_target_changed_before_execution",
             "detail": "",
         }
-        with lock:
-            if cache_key in cache:
-                return cache[cache_key] if unchanged(sources) else stale
+
+        def build_cache_key(
+            inline_enabled: bool,
+            decisions: dict[str, dict],
+            al_exe: str | None,
+            sc_exe: str | None,
+        ) -> tuple | None:
+            if admission_fn is None:
+                return (
+                    "actionlint",
+                    root,
+                    sources_key,
+                    bool(inline_enabled),
+                    actionlint_config,
+                    None,
+                    None,
+                )
+            al_id = verified_tool_identity(decisions, "actionlint", al_exe)
+            if al_id is None:
+                return None
+            sc_id: tuple[str, str] | None = None
+            if inline_enabled:
+                sc_id = verified_tool_identity(decisions, "shellcheck", sc_exe)
+                if sc_id is None:
+                    return None
+            return (
+                "actionlint",
+                root,
+                sources_key,
+                bool(inline_enabled),
+                actionlint_config,
+                al_id,
+                sc_id,
+            )
+
+        effective_want_inline = bool(want_inline_shellcheck)
+        if admission_fn is None:
+            unprotected_key = build_cache_key(effective_want_inline, {}, None, None)
+            with lock:
+                if unprotected_key is not None and unprotected_key in cache:
+                    return cache[unprotected_key] if unchanged(sources) else stale
+        else:
+            pre_prefix, _, pre_al_exe, pre_sc_arg = _resolve_bound_prefix(
+                "actionlint+shellcheck" if effective_want_inline else "actionlint",
+                admitted_executables,
+                protected=True,
+            )
+            pre_reqs: tuple[tuple[str, str, str], ...] = (
+                inline_requirements()
+                if effective_want_inline
+                else (("actionlint", al_access_id, ACTIONLINT_VERSION),)
+            )
+            pre_exes = {
+                "actionlint": pre_al_exe,
+                "shellcheck": pre_sc_arg or pre_al_exe,
+            }
+            pre_argvs = {
+                "actionlint": tuple(pre_prefix),
+                "shellcheck": (pre_sc_arg,) if pre_sc_arg else tuple(pre_prefix),
+            }
+            blocked_pre, pre_decisions = admit_tools(
+                check_name,
+                pre_reqs,
+                launch_executables=pre_exes,
+                launch_argvs=pre_argvs,
+            )
+            if blocked_pre is not None:
+                al_allowed = bool(pre_decisions.get("actionlint", {}).get("allowed"))
+                if not al_allowed or check_name == "workflow_shellcheck":
+                    return {
+                        "prepared": False,
+                        "blocked": blocked_pre,
+                        "reason": blocked_pre["reason"],
+                        "detail": "",
+                    }
+                effective_want_inline = False
+            pre_cache_key = build_cache_key(
+                effective_want_inline,
+                pre_decisions,
+                pre_al_exe,
+                pre_sc_arg or pre_al_exe,
+            )
+            with lock:
+                if pre_cache_key is not None and pre_cache_key in cache:
+                    return cache[pre_cache_key] if unchanged(sources) else stale
+
         sc_ok = False
         sc_ver = None
         sc_detail = ""
         use_shellcheck = False
-        if want_inline_shellcheck:
-            sc_ok, sc_ver, sc_detail = check_shellcheck_ready()
-            use_shellcheck = sc_ok
-        with lock:
-            if cache_key in cache:
-                return cache[cache_key] if unchanged(sources) else stale
-            prefix, exe_label = _resolve_tool_prefix(
-                "actionlint+shellcheck" if use_shellcheck else "actionlint"
+        if effective_want_inline:
+            sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready(
+                check_name, inline=True
             )
+            if sc_blocked is not None and check_name == "workflow_shellcheck":
+                return {
+                    "prepared": False,
+                    "blocked": sc_blocked,
+                    "reason": sc_blocked["reason"],
+                    "detail": "",
+                }
+            use_shellcheck = sc_ok and sc_blocked is None
+        with lock:
+            prefix, exe_label, launch_exe, sc_exe_arg = _resolve_bound_prefix(
+                "actionlint+shellcheck" if use_shellcheck else "actionlint",
+                admitted_executables,
+                protected=admission_fn is not None,
+            )
+            launch_reqs: tuple[tuple[str, str, str], ...] = (
+                inline_requirements()
+                if use_shellcheck
+                else (("actionlint", al_access_id, ACTIONLINT_VERSION),)
+            )
+            launch_exes = {
+                "actionlint": launch_exe,
+                "shellcheck": sc_exe_arg or launch_exe,
+            }
+            launch_argvs = {
+                "actionlint": tuple(prefix),
+                "shellcheck": (sc_exe_arg,) if sc_exe_arg else tuple(prefix),
+            }
+            blocked_ver, ver_decisions = admit_tools(
+                check_name,
+                launch_reqs,
+                launch_executables=launch_exes,
+                launch_argvs=launch_argvs,
+            )
+            if blocked_ver is not None:
+                return {
+                    "prepared": False,
+                    "blocked": blocked_ver,
+                    "reason": blocked_ver["reason"],
+                    "detail": "",
+                }
+            ver_cache_key = build_cache_key(
+                use_shellcheck,
+                ver_decisions,
+                launch_exe,
+                sc_exe_arg or launch_exe,
+            )
+            if ver_cache_key is not None and ver_cache_key in cache:
+                return cache[ver_cache_key] if unchanged(sources) else stale
             ok_al, obs_al, err_al = verify_tool_version(
                 prefix, ["-version"], ACTIONLINT_VERSION, root=root, runner=runner
             )
@@ -2023,18 +2436,45 @@ def run_workflow_script_suite(
                     if obs_al is None
                     else "actionlint_version_mismatch",
                     "detail": err_al,
-                    "shellcheck_prepared": sc_ok if want_inline_shellcheck else None,
+                    "shellcheck_prepared": sc_ok if effective_want_inline else None,
                     "shellcheck_version": sc_ver,
                     "shellcheck_detail": sc_detail,
                     "executable": exe_label,
                     "tool_version": obs_al,
                 }
-                cache[cache_key] = res
+                if ver_cache_key is not None:
+                    cache[ver_cache_key] = res
                 return res
+            blocked_scan, scan_decisions = admit_tools(
+                check_name,
+                launch_reqs,
+                launch_executables=launch_exes,
+                launch_argvs=launch_argvs,
+            )
+            if blocked_scan is not None:
+                return {
+                    "prepared": False,
+                    "blocked": blocked_scan,
+                    "reason": blocked_scan["reason"],
+                    "detail": "",
+                }
+            scan_cache_key = build_cache_key(
+                use_shellcheck,
+                scan_decisions,
+                launch_exe,
+                sc_exe_arg or launch_exe,
+            )
+            if ver_cache_key is not None and scan_cache_key != ver_cache_key:
+                return {
+                    "prepared": False,
+                    "reason": "executable_changed_during_execution",
+                    "detail": "",
+                }
             policy = actionlint_policy(
                 list(target_workflows),
                 config=actionlint_config,
                 shellcheck=use_shellcheck,
+                shellcheck_executable=sc_exe_arg if use_shellcheck else "",
                 json_format=True,
                 debug=use_shellcheck,
             )
@@ -2063,16 +2503,16 @@ def run_workflow_script_suite(
                 "report": rep,
                 "executable": exe_label,
                 "tool_version": obs_al,
-                "shellcheck_requested": want_inline_shellcheck,
-                "shellcheck_prepared": sc_ok if want_inline_shellcheck else None,
+                "shellcheck_requested": effective_want_inline,
+                "shellcheck_prepared": sc_ok if effective_want_inline else None,
                 "shellcheck_version": sc_ver,
                 "shellcheck_detail": sc_detail,
                 "shellcheck_enabled": use_shellcheck,
                 "shellcheck_debug": sc_debug,
                 "target_source_problem": source_problem,
             }
-            if source_problem is None:
-                cache[cache_key] = res
+            if source_problem is None and scan_cache_key is not None:
+                cache[scan_cache_key] = res
             return res
 
     out: dict[str, dict] = {}
@@ -2154,9 +2594,11 @@ def run_workflow_script_suite(
             }
         else:
             al_target_tuple = tuple(al_workflows)
-            al_run = ensure_actionlint_run(al_target_tuple, want_inline_for_al)
+            al_run = ensure_actionlint_run(
+                al_target_tuple, want_inline_for_al, check_name="actionlint"
+            )
             if not al_run["prepared"]:
-                out["actionlint"] = {
+                out["actionlint"] = al_run.get("blocked") or {
                     "name": "actionlint",
                     "selected": sel.get("status"),
                     "status": "not_executed",
@@ -2181,9 +2623,11 @@ def run_workflow_script_suite(
                     and not rep["actionlint_findings"]
                     and rep["shellcheck_findings"]
                 ):
-                    indep_run = ensure_actionlint_run(al_target_tuple, False)
+                    indep_run = ensure_actionlint_run(
+                        al_target_tuple, False, check_name="actionlint"
+                    )
                     if not indep_run["prepared"]:
-                        out["actionlint"] = {
+                        out["actionlint"] = indep_run.get("blocked") or {
                             "name": "actionlint",
                             "selected": sel.get("status"),
                             "status": "not_executed",
@@ -2292,8 +2736,12 @@ def run_workflow_script_suite(
                 **({"rule_ref": rule_ref} if rule_ref is not None else {}),
             }
         else:
-            sc_ok, sc_ver, sc_detail = check_shellcheck_ready()
-            if not sc_ok:
+            sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready(
+                "workflow_shellcheck", inline=True
+            )
+            if sc_blocked is not None:
+                out["workflow_shellcheck"] = sc_blocked
+            elif not sc_ok:
                 out["workflow_shellcheck"] = {
                     "name": "workflow_shellcheck",
                     "selected": sel.get("status"),
@@ -2309,9 +2757,11 @@ def run_workflow_script_suite(
                     **({"rule_ref": rule_ref} if rule_ref is not None else {}),
                 }
             else:
-                al_run = ensure_actionlint_run(tuple(wf_sc_workflows), True)
+                al_run = ensure_actionlint_run(
+                    tuple(wf_sc_workflows), True, check_name="workflow_shellcheck"
+                )
                 if not al_run["prepared"]:
-                    out["workflow_shellcheck"] = {
+                    out["workflow_shellcheck"] = al_run.get("blocked") or {
                         "name": "workflow_shellcheck",
                         "selected": sel.get("status"),
                         "status": "not_executed",
@@ -2456,8 +2906,15 @@ def run_workflow_script_suite(
                 **({"rule_ref": rule_ref} if rule_ref is not None else {}),
             }
         else:
-            sc_ok, sc_ver, sc_detail = check_shellcheck_ready()
-            if not sc_ok:
+            sc_ok, sc_ver, sc_detail, sc_blocked = check_shellcheck_ready("shellcheck")
+            sc_completed = None
+            sc_problem = None
+            locations = {}
+            standalone_exe = None
+            sc_pol: dict = {}
+            if sc_blocked is not None:
+                out["shellcheck"] = sc_blocked
+            elif not sc_ok:
                 out["shellcheck"] = {
                     "name": "shellcheck",
                     "selected": sel.get("status"),
@@ -2472,16 +2929,29 @@ def run_workflow_script_suite(
                     "access_id": "shellcheck/check",
                     **({"rule_ref": rule_ref} if rule_ref is not None else {}),
                 }
-            if sc_ok:
-                sc_prefix, standalone_exe = _resolve_tool_prefix("shellcheck")
-                sc_pol = shellcheck_policy(sc_shells, config=shellcheck_config)
-                sc_completed, sc_problem, locations = scan_targets(
-                    sc_pol, shellcheck_arguments, sc_prefix, sc_shells
+            if sc_ok and sc_blocked is None:
+                sc_prefix, standalone_exe, sc_launch_exe, _ = _resolve_bound_prefix(
+                    "shellcheck",
+                    admitted_executables,
+                    protected=admission_fn is not None,
                 )
-                if sc_completed is None:
-                    out["shellcheck"] = target_refusal(
-                        "shellcheck", "shellcheck/check", sc_problem
+                blocked_sc_scan, _ = admit_tools(
+                    "shellcheck",
+                    (("shellcheck", "shellcheck/check", SHELLCHECK_VERSION),),
+                    launch_executables={"shellcheck": sc_launch_exe},
+                    launch_argvs={"shellcheck": tuple(sc_prefix)},
+                )
+                if blocked_sc_scan is not None:
+                    out["shellcheck"] = blocked_sc_scan
+                else:
+                    sc_pol = shellcheck_policy(sc_shells, config=shellcheck_config)
+                    sc_completed, sc_problem, locations = scan_targets(
+                        sc_pol, shellcheck_arguments, sc_prefix, sc_shells
                     )
+                    if sc_completed is None:
+                        out["shellcheck"] = target_refusal(
+                            "shellcheck", "shellcheck/check", sc_problem
+                        )
             if sc_ok and sc_completed is not None:
                 sc_stdout = getattr(sc_completed, "stdout", "") or ""
                 sc_stderr = getattr(sc_completed, "stderr", "") or ""
@@ -2566,37 +3036,65 @@ def run_workflow_script_suite(
                 **({"rule_ref": rule_ref} if rule_ref is not None else {}),
             }
         else:
-            zz_prefix, zz_exe = _resolve_tool_prefix("zizmor")
-            ok_zz, obs_zz, err_zz = verify_tool_version(
-                zz_prefix, ["--version"], ZIZMOR_VERSION, root=root, runner=runner
+            zz_prefix, zz_exe, zz_launch_exe, _ = _resolve_bound_prefix(
+                "zizmor", admitted_executables, protected=admission_fn is not None
             )
-            if not ok_zz:
-                out["zizmor"] = {
-                    "name": "zizmor",
-                    "selected": sel.get("status"),
-                    "status": "not_executed",
-                    "exit_code": None,
-                    "reason": "zizmor_unprepared"
-                    if obs_zz is None
-                    else "zizmor_version_mismatch",
-                    "stderr": err_zz,
-                    "execution_started": False,
-                    "execution_kind": "not_started",
-                    "access_id": "zizmor/check",
-                    **({"rule_ref": rule_ref} if rule_ref is not None else {}),
-                }
+            zz_completed = None
+            zz_problem = None
+            locations = {}
+            zz_pol: dict = {}
+            ok_zz = False
+            obs_zz = None
+            blocked_zz_ver, _ = admit_tools(
+                "zizmor",
+                (("zizmor", "zizmor/check", ZIZMOR_VERSION),),
+                launch_executables={"zizmor": zz_launch_exe},
+                launch_argvs={"zizmor": tuple(zz_prefix)},
+            )
+            if blocked_zz_ver is not None:
+                out["zizmor"] = blocked_zz_ver
+            else:
+                ok_zz, obs_zz, err_zz = verify_tool_version(
+                    zz_prefix, ["--version"], ZIZMOR_VERSION, root=root, runner=runner
+                )
+                if not ok_zz:
+                    out["zizmor"] = {
+                        "name": "zizmor",
+                        "selected": sel.get("status"),
+                        "status": "not_executed",
+                        "exit_code": None,
+                        "reason": "zizmor_unprepared"
+                        if obs_zz is None
+                        else "zizmor_version_mismatch",
+                        "stderr": err_zz,
+                        "execution_started": False,
+                        "execution_kind": "not_started",
+                        "access_id": "zizmor/check",
+                        **({"rule_ref": rule_ref} if rule_ref is not None else {}),
+                    }
             if ok_zz:
-                zz_pol = zizmor_policy(
-                    zz_workflows,
-                    config=zizmor_config,
-                    persona=zizmor_persona,
-                    offline=zizmor_offline,
+                blocked_zz_scan, _ = admit_tools(
+                    "zizmor",
+                    (("zizmor", "zizmor/check", ZIZMOR_VERSION),),
+                    launch_executables={"zizmor": zz_launch_exe},
+                    launch_argvs={"zizmor": tuple(zz_prefix)},
                 )
-                zz_completed, zz_problem, locations = scan_targets(
-                    zz_pol, zizmor_arguments, zz_prefix, zz_workflows
-                )
-                if zz_completed is None:
-                    out["zizmor"] = target_refusal("zizmor", "zizmor/check", zz_problem)
+                if blocked_zz_scan is not None:
+                    out["zizmor"] = blocked_zz_scan
+                else:
+                    zz_pol = zizmor_policy(
+                        zz_workflows,
+                        config=zizmor_config,
+                        persona=zizmor_persona,
+                        offline=zizmor_offline,
+                    )
+                    zz_completed, zz_problem, locations = scan_targets(
+                        zz_pol, zizmor_arguments, zz_prefix, zz_workflows
+                    )
+                    if zz_completed is None:
+                        out["zizmor"] = target_refusal(
+                            "zizmor", "zizmor/check", zz_problem
+                        )
             if ok_zz and zz_completed is not None:
                 zz_stdout = getattr(zz_completed, "stdout", "") or ""
                 zz_stderr = getattr(zz_completed, "stderr", "") or ""

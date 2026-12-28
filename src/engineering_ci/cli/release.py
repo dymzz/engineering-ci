@@ -7,7 +7,7 @@ import sys
 
 from ..github_cli import ApiError, GitHub, positive_id, repository
 from ..release import RELEASE_CONFIG, verification
-from ..release.publishing import tag_commit
+from ..release.evidence import tag_commit
 from ..release.request import (
     DispatchRejected,
     UncertainDispatch,

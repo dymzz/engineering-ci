@@ -402,3 +402,140 @@ def test_native_manifest_archive_uses_binary_gh_api(monkeypatch):
     args, kwargs = calls[0]
     assert args == ["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/99/zip"]
     assert kwargs["timeout"] == 60 and kwargs.get("stdout_stream") is None
+
+
+def test_read_published_release_verifies_readonly_assets_and_strict_archive():
+    from engineering_ci.release import evidence as release_evidence
+
+    class ReadOnlyAssetAPI(API):
+        def __init__(self, manifest_value, extra_assets):
+            super().__init__()
+            self.tag = HEAD
+            self.saved = manifest_value
+            self.published = {
+                "id": 10,
+                "tag_name": TAG,
+                "draft": False,
+                "prerelease": False,
+                "url": f"https://api.github.com/repos/{REPOSITORY}/releases/10",
+                "html_url": f"https://github.com/{REPOSITORY}/releases/tag/{TAG}",
+            }
+            self.extra_assets = extra_assets
+
+        def __call__(self, path, method="GET", data=None):
+            result = super().__call__(path, method, data)
+            if path.startswith("releases/10/assets?"):
+                return result + [
+                    {
+                        "id": asset_id,
+                        "name": name,
+                        "size": len(raw),
+                        "state": "uploaded",
+                        "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                    }
+                    for asset_id, (name, raw) in self.extra_assets.items()
+                ]
+            return result
+
+        def download_bytes(self, asset_id):
+            self.calls.append((f"releases/assets/{asset_id}", "GET", None))
+            return self.extra_assets[asset_id][1]
+
+    pub_manifest = make_manifest(API(), mode="publication")
+    pub_manifest["release"]["release_url"] = (
+        f"https://api.github.com/repos/{REPOSITORY}/releases/10"
+    )
+    payload_bytes = b'{"hello":"world"}\n'
+    api = ReadOnlyAssetAPI(pub_manifest, {31: ("extra.json", payload_bytes)})
+    observed = release_evidence.read_published_release(
+        api,
+        REPOSITORY,
+        TAG,
+        head=HEAD,
+        required_assets=("extra.json",),
+        allow_draft=False,
+    )
+    assert observed is not None
+    assert observed.status == "published"
+    assert observed.release_id == 10
+    assert observed.assets["extra.json"].raw_bytes == payload_bytes
+    assert (
+        observed.assets["extra.json"].sha256
+        == hashlib.sha256(payload_bytes).hexdigest()
+    )
+    assert not api.writes
+
+    with pytest.raises(release_evidence.ReleaseAssetTrustError, match="required asset"):
+        release_evidence.read_published_release(
+            api,
+            REPOSITORY,
+            TAG,
+            head=HEAD,
+            required_assets=("missing.json",),
+            allow_draft=False,
+        )
+
+    api.published["draft"] = True
+    with pytest.raises(release_evidence.ReleaseAssetTrustError, match="draft"):
+        release_evidence.read_published_release(
+            api, REPOSITORY, TAG, head=HEAD, allow_draft=False
+        )
+
+    # Validation manifest archive decoder rejects duplicate JSON keys strictly.
+    dup_api = API()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "release-manifest.json", '{"schema_version": 1, "schema_version": 1}'
+        )
+    dup_api.archive = buf.getvalue()
+    dup_api.item["size_in_bytes"] = len(dup_api.archive)
+    dup_api.item["digest"] = "sha256:" + hashlib.sha256(dup_api.archive).hexdigest()
+    with pytest.raises(ValueError, match="document_duplicate_key"):
+        verification.manifest_artifact(dup_api, REPOSITORY, HEAD, 123, 99)
+
+
+def test_validation_historical_attempt_single_fetch_rejects_drifting_responses():
+    identity = {"commit_sha": HEAD, "tag": TAG, "ref": "main"}
+
+    class DriftingValidationAPI(API):
+        def __init__(self, responses):
+            self._responses = None
+            self.attempt_calls = 0
+            super().__init__()
+            self._responses = list(responses)
+            self.attempt_calls = 0
+
+        def __call__(self, path, method="GET", data=None):
+            if path == "actions/runs/123/attempts/1" and self._responses is not None:
+                self.attempt_calls += 1
+                idx = min(self.attempt_calls - 1, len(self._responses) - 1)
+                return self._responses[idx]
+            return super().__call__(path, method, data)
+
+    good = {
+        **API()("actions/runs/123/attempts/1"),
+        "status": "completed",
+        "conclusion": "success",
+    }
+    attempt2_success = {**good, "run_attempt": 2}
+    attempt1_failure = {**good, "run_attempt": 1, "conclusion": "failure"}
+
+    drift_api = DriftingValidationAPI([attempt2_success, attempt1_failure])
+    with pytest.raises(ValueError, match="verified release identity"):
+        verification.validation(
+            drift_api,
+            REPOSITORY,
+            identity,
+            123,
+            attempt=1,
+            allow_historical_attempt=True,
+        )
+    assert drift_api.attempt_calls == 1
+
+    good_api = DriftingValidationAPI([good])
+    verified = verification.validation(
+        good_api, REPOSITORY, identity, 123, attempt=1, allow_historical_attempt=True
+    )
+    assert verified["workflow"]["run_attempt"] == 1
+    assert good_api.attempt_calls == 1
