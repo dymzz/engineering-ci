@@ -173,6 +173,8 @@ class ScannerObservation:
     projection_rule_version: int
     groups: tuple[dict[str, Any], ...]
     summary_dict: dict[str, Any]
+    sanitized_projection_sha256: str = ""
+    package_identities_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,41 @@ def _resolve_platform_key(
     )
 
 
+def _canonical_json_sha256(payload: object) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _validate_admission_decision(
+    raw: object,
+) -> tuple[bool, dict[str, Any], str | None]:
+    """Strictly enforce S1 admission contract: decision == 'allow' and allowed is True."""
+    if not isinstance(raw, Mapping):
+        invalid = {
+            "decision": "unknown",
+            "allowed": False,
+            "reason": "policy_admission_invalid",
+        }
+        return False, invalid, "policy_admission_invalid"
+    payload = dict(raw)
+    verdict = payload.get("decision")
+    allowed = payload.get("allowed")
+    reason = payload.get("reason")
+    reason_str = reason if isinstance(reason, str) and reason.strip() else None
+    if verdict == "allow" and allowed is True:
+        return True, payload, None
+    if verdict in {"deny", "unknown"} and allowed is False:
+        return False, payload, reason_str or "policy_admission_denied"
+    invalid = {
+        **payload,
+        "decision": "unknown",
+        "allowed": False,
+        "reason": "policy_admission_invalid",
+    }
+    return False, invalid, "policy_admission_invalid"
+
+
 def _call_admission(
     admission_fn: Callable[..., Mapping[str, Any]],
     tool_name: str,
@@ -246,8 +283,9 @@ def _call_admission(
     version: str,
     *,
     launch_executable: str | None = None,
+    launch_executable_sha256: str | None = None,
     launch_argv: tuple[str, ...] | None = None,
-) -> dict[str, Any]:
+) -> tuple[bool, dict[str, Any], str | None]:
     try:
         sig = inspect.signature(admission_fn)
         params = sig.parameters
@@ -260,16 +298,12 @@ def _call_admission(
     extra: dict[str, object] = {}
     if accepts_kwargs or "launch_executable" in params:
         extra["launch_executable"] = launch_executable
+    if accepts_kwargs or "launch_executable_sha256" in params:
+        extra["launch_executable_sha256"] = launch_executable_sha256
     if accepts_kwargs or "launch_argv" in params:
         extra["launch_argv"] = launch_argv
     raw = admission_fn(tool_name, access_id, version, **extra)
-    if not isinstance(raw, Mapping):
-        return {
-            "decision": "unknown",
-            "allowed": False,
-            "reason": "policy_admission_invalid",
-        }
-    return dict(raw)
+    return _validate_admission_decision(raw)
 
 
 def _require_admitted(
@@ -279,29 +313,38 @@ def _require_admitted(
     version: str,
     *,
     launch_executable: str | None = None,
+    launch_executable_sha256: str | None = None,
     launch_argv: tuple[str, ...] | None = None,
     record: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if admission_fn is None:
         return None
-    decision = _call_admission(
+    admitted, decision, error_reason = _call_admission(
         admission_fn,
         tool_name,
         access_id,
         version,
         launch_executable=launch_executable,
+        launch_executable_sha256=launch_executable_sha256,
         launch_argv=launch_argv,
     )
     if record is not None:
         record.setdefault("tool_admissions", {})[f"{tool_name}:{access_id}"] = decision
-    if not decision.get("allowed"):
+    if not admitted:
         if record is not None:
             record["admission"] = decision
-        reason = decision.get("reason")
-        raise SecurityError(
-            reason if isinstance(reason, str) and reason else "policy_admission_denied"
-        )
+        raise SecurityError(error_reason or "policy_admission_denied")
     return decision
+
+
+def _recheck_bound_scanner(path: Path, expected_sha: str | None) -> str | None:
+    """Re-verify bound executable path & SHA-256 right before every subprocess launch."""
+    if expected_sha is None:
+        return None
+    actual_sha = _hash_regular_file(path, category="scanner_integrity_error")
+    if actual_sha != expected_sha:
+        raise SecurityError("scanner_integrity_error")
+    return actual_sha
 
 
 def _run(
@@ -405,14 +448,17 @@ def prepare_scanner_asset(
 
     exe_path = str(target)
     if verify_version:
+        _recheck_bound_scanner(target, actual_sha)
         _require_admitted(
             admission_fn,
             "osv-scanner",
             "osv-scanner/scan",
             SCANNER_VERSION,
             launch_executable=exe_path,
+            launch_executable_sha256=actual_sha,
             launch_argv=(exe_path, "--version"),
         )
+        _recheck_bound_scanner(target, actual_sha)
         run_fn = _run if runner is None else runner
         version = run_fn([exe_path, "--version"], cwd or target.parent, timeout)
         if version.returncode != 0 or not re.search(
@@ -1251,6 +1297,12 @@ def parse_scanner_observation(
         raise SecurityError("scanner_exit_result_disagreement")
 
     ordered_findings = [findings_by_key[key] for key in sorted(findings_by_key)]
+    package_identities = sorted(
+        [("PyPI", pkg_name, pkg_ver) for pkg_name, pkg_ver in actual]
+        + [("GIT", repo, commit) for repo, commit in actual_git]
+    )
+    sanitized_projection_sha = _canonical_json_sha256(sanitized_data)
+    package_identities_sha = _canonical_json_sha256(package_identities)
     status: Literal["passed", "failed"] = "failed" if ordered_findings else "passed"
     summary_dict: dict[str, Any] = {
         "status": status,
@@ -1271,6 +1323,8 @@ def parse_scanner_observation(
         projection_rule_version=PROJECTION_RULE_VERSION,
         groups=tuple(group_summaries),
         summary_dict=summary_dict,
+        sanitized_projection_sha256=sanitized_projection_sha,
+        package_identities_sha256=package_identities_sha,
     )
 
 
@@ -1308,11 +1362,11 @@ def derive_gate_decision(status: str, mode: str) -> dict[str, Any]:
     }
 
 
-def scan(
+def scan_and_observe(
     project: Path | str,
     *,
     mode: str = "off",
-    scanner: Path | str | None = None,
+    scanner: Path | str | PreparedScannerAsset | None = None,
     uv: str = "uv",
     exceptions: Path | str | None = None,
     cache: Path | str | None = None,
@@ -1326,7 +1380,7 @@ def scan(
     admission_fn: Callable[..., Mapping[str, Any]] | None = None,
     helper_ref: str | None = None,
     helper_commit: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> tuple[dict[str, Any], ScannerObservation | None]:
     started = time.perf_counter()
     fixed_now = now
     now_utc = now or dt.datetime.now(dt.UTC)
@@ -1369,7 +1423,7 @@ def scan(
             "vulnerability_query_seconds": 0.0,
         },
     }
-    raw_result: dict[str, Any] | None = None
+    observation: ScannerObservation | None = None
     phase = "configuration"
     stage = started
     valid_mode = isinstance(mode, str) and mode in {"off", "report", "enforce"}
@@ -1488,10 +1542,11 @@ def scan(
             exc_list, native_config, exc_sha = _load_exceptions_policy(
                 exceptions, now_utc
             )
+            native_config_bytes = native_config.encode("utf-8")
             report["exceptions"] = exc_list
             report["input_digests"]["exceptions_sha256"] = exc_sha
             report["input_digests"]["native_exceptions_config_sha256"] = hashlib.sha256(
-                native_config.encode("utf-8")
+                native_config_bytes
             ).hexdigest()
 
             if not expected and not git_sources:
@@ -1513,6 +1568,23 @@ def scan(
                         if resolved_key is not None
                         else None
                     )
+                elif isinstance(scanner, PreparedScannerAsset):
+                    resolved_key = _resolve_platform_key()
+                    if resolved_key is None:
+                        raise SecurityError("scanner_platform_unsupported")
+                    expected_asset_sha = SCANNER_ASSETS[resolved_key][1]
+                    if (
+                        scanner.tool_id != "osv-scanner"
+                        or scanner.version != SCANNER_VERSION
+                        or scanner.artifact_sha256 != expected_asset_sha
+                        or scanner.executable_sha256 != expected_asset_sha
+                    ):
+                        raise SecurityError("scanner_integrity_error")
+                    scanner_path = str(Path(scanner.executable_path).resolve())
+                    scanner_exe_sha = _recheck_bound_scanner(
+                        Path(scanner_path), scanner.executable_sha256
+                    )
+                    asset_sha = scanner.artifact_sha256
                 else:
                     prepared_asset = prepare_scanner_asset(scanner=scanner)
                     scanner_path = prepared_asset.executable_path
@@ -1521,16 +1593,20 @@ def scan(
                 report["scanner"]["artifact_sha256"] = asset_sha
                 report["scanner"]["executable_sha256"] = scanner_exe_sha
 
+                scanner_file = Path(scanner_path)
                 version_argv = (str(scanner_path), "--version")
+                _recheck_bound_scanner(scanner_file, scanner_exe_sha)
                 _require_admitted(
                     admission_fn,
                     "osv-scanner",
                     "osv-scanner/scan",
                     SCANNER_VERSION,
                     launch_executable=str(scanner_path),
+                    launch_executable_sha256=scanner_exe_sha,
                     launch_argv=version_argv,
                     record=report,
                 )
+                _recheck_bound_scanner(scanner_file, scanner_exe_sha)
                 version = runner(list(version_argv), project_path, timeout)
                 if version.returncode != 0 or not re.search(
                     r"(?m)^osv-scanner version: "
@@ -1547,9 +1623,7 @@ def scan(
                 ) as temp_dir:
                     temp = Path(temp_dir)
                     (temp / "uv.lock").write_bytes(scanner_lock.encode("utf-8"))
-                    (temp / "osv-scanner.toml").write_text(
-                        native_config, encoding="utf-8"
-                    )
+                    (temp / "osv-scanner.toml").write_bytes(native_config_bytes)
                     source_inputs: dict[str, str] = {}
                     lockfiles: list[str] = []
                     if expected:
@@ -1575,15 +1649,18 @@ def scan(
                         "--all-packages",
                         "--output-file=" + str(temp / "scanner.json"),
                     )
+                    _recheck_bound_scanner(scanner_file, scanner_exe_sha)
                     _require_admitted(
                         admission_fn,
                         "osv-scanner",
                         "osv-scanner/scan",
                         SCANNER_VERSION,
                         launch_executable=str(scanner_path),
+                        launch_executable_sha256=scanner_exe_sha,
                         launch_argv=scan_argv,
                         record=report,
                     )
+                    _recheck_bound_scanner(scanner_file, scanner_exe_sha)
                     result = runner(list(scan_argv), project_path, timeout)
                     report["timings"]["vulnerability_query_seconds"] = (
                         time.perf_counter() - stage
@@ -1609,10 +1686,15 @@ def scan(
                         git_sources=git_sources,
                         source_inputs=source_inputs,
                     )
-                    raw_result = observation.sanitized_projection
                     report.update(observation.summary_dict)
                     report["scanner"]["status"] = "complete"
                     report["scanner"]["raw_output_sha256"] = observation.raw_sha256
+                    report["scanner"]["sanitized_projection_sha256"] = (
+                        observation.sanitized_projection_sha256
+                    )
+                    report["scanner"]["package_identities_sha256"] = (
+                        observation.package_identities_sha256
+                    )
                     report["scanner"]["sanitized_projection_rule_version"] = (
                         observation.projection_rule_version
                     )
@@ -1642,21 +1724,27 @@ def scan(
     except SecurityError as error:
         report["status"] = "error"
         report["diagnostics"].append(error.category)
+        observation = None
     except subprocess.TimeoutExpired:
         report["status"] = "error"
         report["diagnostics"].append("execution_timeout")
+        observation = None
     except FileNotFoundError:
         report["status"] = "error"
         report["diagnostics"].append(
             "tool_missing" if phase != "lockfile" else "input_missing"
         )
+        observation = None
     except (OSError, urllib.error.URLError):
         report["status"] = "error"
         report["diagnostics"].append("tool_or_network_unavailable")
+        observation = None
     except (ValueError, KeyError, TypeError, AttributeError):
         report["status"] = "error"
         report["diagnostics"].append("input_or_scanner_response_invalid")
+        observation = None
     if report["status"] == "error":
+        observation = None
         report["scanner"]["status"] = (
             "error"
             if phase in {"scanner_initialization", "vulnerability_query"}
@@ -1675,7 +1763,49 @@ def scan(
     report["phase"] = phase
     report["gate"] = derive_gate_decision(report["status"], effective_mode)
     report["timings"]["total_seconds"] = time.perf_counter() - started
-    return report, raw_result
+    return report, observation
+
+
+def scan(
+    project: Path | str,
+    *,
+    mode: str = "off",
+    scanner: Path | str | PreparedScannerAsset | None = None,
+    uv: str = "uv",
+    exceptions: Path | str | None = None,
+    cache: Path | str | None = None,
+    max_findings: int = 100,
+    timeout: int = 120,
+    runner: Callable[..., Any] = _run,
+    now: dt.datetime | None = None,
+    workspace_root: Path | str | None = None,
+    public_indexes: Sequence[str] = (),
+    git_policy_path: Path | str | None = None,
+    admission_fn: Callable[..., Mapping[str, Any]] | None = None,
+    helper_ref: str | None = None,
+    helper_commit: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    report, observation = scan_and_observe(
+        project,
+        mode=mode,
+        scanner=scanner,
+        uv=uv,
+        exceptions=exceptions,
+        cache=cache,
+        max_findings=max_findings,
+        timeout=timeout,
+        runner=runner,
+        now=now,
+        workspace_root=workspace_root,
+        public_indexes=public_indexes,
+        git_policy_path=git_policy_path,
+        admission_fn=admission_fn,
+        helper_ref=helper_ref,
+        helper_commit=helper_commit,
+    )
+    return report, (
+        observation.sanitized_projection if observation is not None else None
+    )
 
 
 def summary(report: Mapping[str, Any]) -> str:
@@ -1737,30 +1867,281 @@ def summary(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _analyze_sanitized_projection(
+    projection: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Re-derive groups, package identities and findings from sanitized scanner.json."""
+    if not isinstance(projection, Mapping):
+        raise SecurityError("bundle_scanner_projection_invalid")
+    results = projection.get("results")
+    if (
+        not isinstance(results, list)
+        or not results
+        or projection.get("experimental_generic_findings")
+    ):
+        raise SecurityError("bundle_scanner_projection_invalid")
+
+    label_to_kind = {
+        "uv.lock": "pypi",
+        "approved-git-native-input": "git",
+    }
+    seen_labels: set[str] = set()
+    pypi_packages: set[tuple[str, str]] = set()
+    git_packages: set[tuple[str, str]] = set()
+    findings_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    groups: list[dict[str, Any]] = []
+
+    for group in results:
+        if not isinstance(group, dict) or not isinstance(group.get("packages"), list):
+            raise SecurityError("bundle_scanner_projection_invalid")
+        source = group.get("source")
+        if not isinstance(source, dict) or source.get("type") != "lockfile":
+            raise SecurityError("bundle_scanner_projection_invalid")
+        label = source.get("path")
+        if (
+            not isinstance(label, str)
+            or label not in label_to_kind
+            or label in seen_labels
+        ):
+            raise SecurityError("bundle_scanner_projection_invalid")
+        seen_labels.add(label)
+        group_kind = label_to_kind[label]
+        group_pkg_count = 0
+        group_finding_count = 0
+        for item in group["packages"]:
+            if not isinstance(item, dict) or not isinstance(item.get("package"), dict):
+                raise SecurityError("bundle_scanner_projection_invalid")
+            package = item["package"]
+            is_git = package.get("ecosystem") == "GIT"
+            if is_git != (group_kind == "git"):
+                raise SecurityError("bundle_projection_mismatch")
+            if is_git:
+                repo = package.get("name")
+                commit = package.get("commit")
+                if (
+                    not isinstance(repo, str)
+                    or not repo
+                    or not isinstance(commit, str)
+                    or not _SHA40_RE.fullmatch(commit)
+                    or package.get("version", "") != ""
+                ):
+                    raise SecurityError("bundle_scanner_projection_invalid")
+                git_packages.add((repo, commit))
+                ecosystem, name, version = "GIT", repo, commit
+            else:
+                if package.get("ecosystem") != "PyPI":
+                    raise SecurityError("bundle_scanner_projection_invalid")
+                try:
+                    name = _name(
+                        package.get("name"), "bundle_scanner_projection_invalid"
+                    )
+                except SecurityError:
+                    raise SecurityError("bundle_scanner_projection_invalid") from None
+                version = package.get("version")
+                if not isinstance(version, str) or not version:
+                    raise SecurityError("bundle_scanner_projection_invalid")
+                pypi_packages.add((name, version))
+                ecosystem = "PyPI"
+            group_pkg_count += 1
+            vulnerabilities = item.get("vulnerabilities", [])
+            if not isinstance(vulnerabilities, list):
+                raise SecurityError("bundle_scanner_projection_invalid")
+            for vulnerability in vulnerabilities:
+                if not isinstance(vulnerability, dict):
+                    raise SecurityError("bundle_scanner_projection_invalid")
+                identifier = vulnerability.get("id")
+                if (
+                    not isinstance(identifier, str)
+                    or not identifier
+                    or len(identifier) > 200
+                ):
+                    raise SecurityError("bundle_scanner_projection_invalid")
+                try:
+                    fixed = _extract_fixed_versions(
+                        vulnerability, ecosystem=ecosystem, package_name=name
+                    )
+                except SecurityError:
+                    raise SecurityError("bundle_scanner_projection_invalid") from None
+                aliases = vulnerability.get("aliases", [])
+                if not isinstance(aliases, list) or any(
+                    not isinstance(alias, str) or len(alias) > 200 for alias in aliases
+                ):
+                    raise SecurityError("bundle_scanner_projection_invalid")
+                finding_key = (ecosystem, name, version, identifier)
+                existing = findings_by_key.get(finding_key)
+                if existing is not None:
+                    existing["aliases"] = sorted(
+                        set(existing["aliases"]) | set(aliases)
+                    )
+                    existing["fixed_versions"] = sorted(
+                        set(existing["fixed_versions"]) | fixed
+                    )
+                else:
+                    record: dict[str, Any] = {
+                        "package": name,
+                        "version": version,
+                        "id": identifier,
+                        "aliases": sorted(set(aliases)),
+                        "fixed_versions": sorted(fixed),
+                        "triggers_gate": True,
+                    }
+                    if is_git:
+                        record.update(ecosystem="GIT", repository=name, commit=version)
+                    findings_by_key[finding_key] = record
+                group_finding_count += 1
+        groups.append(
+            {
+                "label": label,
+                "kind": group_kind,
+                "package_count": group_pkg_count,
+                "finding_count": group_finding_count,
+            }
+        )
+
+    ordered_findings = [findings_by_key[key] for key in sorted(findings_by_key)]
+    package_identities = sorted(
+        [("PyPI", pkg_name, pkg_ver) for pkg_name, pkg_ver in pypi_packages]
+        + [("GIT", repo, commit) for repo, commit in git_packages]
+    )
+    return {
+        "groups": groups,
+        "pypi_packages": pypi_packages,
+        "git_packages": git_packages,
+        "dependencies_scanned": len(pypi_packages) + len(git_packages),
+        "findings": ordered_findings,
+        "package_identities_sha256": _canonical_json_sha256(package_identities),
+        "sanitized_projection_sha256": _canonical_json_sha256(projection),
+    }
+
+
+def _verify_report_projection_consistency(
+    report: Mapping[str, Any],
+    scanner_projection: Mapping[str, Any] | None,
+) -> Literal["sanitized_projection", "unavailable"]:
+    """Verify report and scanner projection belong to the same scan observation."""
+    scanner_block = report.get("scanner")
+    if not isinstance(scanner_block, Mapping):
+        raise SecurityError("bundle_report_invalid")
+
+    if scanner_block.get("status") == "complete":
+        if not isinstance(scanner_projection, Mapping):
+            raise SecurityError("bundle_projection_mismatch")
+        analyzed = _analyze_sanitized_projection(scanner_projection)
+        if analyzed["dependencies_scanned"] != report.get("dependencies_scanned"):
+            raise SecurityError("bundle_projection_mismatch")
+        findings = analyzed["findings"]
+        vuln_records = report.get("vulnerability_records")
+        shown_vulns = report.get("vulnerabilities")
+        if (
+            type(vuln_records) is not int
+            or not isinstance(shown_vulns, list)
+            or len(findings) != vuln_records
+            or shown_vulns != findings[: len(shown_vulns)]
+        ):
+            raise SecurityError("bundle_projection_mismatch")
+        if report.get("omitted_findings") != max(0, vuln_records - len(shown_vulns)):
+            raise SecurityError("bundle_projection_mismatch")
+        has_findings = bool(findings)
+        if has_findings != (report.get("status") == "failed"):
+            raise SecurityError("bundle_projection_mismatch")
+        if (not has_findings) != (report.get("status") == "passed"):
+            raise SecurityError("bundle_projection_mismatch")
+        if has_findings != (scanner_block.get("exit_code") == 1):
+            raise SecurityError("bundle_projection_mismatch")
+        if (not has_findings) != (scanner_block.get("exit_code") == 0):
+            raise SecurityError("bundle_projection_mismatch")
+        recorded_groups = scanner_block.get("groups")
+        if recorded_groups is not None and recorded_groups != analyzed["groups"]:
+            raise SecurityError("bundle_projection_mismatch")
+        report_git_sources = report.get("git_sources", [])
+        if not isinstance(report_git_sources, list):
+            raise SecurityError("bundle_report_invalid")
+        expected_git_set: set[tuple[str, str]] = set()
+        for item in report_git_sources:
+            if (
+                not isinstance(item, Mapping)
+                or not isinstance(item.get("repository"), str)
+                or not isinstance(item.get("commit"), str)
+            ):
+                raise SecurityError("bundle_report_invalid")
+            expected_git_set.add((item["repository"], item["commit"]))
+        if expected_git_set != analyzed["git_packages"]:
+            raise SecurityError("bundle_projection_mismatch")
+        recorded_pkg_sha = scanner_block.get("package_identities_sha256")
+        if (
+            recorded_pkg_sha is not None
+            and recorded_pkg_sha != analyzed["package_identities_sha256"]
+        ):
+            raise SecurityError("bundle_projection_mismatch")
+        recorded_proj_sha = scanner_block.get("sanitized_projection_sha256")
+        if (
+            recorded_proj_sha is not None
+            and recorded_proj_sha != analyzed["sanitized_projection_sha256"]
+        ):
+            raise SecurityError("bundle_projection_mismatch")
+        return "sanitized_projection"
+
+    if scanner_projection is None:
+        return "unavailable"
+    if not isinstance(scanner_projection, Mapping):
+        raise SecurityError("bundle_scanner_projection_invalid")
+    if scanner_projection.get("available") is False:
+        return "unavailable"
+    raise SecurityError("bundle_projection_mismatch")
+
+
 def write_scan_bundle(
     output: Path | str,
     report: Mapping[str, Any],
-    raw_result: Mapping[str, Any] | None,
+    raw_result: Mapping[str, Any] | None = None,
     *,
+    observation: ScannerObservation | None = None,
     invocation_id: str | None = None,
     write_manifest: bool = True,
 ) -> ScanBundleReceipt:
-    """Write invocation-bound OSV scan bundle members with exact SHA-256 manifest."""
-    output_dir = Path(output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    effective_invocation_id = invocation_id or f"osv-{uuid4().hex}"
-    scanner_projection_kind: Literal["sanitized_projection", "unavailable"] = (
-        "sanitized_projection" if raw_result is not None else "unavailable"
+    """Write invocation-bound OSV scan bundle members with exact SHA-256 manifest.
+
+    Derives ``scanner.json`` from ``observation`` when provided and verifies
+    report-to-projection consistency before committing any bundle member.
+    """
+    if observation is not None:
+        if raw_result is not None and raw_result != observation.sanitized_projection:
+            raise SecurityError("bundle_projection_mismatch")
+        effective_projection: Mapping[str, Any] | None = (
+            observation.sanitized_projection
+        )
+        scanner_block = report.get("scanner")
+        if (
+            not isinstance(scanner_block, Mapping)
+            or scanner_block.get("status") != "complete"
+            or scanner_block.get("raw_output_sha256") != observation.raw_sha256
+            or scanner_block.get("exit_code") != observation.native_exit_code
+            or report.get("status") != observation.status
+            or report.get("dependencies_scanned") != observation.dependencies_scanned
+            or report.get("vulnerability_records") != observation.vulnerability_records
+            or report.get("vulnerabilities") != list(observation.vulnerabilities)
+        ):
+            raise SecurityError("bundle_projection_mismatch")
+    else:
+        effective_projection = raw_result
+
+    scanner_projection_kind = _verify_report_projection_consistency(
+        report, effective_projection
     )
     scanner_payload: Mapping[str, Any] = (
-        raw_result
-        if raw_result is not None
+        effective_projection
+        if scanner_projection_kind == "sanitized_projection"
+        and effective_projection is not None
         else {
             "available": False,
             "projection_kind": "unavailable",
             "reason": list(report["diagnostics"]),
         }
     )
+
+    output_dir = Path(output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    effective_invocation_id = invocation_id or f"osv-{uuid4().hex}"
     files = {
         "report.json": json.dumps(report, indent=2),
         "summary.md": summary(report),
@@ -1797,6 +2178,7 @@ def write_scan_bundle(
             "invocation_id": effective_invocation_id,
             "delivery_status": "complete",
             "scanner_projection_kind": scanner_projection_kind,
+            "scanner_projection_sha256": _canonical_json_sha256(scanner_payload),
             "projection_rule_version": PROJECTION_RULE_VERSION,
             "raw_scanner_sha256": raw_scanner_sha,
             "members": members,
@@ -1995,37 +2377,17 @@ def read_scan_bundle(
         ):
             raise SecurityError("bundle_report_inconsistent")
 
-    if not isinstance(scanner_projection, dict):
-        raise SecurityError("bundle_scanner_projection_invalid")
+    projection_kind = _verify_report_projection_consistency(report, scanner_projection)
 
-    if scanner_block.get("status") == "complete":
-        results = scanner_projection.get("results")
-        if not isinstance(results, list) or not results:
-            raise SecurityError("bundle_scanner_projection_invalid")
-        for group in results:
-            if not isinstance(group, dict) or not isinstance(group.get("source"), dict):
-                raise SecurityError("bundle_scanner_projection_invalid")
-            if (
-                group["source"].get("type") != "lockfile"
-                or group["source"].get("path") not in _SANITIZED_SOURCE_LABELS
-            ):
-                raise SecurityError("bundle_scanner_projection_invalid")
-        projection_kind: Literal["sanitized_projection", "unavailable"] = (
-            "sanitized_projection"
-        )
-    else:
-        if scanner_projection.get("available") is False:
-            projection_kind = "unavailable"
-        elif isinstance(scanner_projection.get("results"), list):
-            projection_kind = "sanitized_projection"
-        else:
-            raise SecurityError("bundle_scanner_projection_invalid")
-
-    if (
-        manifest_doc is not None
-        and manifest_doc.get("scanner_projection_kind") != projection_kind
-    ):
-        raise SecurityError("bundle_manifest_invalid")
+    if manifest_doc is not None:
+        if manifest_doc.get("scanner_projection_kind") != projection_kind:
+            raise SecurityError("bundle_manifest_invalid")
+        manifest_proj_sha = manifest_doc.get("scanner_projection_sha256")
+        if (
+            manifest_proj_sha is not None
+            and manifest_proj_sha != _canonical_json_sha256(scanner_projection)
+        ):
+            raise SecurityError("bundle_projection_mismatch")
 
     raw_obs: ScannerObservation | None = None
     raw_verified = False
@@ -2038,7 +2400,7 @@ def read_scan_bundle(
         manifest_raw_sha = (
             manifest_doc.get("raw_scanner_sha256") if manifest_doc is not None else None
         )
-        if recorded_raw_sha is not None and recorded_raw_sha != actual_raw_sha:
+        if not isinstance(recorded_raw_sha, str) or recorded_raw_sha != actual_raw_sha:
             raise SecurityError("bundle_raw_digest_mismatch")
         if manifest_raw_sha is not None and manifest_raw_sha != actual_raw_sha:
             raise SecurityError("bundle_raw_digest_mismatch")
@@ -2049,7 +2411,7 @@ def read_scan_bundle(
             raw_native_bytes,
             expected_pypi or frozenset(),
             exit_code,
-            max_findings=max(1, vuln_shown or 100),
+            max_findings=vuln_shown if vuln_shown > 0 else 100,
             git_sources=git_sources,
             source_inputs=source_inputs,
         )
@@ -2057,8 +2419,17 @@ def read_scan_bundle(
             raw_obs.status != report["status"]
             or raw_obs.dependencies_scanned != report.get("dependencies_scanned")
             or raw_obs.vulnerability_records != vuln_records
+            or raw_obs.omitted_findings != report["omitted_findings"]
+            or list(raw_obs.vulnerabilities) != report["vulnerabilities"]
+            or raw_obs.sanitized_projection != scanner_projection
+            or raw_obs.sanitized_projection_sha256
+            != _canonical_json_sha256(scanner_projection)
+            or (
+                scanner_block.get("groups") is not None
+                and list(raw_obs.groups) != scanner_block.get("groups")
+            )
         ):
-            raise SecurityError("bundle_raw_observation_mismatch")
+            raise SecurityError("bundle_raw_projection_mismatch")
         raw_verified = True
     elif projection_kind == "sanitized_projection":
         limitations.append("sanitized_projection_only")

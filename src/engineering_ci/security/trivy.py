@@ -39,9 +39,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from .. import check_contract, tool_assets
-from .._io import ReadContract, observe_bytes
+from .._io import ReadContract, commit_bytes, observe_bytes
 from ..evidence import process as evidence_process
 from ..identity import wire as identity_wire
 
@@ -51,6 +52,9 @@ TRIVY_WINDOWS_X64_SHA256 = (
 )
 MAX_TRIVY_REPORT_BYTES = 32 * 1024 * 1024
 MAX_TRIVY_CONFIG_BYTES = 2 * 1024 * 1024
+RAW_ARTIFACT_MANIFEST_KIND = "engineering-ci-trivy-raw-artifact"
+RAW_ARTIFACT_SCHEMA_VERSION = 1
+_UNSET: Any = object()
 _SEVERITIES = frozenset({"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"})
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]+$")
 _SCANNERS = frozenset({"vuln", "misconfig", "secret"})
@@ -134,6 +138,7 @@ class BoundTrivyTarget:
     inventory_cache_key: str
     evaluation_cache_key: str | None
     admission_fn: Callable[..., Mapping[str, Any]] | None = None
+    binding_evaluation_cache_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +212,34 @@ class TrivySbomArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class RawArtifactDeliveryReceipt:
+    """Controlled delivery receipt for one invocation's unmodified native Trivy JSON."""
+
+    status: Literal["delivered", "not_requested", "not_available", "failed"]
+    invocation_id: str
+    artifact_kind: Literal["trivy_vuln_report_raw", "trivy_rule_report_raw"]
+    artifact_path: str | None
+    manifest_path: str | None
+    sha256: str | None
+    size_bytes: int | None
+    restricted_access: bool = True
+    error: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "invocation_id": self.invocation_id,
+            "artifact_kind": self.artifact_kind,
+            "artifact_path": self.artifact_path,
+            "manifest_path": self.manifest_path,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "restricted_access": self.restricted_access,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class TrivyVulnerabilityEvaluation:
     """Independent Trivy vulnerability evaluation bound to DB, target/SBOM and exit."""
 
@@ -225,6 +258,7 @@ class TrivyVulnerabilityEvaluation:
     artifact_type: str | None
     coverage: dict[str, Any]
     policy: dict[str, Any]
+    raw_delivery: RawArtifactDeliveryReceipt | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +279,7 @@ class TrivyRuleScanResult:
     policy: dict[str, Any]
     db: TrivyDatabaseIdentity
     limitations: tuple[str, ...]
+    raw_delivery: RawArtifactDeliveryReceipt | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -275,6 +310,9 @@ class TrivyRuleScanResult:
             "policy": dict(self.policy),
             "db": self.db.as_dict(),
             "limitations": list(self.limitations),
+            "raw_delivery": (
+                self.raw_delivery.as_dict() if self.raw_delivery is not None else None
+            ),
         }
 
 
@@ -363,6 +401,21 @@ def find_binary(environ: Mapping[str, str] | None = None) -> Path:
     raise TrivyError("trivy_binary_missing")
 
 
+def _validate_admission_decision(raw: object) -> tuple[bool, str | None]:
+    """Strictly enforce S1 admission contract: decision == 'allow' and allowed is True."""
+    if not isinstance(raw, Mapping):
+        return False, "policy_admission_invalid"
+    verdict = raw.get("decision")
+    allowed = raw.get("allowed")
+    reason = raw.get("reason")
+    reason_str = reason if isinstance(reason, str) and reason.strip() else None
+    if verdict == "allow" and allowed is True:
+        return True, None
+    if verdict in {"deny", "unknown"} and allowed is False:
+        return False, reason_str or "policy_admission_denied"
+    return False, "policy_admission_invalid"
+
+
 def _call_admission(
     admission_fn: Callable[..., Mapping[str, Any]],
     tool_name: str,
@@ -370,8 +423,9 @@ def _call_admission(
     version: str,
     *,
     launch_executable: str | None = None,
+    launch_executable_sha256: str | None = None,
     launch_argv: tuple[str, ...] | None = None,
-) -> dict[str, Any]:
+) -> tuple[bool, str | None]:
     try:
         sig = inspect.signature(admission_fn)
         params = sig.parameters
@@ -384,16 +438,12 @@ def _call_admission(
     extra: dict[str, object] = {}
     if accepts_kwargs or "launch_executable" in params:
         extra["launch_executable"] = launch_executable
+    if accepts_kwargs or "launch_executable_sha256" in params:
+        extra["launch_executable_sha256"] = launch_executable_sha256
     if accepts_kwargs or "launch_argv" in params:
         extra["launch_argv"] = launch_argv
     raw = admission_fn(tool_name, access_id, version, **extra)
-    if not isinstance(raw, Mapping):
-        return {
-            "decision": "unknown",
-            "allowed": False,
-            "reason": "policy_admission_invalid",
-        }
-    return dict(raw)
+    return _validate_admission_decision(raw)
 
 
 def _require_admitted(
@@ -402,23 +452,62 @@ def _require_admitted(
     version: str,
     *,
     launch_executable: str | None = None,
+    launch_executable_sha256: str | None = None,
     launch_argv: tuple[str, ...] | None = None,
 ) -> None:
     if admission_fn is None:
         return
-    decision = _call_admission(
+    admitted, error_reason = _call_admission(
         admission_fn,
         "trivy",
         access_id,
         version,
         launch_executable=launch_executable,
+        launch_executable_sha256=launch_executable_sha256,
         launch_argv=launch_argv,
     )
-    if not decision.get("allowed"):
-        reason = decision.get("reason")
-        raise TrivyError(
-            reason if isinstance(reason, str) and reason else "policy_admission_denied"
-        )
+    if not admitted:
+        raise TrivyError(error_reason or "policy_admission_denied")
+
+
+def _recheck_bound_binary(binary_path: Path, expected_sha: str | None) -> str:
+    """Re-verify bound Trivy executable path & SHA-256 right before every launch."""
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        raise TrivyError("trivy_asset_binding_mismatch")
+    actual_sha = _observe_regular_sha256(binary_path, error_code="trivy_asset_mismatch")
+    if actual_sha != expected_sha:
+        raise TrivyError("trivy_asset_mismatch")
+    return actual_sha
+
+
+def _recheck_bound_target_binary(bound_target: BoundTrivyTarget) -> str:
+    if bound_target.tool.executable_path != str(bound_target.binary_path):
+        raise TrivyError("trivy_asset_binding_mismatch")
+    return _recheck_bound_binary(
+        bound_target.binary_path, bound_target.tool.executable_sha256
+    )
+
+
+def _authorize_and_verify_launch(
+    *,
+    binary_path: Path,
+    expected_sha: str | None,
+    access_id: str,
+    version: str,
+    argv: Sequence[str],
+    admission_fn: Callable[..., Mapping[str, Any]] | None,
+) -> str:
+    """Bind binary identity check before & after S1 admission right prior to spawn."""
+    verified_sha = _recheck_bound_binary(binary_path, expected_sha)
+    _require_admitted(
+        admission_fn,
+        access_id,
+        version,
+        launch_executable=str(binary_path),
+        launch_executable_sha256=verified_sha,
+        launch_argv=tuple(argv),
+    )
+    return _recheck_bound_binary(binary_path, verified_sha)
 
 
 def _run_trivy_command(
@@ -629,12 +718,13 @@ def _verify_and_bind_tool(
     version_argv = [str(binary), "version", "--format", "json"]
     if cache_dir is not None:
         version_argv.extend(["--cache-dir", str(cache_dir)])
-    _require_admitted(
-        admission_fn,
-        prepared.access.access_id,
-        expected_version,
-        launch_executable=str(binary),
-        launch_argv=tuple(version_argv),
+    _authorize_and_verify_launch(
+        binary_path=binary,
+        expected_sha=prepared.executable_sha256,
+        access_id=prepared.access.access_id,
+        version=expected_version,
+        argv=version_argv,
+        admission_fn=admission_fn,
     )
     outcome = _run_trivy_command(
         version_argv, cwd=cwd, child_env=child_env, timeout=timeout, runner=runner
@@ -788,7 +878,7 @@ def bind_scan_target(
             "config_sha256": config_sha,
         }
     )
-    evaluation_cache_key = _compute_evaluation_cache_key(
+    binding_eval_key = _compute_binding_evaluation_key(
         target_ref=target_ref,
         tool=prepared_tool,
         config_sha=config_sha,
@@ -810,12 +900,13 @@ def bind_scan_target(
         child_env=child_env,
         ignored_env_keys=ignored_env,
         inventory_cache_key=inventory_cache_key,
-        evaluation_cache_key=evaluation_cache_key,
+        evaluation_cache_key=binding_eval_key,
         admission_fn=admission_fn,
+        binding_evaluation_cache_key=binding_eval_key,
     )
 
 
-def _compute_evaluation_cache_key(
+def _compute_binding_evaluation_key(
     *,
     target_ref: TrivyTargetRef,
     tool: tool_assets.PreparedToolAsset,
@@ -824,13 +915,14 @@ def _compute_evaluation_cache_key(
     scanners: Sequence[str],
     severities: Sequence[str],
 ) -> str | None:
+    """Pre-execution binding estimate key (distinct from completed evaluation reuse key)."""
     if db.mode != "offline_pinned" or db.authority != "observed_local_db":
         return None
     if db.db_version is None or not db.updated_at:
         return None
     return _canonical_key(
         {
-            "kind": "trivy-eval-v1",
+            "kind": "trivy-binding-eval-v1",
             "target_kind": target_ref.kind,
             "target_sha256": target_ref.input_sha256,
             "tool_version": tool.asset.version,
@@ -841,6 +933,45 @@ def _compute_evaluation_cache_key(
             "check_bundle_digest": db.check_bundle_digest,
             "scanners": sorted(scanners),
             "severities": sorted(severities),
+        }
+    )
+
+
+def _compute_completed_evaluation_cache_key(
+    *,
+    evaluation_source: Literal["sbom", "target"],
+    source_format: str,
+    source_digest: str,
+    target_ref: TrivyTargetRef,
+    tool: tool_assets.PreparedToolAsset,
+    config_sha: str | None,
+    db: TrivyDatabaseIdentity,
+    scanners: Sequence[str],
+    severities: Sequence[str],
+    effective_exit_code: int,
+) -> str | None:
+    """Completed evaluation reuse key bound to actual source, digest, exit rule and DB."""
+    if db.mode != "offline_pinned" or db.authority != "observed_local_db":
+        return None
+    if db.db_version is None or not db.updated_at:
+        return None
+    return _canonical_key(
+        {
+            "kind": "trivy-completed-eval-v1",
+            "evaluation_source": evaluation_source,
+            "source_format": source_format,
+            "source_digest": source_digest,
+            "target_kind": target_ref.kind,
+            "target_sha256": target_ref.input_sha256,
+            "tool_version": tool.asset.version,
+            "tool_executable_sha256": tool.executable_sha256,
+            "config_sha256": config_sha,
+            "db_version": db.db_version,
+            "db_updated_at": db.updated_at,
+            "check_bundle_digest": db.check_bundle_digest,
+            "scanners": sorted(scanners),
+            "severities": sorted(severities),
+            "effective_exit_code": effective_exit_code,
         }
     )
 
@@ -1073,27 +1204,287 @@ def _allowed_artifact_types_for_target(kind: TargetKind) -> frozenset[str]:
     return frozenset({"filesystem"})
 
 
-def _check_post_digests(
+def _bind_config_file(
+    config_path: Path | str, *, root: Path | None
+) -> tuple[Path, str]:
+    cfg = Path(config_path)
+    if not cfg.is_absolute():
+        if root is None:
+            raise TrivyError("trivy_config_missing")
+        cfg = (root / cfg).resolve()
+    else:
+        cfg = cfg.resolve()
+    if cfg.is_symlink() or not cfg.is_file():
+        raise TrivyError("trivy_config_missing")
+    config_sha = "sha256:" + _observe_regular_sha256(
+        cfg, error_code="trivy_config_missing", max_bytes=MAX_TRIVY_CONFIG_BYTES
+    )
+    return cfg, config_sha
+
+
+def _check_target_digest(
     bound_target: BoundTrivyTarget,
-) -> tuple[str | None, str | None, str | None]:
+) -> tuple[str | None, str | None]:
     after_target: str | None = None
     if bound_target.target.resolved_path is not None:
-        after_target = _target_digest(bound_target.target.resolved_path)
-    after_config: str | None = None
-    if bound_target.config_path is not None:
+        try:
+            after_target = _target_digest(bound_target.target.resolved_path)
+        except TrivyError:
+            return None, "trivy_target_changed"
+    if after_target is not None and after_target != bound_target.target.input_sha256:
+        return after_target, "trivy_target_changed"
+    return after_target, None
+
+
+def _check_config_digest(
+    config_path: Path | None,
+    expected_sha: str | None,
+) -> tuple[str | None, str | None]:
+    if config_path is None:
+        if expected_sha is not None:
+            return None, "trivy_config_changed"
+        return None, None
+    try:
         after_config = "sha256:" + _observe_regular_sha256(
-            bound_target.config_path,
+            config_path,
             error_code="trivy_config_missing",
             max_bytes=MAX_TRIVY_CONFIG_BYTES,
         )
-    if after_target is not None and after_target != bound_target.target.input_sha256:
-        return after_target, after_config, "trivy_target_changed"
-    if (
-        bound_target.config_sha256 is not None
-        and after_config != bound_target.config_sha256
-    ):
-        return after_target, after_config, "trivy_config_changed"
+    except TrivyError:
+        return None, "trivy_config_changed"
+    if expected_sha is not None and after_config != expected_sha:
+        return after_config, "trivy_config_changed"
+    return after_config, None
+
+
+def _check_post_digests(
+    bound_target: BoundTrivyTarget,
+) -> tuple[str | None, str | None, str | None]:
+    after_target, target_err = _check_target_digest(bound_target)
+    after_config, config_err = _check_config_digest(
+        bound_target.config_path, bound_target.config_sha256
+    )
+    if target_err is not None:
+        return after_target, after_config, target_err
+    if config_err is not None:
+        return after_target, after_config, config_err
     return after_target, after_config, None
+
+
+def _deliver_raw_report_artifact(
+    raw_artifact_dir: Path | str | None,
+    *,
+    raw: bytes | None,
+    report_sha256: str | None,
+    invocation_id: str,
+    artifact_kind: Literal["trivy_vuln_report_raw", "trivy_rule_report_raw"],
+    metadata: Mapping[str, Any],
+    unavailable_reason: str | None = None,
+) -> RawArtifactDeliveryReceipt:
+    """Persist unmodified native Trivy JSON to a controlled directory before temp cleanup.
+
+    Delivery errors never alter or replace the authentic tool exit code or findings.
+    """
+    if raw is None or report_sha256 is None:
+        return RawArtifactDeliveryReceipt(
+            status="not_available",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=None,
+            manifest_path=None,
+            sha256=None,
+            size_bytes=None,
+            restricted_access=True,
+            error=unavailable_reason,
+        )
+    if raw_artifact_dir is None:
+        return RawArtifactDeliveryReceipt(
+            status="not_requested",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=None,
+            manifest_path=None,
+            sha256=report_sha256,
+            size_bytes=len(raw),
+            restricted_access=True,
+            error=None,
+        )
+    raw_root = Path(raw_artifact_dir)
+    if raw_root.is_symlink():
+        return RawArtifactDeliveryReceipt(
+            status="failed",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=None,
+            manifest_path=None,
+            sha256=report_sha256,
+            size_bytes=len(raw),
+            restricted_access=True,
+            error="raw_artifact_dir_symlink",
+        )
+    if raw_root.exists() and not raw_root.is_dir():
+        return RawArtifactDeliveryReceipt(
+            status="failed",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=None,
+            manifest_path=None,
+            sha256=report_sha256,
+            size_bytes=len(raw),
+            restricted_access=True,
+            error="raw_artifact_dir_invalid",
+        )
+    raw_filename = (
+        "vuln-report.raw.json"
+        if artifact_kind == "trivy_vuln_report_raw"
+        else "rule-report.raw.json"
+    )
+    try:
+        raw_root.mkdir(parents=True, exist_ok=True)
+        inv_dir = raw_root / invocation_id
+        inv_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+        raw_path = inv_dir / raw_filename
+        commit_bytes(raw_path, raw, replace_policy="create_only", mode=0o600)
+        verify_obs = observe_bytes(
+            raw_path,
+            ReadContract(
+                max_bytes=MAX_TRIVY_REPORT_BYTES,
+                follow_symlinks=False,
+                include_bytes=False,
+            ),
+        )
+        if (
+            verify_obs.status != "observed"
+            or not verify_obs.sha256
+            or f"sha256:{verify_obs.sha256}" != report_sha256
+            or verify_obs.length != len(raw)
+        ):
+            return RawArtifactDeliveryReceipt(
+                status="failed",
+                invocation_id=invocation_id,
+                artifact_kind=artifact_kind,
+                artifact_path=None,
+                manifest_path=None,
+                sha256=report_sha256,
+                size_bytes=len(raw),
+                restricted_access=True,
+                error="raw_artifact_digest_mismatch",
+            )
+        manifest_doc: dict[str, Any] = {
+            "kind": RAW_ARTIFACT_MANIFEST_KIND,
+            "schema_version": RAW_ARTIFACT_SCHEMA_VERSION,
+            "invocation_id": invocation_id,
+            "artifact_kind": artifact_kind,
+            "raw_filename": raw_filename,
+            "sha256": report_sha256,
+            "size_bytes": len(raw),
+            "restricted_access": True,
+            **dict(metadata),
+        }
+        manifest_bytes = (
+            json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        manifest_path = inv_dir / "artifact-manifest.json"
+        commit_bytes(
+            manifest_path, manifest_bytes, replace_policy="create_only", mode=0o600
+        )
+        return RawArtifactDeliveryReceipt(
+            status="delivered",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=str(raw_path),
+            manifest_path=str(manifest_path),
+            sha256=report_sha256,
+            size_bytes=len(raw),
+            restricted_access=True,
+            error=None,
+        )
+    except OSError:
+        return RawArtifactDeliveryReceipt(
+            status="failed",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=None,
+            manifest_path=None,
+            sha256=report_sha256,
+            size_bytes=len(raw),
+            restricted_access=True,
+            error="raw_artifact_delivery_failed",
+        )
+
+
+def _is_safe_artifact_token(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not value.startswith(".")
+        and ".." not in value
+        and bool(_SAFE_ID.fullmatch(value))
+    )
+
+
+def read_raw_report_artifact(
+    path: Path | str,
+    *,
+    expected_sha256: str | None = None,
+    expected_invocation_id: str | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Independently read and verify a controlled raw Trivy report artifact."""
+    candidate = Path(path)
+    manifest_path = (
+        candidate / "artifact-manifest.json" if candidate.is_dir() else candidate
+    )
+    obs_man = observe_bytes(
+        manifest_path,
+        ReadContract(max_bytes=1024 * 1024, follow_symlinks=False, include_bytes=True),
+    )
+    if obs_man.status != "observed":
+        raise TrivyError("trivy_raw_artifact_invalid")
+    try:
+        decoded = identity_wire.decode_document(
+            obs_man.require_bytes(), max_bytes=1024 * 1024
+        )
+    except identity_wire.WireError:
+        raise TrivyError("trivy_raw_artifact_invalid") from None
+    manifest = decoded.payload
+    if (
+        not isinstance(manifest, Mapping)
+        or manifest.get("kind") != RAW_ARTIFACT_MANIFEST_KIND
+        or manifest.get("schema_version") != RAW_ARTIFACT_SCHEMA_VERSION
+        or manifest.get("restricted_access") is not True
+        or not _is_safe_artifact_token(manifest.get("invocation_id"))
+        or not _is_safe_artifact_token(manifest.get("raw_filename"))
+        or not isinstance(manifest.get("sha256"), str)
+        or not manifest["sha256"].startswith("sha256:")
+        or len(manifest["sha256"]) != 71
+        or type(manifest.get("size_bytes")) is not int
+        or manifest["size_bytes"] < 0
+    ):
+        raise TrivyError("trivy_raw_artifact_invalid")
+    if (
+        expected_invocation_id is not None
+        and manifest["invocation_id"] != expected_invocation_id
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    if expected_sha256 is not None and manifest["sha256"] != expected_sha256:
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    raw_file = manifest_path.parent / manifest["raw_filename"]
+    obs_raw = observe_bytes(
+        raw_file,
+        ReadContract(
+            max_bytes=MAX_TRIVY_REPORT_BYTES,
+            follow_symlinks=False,
+            include_bytes=True,
+        ),
+    )
+    if obs_raw.status != "observed" or not obs_raw.sha256:
+        raise TrivyError("trivy_raw_artifact_invalid")
+    if (
+        f"sha256:{obs_raw.sha256}" != manifest["sha256"]
+        or obs_raw.length != manifest["size_bytes"]
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    return obs_raw.require_bytes(), dict(manifest)
 
 
 def observe_inventory(
@@ -1108,6 +1499,36 @@ def observe_inventory(
     effective_admission = admission_fn or bound_target.admission_fn
     subcmd, target_arg = _target_trivy_subcommand(bound_target)
     cwd = bound_target.target.root or Path.cwd()
+    verified_exe_sha = _recheck_bound_target_binary(bound_target)
+    pre_cfg, pre_cfg_err = _check_config_digest(
+        bound_target.config_path, bound_target.config_sha256
+    )
+    if pre_cfg_err is not None:
+        return TrivyInventoryObservation(
+            bound_target=bound_target,
+            status="error",
+            reason=pre_cfg_err,
+            native_exit_code=None,
+            launch_outcome=evidence_process.LaunchOutcome(
+                launch_status="preparation_refused",
+                started=False,
+                process_exit=None,
+                spawn_error=pre_cfg_err,
+                argv=(),
+                stdout="",
+                stderr="",
+            ),
+            artifact_type=None,
+            results_present=False,
+            packages=(),
+            adequate_for_sbom_vuln_eval=False,
+            inadequacy_reasons=(),
+            target_after_sha256=None,
+            config_after_sha256=pre_cfg,
+            raw_report_bytes=None,
+            raw_report_sha256=None,
+            sanitized_findings=(),
+        )
     with tempfile.TemporaryDirectory(prefix="eci-trivy-inv-") as temporary:
         report_path = Path(temporary) / "inventory.json"
         command = [
@@ -1138,12 +1559,13 @@ def observe_inventory(
             command.extend(["--cache-dir", str(bound_target.cache_dir)])
         if include_vulnerabilities and bound_target.db.mode == "offline_pinned":
             command.extend(["--skip-db-update", "--offline-scan"])
-        _require_admitted(
-            effective_admission,
-            "trivy/inventory",
-            bound_target.tool.asset.version,
-            launch_executable=str(bound_target.binary_path),
-            launch_argv=tuple(command),
+        _authorize_and_verify_launch(
+            binary_path=bound_target.binary_path,
+            expected_sha=verified_exe_sha,
+            access_id="trivy/inventory",
+            version=bound_target.tool.asset.version,
+            argv=command,
+            admission_fn=effective_admission,
         )
         outcome = _run_trivy_command(
             command,
@@ -1236,66 +1658,99 @@ def _verify_sbom_package_coverage(
     sbom_format: SbomFormat,
     expected_packages: Sequence[TrivyInventoryPackage],
 ) -> tuple[str, int, tuple[str, ...]]:
+    entries: list[tuple[tuple[str, ...], str | None, str | None]] = []
     if sbom_format == "cyclonedx":
         if sbom_doc.get("bomFormat") != "CycloneDX" or not isinstance(
             sbom_doc.get("specVersion"), str
         ):
             raise TrivyError("trivy_sbom_invalid")
+        spec_version = sbom_doc["specVersion"]
         components = sbom_doc.get("components", [])
         if not isinstance(components, list):
             raise TrivyError("trivy_sbom_invalid")
-        purls: set[str] = set()
-        name_versions: set[tuple[str, str]] = set()
         for comp in components:
             if not isinstance(comp, dict):
                 raise TrivyError("trivy_sbom_invalid")
-            if isinstance(comp.get("purl"), str) and comp["purl"]:
-                purls.add(comp["purl"])
-            if isinstance(comp.get("name"), str) and isinstance(
-                comp.get("version"), str
-            ):
-                name_versions.add((comp["name"], comp["version"]))
-        missing: list[str] = []
-        for pkg in expected_packages:
-            matched = (pkg.purl is not None and pkg.purl in purls) or (
-                (pkg.name, pkg.version) in name_versions
+            raw_purl = comp.get("purl")
+            purls = (
+                (raw_purl.strip(),)
+                if isinstance(raw_purl, str) and raw_purl.strip()
+                else ()
             )
-            if not matched:
-                missing.append(pkg.purl or f"{pkg.name}@{pkg.version}")
-        return sbom_doc["specVersion"], len(components), tuple(sorted(set(missing)))
-
-    spdx_version = sbom_doc.get("spdxVersion")
-    if not isinstance(spdx_version, str) or not spdx_version.startswith("SPDX-"):
-        raise TrivyError("trivy_sbom_invalid")
-    packages = sbom_doc.get("packages", [])
-    if not isinstance(packages, list):
-        raise TrivyError("trivy_sbom_invalid")
-    purls = set()
-    name_versions = set()
-    for pkg_obj in packages:
-        if not isinstance(pkg_obj, dict):
+            comp_name = comp.get("name") if isinstance(comp.get("name"), str) else None
+            comp_ver = (
+                comp.get("version") if isinstance(comp.get("version"), str) else None
+            )
+            entries.append((purls, comp_name, comp_ver))
+    else:
+        spdx_version = sbom_doc.get("spdxVersion")
+        if not isinstance(spdx_version, str) or not spdx_version.startswith("SPDX-"):
             raise TrivyError("trivy_sbom_invalid")
-        if isinstance(pkg_obj.get("name"), str) and isinstance(
-            pkg_obj.get("versionInfo"), str
-        ):
-            name_versions.add((pkg_obj["name"], pkg_obj["versionInfo"]))
-        ext_refs = pkg_obj.get("externalRefs", [])
-        if isinstance(ext_refs, list):
-            for ref in ext_refs:
-                if (
-                    isinstance(ref, dict)
-                    and ref.get("referenceType") == "purl"
-                    and isinstance(ref.get("referenceLocator"), str)
-                ):
-                    purls.add(ref["referenceLocator"])
-    missing = []
-    for pkg in expected_packages:
-        matched = (pkg.purl is not None and pkg.purl in purls) or (
-            (pkg.name, pkg.version) in name_versions
-        )
-        if not matched:
-            missing.append(pkg.purl or f"{pkg.name}@{pkg.version}")
-    return spdx_version, len(packages), tuple(sorted(set(missing)))
+        spec_version = spdx_version
+        packages = sbom_doc.get("packages", [])
+        if not isinstance(packages, list):
+            raise TrivyError("trivy_sbom_invalid")
+        for pkg_obj in packages:
+            if not isinstance(pkg_obj, dict):
+                raise TrivyError("trivy_sbom_invalid")
+            pkg_name = (
+                pkg_obj.get("name") if isinstance(pkg_obj.get("name"), str) else None
+            )
+            pkg_ver = (
+                pkg_obj.get("versionInfo")
+                if isinstance(pkg_obj.get("versionInfo"), str)
+                else None
+            )
+            ext_refs = pkg_obj.get("externalRefs", [])
+            found_purls: list[str] = []
+            if isinstance(ext_refs, list):
+                for ref in ext_refs:
+                    if (
+                        isinstance(ref, dict)
+                        and ref.get("referenceType") == "purl"
+                        and isinstance(ref.get("referenceLocator"), str)
+                        and ref["referenceLocator"].strip()
+                    ):
+                        found_purls.append(ref["referenceLocator"].strip())
+            entries.append((tuple(found_purls), pkg_name, pkg_ver))
+
+    # Match 1-to-1 with strict identity: explicit PURLs NEVER fall back to
+    # (name, version), and one SBOM component can satisfy at most one package.
+    used = [False] * len(entries)
+    missing: list[str] = []
+    with_purl = [pkg for pkg in expected_packages if pkg.purl is not None]
+    without_purl = [pkg for pkg in expected_packages if pkg.purl is None]
+
+    for pkg in with_purl:
+        assert pkg.purl is not None
+        matched_idx: int | None = None
+        for idx, (entry_purls, _ename, _ever) in enumerate(entries):
+            if not used[idx] and pkg.purl in entry_purls:
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            missing.append(pkg.purl)
+        else:
+            used[matched_idx] = True
+
+    for pkg in without_purl:
+        matched_idx = None
+        for idx, (entry_purls, ename, ever) in enumerate(entries):
+            if (
+                not used[idx]
+                and not entry_purls
+                and ename == pkg.name
+                and ever == pkg.version
+            ):
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            eco = pkg.ecosystem_type or "unknown"
+            missing.append(f"{eco}:{pkg.name}@{pkg.version}")
+        else:
+            used[matched_idx] = True
+
+    return spec_version, len(entries), tuple(sorted(missing))
 
 
 def convert_sbom(
@@ -1320,6 +1775,7 @@ def convert_sbom(
         raise TrivyError("trivy_inventory_digest_mismatch")
 
     bound_target = inventory.bound_target
+    verified_exe_sha = _recheck_bound_target_binary(bound_target)
     effective_admission = admission_fn or bound_target.admission_fn
     cwd = bound_target.target.root or Path.cwd()
     with tempfile.TemporaryDirectory(prefix="eci-trivy-sbom-") as temporary:
@@ -1343,12 +1799,13 @@ def convert_sbom(
             "",
             str(inv_path),
         ]
-        _require_admitted(
-            effective_admission,
-            "trivy/convert",
-            bound_target.tool.asset.version,
-            launch_executable=str(bound_target.binary_path),
-            launch_argv=tuple(command),
+        _authorize_and_verify_launch(
+            binary_path=bound_target.binary_path,
+            expected_sha=verified_exe_sha,
+            access_id="trivy/convert",
+            version=bound_target.tool.asset.version,
+            argv=command,
+            admission_fn=effective_admission,
         )
         outcome = _run_trivy_command(
             command,
@@ -1415,9 +1872,12 @@ def evaluate_vulnerabilities(
     *,
     sbom: TrivySbomArtifact | None = None,
     severities: Sequence[str] | None = None,
+    config_path: Path | str | None = _UNSET,
     cache_dir: Path | str | None = None,
     db_mode: DbMode | None = None,
     exit_code: int | None = None,
+    raw_artifact_dir: Path | str | None = None,
+    invocation_id: str | None = None,
     runner: Callable[..., Any] | None = None,
     timeout: int = 180,
     admission_fn: Callable[..., Mapping[str, Any]] | None = None,
@@ -1425,6 +1885,9 @@ def evaluate_vulnerabilities(
     """Evaluate vulnerabilities independently against a verified SBOM or original target."""
     if exit_code is not None and (type(exit_code) is not int or exit_code < 0):
         raise TrivyError("trivy_exit_code_invalid")
+    if invocation_id is not None and not _is_safe_artifact_token(invocation_id):
+        raise TrivyError("trivy_invocation_id_invalid")
+    effective_invocation_id = invocation_id or f"trivy-vuln-{uuid4().hex}"
     effective_exit = 0 if exit_code is None else exit_code
     effective_severities = (
         bound_target.severities
@@ -1451,24 +1914,100 @@ def evaluate_vulnerabilities(
         if "sha256:" + hashlib.sha256(sbom.sbom_bytes).hexdigest() != sbom.sbom_sha256:
             raise TrivyError("trivy_sbom_digest_mismatch")
 
-    effective_admission = admission_fn or bound_target.admission_fn
-    cwd = bound_target.target.root or Path.cwd()
     eval_source: Literal["sbom", "target"] = "sbom" if sbom is not None else "target"
+    source_format = sbom.sbom_format if sbom is not None else bound_target.target.kind
     source_digest = (
         sbom.sbom_sha256 if sbom is not None else bound_target.target.input_sha256
     )
+
+    if config_path is _UNSET:
+        effective_config_path = bound_target.config_path
+        effective_config_sha = bound_target.config_sha256
+        pre_cfg_after, pre_cfg_err = _check_config_digest(
+            effective_config_path, effective_config_sha
+        )
+        if pre_cfg_err is not None:
+            no_launch = evidence_process.LaunchOutcome(
+                launch_status="preparation_refused",
+                started=False,
+                process_exit=None,
+                spawn_error=pre_cfg_err,
+                argv=(),
+                stdout="",
+                stderr="",
+            )
+            raw_delivery = _deliver_raw_report_artifact(
+                raw_artifact_dir,
+                raw=None,
+                report_sha256=None,
+                invocation_id=effective_invocation_id,
+                artifact_kind="trivy_vuln_report_raw",
+                metadata={},
+                unavailable_reason=pre_cfg_err,
+            )
+            return TrivyVulnerabilityEvaluation(
+                status="error",
+                reason=pre_cfg_err,
+                evaluation_source=eval_source,
+                source_digest=source_digest,
+                target_sha256=bound_target.target.input_sha256,
+                native_exit_code=None,
+                launch_outcome=no_launch,
+                findings=(),
+                report_sha256=None,
+                db=bound_target.db,
+                evaluation_cache_key=None,
+                tool=bound_target.tool,
+                artifact_type=None,
+                coverage={
+                    "artifact_type": None,
+                    "results_present": False,
+                    "process_terminated": False,
+                    "report_valid": False,
+                    "scan_completed": False,
+                    "evaluation_source": eval_source,
+                    "rule_closure_verified": False,
+                },
+                policy={
+                    "config_sha256": effective_config_sha,
+                    "config_after_sha256": pre_cfg_after,
+                    "config_scope": "explicit-file-only",
+                    "effective_exit_code": effective_exit,
+                    "exit_code_source": "cli"
+                    if exit_code is not None
+                    else "default-zero",
+                    "severities": list(effective_severities),
+                    "implicit_config": False,
+                    "implicit_ignore": False,
+                    "env_isolated": True,
+                    "ignored_env_keys": list(bound_target.ignored_env_keys),
+                },
+                raw_delivery=raw_delivery,
+            )
+    elif config_path is None:
+        effective_config_path = None
+        effective_config_sha = None
+    else:
+        effective_config_path, effective_config_sha = _bind_config_file(
+            config_path, root=bound_target.target.root
+        )
+
+    verified_exe_sha = _recheck_bound_target_binary(bound_target)
+    effective_admission = admission_fn or bound_target.admission_fn
+    cwd = bound_target.target.root or Path.cwd()
 
     # Observe live DB metadata for effective_cache_dir prior to vulnerability evaluation
     # so DB updates invalidate evaluation_cache_key without re-extracting inventory.
     version_argv = [str(bound_target.binary_path), "version", "--format", "json"]
     if effective_cache_dir is not None:
         version_argv.extend(["--cache-dir", str(effective_cache_dir)])
-    _require_admitted(
-        effective_admission,
-        "trivy/sbom" if sbom is not None else "trivy/scan",
-        bound_target.tool.asset.version,
-        launch_executable=str(bound_target.binary_path),
-        launch_argv=tuple(version_argv),
+    _authorize_and_verify_launch(
+        binary_path=bound_target.binary_path,
+        expected_sha=verified_exe_sha,
+        access_id="trivy/sbom" if sbom is not None else "trivy/scan",
+        version=bound_target.tool.asset.version,
+        argv=version_argv,
+        admission_fn=effective_admission,
     )
     ver_outcome = _run_trivy_command(
         version_argv,
@@ -1488,6 +2027,7 @@ def evaluate_vulnerabilities(
         db_mode=effective_db_mode,
     )
 
+    raw_delivery: RawArtifactDeliveryReceipt
     with tempfile.TemporaryDirectory(prefix="eci-trivy-vuln-") as temporary:
         temp_dir = Path(temporary)
         report_path = temp_dir / "vuln-report.json"
@@ -1509,9 +2049,7 @@ def evaluate_vulnerabilities(
                 "--quiet",
                 "--no-progress",
                 "--config",
-                str(bound_target.config_path)
-                if bound_target.config_path is not None
-                else "",
+                str(effective_config_path) if effective_config_path is not None else "",
                 "--ignorefile",
                 "",
                 "--severity",
@@ -1539,9 +2077,7 @@ def evaluate_vulnerabilities(
                 "--quiet",
                 "--no-progress",
                 "--config",
-                str(bound_target.config_path)
-                if bound_target.config_path is not None
-                else "",
+                str(effective_config_path) if effective_config_path is not None else "",
                 "--ignorefile",
                 "",
                 "--secret-config",
@@ -1559,12 +2095,13 @@ def evaluate_vulnerabilities(
         if effective_db_mode == "offline_pinned":
             command.extend(["--skip-db-update", "--offline-scan"])
 
-        _require_admitted(
-            effective_admission,
-            access_id,
-            bound_target.tool.asset.version,
-            launch_executable=str(bound_target.binary_path),
-            launch_argv=tuple(command),
+        _authorize_and_verify_launch(
+            binary_path=bound_target.binary_path,
+            expected_sha=verified_exe_sha,
+            access_id=access_id,
+            version=bound_target.tool.asset.version,
+            argv=command,
+            admission_fn=effective_admission,
         )
         outcome = _run_trivy_command(
             command,
@@ -1612,10 +2149,38 @@ def evaluate_vulnerabilities(
                     report_error = err.code
                     report = {}
 
+        report_sha = (
+            "sha256:" + hashlib.sha256(raw).hexdigest() if raw is not None else None
+        )
+        raw_delivery = _deliver_raw_report_artifact(
+            raw_artifact_dir,
+            raw=raw,
+            report_sha256=report_sha,
+            invocation_id=effective_invocation_id,
+            artifact_kind="trivy_vuln_report_raw",
+            metadata={
+                "evaluation_source": eval_source,
+                "source_format": source_format,
+                "source_digest": source_digest,
+                "target_sha256": bound_target.target.input_sha256,
+                "config_sha256": effective_config_sha,
+                "tool_version": bound_target.tool.asset.version,
+                "tool_executable_sha256": bound_target.tool.executable_sha256,
+                "native_exit_code": outcome.process_exit,
+            },
+            unavailable_reason=report_error,
+        )
+
+    after_config, config_err = _check_config_digest(
+        effective_config_path, effective_config_sha
+    )
+    target_err: str | None = None
     if sbom is None:
-        _, _, toctou_err = _check_post_digests(bound_target)
-        if toctou_err is not None:
-            report_error = toctou_err
+        _, target_err = _check_target_digest(bound_target)
+    if target_err is not None:
+        report_error = target_err
+    elif config_err is not None:
+        report_error = config_err
 
     if report_error is not None:
         status: Literal["passed", "findings", "error"] = "error"
@@ -1630,13 +2195,21 @@ def evaluate_vulnerabilities(
         status = "error"
         reason = "trivy_scan_failed"
 
-    eval_key = _compute_evaluation_cache_key(
-        target_ref=bound_target.target,
-        tool=bound_target.tool,
-        config_sha=bound_target.config_sha256,
-        db=observed_db,
-        scanners=("vuln",),
-        severities=effective_severities,
+    eval_key = (
+        _compute_completed_evaluation_cache_key(
+            evaluation_source=eval_source,
+            source_format=source_format,
+            source_digest=source_digest,
+            target_ref=bound_target.target,
+            tool=bound_target.tool,
+            config_sha=effective_config_sha,
+            db=observed_db,
+            scanners=("vuln",),
+            severities=effective_severities,
+            effective_exit_code=effective_exit,
+        )
+        if status in {"passed", "findings"}
+        else None
     )
     return TrivyVulnerabilityEvaluation(
         status=status,
@@ -1647,9 +2220,7 @@ def evaluate_vulnerabilities(
         native_exit_code=outcome.process_exit,
         launch_outcome=outcome,
         findings=tuple(findings),
-        report_sha256=(
-            "sha256:" + hashlib.sha256(raw).hexdigest() if raw is not None else None
-        ),
+        report_sha256=report_sha,
         db=observed_db,
         evaluation_cache_key=eval_key,
         tool=bound_target.tool,
@@ -1668,7 +2239,8 @@ def evaluate_vulnerabilities(
             "rule_closure_verified": False,
         },
         policy={
-            "config_sha256": bound_target.config_sha256,
+            "config_sha256": effective_config_sha,
+            "config_after_sha256": after_config,
             "config_scope": "explicit-file-only",
             "effective_exit_code": effective_exit,
             "exit_code_source": "cli" if exit_code is not None else "default-zero",
@@ -1678,6 +2250,7 @@ def evaluate_vulnerabilities(
             "env_isolated": True,
             "ignored_env_keys": list(bound_target.ignored_env_keys),
         },
+        raw_delivery=raw_delivery,
     )
 
 
@@ -1685,7 +2258,10 @@ def _execute_fs_scanners(
     bound_target: BoundTrivyTarget,
     *,
     selected_scanners: tuple[str, ...],
+    severities: Sequence[str] | None,
     exit_code: int | None,
+    raw_artifact_dir: Path | str | None,
+    invocation_id: str | None,
     runner: Callable[..., Any] | None,
     timeout: int,
     admission_fn: Callable[..., Mapping[str, Any]] | None,
@@ -1693,10 +2269,89 @@ def _execute_fs_scanners(
 ) -> TrivyRuleScanResult:
     if exit_code is not None and (type(exit_code) is not int or exit_code < 0):
         raise TrivyError("trivy_exit_code_invalid")
+    if invocation_id is not None and not _is_safe_artifact_token(invocation_id):
+        raise TrivyError("trivy_invocation_id_invalid")
+    effective_invocation_id = invocation_id or f"trivy-rule-{uuid4().hex}"
+    effective_severities = (
+        bound_target.severities
+        if severities is None
+        else tuple(dict.fromkeys(severities))
+    )
+    if not effective_severities or any(
+        not isinstance(item, str) or item not in _SEVERITIES
+        for item in effective_severities
+    ):
+        raise TrivyError("trivy_severities_invalid")
     effective_exit = 0 if exit_code is None else exit_code
     effective_admission = admission_fn or bound_target.admission_fn
     assert bound_target.target.resolved_path is not None
     assert bound_target.target.root is not None
+
+    verified_exe_sha = _recheck_bound_target_binary(bound_target)
+    pre_cfg_after, pre_cfg_err = _check_config_digest(
+        bound_target.config_path, bound_target.config_sha256
+    )
+    if pre_cfg_err is not None:
+        no_launch = evidence_process.LaunchOutcome(
+            launch_status="preparation_refused",
+            started=False,
+            process_exit=None,
+            spawn_error=pre_cfg_err,
+            argv=(),
+            stdout="",
+            stderr="",
+        )
+        raw_delivery = _deliver_raw_report_artifact(
+            raw_artifact_dir,
+            raw=None,
+            report_sha256=None,
+            invocation_id=effective_invocation_id,
+            artifact_kind="trivy_rule_report_raw",
+            metadata={},
+            unavailable_reason=pre_cfg_err,
+        )
+        return TrivyRuleScanResult(
+            status="error",
+            reason=pre_cfg_err,
+            native_exit_code=None,
+            launch_outcome=no_launch,
+            findings=(),
+            misconfig_summary={"fail": 0, "pass": 0, "exception": 0},
+            report_sha256=None,
+            target={
+                "path": bound_target.target.relative_path,
+                "input_sha256": bound_target.target.input_sha256,
+                "after_sha256": None,
+            },
+            tool=bound_target.tool,
+            scanners=selected_scanners,
+            coverage={
+                "artifact_type": None,
+                "results_present": False,
+                "process_terminated": False,
+                "report_valid": False,
+                "scan_completed": False,
+                "rule_closure_verified": False,
+            },
+            policy={
+                "config_sha256": bound_target.config_sha256,
+                "config_after_sha256": pre_cfg_after,
+                "config_scope": "explicit-file-only",
+                "effective_exit_code": effective_exit,
+                "exit_code_source": "cli" if exit_code is not None else "default-zero",
+                "severities": list(effective_severities),
+                "rule_closure_verified": False,
+                "implicit_config": False,
+                "implicit_ignore": False,
+                "implicit_secret_config": False,
+                "env_isolated": True,
+                "ignored_env_keys": list(bound_target.ignored_env_keys),
+            },
+            db=bound_target.db,
+            limitations=limitations,
+            raw_delivery=raw_delivery,
+        )
+
     with tempfile.TemporaryDirectory(prefix="eci-trivy-") as temporary:
         report_path = Path(temporary) / "report.json"
         command = [
@@ -1705,6 +2360,8 @@ def _execute_fs_scanners(
             str(bound_target.target.resolved_path),
             "--scanners",
             ",".join(selected_scanners),
+            "--severity",
+            ",".join(effective_severities),
             "--format",
             "json",
             "--output",
@@ -1726,12 +2383,13 @@ def _execute_fs_scanners(
             command.extend(["--cache-dir", str(bound_target.cache_dir)])
         if "vuln" in selected_scanners and bound_target.db.mode == "offline_pinned":
             command.extend(["--skip-db-update", "--offline-scan"])
-        _require_admitted(
-            effective_admission,
-            "trivy/scan",
-            bound_target.tool.asset.version,
-            launch_executable=str(bound_target.binary_path),
-            launch_argv=tuple(command),
+        _authorize_and_verify_launch(
+            binary_path=bound_target.binary_path,
+            expected_sha=verified_exe_sha,
+            access_id="trivy/scan",
+            version=bound_target.tool.asset.version,
+            argv=command,
+            admission_fn=effective_admission,
         )
         outcome = _run_trivy_command(
             command,
@@ -1778,6 +2436,27 @@ def _execute_fs_scanners(
                     report_error = err.code
                     report = {}
 
+        report_sha = (
+            "sha256:" + hashlib.sha256(raw).hexdigest() if raw is not None else None
+        )
+        raw_delivery = _deliver_raw_report_artifact(
+            raw_artifact_dir,
+            raw=raw,
+            report_sha256=report_sha,
+            invocation_id=effective_invocation_id,
+            artifact_kind="trivy_rule_report_raw",
+            metadata={
+                "scanners": list(selected_scanners),
+                "severities": list(effective_severities),
+                "target_sha256": bound_target.target.input_sha256,
+                "config_sha256": bound_target.config_sha256,
+                "tool_version": bound_target.tool.asset.version,
+                "tool_executable_sha256": bound_target.tool.executable_sha256,
+                "native_exit_code": outcome.process_exit,
+            },
+            unavailable_reason=report_error,
+        )
+
     after_target, after_config, toctou_err = _check_post_digests(bound_target)
     if report_error is not None:
         status: Literal["passed", "findings", "error"] = "error"
@@ -1802,9 +2481,7 @@ def _execute_fs_scanners(
         launch_outcome=outcome,
         findings=tuple(findings),
         misconfig_summary=misconfig_summary,
-        report_sha256=(
-            "sha256:" + hashlib.sha256(raw).hexdigest() if raw is not None else None
-        ),
+        report_sha256=report_sha,
         target={
             "path": bound_target.target.relative_path,
             "input_sha256": bound_target.target.input_sha256,
@@ -1826,6 +2503,7 @@ def _execute_fs_scanners(
             "config_scope": "explicit-file-only",
             "effective_exit_code": effective_exit,
             "exit_code_source": "cli" if exit_code is not None else "default-zero",
+            "severities": list(effective_severities),
             "rule_closure_verified": False,
             "implicit_config": False,
             "implicit_ignore": False,
@@ -1835,6 +2513,7 @@ def _execute_fs_scanners(
         },
         db=bound_target.db,
         limitations=limitations,
+        raw_delivery=raw_delivery,
     )
 
 
@@ -1842,7 +2521,10 @@ def scan_native_rules(
     bound_target: BoundTrivyTarget,
     *,
     scanners: Sequence[str] = ("secret", "misconfig"),
+    severities: Sequence[str] | None = None,
     exit_code: int | None = None,
+    raw_artifact_dir: Path | str | None = None,
+    invocation_id: str | None = None,
     runner: Callable[..., Any] | None = None,
     timeout: int = 180,
     admission_fn: Callable[..., Mapping[str, Any]] | None = None,
@@ -1856,7 +2538,10 @@ def scan_native_rules(
     return _execute_fs_scanners(
         bound_target,
         selected_scanners=selected,
+        severities=severities,
         exit_code=exit_code,
+        raw_artifact_dir=raw_artifact_dir,
+        invocation_id=invocation_id,
         runner=runner,
         timeout=timeout,
         admission_fn=admission_fn,
@@ -1869,8 +2554,11 @@ def scan_filesystem(
     *,
     target: str = ".",
     scanners: Sequence[str] = ("secret",),
+    severities: Sequence[str] | None = None,
     config_path: Path | str | None = None,
     exit_code: int | None = None,
+    raw_artifact_dir: Path | str | None = None,
+    invocation_id: str | None = None,
     environ: Mapping[str, str] | None = None,
     cache_dir: Path | str | None = None,
     db_mode: DbMode = "offline_pinned",
@@ -1885,6 +2573,7 @@ def scan_filesystem(
         target=target,
         target_kind="filesystem",
         scanners=scanners,
+        severities=severities,
         config_path=config_path,
         cache_dir=cache_dir,
         db_mode=db_mode,
@@ -1897,7 +2586,10 @@ def scan_filesystem(
     result = _execute_fs_scanners(
         bound,
         selected_scanners=bound.scanners,
+        severities=bound.severities,
         exit_code=exit_code,
+        raw_artifact_dir=raw_artifact_dir,
+        invocation_id=invocation_id,
         runner=runner,
         timeout=timeout,
         admission_fn=admission_fn,
@@ -1948,6 +2640,15 @@ def to_native_check_result(
     if definition is None:
         raise TrivyError("trivy_check_unregistered")
     status = _native_check_status(scan_result)
+    raw_delivery = scan_result.raw_delivery
+    artifact_refs: list[str] = []
+    if (
+        raw_delivery is not None
+        and raw_delivery.status == "delivered"
+        and raw_delivery.artifact_path is not None
+        and raw_delivery.manifest_path is not None
+    ):
+        artifact_refs = [raw_delivery.artifact_path, raw_delivery.manifest_path]
     if isinstance(scan_result, TrivyRuleScanResult):
         access_id = "trivy/scan"
         evidence: dict[str, Any] = {
@@ -1959,6 +2660,9 @@ def to_native_check_result(
             "policy": dict(scan_result.policy),
             "db": scan_result.db.as_dict(),
             "limitations": list(scan_result.limitations),
+            "raw_delivery": (
+                raw_delivery.as_dict() if raw_delivery is not None else None
+            ),
         }
         input_refs = [{"kind": "trivy_target", **scan_result.target}]
     else:
@@ -1973,6 +2677,9 @@ def to_native_check_result(
             "coverage": dict(scan_result.coverage),
             "policy": dict(scan_result.policy),
             "db": scan_result.db.as_dict(),
+            "raw_delivery": (
+                raw_delivery.as_dict() if raw_delivery is not None else None
+            ),
         }
         input_refs = [
             {
@@ -1998,6 +2705,7 @@ def to_native_check_result(
         result_instance=result_instance,
         native_exit_code=scan_result.native_exit_code,
         input_refs=input_refs,
+        artifact_refs=artifact_refs,
         reason=scan_result.reason,
         runner_ref=runner_ref,
         tool=tool_ref_obj,
@@ -2012,9 +2720,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     scan_parser.add_argument("--root", default=".")
     scan_parser.add_argument("--target", default=".")
     scan_parser.add_argument("--scanners", default="secret")
+    scan_parser.add_argument("--severity")
     scan_parser.add_argument("--config")
     scan_parser.add_argument("--cache-dir")
     scan_parser.add_argument("--exit-code", type=int)
+    scan_parser.add_argument("--raw-artifact-dir")
+    scan_parser.add_argument("--invocation-id")
     scan_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -2022,9 +2733,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(args.root),
             target=args.target,
             scanners=tuple(item for item in args.scanners.split(",") if item),
+            severities=(
+                tuple(item for item in args.severity.split(",") if item)
+                if args.severity
+                else None
+            ),
             config_path=args.config,
             cache_dir=args.cache_dir,
             exit_code=args.exit_code,
+            raw_artifact_dir=args.raw_artifact_dir,
+            invocation_id=args.invocation_id,
         )
     except TrivyError as error:
         print(error.code, file=sys.stderr)

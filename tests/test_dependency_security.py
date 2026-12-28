@@ -864,6 +864,32 @@ def test_s2_real_osv_binary_prepare_and_version_verify():
     assert prepared.executable_sha256 == expected_sha
     assert prepared.admission_verified is False
 
+    # Contradictory/malformed S1 admission decisions block real OSV version probe with 0 launches.
+    for bad in (
+        {"decision": "deny", "allowed": True, "reason": "contradiction"},
+        {"decision": "allow", "allowed": "false"},
+        {"decision": "unknown", "allowed": True},
+        {"allowed": True},
+    ):
+        with pytest.raises(security.SecurityError) as bad_err:
+            security.prepare_scanner_asset(
+                scanner=osv_bin,
+                verify_version=True,
+                admission_fn=lambda tool, access, ver, _b=bad, **_kw: _b,
+            )
+        assert bad_err.value.category == "policy_admission_invalid"
+
+    admitted = security.prepare_scanner_asset(
+        scanner=osv_bin,
+        verify_version=True,
+        admission_fn=lambda tool, access, ver, **_kw: {
+            "decision": "allow",
+            "allowed": True,
+            "reason": "matched_allow",
+        },
+    )
+    assert admitted.executable_sha256 == expected_sha
+
 
 def test_s2_release_evidence_reader_consumes_read_scan_bundle_and_rejects_tamper(
     project, tmp_path
@@ -919,3 +945,481 @@ def test_s2_release_evidence_reader_consumes_read_scan_bundle_and_rejects_tamper
     )
     with pytest.raises(ValueError, match="bundle_member_digest_mismatch"):
         release_evidence.read_release_inputs(ev_dir, lock_sha256=rep["lock_sha256"])
+
+
+def _make_release_evidence_dir(
+    tmp_path: Path, project: Path, *, mode: str = "enforce", fake=None
+):
+    rep, obs = security.scan_and_observe(
+        project,
+        mode=mode,
+        runner=fake or FakeRunner(native(), code=0),
+        now=dt.datetime(2026, 6, 1, tzinfo=dt.UTC),
+    )
+    ev_dir = tmp_path / "release-ev"
+    sec_dir = ev_dir / "security"
+    security.write_scan_bundle(sec_dir, rep, observation=obs, invocation_id="rel-osv-1")
+
+    pytest_dir = ev_dir / "pytest"
+    pytest_dir.mkdir(parents=True)
+    (pytest_dir / "exit-code.txt").write_text("0\n", encoding="utf-8")
+    (pytest_dir / "fixture-invocations.txt").write_text("1\n", encoding="utf-8")
+    (pytest_dir / "summary.md").write_text("# ok\n", encoding="utf-8")
+    junit = '<testsuites><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"><testcase classname="t" name="ok"/></testsuite></testsuites>'
+    (pytest_dir / "junit.xml").write_text(junit, encoding="utf-8")
+    (pytest_dir / "report.json").write_text(
+        json.dumps(
+            {
+                "report_available": True,
+                "status": "passed",
+                "counts": {
+                    "tests": 1,
+                    "failures": 0,
+                    "errors": 0,
+                    "skipped": 0,
+                    "passed": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    core_dir = ev_dir / "core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core-junit.xml").write_text(junit, encoding="utf-8")
+    (core_dir / "core-coverage.json").write_text(
+        json.dumps({"files": {"src/a.py": {}}}), encoding="utf-8"
+    )
+    (core_dir / "core-coverage.xml").write_text("<coverage/>", encoding="utf-8")
+    return ev_dir, sec_dir, rep
+
+
+def test_s2_partial_release_bundle_rejects_every_missing_member_and_combination(
+    project, tmp_path
+):
+    from engineering_ci.release import evidence as release_evidence
+
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        ev_dir, sec_dir, rep = _make_release_evidence_dir(tmp_path, project)
+
+    # Complete and consistent bundle passes both strict reader and Release.
+    verified_bundle = security.read_scan_bundle(
+        sec_dir, expected_lock_sha256=rep["lock_sha256"], require_manifest=True
+    )
+    assert verified_bundle.report["status"] == "passed"
+    rel_ok = release_evidence.require_evidence(ev_dir, lock_sha256=rep["lock_sha256"])
+    assert rel_ok.security_report["status"] == "passed"
+
+    # Removing any single required member or manifest fails BOTH strict reader and Release.
+    for missing_file, expected_err in (
+        ("scanner.json", "bundle_member_missing"),
+        ("diagnostics.json", "bundle_member_missing"),
+        ("summary.md", "bundle_member_missing"),
+        ("bundle-manifest.json", "bundle_manifest_missing"),
+    ):
+        target = sec_dir / missing_file
+        saved = target.read_bytes()
+        target.unlink()
+        try:
+            with pytest.raises(security.SecurityError) as bundle_err:
+                security.read_scan_bundle(
+                    sec_dir,
+                    expected_lock_sha256=rep["lock_sha256"],
+                    require_manifest=True,
+                )
+            assert bundle_err.value.category == expected_err
+            with pytest.raises(ValueError, match=expected_err):
+                release_evidence.require_evidence(
+                    ev_dir, lock_sha256=rep["lock_sha256"]
+                )
+        finally:
+            target.write_bytes(saved)
+
+    # Tampered diagnostics.json combined with deleted summary.md MUST STILL be rejected.
+    orig_diag = (sec_dir / "diagnostics.json").read_bytes()
+    orig_sum = (sec_dir / "summary.md").read_bytes()
+    (sec_dir / "diagnostics.json").write_text(
+        '{"categories":["tampered"]}\n', encoding="utf-8"
+    )
+    (sec_dir / "summary.md").unlink()
+    try:
+        with pytest.raises(security.SecurityError):
+            security.read_scan_bundle(
+                sec_dir,
+                expected_lock_sha256=rep["lock_sha256"],
+                require_manifest=True,
+            )
+        with pytest.raises(ValueError):
+            release_evidence.require_evidence(ev_dir, lock_sha256=rep["lock_sha256"])
+    finally:
+        (sec_dir / "diagnostics.json").write_bytes(orig_diag)
+        (sec_dir / "summary.md").write_bytes(orig_sum)
+
+    # Explicit legacy single-report format remains supported only when explicitly chosen.
+    for extra in (
+        "scanner.json",
+        "diagnostics.json",
+        "summary.md",
+        "bundle-manifest.json",
+    ):
+        (sec_dir / extra).unlink()
+    with pytest.raises(ValueError, match="bundle_member_missing"):
+        release_evidence.require_evidence(ev_dir, lock_sha256=rep["lock_sha256"])
+    legacy_ok = release_evidence.require_evidence(
+        ev_dir,
+        lock_sha256=rep["lock_sha256"],
+        security_evidence_format="legacy_report_only",
+    )
+    assert legacy_ok.security_report["status"] == "passed"
+
+
+def test_s2_projection_binding_rejects_cross_run_report_and_projection_mix(
+    project, tmp_path
+):
+    from engineering_ci.release import evidence as release_evidence
+
+    captured_raw: list[bytes] = []
+    captured_inputs: list[dict[str, str]] = []
+
+    class CapturingRunner(FakeRunner):
+        def __call__(self, args, cwd, timeout):
+            res = super().__call__(args, cwd, timeout)
+            if "scan" in args:
+                out_file = Path(
+                    next(
+                        x.split("=", 1)[1]
+                        for x in args
+                        if x.startswith("--output-file=")
+                    )
+                )
+                captured_raw.append(out_file.read_bytes())
+                lock_arg = next(
+                    x.split("=", 1)[1] for x in args if x.startswith("--lockfile=")
+                )
+                captured_inputs.append({lock_arg: "pypi"})
+            return res
+
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        rep_pass, obs_pass = security.scan_and_observe(
+            project,
+            mode="enforce",
+            runner=CapturingRunner(native(), code=0),
+            now=dt.datetime(2026, 6, 1, tzinfo=dt.UTC),
+        )
+        _rep_fail, obs_fail = security.scan_and_observe(
+            project,
+            mode="enforce",
+            runner=FakeRunner(native("CVE-2026-99999"), code=1),
+            now=dt.datetime(2026, 6, 1, tzinfo=dt.UTC),
+        )
+    assert obs_pass is not None and obs_fail is not None
+
+    # 1. Same-run observation roundtrip succeeds with and without authentic raw bytes.
+    good_dir = tmp_path / "good"
+    security.write_scan_bundle(
+        good_dir, rep_pass, observation=obs_pass, invocation_id="inv-good"
+    )
+    v_proj = security.read_scan_bundle(
+        good_dir, expected_lock_sha256=rep_pass["lock_sha256"], require_manifest=True
+    )
+    assert v_proj.raw_native_verified is False
+    v_raw = security.read_scan_bundle(
+        good_dir,
+        expected_lock_sha256=rep_pass["lock_sha256"],
+        raw_native_bytes=captured_raw[0],
+        source_inputs=captured_inputs[0],
+        expected_pypi={("idna", "3.11")},
+        require_manifest=True,
+    )
+    assert v_raw.raw_native_verified is True
+
+    # 2. Writer itself rejects passing passed report together with failed projection.
+    with pytest.raises(security.SecurityError) as write_err:
+        security.write_scan_bundle(
+            tmp_path / "mix-write", rep_pass, obs_fail.sanitized_projection
+        )
+    assert write_err.value.category == "bundle_projection_mismatch"
+    with pytest.raises(security.SecurityError) as obs_err:
+        security.write_scan_bundle(tmp_path / "mix-obs", rep_pass, observation=obs_fail)
+    assert obs_err.value.category == "bundle_projection_mismatch"
+
+    # 3. Hand-crafted mixed bundle on disk with re-signed manifest is rejected by BOTH
+    #    read_scan_bundle (with or without authentic Run A raw bytes) AND Release!
+    ev_dir = tmp_path / "crafted-rel"
+    sec_dir = ev_dir / "security"
+    security.write_scan_bundle(
+        sec_dir, rep_pass, observation=obs_pass, invocation_id="inv-mix"
+    )
+    mixed_proj_bytes = (
+        (json.dumps(obs_fail.sanitized_projection, indent=2) + "\n")
+        .replace("\n", os.linesep)
+        .encode("utf-8")
+    )
+    (sec_dir / "scanner.json").write_bytes(mixed_proj_bytes)
+    manifest = json.loads((sec_dir / "bundle-manifest.json").read_text("utf-8"))
+    manifest["members"]["scanner.json"] = {
+        "sha256": hashlib.sha256(mixed_proj_bytes).hexdigest(),
+        "size": len(mixed_proj_bytes),
+    }
+    manifest["scanner_projection_sha256"] = security._canonical_json_sha256(
+        obs_fail.sanitized_projection
+    )
+    (sec_dir / "bundle-manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(security.SecurityError) as read_mix_err:
+        security.read_scan_bundle(
+            sec_dir,
+            expected_lock_sha256=rep_pass["lock_sha256"],
+            require_manifest=True,
+        )
+    assert read_mix_err.value.category == "bundle_projection_mismatch"
+
+    with pytest.raises(security.SecurityError) as raw_mix_err:
+        security.read_scan_bundle(
+            sec_dir,
+            expected_lock_sha256=rep_pass["lock_sha256"],
+            raw_native_bytes=captured_raw[0],
+            source_inputs=captured_inputs[0],
+            expected_pypi={("idna", "3.11")},
+            require_manifest=True,
+        )
+    assert raw_mix_err.value.category in {
+        "bundle_projection_mismatch",
+        "bundle_raw_projection_mismatch",
+    }
+
+    # Even if optional projection/package digest fields are stripped from report.json,
+    # both semantic check and recomputed raw projection reject the forged mix.
+    stripped = json.loads((sec_dir / "report.json").read_text("utf-8"))
+    stripped["scanner"].pop("sanitized_projection_sha256", None)
+    stripped["scanner"].pop("package_identities_sha256", None)
+    stripped["scanner"].pop("groups", None)
+    stripped_bytes = (
+        (json.dumps(stripped, indent=2) + "\n")
+        .replace("\n", os.linesep)
+        .encode("utf-8")
+    )
+    (sec_dir / "report.json").write_bytes(stripped_bytes)
+    diag = json.loads((sec_dir / "diagnostics.json").read_text("utf-8"))
+    diag["scanner"] = stripped["scanner"]
+    diag_bytes = (
+        (json.dumps(diag, indent=2) + "\n").replace("\n", os.linesep).encode("utf-8")
+    )
+    (sec_dir / "diagnostics.json").write_bytes(diag_bytes)
+    manifest["members"]["report.json"] = {
+        "sha256": hashlib.sha256(stripped_bytes).hexdigest(),
+        "size": len(stripped_bytes),
+    }
+    manifest["members"]["diagnostics.json"] = {
+        "sha256": hashlib.sha256(diag_bytes).hexdigest(),
+        "size": len(diag_bytes),
+    }
+    (sec_dir / "bundle-manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(security.SecurityError):
+        security.read_scan_bundle(
+            sec_dir,
+            expected_lock_sha256=rep_pass["lock_sha256"],
+            raw_native_bytes=captured_raw[0],
+            source_inputs=captured_inputs[0],
+            expected_pypi={("idna", "3.11")},
+            require_manifest=True,
+        )
+
+    # Release evidence reader also rejects the mixed bundle.
+    pytest_dir = ev_dir / "pytest"
+    pytest_dir.mkdir(parents=True)
+    junit = '<testsuites><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"><testcase classname="t" name="ok"/></testsuite></testsuites>'
+    (pytest_dir / "exit-code.txt").write_text("0\n", encoding="utf-8")
+    (pytest_dir / "fixture-invocations.txt").write_text("1\n", encoding="utf-8")
+    (pytest_dir / "summary.md").write_text("# ok\n", encoding="utf-8")
+    (pytest_dir / "junit.xml").write_text(junit, encoding="utf-8")
+    (pytest_dir / "report.json").write_text(
+        json.dumps(
+            {
+                "report_available": True,
+                "status": "passed",
+                "counts": {
+                    "tests": 1,
+                    "failures": 0,
+                    "errors": 0,
+                    "skipped": 0,
+                    "passed": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    core_dir = ev_dir / "core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "core-junit.xml").write_text(junit, encoding="utf-8")
+    (core_dir / "core-coverage.json").write_text(
+        json.dumps({"files": {"src/a.py": {}}}), encoding="utf-8"
+    )
+    (core_dir / "core-coverage.xml").write_text("<coverage/>", encoding="utf-8")
+    with pytest.raises(ValueError, match="bundle_projection_mismatch"):
+        release_evidence.require_evidence(ev_dir, lock_sha256=rep_pass["lock_sha256"])
+
+
+@pytest.mark.parametrize(
+    "bad_decision,expected_diag",
+    [
+        (
+            {"decision": "deny", "allowed": False, "reason": "matched_deny"},
+            "matched_deny",
+        ),
+        (
+            {"decision": "deny", "allowed": True, "reason": "contradiction"},
+            "policy_admission_invalid",
+        ),
+        (
+            {"decision": "unknown", "allowed": True, "reason": "unknown_allow"},
+            "policy_admission_invalid",
+        ),
+        ({"decision": "allow", "allowed": "false"}, "policy_admission_invalid"),
+        ({"decision": "allow", "allowed": 1}, "policy_admission_invalid"),
+        ({"allowed": True}, "policy_admission_invalid"),
+        ({"decision": "allow"}, "policy_admission_invalid"),
+    ],
+)
+def test_s1_osv_admission_requires_exact_allow_and_bool_true(
+    project, bad_decision, expected_diag
+):
+    report, _, fake = run(
+        project,
+        admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+    )
+    assert report["status"] == "error"
+    assert report["diagnostics"] == [expected_diag]
+    assert fake.calls == []
+
+    # Valid allow + True executes normally.
+    ok_report, _, ok_fake = run(
+        project,
+        admission_fn=lambda tool, access, ver, **_kw: {
+            "decision": "allow",
+            "allowed": True,
+            "reason": "matched_allow",
+        },
+    )
+    assert ok_report["status"] == "passed"
+    assert len(ok_fake.calls) == 3
+
+
+def test_s2_bound_scanner_recheck_blocks_midflight_binary_swap(project, tmp_path):
+    fake_bin = tmp_path / "osv-scanner-pinned"
+    orig_bytes = b"pinned-osv-scanner-2.6.0-bytes"
+    fake_bin.write_bytes(orig_bytes)
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+    key = security._resolve_platform_key()
+    assert key is not None
+
+    # 1. Unchanged binary executes both --version and scan source, binding sha to admission.
+    seen_shas: list[str | None] = []
+    with patch.dict(
+        security.SCANNER_ASSETS, {key: (fake_bin.name, orig_sha)}, clear=False
+    ):
+        ok_fake = FakeRunner()
+        ok_report, _ = security.scan(
+            project,
+            mode="enforce",
+            scanner=fake_bin,
+            runner=ok_fake,
+            now=dt.datetime(2026, 6, 1, tzinfo=dt.UTC),
+            admission_fn=lambda tool, access, ver, **kw: (
+                seen_shas.append(kw.get("launch_executable_sha256")),
+                {"decision": "allow", "allowed": True, "reason": "ok"},
+            )[1],
+        )
+    assert ok_report["status"] == "passed"
+    assert seen_shas == [None, orig_sha, orig_sha]
+    assert len(ok_fake.calls) == 3
+
+    # 2. Mutating binary bytes AFTER --version blocks scan source with zero scan launch.
+    class SwapAfterVersionRunner(FakeRunner):
+        def __call__(self, args, cwd, timeout):
+            res = super().__call__(args, cwd, timeout)
+            if "--version" in args:
+                fake_bin.write_bytes(b"replaced-osv-binary-bytes")
+            return res
+
+    fake_bin.write_bytes(orig_bytes)
+    with patch.dict(
+        security.SCANNER_ASSETS, {key: (fake_bin.name, orig_sha)}, clear=False
+    ):
+        swap_runner = SwapAfterVersionRunner()
+        swap_report, _ = security.scan(
+            project,
+            mode="enforce",
+            scanner=fake_bin,
+            runner=swap_runner,
+            now=dt.datetime(2026, 6, 1, tzinfo=dt.UTC),
+        )
+    assert swap_report["status"] == "error"
+    assert swap_report["diagnostics"] == ["scanner_integrity_error"]
+    assert not any("scan" in call for call in swap_runner.calls)
+
+
+def test_s2_config_bytes_hash_matches_on_disk_toml_across_defaults_exceptions_and_chinese(
+    project, tmp_path
+):
+    captured_configs: list[bytes] = []
+    captured_locks: list[bytes] = []
+
+    class CaptureConfigRunner(FakeRunner):
+        def __call__(self, args, cwd, timeout):
+            if "scan" in args:
+                cfg_arg = next(
+                    x.split("=", 1)[1] for x in args if x.startswith("--config=")
+                )
+                captured_configs.append(Path(cfg_arg).read_bytes())
+                lock_arg = next(
+                    x.split("=", 1)[1] for x in args if x.startswith("--lockfile=")
+                )
+                captured_locks.append(Path(lock_arg).read_bytes())
+            return super().__call__(args, cwd, timeout)
+
+    # 1. Default config (no exceptions file).
+    rep_def, _, _ = run(project, CaptureConfigRunner())
+    assert rep_def["status"] == "passed"
+    assert b"\r\n" not in captured_configs[-1]
+    assert (
+        hashlib.sha256(captured_configs[-1]).hexdigest()
+        == rep_def["input_digests"]["native_exceptions_config_sha256"]
+    )
+    assert (
+        hashlib.sha256(captured_locks[-1]).hexdigest()
+        == rep_def["input_digests"]["scanner_lock_sha256"]
+    )
+
+    # 2. Active finite exception with ASCII reason.
+    exc_ascii = tmp_path / "exc-ascii.toml"
+    exc_ascii.write_text(
+        '[[IgnoredVulns]]\nid = "CVE-2026-12345"\nreason = "Waiting for upstream fix"\nignoreUntil = 2027-07-01T00:00:00Z\n',
+        encoding="utf-8",
+    )
+    rep_ascii, _, _ = run(project, CaptureConfigRunner(), exceptions=exc_ascii)
+    assert rep_ascii["status"] == "passed"
+    assert b"\r\n" not in captured_configs[-1]
+    assert b"Waiting for upstream fix" in captured_configs[-1]
+    assert (
+        hashlib.sha256(captured_configs[-1]).hexdigest()
+        == rep_ascii["input_digests"]["native_exceptions_config_sha256"]
+    )
+
+    # 3. Active finite exception with Chinese UTF-8 reason.
+    exc_zh = tmp_path / "exc-zh.toml"
+    exc_zh.write_text(
+        '[[IgnoredVulns]]\nid = "CVE-2026-12345"\nreason = "等待上游发布修复版本"\nignoreUntil = 2027-07-01T00:00:00Z\n',
+        encoding="utf-8",
+    )
+    rep_zh, _, _ = run(project, CaptureConfigRunner(), exceptions=exc_zh)
+    assert rep_zh["status"] == "passed"
+    assert b"\r\n" not in captured_configs[-1]
+    assert "等待上游发布修复版本".encode() in captured_configs[-1]
+    assert (
+        hashlib.sha256(captured_configs[-1]).hexdigest()
+        == rep_zh["input_digests"]["native_exceptions_config_sha256"]
+    )

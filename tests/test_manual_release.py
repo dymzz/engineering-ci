@@ -576,26 +576,85 @@ class ManualReleaseTests(unittest.TestCase):
                 '{"files": {"test_case.py": {}}}'
             )
             (directory / "core/core-coverage.xml").write_text("<coverage/>")
+            lock_sha = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
+            # Explicit legacy single-report fixture stays accepted only when requested.
             security = {
                 "status": "passed",
                 "gate": {"mode": "enforce", "passed": True},
                 "integrity": {"status": "passed"},
                 "scanner": {"status": "complete"},
-                "lock_sha256": hashlib.sha256(
-                    (ROOT / "uv.lock").read_bytes()
-                ).hexdigest(),
+                "lock_sha256": lock_sha,
             }
             security_path = directory / "security/report.json"
             security_path.write_text(json.dumps(security))
-            release.require_evidence(directory)
+            with self.assertRaises(ValueError):
+                release.require_evidence(directory)
+            release.require_evidence(
+                directory, security_evidence_format="legacy_report_only"
+            )
             security["lock_sha256"] = "fixture-lock"
             security_path.write_text(json.dumps(security))
             with self.assertRaises(ValueError):
-                release.require_evidence(directory)
-            security["lock_sha256"] = hashlib.sha256(
-                (ROOT / "uv.lock").read_bytes()
-            ).hexdigest()
-            security_path.write_text(json.dumps(security))
+                release.require_evidence(
+                    directory, security_evidence_format="legacy_report_only"
+                )
+
+            # Current release evidence requires complete manifest-verified OSV bundle.
+            from engineering_ci import dependency_security
+
+            cur_proj = {
+                "results": [
+                    {
+                        "source": {"path": "uv.lock", "type": "lockfile"},
+                        "packages": [
+                            {
+                                "package": {
+                                    "ecosystem": "PyPI",
+                                    "name": "idna",
+                                    "version": "3.11",
+                                },
+                                "vulnerabilities": [],
+                            }
+                        ],
+                    }
+                ]
+            }
+            cur_report = {
+                "schema_version": 1,
+                "status": "passed",
+                "scan_target": "uv.lock",
+                "scan_scope": "public_pypi_locked_dependencies",
+                "scope_note": "Potential lockfile findings across environments.",
+                "database_mode": "online",
+                "lock_sha256": lock_sha,
+                "gate": dependency_security.derive_gate_decision("passed", "enforce"),
+                "integrity": {
+                    "status": "passed",
+                    "check": "uv lock --check",
+                    "exit_code": 0,
+                },
+                "scanner": {
+                    "name": "osv-scanner",
+                    "version": dependency_security.SCANNER_VERSION,
+                    "status": "complete",
+                    "exit_code": 0,
+                },
+                "dependencies_scanned": 1,
+                "vulnerability_records": 0,
+                "vulnerabilities": [],
+                "omitted_findings": 0,
+                "unsupported_dependencies": [],
+                "exceptions": [],
+                "diagnostics": [],
+                "timings": {"total_seconds": 0.1},
+            }
+            dependency_security.write_scan_bundle(
+                directory / "security",
+                cur_report,
+                cur_proj,
+                invocation_id="manual-rel-1",
+            )
+            release.require_evidence(directory)
             (directory / "pytest/exit-code.txt").write_text("1")
             with self.assertRaises(ValueError):
                 release.require_evidence(directory)

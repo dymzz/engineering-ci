@@ -4,7 +4,7 @@ import argparse
 import os
 from pathlib import Path
 
-from ..dependency_security import scan, write_scan_bundle
+from ..dependency_security import scan_and_observe, write_scan_bundle
 
 
 def main(argv=None):
@@ -36,7 +36,7 @@ def main(argv=None):
         help="Resolved 40-hex commit SHA of the checked-out security helper",
     )
     args = parser.parse_args(argv)
-    report, native = scan(
+    report, observation = scan_and_observe(
         args.project,
         mode=args.mode,
         scanner=args.scanner,
@@ -51,7 +51,7 @@ def main(argv=None):
         helper_ref=args.helper_ref,
         helper_commit=args.helper_commit,
     )
-    write_scan_bundle(args.out, report, native)
+    write_scan_bundle(args.out, report, observation=observation)
     print(
         f"Lock integrity: {report['integrity']['status']}; dependency security: {report['status']}; mode: {report['gate']['mode']}"
     )

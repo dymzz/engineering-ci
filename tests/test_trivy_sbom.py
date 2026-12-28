@@ -839,3 +839,772 @@ def test_trivy_s1_policy_admission_integration_allow_and_midflight_revoke(tmp_pa
     assert revoked_err.value.code == "policy_superseded"
     assert len(runner.calls) == calls_before
     assert fake_bin.is_file()
+
+
+@pytest.mark.parametrize(
+    "bad_decision,expected_code",
+    [
+        (
+            {"decision": "deny", "allowed": False, "reason": "matched_deny"},
+            "matched_deny",
+        ),
+        (
+            {"decision": "deny", "allowed": True, "reason": "contradiction"},
+            "policy_admission_invalid",
+        ),
+        (
+            {"decision": "unknown", "allowed": True, "reason": "unknown_allow"},
+            "policy_admission_invalid",
+        ),
+        ({"decision": "allow", "allowed": "false"}, "policy_admission_invalid"),
+        ({"decision": "allow", "allowed": 1}, "policy_admission_invalid"),
+        ({"allowed": True}, "policy_admission_invalid"),
+        ({"decision": "allow"}, "policy_admission_invalid"),
+    ],
+)
+def test_s1_trivy_admission_requires_exact_allow_and_bool_true(
+    tmp_path, bad_decision, expected_code
+):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    runner = _FakeTrivyRunner(
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        vuln_doc=_sample_vuln_doc(),
+        rule_doc={
+            "SchemaVersion": 2,
+            "Trivy": {"Version": trivy.TRIVY_VERSION},
+            "ArtifactType": "filesystem",
+            "Results": [],
+        },
+    )
+    # 1. Blocked before version probe in bind_scan_target.
+    with pytest.raises(trivy.TrivyError) as e_bind:
+        trivy.bind_scan_target(
+            root,
+            tool_asset=asset,
+            runner=runner,
+            admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+        )
+    assert e_bind.value.code == expected_code
+    assert runner.calls == []
+
+    # 2. Valid allow+True binds cleanly, then bad decision blocks inventory, convert, eval & rules with 0 calls.
+    bound = trivy.bind_scan_target(
+        root,
+        tool_asset=asset,
+        runner=runner,
+        admission_fn=lambda tool, access, ver, **_kw: {
+            "decision": "allow",
+            "allowed": True,
+            "reason": "ok",
+        },
+    )
+    calls_after_bind = len(runner.calls)
+    with pytest.raises(trivy.TrivyError) as e_inv:
+        trivy.observe_inventory(
+            bound,
+            runner=runner,
+            admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+        )
+    assert e_inv.value.code == expected_code
+    assert len(runner.calls) == calls_after_bind
+
+    inv = trivy.observe_inventory(bound, runner=runner)
+    calls_after_inv = len(runner.calls)
+    with pytest.raises(trivy.TrivyError) as e_conv:
+        trivy.convert_sbom(
+            inv,
+            sbom_format="cyclonedx",
+            runner=runner,
+            admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+        )
+    assert e_conv.value.code == expected_code
+    assert len(runner.calls) == calls_after_inv
+
+    sbom = trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner)
+    calls_after_sbom = len(runner.calls)
+    with pytest.raises(trivy.TrivyError) as e_ev:
+        trivy.evaluate_vulnerabilities(
+            bound,
+            sbom=sbom,
+            runner=runner,
+            admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+        )
+    assert e_ev.value.code == expected_code
+    assert len(runner.calls) == calls_after_sbom
+
+    with pytest.raises(trivy.TrivyError) as e_rule:
+        trivy.scan_native_rules(
+            bound,
+            scanners=("secret",),
+            runner=runner,
+            admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+        )
+    assert e_rule.value.code == expected_code
+    assert len(runner.calls) == calls_after_sbom
+
+
+def test_s3_bound_binary_recheck_blocks_swaps_between_bind_inventory_convert_and_eval(
+    tmp_path,
+):
+    fake_bin, asset = _make_fake_trivy_asset(tmp_path)
+    orig_bytes = fake_bin.read_bytes()
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    runner = _FakeTrivyRunner(
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        vuln_doc=_sample_vuln_doc(),
+        rule_doc={
+            "SchemaVersion": 2,
+            "Trivy": {"Version": trivy.TRIVY_VERSION},
+            "ArtifactType": "filesystem",
+            "Results": [],
+        },
+    )
+
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    calls_after_bind = len(runner.calls)
+
+    # Swap binary between bind and observe_inventory -> refused with 0 launches.
+    fake_bin.write_bytes(b"swapped-before-inventory")
+    with pytest.raises(trivy.TrivyError) as e_inv:
+        trivy.observe_inventory(bound, runner=runner)
+    assert e_inv.value.code == "trivy_asset_mismatch"
+    assert len(runner.calls) == calls_after_bind
+
+    # Restore -> observe_inventory succeeds; swap before convert_sbom -> refused with 0 launches.
+    fake_bin.write_bytes(orig_bytes)
+    inv = trivy.observe_inventory(bound, runner=runner)
+    calls_after_inv = len(runner.calls)
+    fake_bin.write_bytes(b"swapped-before-convert")
+    with pytest.raises(trivy.TrivyError) as e_conv:
+        trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner)
+    assert e_conv.value.code == "trivy_asset_mismatch"
+    assert len(runner.calls) == calls_after_inv
+
+    # Restore -> convert succeeds; swap before evaluate_vulnerabilities & scan_native_rules -> refused with 0 launches.
+    fake_bin.write_bytes(orig_bytes)
+    sbom = trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner)
+    calls_after_sbom = len(runner.calls)
+    fake_bin.write_bytes(b"swapped-before-eval")
+    with pytest.raises(trivy.TrivyError) as e_ev:
+        trivy.evaluate_vulnerabilities(bound, sbom=sbom, runner=runner)
+    assert e_ev.value.code == "trivy_asset_mismatch"
+    assert len(runner.calls) == calls_after_sbom
+
+    with pytest.raises(trivy.TrivyError) as e_rule:
+        trivy.scan_native_rules(bound, scanners=("secret",), runner=runner)
+    assert e_rule.value.code == "trivy_asset_mismatch"
+    assert len(runner.calls) == calls_after_sbom
+
+    # Restore; swap inside admission callback right before launch -> refused with 0 launches.
+    fake_bin.write_bytes(orig_bytes)
+
+    def swap_during_admit(tool, access, ver, **_kw):
+        fake_bin.write_bytes(b"swapped-during-admit")
+        return {"decision": "allow", "allowed": True, "reason": "ok"}
+
+    with pytest.raises(trivy.TrivyError) as e_cb:
+        trivy.scan_native_rules(
+            bound, scanners=("secret",), runner=runner, admission_fn=swap_during_admit
+        )
+    assert e_cb.value.code == "trivy_asset_mismatch"
+    assert len(runner.calls) == calls_after_sbom
+
+
+def test_s3_sbom_package_identity_rejects_ecosystem_mismatch_and_partial_omission(
+    tmp_path,
+):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    (root / "requirements.txt").write_text("demo==1.0.0\n", encoding="utf-8")
+
+    multi_eco_inv = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": trivy.TRIVY_VERSION},
+        "ArtifactType": "filesystem",
+        "Results": [
+            {
+                "Target": "package-lock.json",
+                "Class": "lang-pkgs",
+                "Type": "npm",
+                "Packages": [
+                    {
+                        "ID": "demo@1.0.0",
+                        "Name": "demo",
+                        "Version": "1.0.0",
+                        "Identifier": {"PURL": "pkg:npm/demo@1.0.0", "UID": "npm-1"},
+                    }
+                ],
+            },
+            {
+                "Target": "requirements.txt",
+                "Class": "lang-pkgs",
+                "Type": "pip",
+                "Packages": [
+                    {
+                        "ID": "demo@1.0.0",
+                        "Name": "demo",
+                        "Version": "1.0.0",
+                        "Identifier": {"PURL": "pkg:pypi/demo@1.0.0", "UID": "pypi-1"},
+                    }
+                ],
+            },
+        ],
+    }
+
+    cdx_both = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "components": [
+            {"name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0"},
+            {"name": "demo", "version": "1.0.0", "purl": "pkg:pypi/demo@1.0.0"},
+        ],
+    }
+    spdx_both = {
+        "spdxVersion": "SPDX-2.3",
+        "packages": [
+            {
+                "name": "demo",
+                "versionInfo": "1.0.0",
+                "externalRefs": [
+                    {"referenceType": "purl", "referenceLocator": "pkg:npm/demo@1.0.0"}
+                ],
+            },
+            {
+                "name": "demo",
+                "versionInfo": "1.0.0",
+                "externalRefs": [
+                    {"referenceType": "purl", "referenceLocator": "pkg:pypi/demo@1.0.0"}
+                ],
+            },
+        ],
+    }
+    # 1. Correct complete coverage passes for both formats.
+    r_ok = _FakeTrivyRunner(
+        inventory_doc=multi_eco_inv, sbom_cdx_doc=cdx_both, sbom_spdx_doc=spdx_both
+    )
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=r_ok)
+    inv = trivy.observe_inventory(bound, runner=r_ok)
+    assert trivy.convert_sbom(
+        inv, sbom_format="cyclonedx", runner=r_ok
+    ).coverage_verified
+    assert trivy.convert_sbom(
+        inv, sbom_format="spdx-json", runner=r_ok
+    ).coverage_verified
+
+    # 2. Ecosystem mismatch (only npm present; pypi missing despite identical name@version).
+    for label, cdx_bad, spdx_bad in (
+        (
+            "single-npm-only",
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.6",
+                "components": [
+                    {"name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0"}
+                ],
+            },
+            {
+                "spdxVersion": "SPDX-2.3",
+                "packages": [
+                    {
+                        "name": "demo",
+                        "versionInfo": "1.0.0",
+                        "externalRefs": [
+                            {
+                                "referenceType": "purl",
+                                "referenceLocator": "pkg:npm/demo@1.0.0",
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "two-npm-no-pypi",
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.6",
+                "components": [
+                    {"name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0"},
+                    {"name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0"},
+                ],
+            },
+            {
+                "spdxVersion": "SPDX-2.3",
+                "packages": [
+                    {
+                        "name": "demo",
+                        "versionInfo": "1.0.0",
+                        "externalRefs": [
+                            {
+                                "referenceType": "purl",
+                                "referenceLocator": "pkg:npm/demo@1.0.0",
+                            }
+                        ],
+                    },
+                    {
+                        "name": "demo",
+                        "versionInfo": "1.0.0",
+                        "externalRefs": [
+                            {
+                                "referenceType": "purl",
+                                "referenceLocator": "pkg:npm/demo@1.0.0",
+                            }
+                        ],
+                    },
+                ],
+            },
+        ),
+        (
+            "all-missing",
+            {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []},
+            {"spdxVersion": "SPDX-2.3", "packages": []},
+        ),
+    ):
+        r_bad = _FakeTrivyRunner(
+            inventory_doc=multi_eco_inv, sbom_cdx_doc=cdx_bad, sbom_spdx_doc=spdx_bad
+        )
+        for fmt in ("cyclonedx", "spdx-json"):
+            with pytest.raises(trivy.TrivyError) as err:
+                trivy.convert_sbom(inv, sbom_format=fmt, runner=r_bad)
+            assert err.value.code == "trivy_sbom_coverage_mismatch", f"{label}/{fmt}"
+
+    # 3. Partial omission: two distinct npm lockfile entries cannot both be satisfied by 1 SBOM component.
+    dup_npm_inv = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": trivy.TRIVY_VERSION},
+        "ArtifactType": "filesystem",
+        "Results": [
+            {
+                "Target": "a/package-lock.json",
+                "Class": "lang-pkgs",
+                "Type": "npm",
+                "Packages": [
+                    {
+                        "ID": "demo@1.0.0",
+                        "Name": "demo",
+                        "Version": "1.0.0",
+                        "Identifier": {"PURL": "pkg:npm/demo@1.0.0", "UID": "u1"},
+                    }
+                ],
+            },
+            {
+                "Target": "b/package-lock.json",
+                "Class": "lang-pkgs",
+                "Type": "npm",
+                "Packages": [
+                    {
+                        "ID": "demo@1.0.0",
+                        "Name": "demo",
+                        "Version": "1.0.0",
+                        "Identifier": {"PURL": "pkg:npm/demo@1.0.0", "UID": "u2"},
+                    }
+                ],
+            },
+        ],
+    }
+    r_partial = _FakeTrivyRunner(
+        inventory_doc=dup_npm_inv,
+        sbom_cdx_doc={
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "components": [
+                {"name": "demo", "version": "1.0.0", "purl": "pkg:npm/demo@1.0.0"}
+            ],
+        },
+        sbom_spdx_doc={
+            "spdxVersion": "SPDX-2.3",
+            "packages": [
+                {
+                    "name": "demo",
+                    "versionInfo": "1.0.0",
+                    "externalRefs": [
+                        {
+                            "referenceType": "purl",
+                            "referenceLocator": "pkg:npm/demo@1.0.0",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    inv_dup = trivy.observe_inventory(bound, runner=r_partial)
+    for fmt in ("cyclonedx", "spdx-json"):
+        with pytest.raises(trivy.TrivyError) as err_dup:
+            trivy.convert_sbom(inv_dup, sbom_format=fmt, runner=r_partial)
+        assert err_dup.value.code == "trivy_sbom_coverage_mismatch"
+
+
+def test_s3_sbom_config_drift_before_and_during_eval_and_explicit_rebind(tmp_path):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    cfg = tmp_path / "trivy.yaml"
+    cfg.write_text("quiet: true\n", encoding="utf-8")
+
+    runner = _FakeTrivyRunner(
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337"),
+    )
+    bound = trivy.bind_scan_target(
+        root, config_path=cfg, tool_asset=asset, runner=runner
+    )
+    inv = trivy.observe_inventory(bound, runner=runner)
+    sbom = trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner)
+
+    # 1. Same config -> succeeds and records matching pre/post config digests.
+    ev_ok = trivy.evaluate_vulnerabilities(bound, sbom=sbom, runner=runner)
+    assert ev_ok.status == "findings"
+    assert ev_ok.policy["config_sha256"] == bound.config_sha256
+    assert ev_ok.policy["config_after_sha256"] == bound.config_sha256
+
+    # 2. Config changed BEFORE SBOM re-evaluation or rule scan -> fails closed with 0 launches.
+    cfg.write_text("quiet: false\n", encoding="utf-8")
+    calls_before = len(runner.calls)
+    ev_pre = trivy.evaluate_vulnerabilities(bound, sbom=sbom, runner=runner)
+    assert ev_pre.status == "error"
+    assert ev_pre.reason == "trivy_config_changed"
+    assert ev_pre.evaluation_cache_key is None
+    assert len(runner.calls) == calls_before
+    rule_pre = trivy.scan_native_rules(bound, scanners=("secret",), runner=runner)
+    assert rule_pre.status == "error"
+    assert rule_pre.reason == "trivy_config_changed"
+    assert rule_pre.launch_outcome.launch_status == "preparation_refused"
+    assert len(runner.calls) == calls_before
+
+    # 3. Explicit config rebind uses the new config digest without rescanning target.
+    ev_rebound = trivy.evaluate_vulnerabilities(
+        bound, sbom=sbom, config_path=cfg, runner=runner
+    )
+    assert ev_rebound.status == "findings"
+    assert ev_rebound.policy["config_sha256"] != bound.config_sha256
+    assert (
+        ev_rebound.policy["config_after_sha256"] == ev_rebound.policy["config_sha256"]
+    )
+    assert ev_rebound.evaluation_cache_key != ev_ok.evaluation_cache_key
+
+    # 4. Config changed DURING SBOM evaluation -> fails closed with trivy_config_changed.
+    cfg.write_text("quiet: true\n", encoding="utf-8")
+
+    class MidSbomConfigMutator(_FakeTrivyRunner):
+        def __call__(self, argv, cwd):
+            res = super().__call__(argv, cwd)
+            if len(argv) > 1 and argv[1] == "sbom":
+                cfg.write_text("quiet: false\n", encoding="utf-8")
+            return res
+
+    r_mid = MidSbomConfigMutator(
+        vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337")
+    )
+    ev_mid = trivy.evaluate_vulnerabilities(bound, sbom=sbom, runner=r_mid)
+    assert ev_mid.status == "error"
+    assert ev_mid.reason == "trivy_config_changed"
+    assert ev_mid.evaluation_cache_key is None
+    assert ev_mid.policy["config_after_sha256"] != ev_mid.policy["config_sha256"]
+
+
+def test_s3_evaluation_cache_key_distinguishes_source_digest_exit_db_and_binding_preview(
+    tmp_path,
+):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+
+    runner = _FakeTrivyRunner(
+        db_updated_at="2026-11-16T01:11:02Z",
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        sbom_spdx_doc=_sample_spdx_doc(),
+        vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337"),
+    )
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    inv = trivy.observe_inventory(bound, runner=runner)
+    cdx = trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner)
+    spdx = trivy.convert_sbom(inv, sbom_format="spdx-json", runner=runner)
+
+    r_fs = _FakeTrivyRunner(
+        db_updated_at="2026-11-16T01:11:02Z",
+        vuln_doc=_sample_vuln_doc("filesystem", "CVE-2021-23337"),
+    )
+    r_cdx_0 = _FakeTrivyRunner(
+        db_updated_at="2026-11-16T01:11:02Z",
+        vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337"),
+        vuln_exit=0,
+    )
+    r_cdx_1 = _FakeTrivyRunner(
+        db_updated_at="2026-11-16T01:11:02Z",
+        vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337"),
+        vuln_exit=1,
+    )
+    r_spdx = _FakeTrivyRunner(
+        db_updated_at="2026-11-16T01:11:02Z",
+        vuln_doc=_sample_vuln_doc("spdx", "CVE-2021-23337"),
+    )
+
+    ev_target = trivy.evaluate_vulnerabilities(bound, runner=r_fs)
+    ev_cdx_a = trivy.evaluate_vulnerabilities(bound, sbom=cdx, runner=r_cdx_0)
+    ev_cdx_b = trivy.evaluate_vulnerabilities(bound, sbom=cdx, runner=r_cdx_0)
+    ev_cdx_exit1 = trivy.evaluate_vulnerabilities(
+        bound, sbom=cdx, exit_code=1, runner=r_cdx_1
+    )
+    ev_spdx = trivy.evaluate_vulnerabilities(bound, sbom=spdx, runner=r_spdx)
+
+    # Identical inputs -> stable key; distinct preview vs target vs cdx vs spdx vs exit_code.
+    assert ev_cdx_a.evaluation_cache_key == ev_cdx_b.evaluation_cache_key
+    distinct_keys = {
+        bound.binding_evaluation_cache_key,
+        ev_target.evaluation_cache_key,
+        ev_cdx_a.evaluation_cache_key,
+        ev_cdx_exit1.evaluation_cache_key,
+        ev_spdx.evaluation_cache_key,
+    }
+    assert None not in distinct_keys
+    assert len(distinct_keys) == 5
+
+    # Online mode keeps evaluation_cache_key disabled.
+    ev_online = trivy.evaluate_vulnerabilities(
+        bound, sbom=cdx, db_mode="online", runner=r_cdx_0
+    )
+    assert ev_online.evaluation_cache_key is None
+
+
+def test_s3_rule_scan_passes_severity_and_records_effective_scope(tmp_path):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "Dockerfile").write_text(
+        "FROM ubuntu:latest\nUSER root\n", encoding="utf-8"
+    )
+    runner = _FakeTrivyRunner(
+        rule_doc={
+            "SchemaVersion": 2,
+            "Trivy": {"Version": trivy.TRIVY_VERSION},
+            "ArtifactType": "filesystem",
+            "Results": [],
+        }
+    )
+    bound = trivy.bind_scan_target(
+        root,
+        scanners=("misconfig",),
+        severities=("HIGH",),
+        tool_asset=asset,
+        runner=runner,
+    )
+    res_high = trivy.scan_native_rules(bound, scanners=("misconfig",), runner=runner)
+    fs_call = next(c for c in runner.calls if len(c) > 1 and c[1] == "fs")
+    assert fs_call[fs_call.index("--severity") + 1] == "HIGH"
+    assert res_high.policy["severities"] == ["HIGH"]
+
+    res_low = trivy.scan_native_rules(
+        bound, scanners=("misconfig",), severities=("LOW",), runner=runner
+    )
+    fs_call_low = [c for c in runner.calls if len(c) > 1 and c[1] == "fs"][-1]
+    assert fs_call_low[fs_call_low.index("--severity") + 1] == "LOW"
+    assert res_low.policy["severities"] == ["LOW"]
+
+
+def test_s3_controlled_raw_artifact_delivery_and_failure_isolation(tmp_path):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    secret_val = "glpat-abcdefghijklmnopqrst"
+    rule_doc = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": trivy.TRIVY_VERSION},
+        "ArtifactType": "filesystem",
+        "Results": [
+            {
+                "Target": "a.txt",
+                "Secrets": [
+                    {
+                        "RuleID": "gitlab-pat",
+                        "Severity": "CRITICAL",
+                        "StartLine": 1,
+                        "EndLine": 1,
+                        "Match": secret_val,
+                    }
+                ],
+            }
+        ],
+    }
+    runner = _FakeTrivyRunner(
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337"),
+        vuln_exit=1,
+        rule_doc=rule_doc,
+        rule_exit=1,
+    )
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    inv = trivy.observe_inventory(bound, runner=runner)
+    sbom = trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner)
+    raw_store = tmp_path / "controlled-raw"
+
+    # 1. Rule scan delivers raw original before temp dir cleanup while keeping reports sanitized.
+    rule_res = trivy.scan_native_rules(
+        bound,
+        scanners=("secret",),
+        exit_code=1,
+        raw_artifact_dir=raw_store,
+        invocation_id="rule-inv-1",
+        runner=runner,
+    )
+    assert rule_res.status == "findings" and rule_res.native_exit_code == 1
+    assert rule_res.raw_delivery is not None
+    assert rule_res.raw_delivery.status == "delivered"
+    assert rule_res.raw_delivery.artifact_path is not None
+    assert rule_res.raw_delivery.manifest_path is not None
+    raw_bytes, manifest = trivy.read_raw_report_artifact(
+        rule_res.raw_delivery.manifest_path,
+        expected_sha256=rule_res.report_sha256,
+        expected_invocation_id="rule-inv-1",
+    )
+    assert secret_val.encode("utf-8") in raw_bytes
+    assert secret_val not in json.dumps(manifest)
+    assert secret_val not in json.dumps(rule_res.as_dict())
+    src = check_contract.source_ref("worktree", declared_target_tree="a" * 40)
+    native_rule = trivy.to_native_check_result(
+        rule_res, source=src, result_instance="trivy-rule-raw-1"
+    )
+    assert secret_val not in json.dumps(native_rule)
+    assert rule_res.raw_delivery.artifact_path in native_rule["artifact_refs"]
+    assert rule_res.raw_delivery.manifest_path in native_rule["artifact_refs"]
+
+    # 2. Vulnerability evaluation delivers raw original with matching digest.
+    ev_res = trivy.evaluate_vulnerabilities(
+        bound,
+        sbom=sbom,
+        exit_code=1,
+        raw_artifact_dir=raw_store,
+        invocation_id="vuln-inv-1",
+        runner=runner,
+    )
+    assert ev_res.raw_delivery is not None and ev_res.raw_delivery.status == "delivered"
+    assert ev_res.raw_delivery.manifest_path is not None
+    ev_raw_bytes, ev_manifest = trivy.read_raw_report_artifact(
+        ev_res.raw_delivery.manifest_path,
+        expected_sha256=ev_res.report_sha256,
+        expected_invocation_id="vuln-inv-1",
+    )
+    assert b"CVE-2021-23337" in ev_raw_bytes
+    assert "CVE-2021-23337" not in json.dumps(ev_manifest)
+
+    # 3. Delivery failure (bad destination file or duplicate invocation_id) is isolated from tool exit!
+    blocked_dest = tmp_path / "not-a-dir"
+    blocked_dest.write_text("file", encoding="utf-8")
+    rule_fail_deliv = trivy.scan_native_rules(
+        bound,
+        scanners=("secret",),
+        exit_code=1,
+        raw_artifact_dir=blocked_dest,
+        invocation_id="rule-inv-fail",
+        runner=runner,
+    )
+    assert rule_fail_deliv.status == "findings"
+    assert rule_fail_deliv.native_exit_code == 1
+    assert len(rule_fail_deliv.findings) == 1
+    assert rule_fail_deliv.raw_delivery is not None
+    assert rule_fail_deliv.raw_delivery.status == "failed"
+    assert rule_fail_deliv.raw_delivery.error == "raw_artifact_dir_invalid"
+
+    # Tampering raw artifact on disk fails read_raw_report_artifact closed.
+    Path(rule_res.raw_delivery.artifact_path).write_bytes(b'{"tampered":true}')
+    with pytest.raises(trivy.TrivyError) as tamper_err:
+        trivy.read_raw_report_artifact(rule_res.raw_delivery.manifest_path)
+    assert tamper_err.value.code == "trivy_raw_artifact_mismatch"
+
+
+@requires_trivy
+def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_path):
+    assert BINARY is not None
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "Dockerfile").write_text(
+        "FROM ubuntu:latest\nUSER root\n", encoding="utf-8"
+    )
+    (root / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "fixture",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "fixture", "version": "1.0.0"},
+                    "node_modules/lodash": {"version": "4.17.15"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "trivy.yaml"
+    cfg.write_text("quiet: true\n", encoding="utf-8")
+    env = {**os.environ, "TRIVY_BIN": BINARY}
+
+    # 1. Real Trivy --severity filtering on Dockerfile misconfig.
+    b_low = trivy.bind_scan_target(
+        root, scanners=("misconfig",), severities=("LOW",), environ=env
+    )
+    r_low = trivy.scan_native_rules(b_low, scanners=("misconfig",))
+    assert r_low.policy["severities"] == ["LOW"]
+    assert r_low.findings and {f["severity"] for f in r_low.findings} == {"LOW"}
+
+    b_high = trivy.bind_scan_target(
+        root, scanners=("misconfig",), severities=("HIGH",), environ=env
+    )
+    r_high = trivy.scan_native_rules(b_high, scanners=("misconfig",))
+    assert r_high.policy["severities"] == ["HIGH"]
+    assert r_high.findings and {f["severity"] for f in r_high.findings} == {"HIGH"}
+
+    b_all = trivy.bind_scan_target(root, scanners=("misconfig",), environ=env)
+    r_all = trivy.scan_native_rules(
+        b_all,
+        scanners=("misconfig",),
+        raw_artifact_dir=tmp_path / "real-raw",
+        invocation_id="real-rule-1",
+    )
+    assert {"LOW", "HIGH"} <= {f["severity"] for f in r_all.findings}
+    assert r_all.raw_delivery is not None and r_all.raw_delivery.status == "delivered"
+    assert r_all.raw_delivery.manifest_path is not None
+    raw_bytes, _ = trivy.read_raw_report_artifact(
+        r_all.raw_delivery.manifest_path,
+        expected_sha256=r_all.report_sha256,
+        expected_invocation_id="real-rule-1",
+    )
+    assert json.loads(raw_bytes.decode("utf-8"))["SchemaVersion"] == 2
+
+    # 2. Real Trivy SBOM config drift + distinct completed evaluation keys.
+    bound = trivy.bind_scan_target(
+        root, config_path=cfg, db_mode="offline_pinned", environ=env
+    )
+    inv = trivy.observe_inventory(bound)
+    cdx = trivy.convert_sbom(inv, sbom_format="cyclonedx")
+    spdx = trivy.convert_sbom(inv, sbom_format="spdx-json")
+    if bound.db.authority == "observed_local_db":
+        ev_fs = trivy.evaluate_vulnerabilities(bound)
+        ev_cdx_0 = trivy.evaluate_vulnerabilities(bound, sbom=cdx)
+        ev_cdx_1 = trivy.evaluate_vulnerabilities(bound, sbom=cdx, exit_code=1)
+        ev_spdx = trivy.evaluate_vulnerabilities(bound, sbom=spdx)
+        keys = {
+            bound.binding_evaluation_cache_key,
+            ev_fs.evaluation_cache_key,
+            ev_cdx_0.evaluation_cache_key,
+            ev_cdx_1.evaluation_cache_key,
+            ev_spdx.evaluation_cache_key,
+        }
+        assert None not in keys and len(keys) == 5
+
+        cfg.write_text("quiet: false\n", encoding="utf-8")
+        ev_drift = trivy.evaluate_vulnerabilities(bound, sbom=cdx)
+        assert ev_drift.status == "error" and ev_drift.reason == "trivy_config_changed"
+        assert ev_drift.evaluation_cache_key is None

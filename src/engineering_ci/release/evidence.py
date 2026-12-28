@@ -36,6 +36,8 @@ MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
 MAX_RELEASE_ASSET_BYTES = 1024 * 1024
 MAX_REMOTE_METADATA_BYTES = 1024 * 1024
 MANIFEST_ASSET_NAME = "release-manifest.json"
+SecurityEvidenceFormat = Literal["current_bundle", "legacy_report_only"]
+_SECURITY_EVIDENCE_FORMATS = frozenset({"current_bundle", "legacy_report_only"})
 
 
 class ReleaseAssetTrustError(ValueError):
@@ -170,8 +172,11 @@ def read_release_inputs(
     *,
     root: Path | None = None,
     lock_sha256: str | None = None,
+    security_evidence_format: SecurityEvidenceFormat = "current_bundle",
 ) -> VerifiedReleaseInputs:
     """Validate and return local release evidence files using a single read per file."""
+    if security_evidence_format not in _SECURITY_EVIDENCE_FORMATS:
+        raise ValueError("Invalid security evidence format")
     base = Path(directory)
     digests: dict[str, str] = {}
 
@@ -217,13 +222,12 @@ def read_release_inputs(
             "Root lockfile exceeds limit",
         )
     security_dir = base / "security"
-    if all(
-        (security_dir / member).is_file()
-        for member in ("report.json", "diagnostics.json", "scanner.json", "summary.md")
-    ):
+    if security_evidence_format == "current_bundle":
         try:
             verified_bundle = dependency_security.read_scan_bundle(
-                security_dir, expected_lock_sha256=expected_lock_sha
+                security_dir,
+                expected_lock_sha256=expected_lock_sha,
+                require_manifest=True,
             )
         except dependency_security.SecurityError as exc:
             raise ValueError(
@@ -295,9 +299,15 @@ def require_evidence(
     *,
     root: Path | None = None,
     lock_sha256: str | None = None,
+    security_evidence_format: SecurityEvidenceFormat = "current_bundle",
 ) -> VerifiedReleaseInputs:
     """Validate required local release evidence files and return verified inputs."""
-    return read_release_inputs(directory, root=root, lock_sha256=lock_sha256)
+    return read_release_inputs(
+        directory,
+        root=root,
+        lock_sha256=lock_sha256,
+        security_evidence_format=security_evidence_format,
+    )
 
 
 def facts(
@@ -306,11 +316,17 @@ def facts(
     root: Path | None = None,
     lock_sha256: str | None = None,
     verify: bool = True,
+    security_evidence_format: SecurityEvidenceFormat = "current_bundle",
 ) -> dict[str, Any]:
     """Extract verified tool versions and Dagger policy check facts in one pass."""
     base = Path(directory)
     if verify:
-        verified = read_release_inputs(base, root=root, lock_sha256=lock_sha256)
+        verified = read_release_inputs(
+            base,
+            root=root,
+            lock_sha256=lock_sha256,
+            security_evidence_format=security_evidence_format,
+        )
         security = verified.security_report
     else:
         security = read_json(base / "security/report.json")
@@ -813,9 +829,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("facts",))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--security-evidence-format",
+        choices=("current_bundle", "legacy_report_only"),
+        default="current_bundle",
+    )
     args = parser.parse_args(argv)
     try:
-        release_manifest.write(args.output, facts(args.directory))
+        release_manifest.write(
+            args.output,
+            facts(
+                args.directory,
+                security_evidence_format=args.security_evidence_format,
+            ),
+        )
         return 0
     except (
         ValueError,

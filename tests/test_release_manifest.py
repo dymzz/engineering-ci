@@ -705,26 +705,70 @@ def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatc
     evidence.write(tmp_path / "core/core-coverage.json", {"files": {"sample.py": {}}})
     (tmp_path / "core/core-coverage.xml").write_text("<coverage/>", encoding="utf-8")
     lock_sha = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
-    evidence.write(
-        tmp_path / "security/report.json",
-        {
+    from engineering_ci import dependency_security
+
+    sec_projection = {
+        "results": [
+            {
+                "source": {"path": "uv.lock", "type": "lockfile"},
+                "packages": [
+                    {
+                        "package": {
+                            "ecosystem": "PyPI",
+                            "name": "idna",
+                            "version": "3.11",
+                        },
+                        "vulnerabilities": [],
+                    }
+                ],
+            }
+        ]
+    }
+    sec_report = {
+        "schema_version": 1,
+        "status": "passed",
+        "scan_target": "uv.lock",
+        "scan_scope": "public_pypi_locked_dependencies",
+        "scope_note": "Potential lockfile findings across environments.",
+        "database_mode": "online",
+        "lock_sha256": lock_sha,
+        "gate": dependency_security.derive_gate_decision("passed", "enforce"),
+        "integrity": {
             "status": "passed",
-            "gate": {"mode": "enforce", "passed": True},
-            "integrity": {"status": "passed"},
-            "scanner": {"status": "complete", "version": "2.6.0"},
-            "lock_sha256": lock_sha,
+            "check": "uv lock --check",
+            "exit_code": 0,
         },
+        "scanner": {
+            "name": "osv-scanner",
+            "version": "2.6.0",
+            "status": "complete",
+            "exit_code": 0,
+        },
+        "dependencies_scanned": 1,
+        "vulnerability_records": 0,
+        "vulnerabilities": [],
+        "omitted_findings": 0,
+        "unsupported_dependencies": [],
+        "exceptions": [],
+        "diagnostics": [],
+        "timings": {"total_seconds": 0.1},
+    }
+    dependency_security.write_scan_bundle(
+        tmp_path / "security", sec_report, sec_projection, invocation_id="rel-facts-1"
     )
 
     security_reads = []
-    original_read = release_evidence._read_evidence_text
+    original_observe = dependency_security.observe_bytes
 
-    def counted_read(path, oversized_error):
-        if Path(path).name == "report.json" and Path(path).parent.name == "security":
-            security_reads.append(Path(path))
-        return original_read(path, oversized_error)
+    def counted_observe(locator, contract, **kwargs):
+        if (
+            Path(locator).name == "report.json"
+            and Path(locator).parent.name == "security"
+        ):
+            security_reads.append(Path(locator))
+        return original_observe(locator, contract, **kwargs)
 
-    monkeypatch.setattr(release_evidence, "_read_evidence_text", counted_read)
+    monkeypatch.setattr(dependency_security, "observe_bytes", counted_observe)
     extracted = release_evidence.facts(tmp_path, lock_sha256=lock_sha)
     assert extracted["tools"] == records
     assert len(security_reads) == 1
@@ -755,6 +799,46 @@ def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatc
     )
     assert completed.returncode == 0, completed.stderr
     assert json.loads(out_file.read_text(encoding="utf-8"))["tools"] == records
+
+    # Explicit legacy single-report compatibility remains available when explicitly selected.
+    legacy_dir = tmp_path / "legacy-facts"
+    for name in ("core", "ruff", "pytest", "security"):
+        (legacy_dir / name).mkdir(parents=True)
+    for rel in (
+        "core/tool-versions.json",
+        "ruff/tool-versions.json",
+        "pytest/dagger-version.txt",
+        "pytest/remaining-checks.txt",
+        "pytest/exit-code.txt",
+        "pytest/fixture-invocations.txt",
+        "pytest/summary.md",
+        "pytest/junit.xml",
+        "pytest/report.json",
+        "core/core-junit.xml",
+        "core/core-coverage.json",
+        "core/core-coverage.xml",
+    ):
+        (legacy_dir / rel).write_bytes((tmp_path / rel).read_bytes())
+    evidence.write(
+        legacy_dir / "security/report.json",
+        {
+            "status": "passed",
+            "gate": {"mode": "enforce", "passed": True},
+            "integrity": {"status": "passed"},
+            "scanner": {"status": "complete", "version": "2.6.0"},
+            "lock_sha256": lock_sha,
+        },
+    )
+    with pytest.raises(ValueError, match="bundle_member_missing"):
+        release_evidence.facts(legacy_dir, lock_sha256=lock_sha)
+    assert (
+        release_evidence.facts(
+            legacy_dir,
+            lock_sha256=lock_sha,
+            security_evidence_format="legacy_report_only",
+        )["tools"]
+        == records
+    )
 
 
 def test_scc3_cut_and_read_only_dependency_boundaries():
