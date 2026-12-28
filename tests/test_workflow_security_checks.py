@@ -3111,13 +3111,19 @@ def test_stage04_candidate_sha_binding_enforces_plan_head_and_blocks_self_auth(
 
 
 def _write_runnable_actionlint_script(
-    path: Path, *, scan_exit: int = 0, scan_stdout: str = "[]"
+    path: Path,
+    *,
+    scan_exit: int = 0,
+    scan_stdout: str = "[]",
+    record_launch: bool = False,
 ) -> bytes:
     import sys
 
+    # Let the shell resolve the marker path at runtime, keeping the script ASCII.
     if sys.platform == "win32":
+        marker = 'echo RAN>>"%~f0.ran"\r\n' if record_launch else ""
         content = (
-            "@echo off\r\n"
+            f"@echo off\r\n{marker}"
             'if "%~1"=="-version" (\r\n'
             f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
             "  exit /b 0\r\n"
@@ -3126,8 +3132,9 @@ def _write_runnable_actionlint_script(
             f"exit /b {scan_exit}\r\n"
         ).encode("ascii")
     else:
+        marker = 'printf "RAN\\n" >> "$0.ran"\n' if record_launch else ""
         content = (
-            "#!/bin/sh\n"
+            f"#!/bin/sh\n{marker}"
             'if [ "$1" = "-version" ]; then\n'
             f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
             "  exit 0\n"
@@ -3616,39 +3623,15 @@ def test_stage04_launch_binding_rejects_relative_and_bare_paths_across_different
     al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
 
     tool_name = "same-tool.cmd" if sys.platform == "win32" else "same-tool"
-    b_marker = tmp_path / "unapproved_b_executed.flag"
     a_path = caller_dir / tool_name
     b_path = repo / tool_name
+    b_marker = Path(f"{b_path}.ran")
 
     bytes_a = _write_runnable_actionlint_script(a_path, scan_exit=0, scan_stdout="[]")
     sha_a = hashlib.sha256(bytes_a).hexdigest()
 
     # Program B (in repo root with identical filename) records a sentinel if ever launched.
-    if sys.platform == "win32":
-        b_content = (
-            "@echo off\r\n"
-            f'echo B_RAN>>"{b_marker}"\r\n'
-            'if "%~1"=="-version" (\r\n'
-            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
-            "  exit /b 0\r\n"
-            ")\r\n"
-            "echo []\r\n"
-            "exit /b 6\r\n"
-        ).encode("ascii")
-    else:
-        b_content = (
-            "#!/bin/sh\n"
-            f'printf "B_RAN\\n" >> "{b_marker}"\n'
-            'if [ "$1" = "-version" ]; then\n'
-            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
-            "  exit 0\n"
-            "fi\n"
-            "printf '[]\\n'\n"
-            "exit 6\n"
-        ).encode("ascii")
-    b_path.write_bytes(b_content)
-    if sys.platform != "win32":
-        b_path.chmod(0o755)
+    _write_runnable_actionlint_script(b_path, scan_exit=6, record_launch=True)
 
     def _asset_for(exe_text: str) -> tool_assets.PreparedToolAsset:
         return tool_assets.bind_prepared_asset(
@@ -3832,33 +3815,11 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
     path_bin.mkdir()
     al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
     sc_exe = path_bin / ("shellcheck.cmd" if sys.platform == "win32" else "shellcheck")
-    b_marker = tmp_path / "path_unapproved_b.flag"
+    b_marker = Path(f"{al_exe}.ran")
 
-    bytes_a = _write_runnable_actionlint_script(al_exe, scan_exit=0, scan_stdout="[]")
+    bytes_b = _write_runnable_actionlint_script(al_exe, scan_exit=6, record_launch=True)
+    bytes_a = _write_runnable_actionlint_script(al_exe)
     sha_a = hashlib.sha256(bytes_a).hexdigest()
-
-    if sys.platform == "win32":
-        bytes_b = (
-            "@echo off\r\n"
-            f'echo B_RAN>>"{b_marker}"\r\n'
-            'if "%~1"=="-version" (\r\n'
-            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
-            "  exit /b 0\r\n"
-            ")\r\n"
-            "echo []\r\n"
-            "exit /b 6\r\n"
-        ).encode("ascii")
-    else:
-        bytes_b = (
-            "#!/bin/sh\n"
-            f'printf "B_RAN\\n" >> "{b_marker}"\n'
-            'if [ "$1" = "-version" ]; then\n'
-            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
-            "  exit 0\n"
-            "fi\n"
-            "printf '[]\\n'\n"
-            "exit 6\n"
-        ).encode("ascii")
     sha_b = hashlib.sha256(bytes_b).hexdigest()
     assert sha_a != sha_b
 
@@ -4224,6 +4185,7 @@ def test_stage04_digest_pinned_path_and_wrapper_launch_binding(tmp_path, monkeyp
     assert res_c3["status"] == "failed"
     assert res_c3["native_result"]["native_exit_code"] == 6
     assert len([c for c in r_c3.calls if c and c[0] == str(al_exe.resolve())]) == 2
+    assert b_marker.read_bytes().splitlines() == [b"RAN", b"RAN"]
 
     # Composite workflow_shellcheck blocks before launch when PATH shellcheck bytes mismatch digest.
     al_exe.write_bytes(bytes_a)
@@ -4277,33 +4239,8 @@ def test_stage04_default_assets_enforce_direct_digest_deny_and_wrapper_exclusion
     path_bin = tmp_path / "path_bin"
     path_bin.mkdir()
     al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
-    ran_marker = tmp_path / "denied_binary_ran.flag"
-
-    if sys.platform == "win32":
-        al_bytes = (
-            "@echo off\r\n"
-            f'echo RAN>>"{ran_marker}"\r\n'
-            'if "%~1"=="-version" (\r\n'
-            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
-            "  exit /b 0\r\n"
-            ")\r\n"
-            "echo []\r\n"
-            "exit /b 0\r\n"
-        ).encode("ascii")
-    else:
-        al_bytes = (
-            "#!/bin/sh\n"
-            f'printf "RAN\\n" >> "{ran_marker}"\n'
-            'if [ "$1" = "-version" ]; then\n'
-            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
-            "  exit 0\n"
-            "fi\n"
-            "printf '[]\\n'\n"
-            "exit 0\n"
-        ).encode("ascii")
-    al_exe.write_bytes(al_bytes)
-    if sys.platform != "win32":
-        al_exe.chmod(0o755)
+    ran_marker = Path(f"{al_exe}.ran")
+    al_bytes = _write_runnable_actionlint_script(al_exe, record_launch=True)
     sha_actual = hashlib.sha256(al_bytes).hexdigest()
     sha_other = "0" * 64 if sha_actual != "0" * 64 else "f" * 64
 
@@ -4548,35 +4485,11 @@ def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
     plan_doc["protected_profile"] = "ci-security"
     al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
 
-    path_bin = tmp_path / "path_bin"
+    path_bin = tmp_path / "工具"
     path_bin.mkdir()
     al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
-    ran_marker = tmp_path / "local_binary_ran.flag"
-    if sys.platform == "win32":
-        al_bytes = (
-            "@echo off\r\n"
-            f'echo RAN>>"{ran_marker}"\r\n'
-            'if "%~1"=="-version" (\r\n'
-            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
-            "  exit /b 0\r\n"
-            ")\r\n"
-            "echo []\r\n"
-            "exit /b 0\r\n"
-        ).encode("ascii")
-    else:
-        al_bytes = (
-            "#!/bin/sh\n"
-            f'printf "RAN\\n" >> "{ran_marker}"\n'
-            'if [ "$1" = "-version" ]; then\n'
-            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
-            "  exit 0\n"
-            "fi\n"
-            "printf '[]\\n'\n"
-            "exit 0\n"
-        ).encode("ascii")
-    al_exe.write_bytes(al_bytes)
-    if sys.platform != "win32":
-        al_exe.chmod(0o755)
+    ran_marker = Path(f"{al_exe}.ran")
+    al_bytes = _write_runnable_actionlint_script(al_exe, record_launch=True)
     sha_actual = hashlib.sha256(al_bytes).hexdigest()
 
     orig_path = os.environ.get("PATH", "")
@@ -4735,8 +4648,8 @@ def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
         assert (
             len([c for c in r2_exec.calls if c and c[0] == str(al_exe.resolve())]) == 2
         )
-    if ran_marker.exists():
-        ran_marker.unlink()
+    assert ran_marker.exists()
+    ran_marker.unlink()
 
     # 3. Single-field AND dual-field platform conflicts on local host execution MUST fail closed
     #    with asset_platform_mismatch and 0 launches on BOTH run_host_check and execute
