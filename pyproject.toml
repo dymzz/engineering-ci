@@ -55,6 +55,7 @@ include = [
     "src/engineering_ci/configuration/selection.py",
     "src/engineering_ci/configuration/wire.py",
     "src/engineering_ci/dependency/contract.py",
+    "src/engineering_ci/dependency_security.py",
     "src/engineering_ci/evidence",
     "src/engineering_ci/github_cli.py",
     "src/engineering_ci/hygiene.py",
@@ -69,10 +70,12 @@ include = [
     "src/engineering_ci/release/evidence.py",
     "src/engineering_ci/release/manifest.py",
     "src/engineering_ci/release/version.py",
+    "src/engineering_ci/security",
     "src/engineering_ci/security_policy.py",
     "src/engineering_ci/selection.py",
     "src/engineering_ci/sources.py",
     "src/engineering_ci/tool_assets.py",
+    "src/engineering_ci/tools/security.py",
 ]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"

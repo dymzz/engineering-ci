@@ -1,9 +1,10 @@
 """Standalone stdlib entry point; scanning does not start a Dagger Engine."""
 
 import argparse
+import os
 from pathlib import Path
 
-from ..dependency_security import scan, write_bundle
+from ..dependency_security import scan, write_scan_bundle
 
 
 def main(argv=None):
@@ -24,6 +25,16 @@ def main(argv=None):
         type=Path,
         help="Explicit exact Git repository/commit scan policy",
     )
+    parser.add_argument(
+        "--helper-ref",
+        default=os.environ.get("ENGINEERING_CI_SECURITY_HELPER_REF") or None,
+        help="Declared security helper ref (recorded alongside resolved commit)",
+    )
+    parser.add_argument(
+        "--helper-commit",
+        default=os.environ.get("ENGINEERING_CI_SECURITY_HELPER_COMMIT") or None,
+        help="Resolved 40-hex commit SHA of the checked-out security helper",
+    )
     args = parser.parse_args(argv)
     report, native = scan(
         args.project,
@@ -37,8 +48,10 @@ def main(argv=None):
         workspace_root=args.workspace_root,
         public_indexes=args.public_index,
         git_policy_path=args.git_policy,
+        helper_ref=args.helper_ref,
+        helper_commit=args.helper_commit,
     )
-    write_bundle(args.out, report, native)
+    write_scan_bundle(args.out, report, native)
     print(
         f"Lock integrity: {report['integrity']['status']}; dependency security: {report['status']}; mode: {report['gate']['mode']}"
     )

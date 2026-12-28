@@ -497,9 +497,13 @@ jobs:
           SECURITY_PUBLIC_INDEXES: ${{ inputs.dependency_security_public_indexes }}
           SECURITY_EXCEPTIONS: ${{ inputs.dependency_security_exceptions }}
           SECURITY_GIT_POLICY: ${{ inputs.dependency_security_git_policy }}
+          ENGINEERING_CI_SECURITY_HELPER_REF: ${{ inputs.dependency_security_source_ref }}
         run: |
           set -euo pipefail
           mv -- .engineering-ci-security "$RUNNER_TEMP/engineering-ci-security"
+          if helper_commit="$(git -C "$RUNNER_TEMP/engineering-ci-security" rev-parse HEAD 2>/dev/null)"; then
+            export ENGINEERING_CI_SECURITY_HELPER_COMMIT="$helper_commit"
+          fi
           args=(--project "$GITHUB_WORKSPACE/$SECURITY_PROJECT"
                 --mode "$SECURITY_MODE"
                 --out "$RUNNER_TEMP/dependency-security"
@@ -546,6 +550,7 @@ jobs:
             ${{ runner.temp }}/dependency-security/scanner.json
             ${{ runner.temp }}/dependency-security/diagnostics.json
             ${{ runner.temp }}/dependency-security/summary.md
+            ${{ runner.temp }}/dependency-security/bundle-manifest.json
           if-no-files-found: warn
           retention-days: 7
 

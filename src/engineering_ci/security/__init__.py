@@ -1,0 +1,43 @@
+"""Domain security adapters (Trivy inventory, SBOM conversion and native scans)."""
+
+from .trivy import (
+    TRIVY_VERSION,
+    TRIVY_WINDOWS_X64_SHA256,
+    BoundTrivyTarget,
+    TrivyDatabaseIdentity,
+    TrivyError,
+    TrivyInventoryObservation,
+    TrivyInventoryPackage,
+    TrivyRuleScanResult,
+    TrivySbomArtifact,
+    TrivyTargetRef,
+    TrivyVulnerabilityEvaluation,
+    bind_scan_target,
+    convert_sbom,
+    evaluate_vulnerabilities,
+    observe_inventory,
+    scan_filesystem,
+    scan_native_rules,
+    to_native_check_result,
+)
+
+__all__ = [
+    "TRIVY_VERSION",
+    "TRIVY_WINDOWS_X64_SHA256",
+    "BoundTrivyTarget",
+    "TrivyDatabaseIdentity",
+    "TrivyError",
+    "TrivyInventoryObservation",
+    "TrivyInventoryPackage",
+    "TrivyRuleScanResult",
+    "TrivySbomArtifact",
+    "TrivyTargetRef",
+    "TrivyVulnerabilityEvaluation",
+    "bind_scan_target",
+    "convert_sbom",
+    "evaluate_vulnerabilities",
+    "observe_inventory",
+    "scan_filesystem",
+    "scan_native_rules",
+    "to_native_check_result",
+]

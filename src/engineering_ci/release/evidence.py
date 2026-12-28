@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from .. import pytest_contracts
+from .. import dependency_security, pytest_contracts
 from .._io import ReadContract, observe_bytes
 from ..github_cli import ApiError, GitHub
 from . import manifest as release_manifest
@@ -209,21 +209,38 @@ def read_release_inputs(
     ):
         raise ValueError("Pytest evidence missing, inconsistent, or duplicated")
 
-    security_text, digests["security/report.json"] = _read_evidence_text(
-        base / "security/report.json", "Release evidence exceeds limit"
-    )
-    security = json.loads(
-        security_text,
-        object_pairs_hook=_unique_object,
-        parse_constant=_finite_number,
-        parse_float=_finite_number,
-    )
     if lock_sha256 is not None:
         expected_lock_sha = lock_sha256
     else:
         _, expected_lock_sha = _read_bounded_bytes(
             (Path(root) if root is not None else release_version.ROOT) / "uv.lock",
             "Root lockfile exceeds limit",
+        )
+    security_dir = base / "security"
+    if all(
+        (security_dir / member).is_file()
+        for member in ("report.json", "diagnostics.json", "scanner.json", "summary.md")
+    ):
+        try:
+            verified_bundle = dependency_security.read_scan_bundle(
+                security_dir, expected_lock_sha256=expected_lock_sha
+            )
+        except dependency_security.SecurityError as exc:
+            raise ValueError(
+                f"Required real-project security evidence invalid: {exc.category}"
+            ) from exc
+        security = verified_bundle.report
+        for member_name, member_sha in verified_bundle.member_digests.items():
+            digests[f"security/{member_name}"] = member_sha
+    else:
+        security_text, digests["security/report.json"] = _read_evidence_text(
+            security_dir / "report.json", "Release evidence exceeds limit"
+        )
+        security = json.loads(
+            security_text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_finite_number,
+            parse_float=_finite_number,
         )
     if (
         not isinstance(security, dict)
