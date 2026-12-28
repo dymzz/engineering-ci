@@ -4536,6 +4536,8 @@ def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
     import os
     import sys
 
+    from engineering_ci import security_policy, tool_assets
+
     now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
     repo, _ = _init_repo(
         tmp_path / "repo",
@@ -4549,7 +4551,32 @@ def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
     path_bin = tmp_path / "path_bin"
     path_bin.mkdir()
     al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
-    al_bytes = _write_runnable_actionlint_script(al_exe, scan_exit=0, scan_stdout="[]")
+    ran_marker = tmp_path / "local_binary_ran.flag"
+    if sys.platform == "win32":
+        al_bytes = (
+            "@echo off\r\n"
+            f'echo RAN>>"{ran_marker}"\r\n'
+            'if "%~1"=="-version" (\r\n'
+            f"  echo {workflow_analysis.ACTIONLINT_VERSION}\r\n"
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "echo []\r\n"
+            "exit /b 0\r\n"
+        ).encode("ascii")
+    else:
+        al_bytes = (
+            "#!/bin/sh\n"
+            f'printf "RAN\\n" >> "{ran_marker}"\n'
+            'if [ "$1" = "-version" ]; then\n'
+            f'  printf "%s\\n" "{workflow_analysis.ACTIONLINT_VERSION}"\n'
+            "  exit 0\n"
+            "fi\n"
+            "printf '[]\\n'\n"
+            "exit 0\n"
+        ).encode("ascii")
+    al_exe.write_bytes(al_bytes)
+    if sys.platform != "win32":
+        al_exe.chmod(0o755)
     sha_actual = hashlib.sha256(al_bytes).hexdigest()
 
     orig_path = os.environ.get("PATH", "")
@@ -4562,6 +4589,17 @@ def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
         if real_plat["os"] != "linux"
         else {"os": "windows", "arch": "x86_64"}
     )
+    os_alias = {
+        "windows": "win32",
+        "linux": "Linux",
+        "darwin": "macos",
+    }.get(real_plat["os"], real_plat["os"])
+    arch_alias = {
+        "x86_64": "amd64",
+        "arm64": "aarch64",
+    }.get(real_plat["arch"], real_plat["arch"])
+    real_alias_str = f"{os_alias}/{arch_alias}"
+    real_alias_map = {"os": os_alias, "arch": arch_alias}
 
     adm_allow_other_deny_real = _write_policy_state(
         tmp_path / "policy-deny-real",
@@ -4631,61 +4669,320 @@ def test_stage04_host_platform_uses_actual_os_and_blocks_declaration_conflict(
     )
     adm_allow_real_deny_other.pop("platform")
 
-    # 1. Policy allows other OS, denies real host OS: BOTH omitted & explicit real platform deny (0 calls).
-    for extra_opts in ({}, {"platform": real_plat, "observed_platform": real_plat}):
+    # 1. Policy allows other OS, denies real host OS: omitted, explicit real, and valid alias
+    #    all deny with 0 launches on BOTH run_host_check and execute(execution_context="host").
+    for extra_opts in (
+        {},
+        {"platform": real_plat, "observed_platform": real_plat},
+        {"platform": real_alias_str, "observed_platform": real_alias_map},
+    ):
         r1 = _CountingRunner()
         res1 = execution.run_host_check(
             plan_doc,
             al_item,
             root=repo,
             runner=r1,
+            execution_context="host",
             policy_admission={**adm_allow_other_deny_real, **extra_opts},
         )
         assert res1["status"] == "not_executed", extra_opts
         assert res1["reason"] == "matched_deny", extra_opts
         assert not [c for c in r1.calls if c and "actionlint" in c[0]]
 
-    # 2. Policy allows real host OS, denies other OS: BOTH omitted & explicit real platform pass (2 calls).
-    for extra_opts in ({}, {"platform": real_plat, "observed_platform": real_plat}):
+        r1_exec = _CountingRunner()
+        rep1 = execution.execute(
+            plan_doc,
+            root=repo,
+            runner=r1_exec,
+            execution_context="host",
+            policy_admission={**adm_allow_other_deny_real, **extra_opts},
+        )
+        assert rep1["status"] == "blocked", extra_opts
+        chk1 = next(c for c in rep1["checks"] if c["name"] == "actionlint")
+        assert chk1["status"] == "not_executed", extra_opts
+        assert chk1["reason"] == "matched_deny", extra_opts
+        assert not [c for c in r1_exec.calls if c and "actionlint" in c[0]]
+        assert not ran_marker.exists()
+
+    # 2. Policy allows real host OS, denies other OS: omitted, explicit real, and valid alias
+    #    all pass with 2 launches on BOTH run_host_check and execute(execution_context="host").
+    for extra_opts in (
+        {},
+        {"platform": real_plat, "observed_platform": real_plat},
+        {"platform": real_alias_str, "observed_platform": real_alias_map},
+    ):
         r2 = _CountingRunner()
         res2 = execution.run_host_check(
             plan_doc,
             al_item,
             root=repo,
             runner=r2,
+            execution_context="host",
             policy_admission={**adm_allow_real_deny_other, **extra_opts},
         )
         assert res2["status"] == "passed", (extra_opts, res2)
         assert len([c for c in r2.calls if c and c[0] == str(al_exe.resolve())]) == 2
 
-    # 3. Declaring conflicting platform (other_plat) without non-local observed_platform fails closed (0 calls).
-    r3 = _CountingRunner()
-    res3 = execution.run_host_check(
-        plan_doc,
-        al_item,
-        root=repo,
-        runner=r3,
-        policy_admission={**adm_allow_other_deny_real, "platform": other_plat},
-    )
-    assert res3["status"] == "not_executed"
-    assert res3["reason"] == "asset_platform_mismatch"
-    assert not [c for c in r3.calls if c and "actionlint" in c[0]]
+        r2_exec = _CountingRunner()
+        rep2 = execution.execute(
+            plan_doc,
+            root=repo,
+            runner=r2_exec,
+            execution_context="host",
+            policy_admission={**adm_allow_real_deny_other, **extra_opts},
+        )
+        assert rep2["status"] == "passed", (extra_opts, rep2)
+        assert (
+            len([c for c in r2_exec.calls if c and c[0] == str(al_exe.resolve())]) == 2
+        )
+    if ran_marker.exists():
+        ran_marker.unlink()
 
-    # 4. Non-local trusted observation (explicit observed_platform == other_plat) matches other_plat policy.
-    r4 = _CountingRunner()
-    res4 = execution.run_host_check(
+    # 3. Single-field AND dual-field platform conflicts on local host execution MUST fail closed
+    #    with asset_platform_mismatch and 0 launches on BOTH run_host_check and execute
+    #    (tested with both CountingRunner and real native runner=None).
+    for base_policy in (adm_allow_other_deny_real, adm_allow_real_deny_other):
+        for conflict_opts in (
+            {"platform": other_plat},
+            {"observed_platform": other_plat},
+            {"platform": other_plat, "observed_platform": other_plat},
+        ):
+            for runner_arg in (_CountingRunner(), None):
+                res_c = execution.run_host_check(
+                    plan_doc,
+                    al_item,
+                    root=repo,
+                    runner=runner_arg,
+                    execution_context="host",
+                    policy_admission={**base_policy, **conflict_opts},
+                )
+                assert res_c["status"] == "not_executed", conflict_opts
+                assert res_c["reason"] == "asset_platform_mismatch", conflict_opts
+                if isinstance(runner_arg, _CountingRunner):
+                    assert not [
+                        c for c in runner_arg.calls if c and "actionlint" in c[0]
+                    ]
+                assert not ran_marker.exists()
+
+            for runner_arg in (_CountingRunner(), None):
+                rep_c = execution.execute(
+                    plan_doc,
+                    root=repo,
+                    runner=runner_arg,
+                    execution_context="host",
+                    policy_admission={**base_policy, **conflict_opts},
+                )
+                assert rep_c["status"] == "blocked", conflict_opts
+                chk_c = next(c for c in rep_c["checks"] if c["name"] == "actionlint")
+                assert chk_c["status"] == "not_executed", conflict_opts
+                assert chk_c["reason"] == "asset_platform_mismatch", conflict_opts
+                if isinstance(runner_arg, _CountingRunner):
+                    assert not [
+                        c for c in runner_arg.calls if c and "actionlint" in c[0]
+                    ]
+                assert not ran_marker.exists()
+
+    # 4. Malformed observed_platform types return structured asset_invalid (0 launches, no crash).
+    for bad_obs in ([], {}, "invalid-platform-without-slash"):
+        r_bad = _CountingRunner()
+        res_bad = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r_bad,
+            execution_context="host",
+            policy_admission={
+                **adm_allow_real_deny_other,
+                "observed_platform": bad_obs,
+            },
+        )
+        assert res_bad["status"] == "not_executed", bad_obs
+        assert res_bad["reason"] == "asset_invalid", bad_obs
+        assert not [c for c in r_bad.calls if c and "actionlint" in c[0]]
+
+        rep_bad = execution.execute(
+            plan_doc,
+            root=repo,
+            runner=_CountingRunner(),
+            execution_context="host",
+            policy_admission={
+                **adm_allow_real_deny_other,
+                "observed_platform": bad_obs,
+            },
+        )
+        assert rep_bad["status"] == "blocked", bad_obs
+        chk_bad = next(c for c in rep_bad["checks"] if c["name"] == "actionlint")
+        assert chk_bad["status"] == "not_executed", bad_obs
+        assert chk_bad["reason"] == "asset_invalid", bad_obs
+        assert not ran_marker.exists()
+
+    # 5. Canonical general policy evaluator still supports trusted non-local observation bound to
+    #    its own non-local execution target (without executing any local binary).
+    other_plat_str = f"{other_plat['os']}/{other_plat['arch']}"
+    nonlocal_target = {
+        "target_kind": "remote_container",
+        "observed_platform": other_plat_str,
+        "asset": tool_assets.ToolAssetRef(
+            tool_id="actionlint",
+            tool_id_source="eci_pinned_asset",
+            version=workflow_analysis.ACTIONLINT_VERSION,
+            platform=other_plat_str,
+            source="https://example.invalid/actionlint-nonlocal",
+            artifact_sha256=sha_actual,
+        ),
+    }
+    nonlocal_allow = security_policy.evaluate_tool_admission(
+        adm_allow_other_deny_real["snapshot"],
+        {
+            "tool_id": nonlocal_target["asset"].tool_id,
+            "access_id": "actionlint/check",
+            "version": nonlocal_target["asset"].version,
+            "platform": nonlocal_target["asset"].platform,
+            "digest": nonlocal_target["asset"].artifact_sha256,
+        },
+        state_path=Path(adm_allow_other_deny_real["state_path"]),
+        selection_id="nonlocal-target-positive",
+        protected_profile="ci-security",
+        now=now,
+        observed_platform=nonlocal_target["observed_platform"],
+    )
+    assert nonlocal_allow.allowed is True
+    assert nonlocal_allow.decision == "allow"
+    assert nonlocal_allow.reason == "matched_allow"
+
+    nonlocal_mismatch = security_policy.evaluate_tool_admission(
+        adm_allow_other_deny_real["snapshot"],
+        {
+            "tool_id": "actionlint",
+            "access_id": "actionlint/check",
+            "version": workflow_analysis.ACTIONLINT_VERSION,
+            "platform": real_plat,
+            "digest": sha_actual,
+        },
+        state_path=Path(adm_allow_other_deny_real["state_path"]),
+        selection_id="nonlocal-target-mismatch",
+        protected_profile="ci-security",
+        now=now,
+        observed_platform=nonlocal_target["observed_platform"],
+    )
+    assert nonlocal_mismatch.allowed is False
+    assert nonlocal_mismatch.decision == "deny"
+    assert nonlocal_mismatch.reason == "asset_platform_mismatch"
+    assert not ran_marker.exists()
+
+
+def test_stage04_invalid_access_id_types_return_binding_mismatch_without_type_error(
+    tmp_path, monkeypatch
+):
+    import os
+    import sys
+
+    now = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+    repo, _ = _init_repo(
+        tmp_path / "repo",
+        checks=("actionlint",),
+        workflows={".github/workflows/ci.yml": CLEAN_ZIZMOR_WORKFLOW},
+    )
+    plan_doc, _ = _build_plan_and_expected(repo, [".github/workflows/ci.yml"])
+    plan_doc["protected_profile"] = "ci-security"
+    al_item = next(c for c in plan_doc["check_scope"] if c["name"] == "actionlint")
+
+    path_bin = tmp_path / "path_bin"
+    path_bin.mkdir()
+    al_exe = path_bin / ("actionlint.cmd" if sys.platform == "win32" else "actionlint")
+    al_bytes = _write_runnable_actionlint_script(al_exe, scan_exit=0, scan_stdout="[]")
+    sha_actual = hashlib.sha256(al_bytes).hexdigest()
+
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{path_bin}{os.pathsep}{orig_path}")
+    monkeypatch.setenv("ECI_PREFER_PATH_TOOLS", "1")
+
+    base_adm = _write_policy_state(
+        tmp_path / "policy-access-input",
+        [
+            {
+                "rule_id": "allow-al",
+                "effect": "allow",
+                "reason": "allow actionlint",
+                "asset": {
+                    "tool_id": "actionlint",
+                    "access_id": "actionlint/check",
+                    "version": workflow_analysis.ACTIONLINT_VERSION,
+                    "platform": dict(_HOST_PLATFORM),
+                    "source": None,
+                    "digest": sha_actual,
+                },
+            }
+        ],
+        now=now,
+    )
+    valid_asset = {
+        "tool_id": "actionlint",
+        "access_id": "actionlint/check",
+        "version": workflow_analysis.ACTIONLINT_VERSION,
+        "platform": dict(_HOST_PLATFORM),
+        "digest": sha_actual,
+    }
+
+    # 1. Valid access_id passes on BOTH run_host_check and execute.
+    r_ok = _CountingRunner()
+    res_ok = execution.run_host_check(
         plan_doc,
         al_item,
         root=repo,
-        runner=r4,
-        policy_admission={
-            **adm_allow_other_deny_real,
-            "platform": other_plat,
-            "observed_platform": other_plat,
-        },
+        runner=r_ok,
+        policy_admission={**base_adm, "assets": {"actionlint": valid_asset}},
     )
-    assert res4["status"] == "passed", res4
-    assert len([c for c in r4.calls if c and c[0] == str(al_exe.resolve())]) == 2
+    assert res_ok["status"] == "passed", res_ok
+    assert len([c for c in r_ok.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+    r_ok_exec = _CountingRunner()
+    rep_ok = execution.execute(
+        plan_doc,
+        root=repo,
+        runner=r_ok_exec,
+        policy_admission={**base_adm, "assets": {"actionlint": valid_asset}},
+    )
+    assert rep_ok["status"] == "passed", rep_ok
+    assert len([c for c in r_ok_exec.calls if c and c[0] == str(al_exe.resolve())]) == 2
+
+    # 2. Wrong string, None, number, AND unhashable list/dict access_id (plus non-str tool_id/version)
+    #    MUST return structured prepared_asset_binding_mismatch with 0 launches on BOTH entry points.
+    invalid_overrides = [
+        {**valid_asset, "access_id": "shellcheck/check"},
+        {**valid_asset, "access_id": None},
+        {**valid_asset, "access_id": 123},
+        {**valid_asset, "access_id": []},
+        {**valid_asset, "access_id": {}},
+        {**valid_asset, "access_id": ["actionlint/check"]},
+        {**valid_asset, "tool_id": ["actionlint"]},
+        {**valid_asset, "version": {"v": workflow_analysis.ACTIONLINT_VERSION}},
+    ]
+    for bad_asset in invalid_overrides:
+        r_host = _CountingRunner()
+        res_host = execution.run_host_check(
+            plan_doc,
+            al_item,
+            root=repo,
+            runner=r_host,
+            policy_admission={**base_adm, "assets": {"actionlint": bad_asset}},
+        )
+        assert res_host["status"] == "not_executed", bad_asset
+        assert res_host["reason"] == "prepared_asset_binding_mismatch", bad_asset
+        assert not [c for c in r_host.calls if c and "actionlint" in c[0]]
+
+        r_plan = _CountingRunner()
+        rep_plan = execution.execute(
+            plan_doc,
+            root=repo,
+            runner=r_plan,
+            policy_admission={**base_adm, "assets": {"actionlint": bad_asset}},
+        )
+        assert rep_plan["status"] == "blocked", bad_asset
+        chk_plan = next(c for c in rep_plan["checks"] if c["name"] == "actionlint")
+        assert chk_plan["status"] == "not_executed", bad_asset
+        assert chk_plan["reason"] == "prepared_asset_binding_mismatch", bad_asset
+        assert not [c for c in r_plan.calls if c and "actionlint" in c[0]]
 
 
 def test_stage04_inline_access_enforced_across_execution_combined_scan_and_cache(

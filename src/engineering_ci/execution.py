@@ -947,11 +947,21 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
     declared_platform = adm.get("platform")
     platform = host_platform if declared_platform is None else declared_platform
     explicit_observed_platform = adm.get("observed_platform")
-    observed_platform = (
-        host_platform
-        if explicit_observed_platform is None
-        else explicit_observed_platform
-    )
+    observed_platform_error: str | None = None
+    observed_platform_mismatch = False
+    if explicit_observed_platform is not None:
+        try:
+            coerced_observed = security_policy._coerce_platform(
+                explicit_observed_platform, code="asset_invalid"
+            )
+        except security_policy.PolicyError as error:
+            observed_platform_error = error.code
+        else:
+            if coerced_observed is None or security_policy._canonical_platform(
+                coerced_observed
+            ) != security_policy._canonical_platform(host_platform):
+                observed_platform_mismatch = True
+    observed_platform = host_platform
     observed_executables = (
         adm.get("observed_executables")
         if isinstance(adm.get("observed_executables"), dict)
@@ -998,7 +1008,11 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         launch_argv=None,
         default_argv=None,
     ):
-        if not isinstance(snapshot, dict) or not state_path:
+        if (
+            not isinstance(snapshot, dict)
+            or not isinstance(state_path, (str, Path))
+            or not str(state_path)
+        ):
             return {
                 "decision": "unknown",
                 "allowed": False,
@@ -1016,6 +1030,18 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "allowed": False,
                 "reason": "policy_candidate_mismatch",
             }
+        if observed_platform_error is not None:
+            return {
+                "decision": "unknown",
+                "allowed": False,
+                "reason": observed_platform_error,
+            }
+        if observed_platform_mismatch:
+            return {
+                "decision": "deny",
+                "allowed": False,
+                "reason": "asset_platform_mismatch",
+            }
         override = assets.get(check_name)
         inline_access_id = workflow_analysis.registered_workflow_access_id(
             "workflow_shellcheck"
@@ -1028,8 +1054,11 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
         bound_exe_path: str | None = None
         if isinstance(override, tool_assets.PreparedToolAsset):
             if (
-                override.asset.tool_id != check_name
+                not isinstance(override.asset.tool_id, str)
+                or override.asset.tool_id != check_name
+                or not isinstance(override.access.access_id, str)
                 or override.access.access_id not in allowed_override_access_ids
+                or not isinstance(override.asset.version, str)
                 or override.asset.version != version
             ):
                 return {
@@ -1053,13 +1082,27 @@ def _build_workflow_admission_fn(plan, *, policy_admission=None):
                 "platform": platform,
             }
         elif isinstance(override, Mapping):
+            raw_tool_id = override.get("tool_id") if "tool_id" in override else None
+            raw_access_id = (
+                override.get("access_id") if "access_id" in override else None
+            )
+            raw_version = override.get("version") if "version" in override else None
             if (
-                ("tool_id" in override and override["tool_id"] != check_name)
+                (
+                    "tool_id" in override
+                    and (not isinstance(raw_tool_id, str) or raw_tool_id != check_name)
+                )
                 or (
                     "access_id" in override
-                    and override["access_id"] not in allowed_override_access_ids
+                    and (
+                        not isinstance(raw_access_id, str)
+                        or raw_access_id not in allowed_override_access_ids
+                    )
                 )
-                or ("version" in override and override["version"] != version)
+                or (
+                    "version" in override
+                    and (not isinstance(raw_version, str) or raw_version != version)
+                )
             ):
                 return {
                     "decision": "deny",
