@@ -54,6 +54,12 @@ MAX_TRIVY_REPORT_BYTES = 32 * 1024 * 1024
 MAX_TRIVY_CONFIG_BYTES = 2 * 1024 * 1024
 RAW_ARTIFACT_MANIFEST_KIND = "engineering-ci-trivy-raw-artifact"
 RAW_ARTIFACT_SCHEMA_VERSION = 1
+_RAW_ARTIFACT_KIND_FILENAMES: Mapping[str, str] = {
+    "trivy_vuln_report_raw": "vuln-report.raw.json",
+    "trivy_rule_report_raw": "rule-report.raw.json",
+}
+_SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _UNSET: Any = object()
 _SEVERITIES = frozenset({"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"})
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -224,6 +230,7 @@ class RawArtifactDeliveryReceipt:
     size_bytes: int | None
     restricted_access: bool = True
     error: str | None = None
+    manifest_sha256: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -232,6 +239,7 @@ class RawArtifactDeliveryReceipt:
             "artifact_kind": self.artifact_kind,
             "artifact_path": self.artifact_path,
             "manifest_path": self.manifest_path,
+            "manifest_sha256": self.manifest_sha256,
             "sha256": self.sha256,
             "size_bytes": self.size_bytes,
             "restricted_access": self.restricted_access,
@@ -409,9 +417,9 @@ def _validate_admission_decision(raw: object) -> tuple[bool, str | None]:
     allowed = raw.get("allowed")
     reason = raw.get("reason")
     reason_str = reason if isinstance(reason, str) and reason.strip() else None
-    if verdict == "allow" and allowed is True:
+    if isinstance(verdict, str) and verdict == "allow" and allowed is True:
         return True, None
-    if verdict in {"deny", "unknown"} and allowed is False:
+    if isinstance(verdict, str) and verdict in {"deny", "unknown"} and allowed is False:
         return False, reason_str or "policy_admission_denied"
     return False, "policy_admission_invalid"
 
@@ -1384,6 +1392,7 @@ def _deliver_raw_report_artifact(
         manifest_bytes = (
             json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
+        manifest_sha = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
         manifest_path = inv_dir / "artifact-manifest.json"
         commit_bytes(
             manifest_path, manifest_bytes, replace_policy="create_only", mode=0o600
@@ -1398,6 +1407,7 @@ def _deliver_raw_report_artifact(
             size_bytes=len(raw),
             restricted_access=True,
             error=None,
+            manifest_sha256=manifest_sha,
         )
     except OSError:
         return RawArtifactDeliveryReceipt(
@@ -1423,13 +1433,64 @@ def _is_safe_artifact_token(value: object) -> bool:
     )
 
 
+def _is_sha256_prefixed(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_PREFIXED_RE.fullmatch(value))
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
+
+
 def read_raw_report_artifact(
     path: Path | str,
     *,
     expected_sha256: str | None = None,
     expected_invocation_id: str | None = None,
+    expected_manifest_sha256: str | None = None,
+    expected_artifact_kind: Literal["trivy_vuln_report_raw", "trivy_rule_report_raw"]
+    | None = None,
+    expected_target_sha256: str | None = None,
+    expected_source_digest: str | None = None,
+    expected_tool_version: str | None = None,
+    expected_tool_executable_sha256: str | None = None,
+    expected_native_exit_code: int | None = _UNSET,
+    expected_receipt: RawArtifactDeliveryReceipt | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Independently read and verify a controlled raw Trivy report artifact."""
+    """Independently read and verify a controlled raw Trivy report artifact.
+
+    Strictly validates manifest schema types, ``artifact_kind`` / filename pairing,
+    raw JSON consistency, and optional trusted manifest digest or expected
+    execution identity. Explicitly reports which metadata fields were verified vs
+    left unverified when no trusted comparison source was provided.
+    """
+    if expected_receipt is not None:
+        if (
+            expected_receipt.status != "delivered"
+            or not expected_receipt.manifest_sha256
+        ):
+            raise TrivyError("trivy_raw_artifact_mismatch")
+        if (
+            expected_invocation_id is not None
+            and expected_invocation_id != expected_receipt.invocation_id
+        ):
+            raise TrivyError("trivy_raw_artifact_mismatch")
+        if expected_sha256 is not None and expected_sha256 != expected_receipt.sha256:
+            raise TrivyError("trivy_raw_artifact_mismatch")
+        if (
+            expected_manifest_sha256 is not None
+            and expected_manifest_sha256 != expected_receipt.manifest_sha256
+        ):
+            raise TrivyError("trivy_raw_artifact_mismatch")
+        if (
+            expected_artifact_kind is not None
+            and expected_artifact_kind != expected_receipt.artifact_kind
+        ):
+            raise TrivyError("trivy_raw_artifact_mismatch")
+        expected_invocation_id = expected_receipt.invocation_id
+        expected_sha256 = expected_receipt.sha256
+        expected_manifest_sha256 = expected_receipt.manifest_sha256
+        expected_artifact_kind = expected_receipt.artifact_kind
+
     candidate = Path(path)
     manifest_path = (
         candidate / "artifact-manifest.json" if candidate.is_dir() else candidate
@@ -1438,8 +1499,14 @@ def read_raw_report_artifact(
         manifest_path,
         ReadContract(max_bytes=1024 * 1024, follow_symlinks=False, include_bytes=True),
     )
-    if obs_man.status != "observed":
+    if obs_man.status != "observed" or not obs_man.sha256:
         raise TrivyError("trivy_raw_artifact_invalid")
+    observed_manifest_sha = f"sha256:{obs_man.sha256}"
+    if (
+        expected_manifest_sha256 is not None
+        and observed_manifest_sha != expected_manifest_sha256
+    ):
+        raise TrivyError("trivy_raw_artifact_manifest_mismatch")
     try:
         decoded = identity_wire.decode_document(
             obs_man.require_bytes(), max_bytes=1024 * 1024
@@ -1447,20 +1514,67 @@ def read_raw_report_artifact(
     except identity_wire.WireError:
         raise TrivyError("trivy_raw_artifact_invalid") from None
     manifest = decoded.payload
+    if not isinstance(manifest, Mapping) or "verification" in manifest:
+        raise TrivyError("trivy_raw_artifact_invalid")
+    artifact_kind = manifest.get("artifact_kind")
+    raw_filename = manifest.get("raw_filename")
     if (
-        not isinstance(manifest, Mapping)
-        or manifest.get("kind") != RAW_ARTIFACT_MANIFEST_KIND
-        or manifest.get("schema_version") != RAW_ARTIFACT_SCHEMA_VERSION
+        manifest.get("kind") != RAW_ARTIFACT_MANIFEST_KIND
+        or type(manifest.get("schema_version")) is not int
+        or manifest["schema_version"] != RAW_ARTIFACT_SCHEMA_VERSION
         or manifest.get("restricted_access") is not True
         or not _is_safe_artifact_token(manifest.get("invocation_id"))
-        or not _is_safe_artifact_token(manifest.get("raw_filename"))
-        or not isinstance(manifest.get("sha256"), str)
-        or not manifest["sha256"].startswith("sha256:")
-        or len(manifest["sha256"]) != 71
+        or not isinstance(artifact_kind, str)
+        or artifact_kind not in _RAW_ARTIFACT_KIND_FILENAMES
+        or not isinstance(raw_filename, str)
+        or not _is_safe_artifact_token(raw_filename)
+        or raw_filename != _RAW_ARTIFACT_KIND_FILENAMES[artifact_kind]
+        or not _is_sha256_prefixed(manifest.get("sha256"))
         or type(manifest.get("size_bytes")) is not int
         or manifest["size_bytes"] < 0
+        or not _is_sha256_prefixed(manifest.get("target_sha256"))
+        or not isinstance(manifest.get("tool_version"), str)
+        or not manifest["tool_version"].strip()
+        or (
+            manifest.get("tool_executable_sha256") is not None
+            and not _is_hex64(manifest.get("tool_executable_sha256"))
+        )
+        or (
+            manifest.get("config_sha256") is not None
+            and not _is_sha256_prefixed(manifest.get("config_sha256"))
+        )
+        or (
+            manifest.get("native_exit_code") is not None
+            and type(manifest.get("native_exit_code")) is not int
+        )
     ):
         raise TrivyError("trivy_raw_artifact_invalid")
+
+    if artifact_kind == "trivy_vuln_report_raw":
+        eval_source = manifest.get("evaluation_source")
+        source_format = manifest.get("source_format")
+        if (
+            eval_source not in {"sbom", "target"}
+            or not isinstance(source_format, str)
+            or not source_format.strip()
+            or not _is_sha256_prefixed(manifest.get("source_digest"))
+        ):
+            raise TrivyError("trivy_raw_artifact_invalid")
+    else:
+        scanners_val = manifest.get("scanners")
+        severities_val = manifest.get("severities")
+        if (
+            not isinstance(scanners_val, list)
+            or not scanners_val
+            or any(not isinstance(s, str) or s not in _SCANNERS for s in scanners_val)
+            or not isinstance(severities_val, list)
+            or not severities_val
+            or any(
+                not isinstance(s, str) or s not in _SEVERITIES for s in severities_val
+            )
+        ):
+            raise TrivyError("trivy_raw_artifact_invalid")
+
     if (
         expected_invocation_id is not None
         and manifest["invocation_id"] != expected_invocation_id
@@ -1468,7 +1582,35 @@ def read_raw_report_artifact(
         raise TrivyError("trivy_raw_artifact_mismatch")
     if expected_sha256 is not None and manifest["sha256"] != expected_sha256:
         raise TrivyError("trivy_raw_artifact_mismatch")
-    raw_file = manifest_path.parent / manifest["raw_filename"]
+    if expected_artifact_kind is not None and artifact_kind != expected_artifact_kind:
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    if (
+        expected_target_sha256 is not None
+        and manifest["target_sha256"] != expected_target_sha256
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    if (
+        expected_source_digest is not None
+        and manifest.get("source_digest") != expected_source_digest
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    if (
+        expected_tool_version is not None
+        and manifest["tool_version"] != expected_tool_version
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    if (
+        expected_tool_executable_sha256 is not None
+        and manifest.get("tool_executable_sha256") != expected_tool_executable_sha256
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+    if expected_native_exit_code is not _UNSET and (
+        type(expected_native_exit_code) is bool
+        or manifest.get("native_exit_code") != expected_native_exit_code
+    ):
+        raise TrivyError("trivy_raw_artifact_mismatch")
+
+    raw_file = manifest_path.parent / raw_filename
     obs_raw = observe_bytes(
         raw_file,
         ReadContract(
@@ -1484,7 +1626,70 @@ def read_raw_report_artifact(
         or obs_raw.length != manifest["size_bytes"]
     ):
         raise TrivyError("trivy_raw_artifact_mismatch")
-    return obs_raw.require_bytes(), dict(manifest)
+    raw_bytes = obs_raw.require_bytes()
+
+    # Cross-check decoded Trivy JSON version and ArtifactType against manifest kind.
+    allowed_artifact_types: frozenset[str]
+    if artifact_kind == "trivy_rule_report_raw":
+        allowed_artifact_types = frozenset({"filesystem"})
+    elif manifest.get("evaluation_source") == "sbom":
+        sf = manifest.get("source_format")
+        allowed_artifact_types = frozenset(
+            {"cyclonedx"} if sf == "cyclonedx" else {"spdx"}
+        )
+    else:
+        sf = manifest.get("source_format")
+        allowed_artifact_types = frozenset(
+            {"container_image"} if sf == "image" else {"filesystem"}
+        )
+    try:
+        _decode_trivy_report(
+            raw_bytes,
+            expected_version=manifest["tool_version"],
+            allowed_artifact_types=allowed_artifact_types,
+        )
+    except TrivyError:
+        raise TrivyError("trivy_raw_artifact_mismatch") from None
+
+    metadata_fields = sorted(
+        key
+        for key in manifest
+        if key not in {"kind", "schema_version", "restricted_access"}
+    )
+    if expected_manifest_sha256 is not None:
+        verified_fields = list(metadata_fields)
+        unverified_fields: list[str] = []
+    else:
+        verified_set: set[str] = {
+            "sha256",
+            "size_bytes",
+            "raw_filename",
+            "tool_version",
+        }
+        if expected_invocation_id is not None:
+            verified_set.add("invocation_id")
+        if expected_artifact_kind is not None:
+            verified_set.add("artifact_kind")
+        if expected_target_sha256 is not None:
+            verified_set.add("target_sha256")
+        if expected_source_digest is not None:
+            verified_set.add("source_digest")
+        if expected_tool_executable_sha256 is not None:
+            verified_set.add("tool_executable_sha256")
+        if expected_native_exit_code is not _UNSET:
+            verified_set.add("native_exit_code")
+        verified_fields = sorted(verified_set & set(metadata_fields))
+        unverified_fields = sorted(set(metadata_fields) - verified_set)
+
+    result_manifest = dict(manifest)
+    result_manifest["verification"] = {
+        "manifest_sha256": observed_manifest_sha,
+        "manifest_digest_verified": expected_manifest_sha256 is not None,
+        "raw_bytes_verified": True,
+        "verified_fields": verified_fields,
+        "unverified_fields": unverified_fields,
+    }
+    return raw_bytes, result_manifest
 
 
 def observe_inventory(
@@ -2149,6 +2354,21 @@ def evaluate_vulnerabilities(
                     report_error = err.code
                     report = {}
 
+        # Verify scanned input and config digests BEFORE writing controlled raw
+        # artifacts so an artifact directory placed under the target workspace
+        # never triggers a false trivy_target_changed verdict, while genuine
+        # external mutations during execution are still caught.
+        after_config, config_err = _check_config_digest(
+            effective_config_path, effective_config_sha
+        )
+        target_err: str | None = None
+        if sbom is None:
+            _, target_err = _check_target_digest(bound_target)
+        if target_err is not None:
+            report_error = target_err
+        elif config_err is not None:
+            report_error = config_err
+
         report_sha = (
             "sha256:" + hashlib.sha256(raw).hexdigest() if raw is not None else None
         )
@@ -2170,17 +2390,6 @@ def evaluate_vulnerabilities(
             },
             unavailable_reason=report_error,
         )
-
-    after_config, config_err = _check_config_digest(
-        effective_config_path, effective_config_sha
-    )
-    target_err: str | None = None
-    if sbom is None:
-        _, target_err = _check_target_digest(bound_target)
-    if target_err is not None:
-        report_error = target_err
-    elif config_err is not None:
-        report_error = config_err
 
     if report_error is not None:
         status: Literal["passed", "findings", "error"] = "error"
@@ -2436,6 +2645,12 @@ def _execute_fs_scanners(
                     report_error = err.code
                     report = {}
 
+        # Verify scanned input and config digests BEFORE writing controlled raw
+        # artifacts so an artifact directory placed under the target workspace
+        # never triggers a false trivy_target_changed verdict, while genuine
+        # external mutations during execution are still caught.
+        after_target, after_config, toctou_err = _check_post_digests(bound_target)
+
         report_sha = (
             "sha256:" + hashlib.sha256(raw).hexdigest() if raw is not None else None
         )
@@ -2457,7 +2672,6 @@ def _execute_fs_scanners(
             unavailable_reason=report_error,
         )
 
-    after_target, after_config, toctou_err = _check_post_digests(bound_target)
     if report_error is not None:
         status: Literal["passed", "findings", "error"] = "error"
         reason: str | None = report_error

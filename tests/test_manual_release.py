@@ -602,23 +602,31 @@ class ManualReleaseTests(unittest.TestCase):
             # Current release evidence requires complete manifest-verified OSV bundle.
             from engineering_ci import dependency_security
 
-            cur_proj = {
-                "results": [
-                    {
-                        "source": {"path": "uv.lock", "type": "lockfile"},
-                        "packages": [
-                            {
-                                "package": {
-                                    "ecosystem": "PyPI",
-                                    "name": "idna",
-                                    "version": "3.11",
-                                },
-                                "vulnerabilities": [],
-                            }
-                        ],
-                    }
-                ]
-            }
+            raw_native = json.dumps(
+                {
+                    "results": [
+                        {
+                            "source": {"path": "/tmp/uv.lock", "type": "lockfile"},
+                            "packages": [
+                                {
+                                    "package": {
+                                        "ecosystem": "PyPI",
+                                        "name": "idna",
+                                        "version": "3.11",
+                                    },
+                                    "vulnerabilities": [],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            obs = dependency_security.parse_scanner_observation(
+                raw_native,
+                {("idna", "3.11")},
+                0,
+                source_inputs={"/tmp/uv.lock": "pypi"},
+            )
             cur_report = {
                 "schema_version": 1,
                 "status": "passed",
@@ -638,11 +646,16 @@ class ManualReleaseTests(unittest.TestCase):
                     "version": dependency_security.SCANNER_VERSION,
                     "status": "complete",
                     "exit_code": 0,
+                    "raw_output_sha256": obs.raw_sha256,
+                    "sanitized_projection_sha256": obs.sanitized_projection_sha256,
+                    "package_identities_sha256": obs.package_identities_sha256,
+                    "sanitized_projection_rule_version": obs.projection_rule_version,
+                    "groups": [dict(g) for g in obs.groups],
                 },
-                "dependencies_scanned": 1,
-                "vulnerability_records": 0,
-                "vulnerabilities": [],
-                "omitted_findings": 0,
+                "dependencies_scanned": obs.dependencies_scanned,
+                "vulnerability_records": obs.vulnerability_records,
+                "vulnerabilities": list(obs.vulnerabilities),
+                "omitted_findings": obs.omitted_findings,
                 "unsupported_dependencies": [],
                 "exceptions": [],
                 "diagnostics": [],
@@ -651,7 +664,7 @@ class ManualReleaseTests(unittest.TestCase):
             dependency_security.write_scan_bundle(
                 directory / "security",
                 cur_report,
-                cur_proj,
+                observation=obs,
                 invocation_id="manual-rel-1",
             )
             release.require_evidence(directory)

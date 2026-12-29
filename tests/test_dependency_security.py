@@ -1259,7 +1259,9 @@ def test_s2_projection_binding_rejects_cross_run_report_and_projection_mix(
         json.dumps({"files": {"src/a.py": {}}}), encoding="utf-8"
     )
     (core_dir / "core-coverage.xml").write_text("<coverage/>", encoding="utf-8")
-    with pytest.raises(ValueError, match="bundle_projection_mismatch"):
+    with pytest.raises(
+        ValueError, match="bundle_projection_(?:binding_missing|mismatch)"
+    ):
         release_evidence.require_evidence(ev_dir, lock_sha256=rep_pass["lock_sha256"])
 
 
@@ -1282,10 +1284,17 @@ def test_s2_projection_binding_rejects_cross_run_report_and_projection_mix(
         ({"decision": "allow", "allowed": 1}, "policy_admission_invalid"),
         ({"allowed": True}, "policy_admission_invalid"),
         ({"decision": "allow"}, "policy_admission_invalid"),
+        ({"decision": ["deny"], "allowed": False}, "policy_admission_invalid"),
+        (
+            {"decision": {"verdict": "deny"}, "allowed": False},
+            "policy_admission_invalid",
+        ),
+        ({"decision": ["allow"], "allowed": True}, "policy_admission_invalid"),
+        ({"decision": 123, "allowed": False}, "policy_admission_invalid"),
     ],
 )
 def test_s1_osv_admission_requires_exact_allow_and_bool_true(
-    project, bad_decision, expected_diag
+    project, tmp_path, bad_decision, expected_diag
 ):
     report, _, fake = run(
         project,
@@ -1294,6 +1303,36 @@ def test_s1_osv_admission_requires_exact_allow_and_bool_true(
     assert report["status"] == "error"
     assert report["diagnostics"] == [expected_diag]
     assert fake.calls == []
+
+    # prepare_scanner_asset also raises SecurityError (never TypeError) on unhashable decision types.
+    fake_bin = tmp_path / "osv-fake"
+    raw_bin = b"fake-osv-bin"
+    fake_bin.write_bytes(raw_bin)
+    key = security._resolve_platform_key()
+    assert key is not None
+    with patch.dict(
+        security.SCANNER_ASSETS,
+        {key: (fake_bin.name, hashlib.sha256(raw_bin).hexdigest())},
+        clear=False,
+    ):
+        prep_calls: list[list[str]] = []
+        with pytest.raises(security.SecurityError) as prep_err:
+            security.prepare_scanner_asset(
+                scanner=fake_bin,
+                verify_version=True,
+                runner=lambda argv, cwd, timeout: (
+                    prep_calls.append(list(argv)),
+                    subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        f"osv-scanner version: {security.SCANNER_VERSION}\n",
+                        "",
+                    ),
+                )[1],
+                admission_fn=lambda tool, access, ver, **_kw: bad_decision,
+            )
+        assert prep_err.value.category == expected_diag
+        assert prep_calls == []
 
     # Valid allow + True executes normally.
     ok_report, _, ok_fake = run(
@@ -1423,3 +1462,269 @@ def test_s2_config_bytes_hash_matches_on_disk_toml_across_defaults_exceptions_an
         hashlib.sha256(captured_configs[-1]).hexdigest()
         == rep_zh["input_digests"]["native_exceptions_config_sha256"]
     )
+
+
+def test_s2_current_bundle_rejects_stripped_bindings_conflicting_manifest_and_unknown_rule_version(
+    project, tmp_path
+):
+    from engineering_ci.release import evidence as release_evidence
+
+    # Build two distinct PASSED scans with same package count (1) but different package identities.
+    other_proj = tmp_path / "other-proj"
+    other_proj.mkdir()
+    (other_proj / "pyproject.toml").write_text(
+        '[project]\nname="sample"\nversion="0.1.0"\n', encoding="utf-8"
+    )
+    (other_proj / "uv.lock").write_text(
+        LOCK.replace('name = "idna"', 'name = "otherfixture"').replace(
+            'version = "3.11"', 'version = "2.0.0"'
+        ),
+        encoding="utf-8",
+    )
+
+    class OtherFakeRunner(FakeRunner):
+        def __call__(self, args, cwd, timeout):
+            if "scan" in args:
+                out = Path(
+                    next(
+                        x.split("=", 1)[1]
+                        for x in args
+                        if x.startswith("--output-file=")
+                    )
+                )
+                lock_arg = next(
+                    x.split("=", 1)[1] for x in args if x.startswith("--lockfile=")
+                )
+                payload = {
+                    "results": [
+                        {
+                            "source": {"path": lock_arg, "type": "lockfile"},
+                            "packages": [
+                                {
+                                    "package": {
+                                        "ecosystem": "PyPI",
+                                        "name": "otherfixture",
+                                        "version": "2.0.0",
+                                    },
+                                    "vulnerabilities": [],
+                                }
+                            ],
+                        }
+                    ]
+                }
+                out.write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return super().__call__(args, cwd, timeout)
+
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        rep_idna, obs_idna = security.scan_and_observe(
+            project, mode="enforce", runner=FakeRunner(native(), code=0), now=NOW
+        )
+        _rep_other, obs_other = security.scan_and_observe(
+            other_proj, mode="enforce", runner=OtherFakeRunner(), now=NOW
+        )
+    assert obs_idna is not None and obs_other is not None
+
+    # 1. Keeping binding digests -> different package rejected.
+    with pytest.raises(security.SecurityError) as diff_err:
+        security.write_scan_bundle(
+            tmp_path / "diff-pkg", rep_idna, obs_other.sanitized_projection
+        )
+    assert diff_err.value.category == "bundle_projection_mismatch"
+
+    # 2. Stripping package_identities_sha256 & sanitized_projection_sha256 from current report
+    #    is rejected by writer, strict reader, AND Release!
+    stripped_report = json.loads(json.dumps(rep_idna))
+    stripped_report["scanner"].pop("package_identities_sha256", None)
+    stripped_report["scanner"].pop("sanitized_projection_sha256", None)
+    with pytest.raises(security.SecurityError) as strip_w_err:
+        security.write_scan_bundle(
+            tmp_path / "strip-w", stripped_report, obs_other.sanitized_projection
+        )
+    assert strip_w_err.value.category == "bundle_projection_binding_missing"
+
+    # Build full release evidence dir with valid idna bundle, then mutate security dir.
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        ev_dir, sec_dir, _ = _make_release_evidence_dir(tmp_path, project)
+
+    def _rewrite_bundle(rep_doc, proj_doc, manifest_override=None):
+        diag_doc = {
+            "categories": rep_doc["diagnostics"],
+            "integrity": rep_doc["integrity"],
+            "scanner": rep_doc["scanner"],
+            "timings": rep_doc["timings"],
+        }
+        files = {
+            "report.json": json.dumps(rep_doc, indent=2),
+            "summary.md": security.summary(rep_doc),
+            "diagnostics.json": json.dumps(diag_doc, indent=2),
+            "scanner.json": json.dumps(proj_doc, indent=2),
+        }
+        members = {}
+        for name, content in files.items():
+            raw = (content + "\n").replace("\n", os.linesep).encode("utf-8")
+            (sec_dir / name).write_bytes(raw)
+            members[name] = {
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "size": len(raw),
+            }
+        man = {
+            "schema_version": security.BUNDLE_MANIFEST_SCHEMA_VERSION,
+            "kind": security.BUNDLE_MANIFEST_KIND,
+            "invocation_id": "rel-osv-1",
+            "delivery_status": "complete",
+            "scanner_projection_kind": "sanitized_projection",
+            "scanner_projection_sha256": security._canonical_json_sha256(proj_doc),
+            "projection_rule_version": security.PROJECTION_RULE_VERSION,
+            "raw_scanner_sha256": rep_doc["scanner"].get("raw_output_sha256"),
+            "members": members,
+        }
+        if manifest_override:
+            man.update(manifest_override)
+        (sec_dir / "bundle-manifest.json").write_text(
+            json.dumps(man, indent=2) + "\n", encoding="utf-8"
+        )
+
+    # 2b. Stripped report + otherfixture projection on disk -> rejected by strict reader & Release.
+    _rewrite_bundle(stripped_report, obs_other.sanitized_projection)
+    with pytest.raises(security.SecurityError) as strip_r_err:
+        security.read_scan_bundle(
+            sec_dir, expected_lock_sha256=rep_idna["lock_sha256"], require_manifest=True
+        )
+    assert strip_r_err.value.category == "bundle_projection_binding_missing"
+    with pytest.raises(ValueError, match="bundle_projection_binding_missing"):
+        release_evidence.require_evidence(ev_dir, lock_sha256=rep_idna["lock_sha256"])
+
+    # 3. Conflicting manifest raw_scanner_sha256 (even without raw_native_bytes!) -> rejected.
+    _rewrite_bundle(
+        rep_idna,
+        obs_idna.sanitized_projection,
+        manifest_override={"raw_scanner_sha256": "0" * 64},
+    )
+    with pytest.raises(security.SecurityError) as raw_conflict_err:
+        security.read_scan_bundle(
+            sec_dir, expected_lock_sha256=rep_idna["lock_sha256"], require_manifest=True
+        )
+    assert raw_conflict_err.value.category == "bundle_raw_digest_mismatch"
+    with pytest.raises(ValueError, match="bundle_raw_digest_mismatch"):
+        release_evidence.require_evidence(ev_dir, lock_sha256=rep_idna["lock_sha256"])
+
+    # 4. Unknown projection_rule_version in manifest -> rejected by strict reader & Release.
+    for bad_ver in (99, True, "1"):
+        _rewrite_bundle(
+            rep_idna,
+            obs_idna.sanitized_projection,
+            manifest_override={"projection_rule_version": bad_ver},
+        )
+        with pytest.raises(security.SecurityError) as ver_err:
+            security.read_scan_bundle(
+                sec_dir,
+                expected_lock_sha256=rep_idna["lock_sha256"],
+                require_manifest=True,
+            )
+        assert ver_err.value.category == "bundle_projection_rule_unsupported"
+        with pytest.raises(ValueError, match="bundle_projection_rule_unsupported"):
+            release_evidence.require_evidence(
+                ev_dir, lock_sha256=rep_idna["lock_sha256"]
+            )
+
+    # 5. Explicit legacy_v1 4-file bundle without S2 digest fields remains valid when explicitly chosen.
+    legacy_dir = tmp_path / "legacy-v1-bundle"
+    legacy_report = json.loads(json.dumps(rep_idna))
+    for field_name in (
+        "groups",
+        "raw_output_sha256",
+        "package_identities_sha256",
+        "sanitized_projection_sha256",
+        "sanitized_projection_rule_version",
+    ):
+        legacy_report["scanner"].pop(field_name, None)
+    security.write_bundle(legacy_dir, legacy_report, obs_idna.sanitized_projection)
+    with pytest.raises(security.SecurityError) as cur_rej:
+        security.read_scan_bundle(legacy_dir)
+    assert cur_rej.value.category == "bundle_projection_binding_missing"
+    legacy_ok = security.read_scan_bundle(legacy_dir, bundle_format="legacy_v1")
+    assert legacy_ok.report["status"] == "passed"
+
+
+def test_s2_default_cache_path_uses_prepared_asset_and_blocks_post_prep_tamper(
+    project, tmp_path
+):
+    key = security._resolve_platform_key()
+    assert key is not None
+    asset_name = f"osv-cache-test-{os.getpid()}"
+    orig_bytes = b"pinned-cached-osv-2.6.0-binary"
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+    cache_dir = tmp_path / "osv-cache"
+    cache_dir.mkdir()
+    cached_bin = cache_dir / asset_name
+    cached_bin.write_bytes(orig_bytes)
+
+    with patch.dict(
+        security.SCANNER_ASSETS, {key: (asset_name, orig_sha)}, clear=False
+    ):
+        # 1. Normal cache: passes with matching artifact_sha256 and executable_sha256.
+        ok_fake = FakeRunner()
+        ok_rep, _ = security.scan(
+            project, mode="enforce", cache=cache_dir, runner=ok_fake, now=NOW
+        )
+        assert ok_rep["status"] == "passed"
+        assert ok_rep["scanner_binary_cache_hit"] is True
+        assert ok_rep["scanner"]["artifact_sha256"] == orig_sha
+        assert ok_rep["scanner"]["executable_sha256"] == orig_sha
+        assert len(ok_fake.calls) == 3
+
+        # 2. Mutating cached binary AFTER prepare_scanner_asset returns and BEFORE --version
+        #    blocks --version AND scan source (0 scanner launches).
+        real_prep = security.prepare_scanner_asset
+
+        def prep_then_mutate(**kwargs):
+            asset = real_prep(**kwargs)
+            Path(asset.executable_path).write_bytes(b"swapped-after-cache-prep")
+            return asset
+
+        cached_bin.write_bytes(orig_bytes)
+        tamper_fake = FakeRunner()
+        with patch.object(
+            security, "prepare_scanner_asset", side_effect=prep_then_mutate
+        ):
+            tamper_rep, _ = security.scan(
+                project, mode="enforce", cache=cache_dir, runner=tamper_fake, now=NOW
+            )
+        assert tamper_rep["status"] == "error"
+        assert tamper_rep["diagnostics"] == ["scanner_integrity_error"]
+        assert not any(
+            "--version" in call or "scan" in call for call in tamper_fake.calls
+        )
+
+        # 3. Mutating cached binary AFTER --version blocks scan source (0 scan launches).
+        cached_bin.write_bytes(orig_bytes)
+
+        class SwapAfterVer(FakeRunner):
+            def __call__(self, args, cwd, timeout):
+                res = super().__call__(args, cwd, timeout)
+                if "--version" in args:
+                    cached_bin.write_bytes(b"swapped-after-version")
+                return res
+
+        swap_ver_fake = SwapAfterVer()
+        swap_ver_rep, _ = security.scan(
+            project, mode="enforce", cache=cache_dir, runner=swap_ver_fake, now=NOW
+        )
+        assert swap_ver_rep["status"] == "error"
+        assert swap_ver_rep["diagnostics"] == ["scanner_integrity_error"]
+        assert not any("scan" in call for call in swap_ver_fake.calls)
+
+        # 4. Explicit PreparedScannerAsset mutated after prepare is blocked before --version.
+        cached_bin.write_bytes(orig_bytes)
+        prepared = security.prepare_scanner_asset(cache=cache_dir)
+        cached_bin.write_bytes(b"swapped-prepared-asset")
+        prep_asset_fake = FakeRunner()
+        prep_asset_rep, _ = security.scan(
+            project, mode="enforce", scanner=prepared, runner=prep_asset_fake, now=NOW
+        )
+        assert prep_asset_rep["status"] == "error"
+        assert prep_asset_rep["diagnostics"] == ["scanner_integrity_error"]
+        assert not any(
+            "--version" in call or "scan" in call for call in prep_asset_fake.calls
+        )

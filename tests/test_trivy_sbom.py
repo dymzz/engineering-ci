@@ -860,6 +860,13 @@ def test_trivy_s1_policy_admission_integration_allow_and_midflight_revoke(tmp_pa
         ({"decision": "allow", "allowed": 1}, "policy_admission_invalid"),
         ({"allowed": True}, "policy_admission_invalid"),
         ({"decision": "allow"}, "policy_admission_invalid"),
+        ({"decision": ["deny"], "allowed": False}, "policy_admission_invalid"),
+        (
+            {"decision": {"verdict": "deny"}, "allowed": False},
+            "policy_admission_invalid",
+        ),
+        ({"decision": ["allow"], "allowed": True}, "policy_admission_invalid"),
+        ({"decision": 123, "allowed": False}, "policy_admission_invalid"),
     ],
 )
 def test_s1_trivy_admission_requires_exact_allow_and_bool_true(
@@ -1526,6 +1533,180 @@ def test_s3_controlled_raw_artifact_delivery_and_failure_isolation(tmp_path):
     assert tamper_err.value.code == "trivy_raw_artifact_mismatch"
 
 
+def test_s3_raw_artifact_inside_target_does_not_trigger_false_target_changed(tmp_path):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    (root / "note.txt").write_text("clean\n", encoding="utf-8")
+
+    clean_rule_doc = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": trivy.TRIVY_VERSION},
+        "ArtifactType": "filesystem",
+        "Results": [],
+    }
+    clean_vuln_doc = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": trivy.TRIVY_VERSION},
+        "ArtifactType": "filesystem",
+        "Results": [],
+    }
+    runner = _FakeTrivyRunner(
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        vuln_doc=clean_vuln_doc,
+        rule_doc=clean_rule_doc,
+    )
+    in_target_raw = root / ".artifacts" / "trivy-raw"
+
+    # 1. Rule scan writing raw artifact inside target succeeds without false target drift.
+    bound_rule = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    r_rule = trivy.scan_native_rules(
+        bound_rule,
+        scanners=("secret",),
+        raw_artifact_dir=in_target_raw,
+        invocation_id="in-target-rule-1",
+        runner=runner,
+    )
+    assert r_rule.status == "passed" and r_rule.native_exit_code == 0
+    assert r_rule.raw_delivery is not None and r_rule.raw_delivery.status == "delivered"
+    assert r_rule.raw_delivery.manifest_path is not None
+    trivy.read_raw_report_artifact(
+        r_rule.raw_delivery.manifest_path, expected_receipt=r_rule.raw_delivery
+    )
+
+    # 2. Direct vulnerability evaluation writing raw artifact inside target succeeds.
+    bound_eval = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    r_eval = trivy.evaluate_vulnerabilities(
+        bound_eval,
+        raw_artifact_dir=in_target_raw,
+        invocation_id="in-target-eval-1",
+        runner=runner,
+    )
+    assert r_eval.status == "passed" and r_eval.native_exit_code == 0
+    assert r_eval.raw_delivery is not None and r_eval.raw_delivery.status == "delivered"
+    assert r_eval.raw_delivery.manifest_path is not None
+    trivy.read_raw_report_artifact(
+        r_eval.raw_delivery.manifest_path, expected_receipt=r_eval.raw_delivery
+    )
+
+    # 3. Genuine external target mutation during scan STILL fails with trivy_target_changed.
+    r_mut = _FakeTrivyRunner(
+        rule_doc=clean_rule_doc,
+        on_scan=lambda _argv, _cwd: (root / "note.txt").write_text(
+            "externally-mutated\n", encoding="utf-8"
+        ),
+    )
+    bound_mut = trivy.bind_scan_target(root, tool_asset=asset, runner=r_mut)
+    res_mut = trivy.scan_native_rules(
+        bound_mut,
+        scanners=("secret",),
+        raw_artifact_dir=in_target_raw,
+        invocation_id="in-target-mut-1",
+        runner=r_mut,
+    )
+    assert res_mut.status == "error" and res_mut.reason == "trivy_target_changed"
+
+
+def test_s3_raw_artifact_reader_strict_metadata_and_verification_reporting(tmp_path):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.txt").write_text("clean\n", encoding="utf-8")
+    runner = _FakeTrivyRunner(
+        rule_doc={
+            "SchemaVersion": 2,
+            "Trivy": {"Version": trivy.TRIVY_VERSION},
+            "ArtifactType": "filesystem",
+            "Results": [],
+        }
+    )
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    raw_dir = tmp_path / "raw-meta"
+    res = trivy.scan_native_rules(
+        bound,
+        scanners=("secret",),
+        raw_artifact_dir=raw_dir,
+        invocation_id="meta-rule-1",
+        runner=runner,
+    )
+    assert res.raw_delivery is not None and res.raw_delivery.status == "delivered"
+    assert res.raw_delivery.manifest_path is not None
+    assert res.raw_delivery.manifest_sha256 is not None
+    manifest_file = Path(res.raw_delivery.manifest_path)
+    orig_manifest_bytes = manifest_file.read_bytes()
+
+    # 1. Reading with expected_receipt verifies manifest digest and leaves zero unverified fields.
+    _, full_man = trivy.read_raw_report_artifact(
+        manifest_file, expected_receipt=res.raw_delivery
+    )
+    assert full_man["verification"]["manifest_digest_verified"] is True
+    assert full_man["verification"]["unverified_fields"] == []
+
+    # 2. Reading with only expected_invocation_id + expected_sha256 explicitly marks unverified metadata.
+    _, partial_man = trivy.read_raw_report_artifact(
+        manifest_file,
+        expected_invocation_id="meta-rule-1",
+        expected_sha256=res.report_sha256,
+    )
+    assert partial_man["verification"]["manifest_digest_verified"] is False
+    assert "target_sha256" in partial_man["verification"]["unverified_fields"]
+    assert "native_exit_code" in partial_man["verification"]["unverified_fields"]
+
+    # 3. Changing artifact_kind to vuln while keeping rule-report.raw.json -> rejected!
+    m_kind = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_kind["artifact_kind"] = "trivy_vuln_report_raw"
+    manifest_file.write_text(json.dumps(m_kind, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(trivy.TrivyError) as e_kind:
+        trivy.read_raw_report_artifact(
+            manifest_file,
+            expected_invocation_id="meta-rule-1",
+            expected_sha256=res.report_sha256,
+        )
+    assert e_kind.value.code == "trivy_raw_artifact_invalid"
+
+    # 4. Changing schema_version to boolean True -> rejected!
+    m_bool = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_bool["schema_version"] = True
+    manifest_file.write_text(json.dumps(m_bool, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(trivy.TrivyError) as e_bool:
+        trivy.read_raw_report_artifact(
+            manifest_file,
+            expected_invocation_id="meta-rule-1",
+            expected_sha256=res.report_sha256,
+        )
+    assert e_bool.value.code == "trivy_raw_artifact_invalid"
+
+    # 5. Changing target_sha256 or native_exit_code (0 -> 19) -> rejected by manifest digest AND expected fields!
+    for field, tampered_val, kw in (
+        (
+            "target_sha256",
+            "sha256:" + "f" * 64,
+            {"expected_target_sha256": bound.target.input_sha256},
+        ),
+        ("native_exit_code", 19, {"expected_native_exit_code": 0}),
+    ):
+        m_mod = json.loads(orig_manifest_bytes.decode("utf-8"))
+        m_mod[field] = tampered_val
+        manifest_file.write_text(json.dumps(m_mod, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(trivy.TrivyError) as e_man:
+            trivy.read_raw_report_artifact(
+                manifest_file, expected_receipt=res.raw_delivery
+            )
+        assert e_man.value.code == "trivy_raw_artifact_manifest_mismatch"
+        with pytest.raises(trivy.TrivyError) as e_exp:
+            trivy.read_raw_report_artifact(
+                manifest_file,
+                expected_invocation_id="meta-rule-1",
+                expected_sha256=res.report_sha256,
+                **kw,
+            )
+        assert e_exp.value.code == "trivy_raw_artifact_mismatch"
+
+    manifest_file.write_bytes(orig_manifest_bytes)
+
+
 @requires_trivy
 def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_path):
     assert BINARY is not None
@@ -1608,3 +1789,55 @@ def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_
         ev_drift = trivy.evaluate_vulnerabilities(bound, sbom=cdx)
         assert ev_drift.status == "error" and ev_drift.reason == "trivy_config_changed"
         assert ev_drift.evaluation_cache_key is None
+
+    # 3. Real Trivy 0.76.1 writing raw artifacts inside target directory succeeds for rule & direct eval.
+    clean_proj = tmp_path / "clean-in-target"
+    clean_proj.mkdir()
+    (clean_proj / "note.txt").write_text("hello\n", encoding="utf-8")
+    (clean_proj / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "clean-fixture",
+                "lockfileVersion": 3,
+                "packages": {"": {"name": "clean-fixture", "version": "1.0.0"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    in_target_dir = clean_proj / ".artifacts" / "raw"
+    b_clean_rule = trivy.bind_scan_target(clean_proj, scanners=("secret",), environ=env)
+    res_in_rule = trivy.scan_native_rules(
+        b_clean_rule,
+        scanners=("secret",),
+        raw_artifact_dir=in_target_dir,
+        invocation_id="real-in-target-rule",
+    )
+    assert res_in_rule.status == "passed" and res_in_rule.native_exit_code == 0
+    assert (
+        res_in_rule.raw_delivery is not None
+        and res_in_rule.raw_delivery.status == "delivered"
+        and res_in_rule.raw_delivery.manifest_path is not None
+    )
+    trivy.read_raw_report_artifact(
+        res_in_rule.raw_delivery.manifest_path,
+        expected_receipt=res_in_rule.raw_delivery,
+    )
+    b_clean_eval = trivy.bind_scan_target(
+        clean_proj, db_mode="offline_pinned", environ=env
+    )
+    if b_clean_eval.db.authority == "observed_local_db":
+        res_in_eval = trivy.evaluate_vulnerabilities(
+            b_clean_eval,
+            raw_artifact_dir=in_target_dir,
+            invocation_id="real-in-target-eval",
+        )
+        assert res_in_eval.status == "passed" and res_in_eval.native_exit_code == 0
+        assert (
+            res_in_eval.raw_delivery is not None
+            and res_in_eval.raw_delivery.status == "delivered"
+            and res_in_eval.raw_delivery.manifest_path is not None
+        )
+        trivy.read_raw_report_artifact(
+            res_in_eval.raw_delivery.manifest_path,
+            expected_receipt=res_in_eval.raw_delivery,
+        )

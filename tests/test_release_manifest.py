@@ -707,23 +707,31 @@ def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatc
     lock_sha = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
     from engineering_ci import dependency_security
 
-    sec_projection = {
-        "results": [
-            {
-                "source": {"path": "uv.lock", "type": "lockfile"},
-                "packages": [
-                    {
-                        "package": {
-                            "ecosystem": "PyPI",
-                            "name": "idna",
-                            "version": "3.11",
-                        },
-                        "vulnerabilities": [],
-                    }
-                ],
-            }
-        ]
-    }
+    sec_raw = json.dumps(
+        {
+            "results": [
+                {
+                    "source": {"path": "/tmp/uv.lock", "type": "lockfile"},
+                    "packages": [
+                        {
+                            "package": {
+                                "ecosystem": "PyPI",
+                                "name": "idna",
+                                "version": "3.11",
+                            },
+                            "vulnerabilities": [],
+                        }
+                    ],
+                }
+            ]
+        }
+    ).encode("utf-8")
+    sec_obs = dependency_security.parse_scanner_observation(
+        sec_raw,
+        {("idna", "3.11")},
+        0,
+        source_inputs={"/tmp/uv.lock": "pypi"},
+    )
     sec_report = {
         "schema_version": 1,
         "status": "passed",
@@ -743,18 +751,26 @@ def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatc
             "version": "2.6.0",
             "status": "complete",
             "exit_code": 0,
+            "raw_output_sha256": sec_obs.raw_sha256,
+            "sanitized_projection_sha256": sec_obs.sanitized_projection_sha256,
+            "package_identities_sha256": sec_obs.package_identities_sha256,
+            "sanitized_projection_rule_version": sec_obs.projection_rule_version,
+            "groups": [dict(g) for g in sec_obs.groups],
         },
-        "dependencies_scanned": 1,
-        "vulnerability_records": 0,
-        "vulnerabilities": [],
-        "omitted_findings": 0,
+        "dependencies_scanned": sec_obs.dependencies_scanned,
+        "vulnerability_records": sec_obs.vulnerability_records,
+        "vulnerabilities": list(sec_obs.vulnerabilities),
+        "omitted_findings": sec_obs.omitted_findings,
         "unsupported_dependencies": [],
         "exceptions": [],
         "diagnostics": [],
         "timings": {"total_seconds": 0.1},
     }
     dependency_security.write_scan_bundle(
-        tmp_path / "security", sec_report, sec_projection, invocation_id="rel-facts-1"
+        tmp_path / "security",
+        sec_report,
+        observation=sec_obs,
+        invocation_id="rel-facts-1",
     )
 
     security_reads = []

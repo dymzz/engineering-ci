@@ -83,8 +83,14 @@ _SANITIZED_SOURCE_LABELS = frozenset({"uv.lock", "approved-git-native-input"})
 _REQUIRED_BUNDLE_MEMBERS = frozenset(
     {"report.json", "summary.md", "diagnostics.json", "scanner.json"}
 )
+BundleFormat = Literal["current", "legacy_v1"]
+_BUNDLE_FORMATS = frozenset({"current", "legacy_v1"})
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
 
 
 class SecurityError(Exception):
@@ -263,9 +269,9 @@ def _validate_admission_decision(
     allowed = payload.get("allowed")
     reason = payload.get("reason")
     reason_str = reason if isinstance(reason, str) and reason.strip() else None
-    if verdict == "allow" and allowed is True:
+    if isinstance(verdict, str) and verdict == "allow" and allowed is True:
         return True, payload, None
-    if verdict in {"deny", "unknown"} and allowed is False:
+    if isinstance(verdict, str) and verdict in {"deny", "unknown"} and allowed is False:
         return False, payload, reason_str or "policy_admission_denied"
     invalid = {
         **payload,
@@ -486,6 +492,9 @@ def install_scanner(cache: Path | str) -> tuple[str, bool]:
     """Install one pinned official asset; a cached binary is verified again."""
     asset = prepare_scanner_asset(cache=cache)
     return asset.executable_path, asset.cache_hit
+
+
+_DEFAULT_INSTALL_SCANNER = install_scanner
 
 
 def exceptions_policy(
@@ -1556,18 +1565,33 @@ def scan_and_observe(
                 stage = time.perf_counter()
                 phase = "scanner_initialization"
                 if scanner is None:
-                    scanner_path, report["scanner_binary_cache_hit"] = install_scanner(
+                    cache_target = (
                         cache or project_path / ".cache/engineering-ci-security"
                     )
-                    scanner_exe_sha = None
-                    if Path(scanner_path).is_file():
-                        scanner_exe_sha = _hash_regular_file(Path(scanner_path))
-                    resolved_key = _resolve_platform_key()
-                    asset_sha = (
-                        SCANNER_ASSETS[resolved_key][1]
-                        if resolved_key is not None
-                        else None
-                    )
+                    if install_scanner is _DEFAULT_INSTALL_SCANNER:
+                        prepared_asset = prepare_scanner_asset(cache=cache_target)
+                        report["scanner_binary_cache_hit"] = prepared_asset.cache_hit
+                        scanner_path = prepared_asset.executable_path
+                        scanner_exe_sha = prepared_asset.executable_sha256
+                        asset_sha = prepared_asset.artifact_sha256
+                    else:
+                        scanner_path, report["scanner_binary_cache_hit"] = (
+                            install_scanner(cache_target)
+                        )
+                        resolved_key = _resolve_platform_key()
+                        asset_sha = (
+                            SCANNER_ASSETS[resolved_key][1]
+                            if resolved_key is not None
+                            else None
+                        )
+                        if Path(scanner_path).is_file():
+                            if asset_sha is None:
+                                raise SecurityError("scanner_platform_unsupported")
+                            scanner_exe_sha = _recheck_bound_scanner(
+                                Path(scanner_path), asset_sha
+                            )
+                        else:
+                            scanner_exe_sha = None
                 elif isinstance(scanner, PreparedScannerAsset):
                     resolved_key = _resolve_platform_key()
                     if resolved_key is None:
@@ -2017,7 +2041,9 @@ def _analyze_sanitized_projection(
 def _verify_report_projection_consistency(
     report: Mapping[str, Any],
     scanner_projection: Mapping[str, Any] | None,
-) -> Literal["sanitized_projection", "unavailable"]:
+    *,
+    require_complete_binding: bool = True,
+) -> tuple[Literal["sanitized_projection", "unavailable"], dict[str, Any] | None]:
     """Verify report and scanner projection belong to the same scan observation."""
     scanner_block = report.get("scanner")
     if not isinstance(scanner_block, Mapping):
@@ -2051,7 +2077,10 @@ def _verify_report_projection_consistency(
         if (not has_findings) != (scanner_block.get("exit_code") == 0):
             raise SecurityError("bundle_projection_mismatch")
         recorded_groups = scanner_block.get("groups")
-        if recorded_groups is not None and recorded_groups != analyzed["groups"]:
+        if recorded_groups is None:
+            if require_complete_binding:
+                raise SecurityError("bundle_projection_binding_missing")
+        elif recorded_groups != analyzed["groups"]:
             raise SecurityError("bundle_projection_mismatch")
         report_git_sources = report.get("git_sources", [])
         if not isinstance(report_git_sources, list):
@@ -2067,26 +2096,47 @@ def _verify_report_projection_consistency(
             expected_git_set.add((item["repository"], item["commit"]))
         if expected_git_set != analyzed["git_packages"]:
             raise SecurityError("bundle_projection_mismatch")
+        recorded_raw_sha = scanner_block.get("raw_output_sha256")
+        if recorded_raw_sha is None:
+            if require_complete_binding:
+                raise SecurityError("bundle_projection_binding_missing")
+        elif not _is_hex64(recorded_raw_sha):
+            raise SecurityError("bundle_report_invalid")
         recorded_pkg_sha = scanner_block.get("package_identities_sha256")
-        if (
-            recorded_pkg_sha is not None
-            and recorded_pkg_sha != analyzed["package_identities_sha256"]
+        if recorded_pkg_sha is None:
+            if require_complete_binding:
+                raise SecurityError("bundle_projection_binding_missing")
+        elif (
+            not _is_hex64(recorded_pkg_sha)
+            or recorded_pkg_sha != analyzed["package_identities_sha256"]
         ):
             raise SecurityError("bundle_projection_mismatch")
         recorded_proj_sha = scanner_block.get("sanitized_projection_sha256")
-        if (
-            recorded_proj_sha is not None
-            and recorded_proj_sha != analyzed["sanitized_projection_sha256"]
+        if recorded_proj_sha is None:
+            if require_complete_binding:
+                raise SecurityError("bundle_projection_binding_missing")
+        elif (
+            not _is_hex64(recorded_proj_sha)
+            or recorded_proj_sha != analyzed["sanitized_projection_sha256"]
         ):
             raise SecurityError("bundle_projection_mismatch")
-        return "sanitized_projection"
+        recorded_rule_ver = scanner_block.get("sanitized_projection_rule_version")
+        if recorded_rule_ver is None:
+            if require_complete_binding:
+                raise SecurityError("bundle_projection_binding_missing")
+        elif (
+            type(recorded_rule_ver) is not int
+            or recorded_rule_ver != PROJECTION_RULE_VERSION
+        ):
+            raise SecurityError("bundle_projection_rule_unsupported")
+        return "sanitized_projection", analyzed
 
     if scanner_projection is None:
-        return "unavailable"
+        return "unavailable", None
     if not isinstance(scanner_projection, Mapping):
         raise SecurityError("bundle_scanner_projection_invalid")
     if scanner_projection.get("available") is False:
-        return "unavailable"
+        return "unavailable", None
     raise SecurityError("bundle_projection_mismatch")
 
 
@@ -2098,12 +2148,17 @@ def write_scan_bundle(
     observation: ScannerObservation | None = None,
     invocation_id: str | None = None,
     write_manifest: bool = True,
+    bundle_format: BundleFormat = "current",
 ) -> ScanBundleReceipt:
     """Write invocation-bound OSV scan bundle members with exact SHA-256 manifest.
 
     Derives ``scanner.json`` from ``observation`` when provided and verifies
     report-to-projection consistency before committing any bundle member.
+    Current format requires complete group, package-identity, projection and
+    raw-output digest bindings for completed scans.
     """
+    if bundle_format not in _BUNDLE_FORMATS:
+        raise SecurityError("bundle_format_invalid")
     if observation is not None:
         if raw_result is not None and raw_result != observation.sanitized_projection:
             raise SecurityError("bundle_projection_mismatch")
@@ -2125,8 +2180,9 @@ def write_scan_bundle(
     else:
         effective_projection = raw_result
 
-    scanner_projection_kind = _verify_report_projection_consistency(
-        report, effective_projection
+    require_binding = bundle_format == "current"
+    scanner_projection_kind, analyzed = _verify_report_projection_consistency(
+        report, effective_projection, require_complete_binding=require_binding
     )
     scanner_payload: Mapping[str, Any] = (
         effective_projection
@@ -2179,6 +2235,9 @@ def write_scan_bundle(
             "delivery_status": "complete",
             "scanner_projection_kind": scanner_projection_kind,
             "scanner_projection_sha256": _canonical_json_sha256(scanner_payload),
+            "package_identities_sha256": (
+                analyzed["package_identities_sha256"] if analyzed is not None else None
+            ),
             "projection_rule_version": PROJECTION_RULE_VERSION,
             "raw_scanner_sha256": raw_scanner_sha,
             "members": members,
@@ -2210,7 +2269,9 @@ def write_bundle(
     raw_result: Mapping[str, Any] | None,
 ) -> None:
     """Backward-compatible 4-file OSV scan bundle writer."""
-    write_scan_bundle(output, report, raw_result, write_manifest=False)
+    write_scan_bundle(
+        output, report, raw_result, write_manifest=False, bundle_format="legacy_v1"
+    )
 
 
 def _read_bundle_member(path: Path, category: str) -> tuple[bytes, str]:
@@ -2235,6 +2296,7 @@ def read_scan_bundle(
     expected_pypi: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
     git_sources: Sequence[Mapping[str, str]] = (),
     require_manifest: bool = False,
+    bundle_format: BundleFormat = "current",
 ) -> VerifiedScanBundle:
     """Independently read and verify a delivered OSV scan bundle without rescanning.
 
@@ -2242,6 +2304,8 @@ def read_scan_bundle(
     source paths. Native coverage re-verification runs only when caller supplies
     authentic unmodified ``raw_native_bytes`` together with ``source_inputs``.
     """
+    if bundle_format not in _BUNDLE_FORMATS:
+        raise SecurityError("bundle_format_invalid")
     base = Path(directory)
     if not base.is_dir():
         raise SecurityError("bundle_directory_missing")
@@ -2270,6 +2334,12 @@ def read_scan_bundle(
             or set(parsed_manifest["members"]) != _REQUIRED_BUNDLE_MEMBERS
         ):
             raise SecurityError("bundle_manifest_invalid")
+        manifest_rule_ver = parsed_manifest.get("projection_rule_version")
+        if (
+            type(manifest_rule_ver) is not int
+            or manifest_rule_ver != PROJECTION_RULE_VERSION
+        ):
+            raise SecurityError("bundle_projection_rule_unsupported")
         for member_name in sorted(_REQUIRED_BUNDLE_MEMBERS):
             meta = parsed_manifest["members"][member_name]
             if (
@@ -2377,17 +2447,47 @@ def read_scan_bundle(
         ):
             raise SecurityError("bundle_report_inconsistent")
 
-    projection_kind = _verify_report_projection_consistency(report, scanner_projection)
+    require_complete_binding = (
+        bundle_format == "current" or require_manifest or manifest_doc is not None
+    )
+    projection_kind, analyzed = _verify_report_projection_consistency(
+        report,
+        scanner_projection,
+        require_complete_binding=require_complete_binding,
+    )
 
     if manifest_doc is not None:
         if manifest_doc.get("scanner_projection_kind") != projection_kind:
             raise SecurityError("bundle_manifest_invalid")
+        actual_proj_sha = _canonical_json_sha256(scanner_projection)
         manifest_proj_sha = manifest_doc.get("scanner_projection_sha256")
-        if (
-            manifest_proj_sha is not None
-            and manifest_proj_sha != _canonical_json_sha256(scanner_projection)
-        ):
+        if not _is_hex64(manifest_proj_sha) or manifest_proj_sha != actual_proj_sha:
             raise SecurityError("bundle_projection_mismatch")
+        if scanner_block.get("status") == "complete":
+            assert analyzed is not None
+            manifest_raw_sha = manifest_doc.get("raw_scanner_sha256")
+            if not _is_hex64(manifest_raw_sha) or manifest_raw_sha != scanner_block.get(
+                "raw_output_sha256"
+            ):
+                raise SecurityError("bundle_raw_digest_mismatch")
+            if manifest_proj_sha != scanner_block.get("sanitized_projection_sha256"):
+                raise SecurityError("bundle_projection_mismatch")
+            manifest_pkg_sha = manifest_doc.get("package_identities_sha256")
+            if manifest_pkg_sha is not None and (
+                not _is_hex64(manifest_pkg_sha)
+                or manifest_pkg_sha != analyzed["package_identities_sha256"]
+                or manifest_pkg_sha != scanner_block.get("package_identities_sha256")
+            ):
+                raise SecurityError("bundle_projection_mismatch")
+            if manifest_doc["projection_rule_version"] != scanner_block.get(
+                "sanitized_projection_rule_version"
+            ):
+                raise SecurityError("bundle_projection_rule_unsupported")
+        else:
+            if manifest_doc.get("raw_scanner_sha256") is not None:
+                raise SecurityError("bundle_raw_digest_mismatch")
+            if manifest_doc.get("package_identities_sha256") is not None:
+                raise SecurityError("bundle_projection_mismatch")
 
     raw_obs: ScannerObservation | None = None
     raw_verified = False
