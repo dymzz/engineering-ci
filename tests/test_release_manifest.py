@@ -740,6 +740,7 @@ def test_facts_single_read_and_stdlib_only_workflow_actions(tmp_path, monkeypatc
         "scope_note": "Potential lockfile findings across environments.",
         "database_mode": "online",
         "lock_sha256": lock_sha,
+        "input_digests": {"lock_sha256": lock_sha},
         "gate": dependency_security.derive_gate_decision("passed", "enforce"),
         "integrity": {
             "status": "passed",

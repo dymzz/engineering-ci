@@ -811,11 +811,18 @@ def test_s2_write_and_read_scan_bundle_verifies_members_and_separates_raw_projec
     assert verified_raw.raw_observation is not None
     assert verified_raw.raw_observation.dependencies_scanned == 1
 
-    # Forging gate exit_code=0 on enforce+failed report is rejected by shared reducer.
+    # Forging gate exit_code=0 on enforce+failed report is rejected at write AND read.
     bad_dir = tmp_path / "bundle-forged"
     forged_report = json.loads(json.dumps(report))
     forged_report["gate"]["exit_code"] = 0
-    security.write_scan_bundle(bad_dir, forged_report, sanitized)
+    with pytest.raises(security.SecurityError) as write_gate_err:
+        security.write_scan_bundle(bad_dir, forged_report, sanitized)
+    assert write_gate_err.value.category == "bundle_gate_inconsistent"
+    # Tampering report.json on disk after a valid write is also rejected on read.
+    security.write_scan_bundle(bad_dir, report, sanitized, write_manifest=False)
+    (bad_dir / "report.json").write_text(
+        json.dumps(forged_report, indent=2) + "\n", encoding="utf-8"
+    )
     with pytest.raises(security.SecurityError) as gate_err:
         security.read_scan_bundle(bad_dir)
     assert gate_err.value.category == "bundle_gate_inconsistent"
@@ -839,11 +846,17 @@ def test_s2_no_third_party_deps_bundle_roundtrip_and_forged_not_applicable_rejec
     assert verified.scanner_projection_kind == "unavailable"
     assert verified.limitations == ("scanner_output_unavailable",)
 
-    # Forging not_applicable with nonzero dependencies is rejected.
+    # Forging not_applicable with nonzero dependencies is rejected at write AND read.
     forged = json.loads(json.dumps(rep))
     forged["dependencies_scanned"] = 3
     bad = tmp_path / "forged-na"
-    security.write_scan_bundle(bad, forged, san)
+    with pytest.raises(security.SecurityError) as write_na_err:
+        security.write_scan_bundle(bad, forged, san)
+    assert write_na_err.value.category == "bundle_report_inconsistent"
+    security.write_scan_bundle(bad, rep, san, write_manifest=False)
+    (bad / "report.json").write_text(
+        json.dumps(forged, indent=2) + "\n", encoding="utf-8"
+    )
     with pytest.raises(security.SecurityError) as na_err:
         security.read_scan_bundle(bad)
     assert na_err.value.category == "bundle_report_inconsistent"
@@ -1728,3 +1741,488 @@ def test_s2_default_cache_path_uses_prepared_asset_and_blocks_post_prep_tamper(
         assert not any(
             "--version" in call or "scan" in call for call in prep_asset_fake.calls
         )
+
+
+def _write_tampered_bundle_with_valid_manifest(
+    sec_dir: Path,
+    rep_doc: dict,
+    proj_doc: dict,
+    *,
+    projection_kind: str = "sanitized_projection",
+    package_identities_sha256: str | None = None,
+    manifest_override: dict | None = None,
+) -> None:
+    sec_dir.mkdir(parents=True, exist_ok=True)
+    diag_doc = {
+        "categories": rep_doc["diagnostics"],
+        "integrity": rep_doc["integrity"],
+        "scanner": rep_doc["scanner"],
+        "timings": rep_doc["timings"],
+    }
+    files = {
+        "report.json": json.dumps(rep_doc, indent=2),
+        "summary.md": security.summary(rep_doc),
+        "diagnostics.json": json.dumps(diag_doc, indent=2),
+        "scanner.json": json.dumps(proj_doc, indent=2),
+    }
+    members = {}
+    for name, content in files.items():
+        raw = (content + "\n").replace("\n", os.linesep).encode("utf-8")
+        (sec_dir / name).write_bytes(raw)
+        members[name] = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size": len(raw),
+        }
+    man = {
+        "schema_version": security.BUNDLE_MANIFEST_SCHEMA_VERSION,
+        "kind": security.BUNDLE_MANIFEST_KIND,
+        "invocation_id": "rel-osv-tamper",
+        "delivery_status": "complete",
+        "scanner_projection_kind": projection_kind,
+        "scanner_projection_sha256": security._canonical_json_sha256(proj_doc),
+        "package_identities_sha256": package_identities_sha256,
+        "projection_rule_version": security.PROJECTION_RULE_VERSION,
+        "raw_scanner_sha256": rep_doc["scanner"].get("raw_output_sha256"),
+        "members": members,
+    }
+    if manifest_override:
+        man.update(manifest_override)
+    (sec_dir / "bundle-manifest.json").write_text(
+        json.dumps(man, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def test_s2_release_lock_rejects_top_vs_internal_input_lock_conflict(tmp_path):
+    from engineering_ci.release import evidence as release_evidence
+
+    proj_a = tmp_path / "proj-a"
+    proj_a.mkdir()
+    (proj_a / "pyproject.toml").write_text(
+        '[project]\nname = "a"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (proj_a / "uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "idna"\nversion = "3.11"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    proj_b = tmp_path / "proj-b"
+    proj_b.mkdir()
+    (proj_b / "pyproject.toml").write_text(
+        '[project]\nname = "b"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (proj_b / "uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "otherfixture"\nversion = "1.0.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    proj_editable = tmp_path / "proj-editable"
+    proj_editable.mkdir()
+    (proj_editable / "pyproject.toml").write_text(
+        '[project]\nname = "ed"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (proj_editable / "uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "ed"\nversion = "0.1.0"\n'
+        'source = { editable = "." }\n'
+        '[[package]]\nname = "idna"\nversion = "3.11"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    def _clean_native(pkg_name: str, pkg_ver: str) -> dict:
+        return {
+            "results": [
+                {
+                    "source": {"path": "uv.lock", "type": "lockfile"},
+                    "packages": [
+                        {
+                            "package": {
+                                "ecosystem": "PyPI",
+                                "name": pkg_name,
+                                "version": pkg_ver,
+                            },
+                            "vulnerabilities": [],
+                        }
+                    ],
+                }
+            ]
+        }
+
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        ev_a, sec_a, rep_a = _make_release_evidence_dir(
+            tmp_path / "ev-a",
+            proj_a,
+            fake=FakeRunner(_clean_native("idna", "3.11"), code=0),
+        )
+        ev_b, sec_b, _ = _make_release_evidence_dir(
+            tmp_path / "ev-b",
+            proj_b,
+            fake=FakeRunner(_clean_native("otherfixture", "1.0.0"), code=0),
+        )
+        rep_b, obs_b = security.scan_and_observe(
+            proj_b,
+            mode="enforce",
+            runner=FakeRunner(_clean_native("otherfixture", "1.0.0"), code=0),
+            now=NOW,
+        )
+        assert obs_b is not None
+        security.write_scan_bundle(
+            sec_b, rep_b, observation=obs_b, invocation_id="rel-osv-b"
+        )
+        ev_e, sec_e, rep_e = _make_release_evidence_dir(
+            tmp_path / "ev-e",
+            proj_editable,
+            fake=FakeRunner(_clean_native("idna", "3.11"), code=0),
+        )
+
+    # 1. Same-project positive cases pass strict reader & Release (including editable root
+    #    where scanner_lock_sha256 intentionally differs from lock_sha256).
+    assert (
+        rep_e["input_digests"]["scanner_lock_sha256"]
+        != rep_e["input_digests"]["lock_sha256"]
+    )
+    for ev_dir, sec_dir, proj_dir, rep_doc in (
+        (ev_a, sec_a, proj_a, rep_a),
+        (ev_b, sec_b, proj_b, rep_b),
+        (ev_e, sec_e, proj_editable, rep_e),
+    ):
+        v = security.read_scan_bundle(
+            sec_dir, expected_lock_sha256=rep_doc["lock_sha256"], require_manifest=True
+        )
+        assert v.report["status"] == "passed"
+        rel = release_evidence.require_evidence(ev_dir, root=proj_dir)
+        assert rel.security_report["status"] == "passed"
+
+    # 2. Unmodified B bundle against A fails both strict reader and Release.
+    with pytest.raises(security.SecurityError) as cross_err:
+        security.read_scan_bundle(
+            sec_b, expected_lock_sha256=rep_a["lock_sha256"], require_manifest=True
+        )
+    assert cross_err.value.category == "bundle_lock_digest_mismatch"
+    with pytest.raises(ValueError, match="bundle_lock_digest_mismatch"):
+        release_evidence.require_evidence(ev_b, root=proj_a)
+
+    # 3. Rewriting ONLY B's top-level lock_sha256 to A while keeping B's input_digests.lock_sha256,
+    #    observation & projection MUST be rejected at write, strict read, AND Release!
+    forged_b = json.loads(json.dumps(rep_b))
+    forged_b["lock_sha256"] = rep_a["lock_sha256"]
+    assert forged_b["input_digests"]["lock_sha256"] == rep_b["lock_sha256"]
+    with pytest.raises(security.SecurityError) as w_err:
+        security.write_scan_bundle(
+            tmp_path / "forged-write", forged_b, observation=obs_b
+        )
+    assert w_err.value.category == "bundle_lock_digest_mismatch"
+
+    _write_tampered_bundle_with_valid_manifest(
+        sec_b,
+        forged_b,
+        obs_b.sanitized_projection,
+        package_identities_sha256=obs_b.package_identities_sha256,
+    )
+    with pytest.raises(security.SecurityError) as r_err:
+        security.read_scan_bundle(
+            sec_b, expected_lock_sha256=rep_a["lock_sha256"], require_manifest=True
+        )
+    assert r_err.value.category == "bundle_lock_digest_mismatch"
+    with pytest.raises(ValueError, match="bundle_lock_digest_mismatch"):
+        release_evidence.require_evidence(ev_b, root=proj_a)
+
+    # 4. Stripping input_digests in current format is also rejected at write, read, AND Release.
+    no_inner = json.loads(json.dumps(rep_a))
+    no_inner.pop("input_digests")
+    with pytest.raises(security.SecurityError) as w_no_inner:
+        security.write_scan_bundle(
+            tmp_path / "no-inner-write", no_inner, obs_b.sanitized_projection
+        )
+    assert w_no_inner.value.category == "bundle_lock_digest_mismatch"
+    _write_tampered_bundle_with_valid_manifest(
+        sec_b,
+        no_inner,
+        json.loads((sec_a / "scanner.json").read_text(encoding="utf-8")),
+        package_identities_sha256=rep_a["scanner"]["package_identities_sha256"],
+    )
+    with pytest.raises(security.SecurityError) as r_no_inner:
+        security.read_scan_bundle(
+            sec_b, expected_lock_sha256=rep_a["lock_sha256"], require_manifest=True
+        )
+    assert r_no_inner.value.category == "bundle_lock_digest_mismatch"
+    with pytest.raises(ValueError, match="bundle_lock_digest_mismatch"):
+        release_evidence.require_evidence(ev_b, root=proj_a)
+
+
+def test_s2_native_exit_rejects_integrity_and_scanner_exit_conflicts_and_non_int_types(
+    project, tmp_path
+):
+    from engineering_ci.release import evidence as release_evidence
+
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        ev_dir, sec_dir, _ = _make_release_evidence_dir(tmp_path / "ev-ok", project)
+        rep_ok, obs_ok = security.scan_and_observe(
+            project, mode="enforce", runner=FakeRunner(native(), code=0), now=NOW
+        )
+        assert obs_ok is not None
+        security.write_scan_bundle(
+            sec_dir, rep_ok, observation=obs_ok, invocation_id="rel-osv-ok"
+        )
+
+    def _mutate(fn):
+        copy = json.loads(json.dumps(rep_ok))
+        fn(copy)
+        return copy
+
+    counterexamples = [
+        (
+            "integrity-exit-1",
+            _mutate(lambda r: r["integrity"].__setitem__("exit_code", 1)),
+        ),
+        ("integrity-exit-deleted", _mutate(lambda r: r["integrity"].pop("exit_code"))),
+        (
+            "integrity-exit-none",
+            _mutate(lambda r: r["integrity"].__setitem__("exit_code", None)),
+        ),
+        (
+            "integrity-exit-false",
+            _mutate(lambda r: r["integrity"].__setitem__("exit_code", False)),
+        ),
+        (
+            "integrity-exit-float",
+            _mutate(lambda r: r["integrity"].__setitem__("exit_code", 0.0)),
+        ),
+        (
+            "scanner-exit-false",
+            _mutate(lambda r: r["scanner"].__setitem__("exit_code", False)),
+        ),
+        (
+            "scanner-exit-float",
+            _mutate(lambda r: r["scanner"].__setitem__("exit_code", 0.0)),
+        ),
+        (
+            "scanner-exit-1-no-findings",
+            _mutate(lambda r: r["scanner"].__setitem__("exit_code", 1)),
+        ),
+        (
+            "gate-exit-false",
+            _mutate(lambda r: r["gate"].__setitem__("exit_code", False)),
+        ),
+        ("gate-exit-float", _mutate(lambda r: r["gate"].__setitem__("exit_code", 0.0))),
+        ("gate-passed-int", _mutate(lambda r: r["gate"].__setitem__("passed", 1))),
+        (
+            "gate-blocking-int",
+            _mutate(lambda r: r["gate"].__setitem__("blocking", 1)),
+        ),
+        (
+            "deps-scanned-bool",
+            _mutate(lambda r: r.__setitem__("dependencies_scanned", True)),
+        ),
+        (
+            "deps-scanned-float",
+            _mutate(lambda r: r.__setitem__("dependencies_scanned", 1.0)),
+        ),
+    ]
+
+    for label, bad_rep in counterexamples:
+        with pytest.raises(security.SecurityError):
+            security.write_scan_bundle(
+                tmp_path / f"w-obs-{label}", bad_rep, observation=obs_ok
+            )
+        with pytest.raises(security.SecurityError):
+            security.write_scan_bundle(
+                tmp_path / f"w-raw-{label}", bad_rep, obs_ok.sanitized_projection
+            )
+        _write_tampered_bundle_with_valid_manifest(
+            sec_dir,
+            bad_rep,
+            obs_ok.sanitized_projection,
+            package_identities_sha256=obs_ok.package_identities_sha256,
+        )
+        with pytest.raises(security.SecurityError):
+            security.read_scan_bundle(
+                sec_dir,
+                expected_lock_sha256=rep_ok["lock_sha256"],
+                require_manifest=True,
+            )
+        with pytest.raises(ValueError):
+            release_evidence.require_evidence(ev_dir, root=project)
+
+    # Normal failed scan (exit_code=1, findings > 0) works in enforce & report,
+    # while bool/float scanner exit_code (True / 1.0) is rejected.
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        for mode in ("enforce", "report"):
+            rep_fail, obs_fail = security.scan_and_observe(
+                project,
+                mode=mode,
+                runner=FakeRunner(native("GHSA-1234-5678-9012"), code=1),
+                now=NOW,
+            )
+            assert obs_fail is not None
+            out_fail = tmp_path / f"fail-{mode}"
+            security.write_scan_bundle(out_fail, rep_fail, observation=obs_fail)
+            v_fail = security.read_scan_bundle(
+                out_fail,
+                expected_lock_sha256=rep_fail["lock_sha256"],
+                require_manifest=True,
+            )
+            assert v_fail.report["status"] == "failed"
+            assert v_fail.report["scanner"]["exit_code"] == 1
+            assert v_fail.report["gate"] == security.derive_gate_decision(
+                "failed", mode
+            )
+
+            for bad_exit in (True, 1.0):
+                bad_fail = json.loads(json.dumps(rep_fail))
+                bad_fail["scanner"]["exit_code"] = bad_exit
+                with pytest.raises(security.SecurityError):
+                    security.write_scan_bundle(
+                        tmp_path / f"fail-bad-{mode}-{type(bad_exit).__name__}",
+                        bad_fail,
+                        observation=obs_fail,
+                    )
+
+    # Mode "off" (unexecuted integrity & scanner) remains valid.
+    rep_off, obs_off = security.scan_and_observe(project, mode="off", now=NOW)
+    assert obs_off is None
+    out_off = tmp_path / "off-bundle"
+    security.write_scan_bundle(out_off, rep_off, None)
+    v_off = security.read_scan_bundle(out_off, require_manifest=True)
+    assert v_off.report["status"] == "not_applicable"
+    assert v_off.report["integrity"]["exit_code"] is None
+    assert v_off.report["scanner"]["exit_code"] is None
+
+
+@pytest.mark.parametrize("scan_exit", [0, 1])
+@pytest.mark.parametrize("mode", ["report", "enforce"])
+def test_s2_late_failure_bundle_roundtrip_and_raw_conflict_rejection(
+    project, tmp_path, scan_exit, mode
+):
+    captured_raw: list[bytes] = []
+    captured_inputs: list[dict[str, str]] = []
+    payload = native("GHSA-1234-5678-9012") if scan_exit == 1 else native()
+
+    class MutateAfterScanRunner(FakeRunner):
+        def __call__(self, args, cwd, timeout):
+            res = super().__call__(args, cwd, timeout)
+            if "scan" in args:
+                out_file = Path(
+                    next(
+                        x.split("=", 1)[1]
+                        for x in args
+                        if x.startswith("--output-file=")
+                    )
+                )
+                captured_raw.append(out_file.read_bytes())
+                lock_arg = next(
+                    x.split("=", 1)[1] for x in args if x.startswith("--lockfile=")
+                )
+                captured_inputs.append({lock_arg: "pypi"})
+                # Mutate pyproject.toml after valid scanner output is produced.
+                (project / "pyproject.toml").write_text(
+                    '[project]\nname = "mutated"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+            return res
+
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        rep, obs = security.scan_and_observe(
+            project,
+            mode=mode,
+            runner=MutateAfterScanRunner(payload, code=scan_exit),
+            now=NOW,
+        )
+    assert obs is None
+    assert rep["status"] == "error"
+    assert rep["diagnostics"] == ["project_changed_during_scan"]
+    assert rep["scanner"]["status"] == "error"
+    assert rep["scanner"]["exit_code"] == scan_exit
+    assert rep["scanner"]["native_output_status"] == "post_check_failed"
+    assert (
+        rep["scanner"]["raw_output_sha256"]
+        == hashlib.sha256(captured_raw[0]).hexdigest()
+    )
+    for removed_key in (
+        "groups",
+        "sanitized_projection_sha256",
+        "package_identities_sha256",
+        "sanitized_projection_rule_version",
+    ):
+        assert removed_key not in rep["scanner"]
+    assert rep["gate"] == security.derive_gate_decision("error", mode)
+
+    out_dir = tmp_path / f"late-{scan_exit}-{mode}"
+    receipt = security.write_scan_bundle(out_dir, rep, None, invocation_id="inv-late-1")
+    assert receipt.delivery_status == "complete"
+    assert receipt.scanner_projection_kind == "unavailable"
+    assert receipt.raw_scanner_sha256 == rep["scanner"]["raw_output_sha256"]
+
+    # Strict read-back succeeds without modifying any member and preserves attribution.
+    verified = security.read_scan_bundle(
+        out_dir, expected_lock_sha256=rep["lock_sha256"], require_manifest=True
+    )
+    assert verified.report["status"] == "error"
+    assert verified.report["diagnostics"] == ["project_changed_during_scan"]
+    assert verified.report["scanner"]["exit_code"] == scan_exit
+    assert verified.report["scanner"]["native_output_status"] == "post_check_failed"
+    assert verified.report["gate"] == rep["gate"]
+    assert verified.scanner_projection_kind == "unavailable"
+    assert verified.limitations == ("scanner_output_unavailable", "post_check_failed")
+
+    # Raw native verification against authentic captured bytes also succeeds.
+    verified_raw = security.read_scan_bundle(
+        out_dir,
+        expected_lock_sha256=rep["lock_sha256"],
+        raw_native_bytes=captured_raw[0],
+        source_inputs=captured_inputs[0],
+        expected_pypi={("idna", "3.11")},
+        require_manifest=True,
+    )
+    assert verified_raw.raw_native_verified is True
+    assert verified_raw.limitations == ("post_check_failed",)
+
+    # Tampering manifest raw_scanner_sha256 on the late-failure bundle is STILL rejected.
+    manifest_file = out_dir / "bundle-manifest.json"
+    orig_man = manifest_file.read_bytes()
+    for bad_raw in ("0" * 64, None):
+        tampered_man = json.loads(orig_man.decode("utf-8"))
+        tampered_man["raw_scanner_sha256"] = bad_raw
+        manifest_file.write_text(
+            json.dumps(tampered_man, indent=2) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(security.SecurityError) as raw_err:
+            security.read_scan_bundle(
+                out_dir, expected_lock_sha256=rep["lock_sha256"], require_manifest=True
+            )
+        assert raw_err.value.category == "bundle_raw_digest_mismatch"
+    manifest_file.write_bytes(orig_man)
+
+    # Genuine scanner service error (exit 129, no native output) still roundtrips cleanly
+    # and rejects any non-None manifest raw_scanner_sha256.
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "sample"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        rep_svc, obs_svc = security.scan_and_observe(
+            project,
+            mode=mode,
+            runner=FakeRunner(None, code=129),
+            now=NOW,
+        )
+    assert obs_svc is None
+    assert rep_svc["status"] == "error"
+    assert rep_svc["scanner"].get("native_output_status") is None
+    assert rep_svc["scanner"].get("raw_output_sha256") is None
+    svc_dir = tmp_path / f"svc-err-{scan_exit}-{mode}"
+    security.write_scan_bundle(svc_dir, rep_svc, None, invocation_id="inv-svc-1")
+    v_svc = security.read_scan_bundle(
+        svc_dir, expected_lock_sha256=rep_svc["lock_sha256"], require_manifest=True
+    )
+    assert v_svc.report["status"] == "error"
+    assert v_svc.limitations == ("scanner_output_unavailable",)
+    svc_man_file = svc_dir / "bundle-manifest.json"
+    svc_man = json.loads(svc_man_file.read_text(encoding="utf-8"))
+    svc_man["raw_scanner_sha256"] = "a" * 64
+    svc_man_file.write_text(json.dumps(svc_man, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(security.SecurityError) as svc_raw_err:
+        security.read_scan_bundle(
+            svc_dir, expected_lock_sha256=rep_svc["lock_sha256"], require_manifest=True
+        )
+    assert svc_raw_err.value.category == "bundle_raw_digest_mismatch"

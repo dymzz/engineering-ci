@@ -1706,6 +1706,178 @@ def test_s3_raw_artifact_reader_strict_metadata_and_verification_reporting(tmp_p
 
     manifest_file.write_bytes(orig_manifest_bytes)
 
+    # 6. Rule manifest claiming non-rule scanner ("vuln") is rejected.
+    m_vuln_scan = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_vuln_scan["scanners"] = ["vuln"]
+    manifest_file.write_text(json.dumps(m_vuln_scan, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(trivy.TrivyError) as e_rscan:
+        trivy.read_raw_report_artifact(
+            manifest_file,
+            expected_invocation_id="meta-rule-1",
+            expected_sha256=res.report_sha256,
+        )
+    assert e_rscan.value.code == "trivy_raw_artifact_invalid"
+    manifest_file.write_bytes(orig_manifest_bytes)
+
+
+def test_s3_vuln_raw_artifact_strict_source_and_format_validation(tmp_path):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+
+    runner_inv = _FakeTrivyRunner(
+        inventory_doc=_sample_inventory_doc(),
+        sbom_cdx_doc=_sample_cdx_doc(),
+        sbom_spdx_doc=_sample_spdx_doc(),
+    )
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=runner_inv)
+    inv = trivy.observe_inventory(bound, runner=runner_inv)
+    cdx = trivy.convert_sbom(inv, sbom_format="cyclonedx", runner=runner_inv)
+    spdx = trivy.convert_sbom(inv, sbom_format="spdx-json", runner=runner_inv)
+
+    raw_dir = tmp_path / "vuln-raw-meta"
+    ev_target = trivy.evaluate_vulnerabilities(
+        bound,
+        raw_artifact_dir=raw_dir,
+        invocation_id="vuln-meta-target",
+        runner=_FakeTrivyRunner(
+            vuln_doc=_sample_vuln_doc("filesystem", "CVE-2021-23337")
+        ),
+    )
+    ev_cdx = trivy.evaluate_vulnerabilities(
+        bound,
+        sbom=cdx,
+        raw_artifact_dir=raw_dir,
+        invocation_id="vuln-meta-cdx",
+        runner=_FakeTrivyRunner(
+            vuln_doc=_sample_vuln_doc("cyclonedx", "CVE-2021-23337")
+        ),
+    )
+    ev_spdx = trivy.evaluate_vulnerabilities(
+        bound,
+        sbom=spdx,
+        raw_artifact_dir=raw_dir,
+        invocation_id="vuln-meta-spdx",
+        runner=_FakeTrivyRunner(vuln_doc=_sample_vuln_doc("spdx", "CVE-2021-23337")),
+    )
+
+    # 1. Valid direct-target, CycloneDX SBOM, and SPDX-JSON SBOM artifacts pass BOTH
+    #    full expected_receipt verification and partial invocation+sha256 verification.
+    for ev_res, inv_id in (
+        (ev_target, "vuln-meta-target"),
+        (ev_cdx, "vuln-meta-cdx"),
+        (ev_spdx, "vuln-meta-spdx"),
+    ):
+        assert ev_res.raw_delivery is not None
+        assert ev_res.raw_delivery.status == "delivered"
+        assert ev_res.raw_delivery.manifest_path is not None
+        _, full_m = trivy.read_raw_report_artifact(
+            ev_res.raw_delivery.manifest_path, expected_receipt=ev_res.raw_delivery
+        )
+        assert full_m["verification"]["manifest_digest_verified"] is True
+        assert full_m["verification"]["unverified_fields"] == []
+
+        _, partial_m = trivy.read_raw_report_artifact(
+            ev_res.raw_delivery.manifest_path,
+            expected_invocation_id=inv_id,
+            expected_sha256=ev_res.report_sha256,
+        )
+        assert partial_m["verification"]["manifest_digest_verified"] is False
+        assert "target_sha256" in partial_m["verification"]["unverified_fields"]
+        assert "native_exit_code" in partial_m["verification"]["unverified_fields"]
+
+    # 2. Non-string evaluation_source / source_format (list/dict/int/None) raise domain
+    #    TrivyError("trivy_raw_artifact_invalid") — NEVER TypeError — on both target & SBOM.
+    for ev_res, inv_id in (
+        (ev_target, "vuln-meta-target"),
+        (ev_cdx, "vuln-meta-cdx"),
+    ):
+        assert ev_res.raw_delivery is not None
+        assert ev_res.raw_delivery.manifest_path is not None
+        man_path = Path(ev_res.raw_delivery.manifest_path)
+        orig_bytes = man_path.read_bytes()
+        for field_name, bad_vals in (
+            ("evaluation_source", [["target"], {"kind": "sbom"}, 123, None]),
+            ("source_format", [["filesystem"], {"fmt": "cyclonedx"}, 123, None]),
+        ):
+            for bad_val in bad_vals:
+                mod = json.loads(orig_bytes.decode("utf-8"))
+                mod[field_name] = bad_val
+                man_path.write_text(json.dumps(mod, indent=2) + "\n", encoding="utf-8")
+                with pytest.raises(trivy.TrivyError) as e_part:
+                    trivy.read_raw_report_artifact(
+                        man_path,
+                        expected_invocation_id=inv_id,
+                        expected_sha256=ev_res.report_sha256,
+                    )
+                assert e_part.value.code == "trivy_raw_artifact_invalid"
+                with pytest.raises(trivy.TrivyError) as e_rec:
+                    trivy.read_raw_report_artifact(
+                        man_path, expected_receipt=ev_res.raw_delivery
+                    )
+                assert e_rec.value.code == "trivy_raw_artifact_manifest_mismatch"
+        man_path.write_bytes(orig_bytes)
+
+    # 3. Direct target manifest rejects cyclonedx, spdx-json, unknown format, image mismatch,
+    #    and mismatched source_digest != target_sha256.
+    assert ev_target.raw_delivery is not None
+    assert ev_target.raw_delivery.manifest_path is not None
+    t_man_path = Path(ev_target.raw_delivery.manifest_path)
+    t_orig = t_man_path.read_bytes()
+    for bad_fmt, expected_code in (
+        ("cyclonedx", "trivy_raw_artifact_invalid"),
+        ("spdx-json", "trivy_raw_artifact_invalid"),
+        ("unknown_fmt", "trivy_raw_artifact_invalid"),
+        ("image", "trivy_raw_artifact_mismatch"),
+    ):
+        mod = json.loads(t_orig.decode("utf-8"))
+        mod["source_format"] = bad_fmt
+        t_man_path.write_text(json.dumps(mod, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(trivy.TrivyError) as e_tfmt:
+            trivy.read_raw_report_artifact(
+                t_man_path,
+                expected_invocation_id="vuln-meta-target",
+                expected_sha256=ev_target.report_sha256,
+            )
+        assert e_tfmt.value.code == expected_code
+    mod_sd = json.loads(t_orig.decode("utf-8"))
+    mod_sd["source_digest"] = "sha256:" + "0" * 64
+    t_man_path.write_text(json.dumps(mod_sd, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(trivy.TrivyError) as e_sd:
+        trivy.read_raw_report_artifact(
+            t_man_path,
+            expected_invocation_id="vuln-meta-target",
+            expected_sha256=ev_target.report_sha256,
+        )
+    assert e_sd.value.code == "trivy_raw_artifact_invalid"
+    t_man_path.write_bytes(t_orig)
+
+    # 4. SBOM manifest rejects filesystem/artifact/image/unknown formats AND cross-format
+    #    cyclonedx vs spdx-json mismatch against raw ArtifactType.
+    assert ev_cdx.raw_delivery is not None
+    assert ev_cdx.raw_delivery.manifest_path is not None
+    c_man_path = Path(ev_cdx.raw_delivery.manifest_path)
+    c_orig = c_man_path.read_bytes()
+    for bad_fmt, expected_code in (
+        ("filesystem", "trivy_raw_artifact_invalid"),
+        ("artifact", "trivy_raw_artifact_invalid"),
+        ("image", "trivy_raw_artifact_invalid"),
+        ("unknown_fmt", "trivy_raw_artifact_invalid"),
+        ("spdx-json", "trivy_raw_artifact_mismatch"),
+    ):
+        mod = json.loads(c_orig.decode("utf-8"))
+        mod["source_format"] = bad_fmt
+        c_man_path.write_text(json.dumps(mod, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(trivy.TrivyError) as e_cfmt:
+            trivy.read_raw_report_artifact(
+                c_man_path,
+                expected_invocation_id="vuln-meta-cdx",
+                expected_sha256=ev_cdx.report_sha256,
+            )
+        assert e_cfmt.value.code == expected_code
+    c_man_path.write_bytes(c_orig)
+
 
 @requires_trivy
 def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_path):
@@ -1841,3 +2013,22 @@ def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_
             res_in_eval.raw_delivery.manifest_path,
             expected_receipt=res_in_eval.raw_delivery,
         )
+        # 4. Real Trivy 0.76.1 vuln raw artifact rejects list evaluation_source & invalid source_format.
+        real_man_path = Path(res_in_eval.raw_delivery.manifest_path)
+        real_orig = real_man_path.read_bytes()
+        for patch_fields in (
+            {"evaluation_source": ["target"]},
+            {"source_format": "cyclonedx"},
+            {"source_format": "unknown_fmt"},
+        ):
+            mod = json.loads(real_orig.decode("utf-8"))
+            mod.update(patch_fields)
+            real_man_path.write_text(json.dumps(mod, indent=2) + "\n", encoding="utf-8")
+            with pytest.raises(trivy.TrivyError) as real_err:
+                trivy.read_raw_report_artifact(
+                    real_man_path,
+                    expected_invocation_id="real-in-target-eval",
+                    expected_sha256=res_in_eval.report_sha256,
+                )
+            assert real_err.value.code == "trivy_raw_artifact_invalid"
+        real_man_path.write_bytes(real_orig)

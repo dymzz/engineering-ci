@@ -58,6 +58,13 @@ _RAW_ARTIFACT_KIND_FILENAMES: Mapping[str, str] = {
     "trivy_vuln_report_raw": "vuln-report.raw.json",
     "trivy_rule_report_raw": "rule-report.raw.json",
 }
+_VULN_SOURCE_FORMAT_ARTIFACT_TYPES: Mapping[tuple[str, str], frozenset[str]] = {
+    ("sbom", "cyclonedx"): frozenset({"cyclonedx"}),
+    ("sbom", "spdx-json"): frozenset({"spdx"}),
+    ("target", "filesystem"): frozenset({"filesystem"}),
+    ("target", "artifact"): frozenset({"filesystem"}),
+    ("target", "image"): frozenset({"container_image"}),
+}
 _SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _UNSET: Any = object()
@@ -1554,10 +1561,14 @@ def read_raw_report_artifact(
         eval_source = manifest.get("evaluation_source")
         source_format = manifest.get("source_format")
         if (
-            eval_source not in {"sbom", "target"}
+            not isinstance(eval_source, str)
             or not isinstance(source_format, str)
-            or not source_format.strip()
+            or (eval_source, source_format) not in _VULN_SOURCE_FORMAT_ARTIFACT_TYPES
             or not _is_sha256_prefixed(manifest.get("source_digest"))
+            or (
+                eval_source == "target"
+                and manifest.get("source_digest") != manifest.get("target_sha256")
+            )
         ):
             raise TrivyError("trivy_raw_artifact_invalid")
     else:
@@ -1566,7 +1577,9 @@ def read_raw_report_artifact(
         if (
             not isinstance(scanners_val, list)
             or not scanners_val
-            or any(not isinstance(s, str) or s not in _SCANNERS for s in scanners_val)
+            or any(
+                not isinstance(s, str) or s not in _RULE_SCANNERS for s in scanners_val
+            )
             or not isinstance(severities_val, list)
             or not severities_val
             or any(
@@ -1632,16 +1645,10 @@ def read_raw_report_artifact(
     allowed_artifact_types: frozenset[str]
     if artifact_kind == "trivy_rule_report_raw":
         allowed_artifact_types = frozenset({"filesystem"})
-    elif manifest.get("evaluation_source") == "sbom":
-        sf = manifest.get("source_format")
-        allowed_artifact_types = frozenset(
-            {"cyclonedx"} if sf == "cyclonedx" else {"spdx"}
-        )
     else:
-        sf = manifest.get("source_format")
-        allowed_artifact_types = frozenset(
-            {"container_image"} if sf == "image" else {"filesystem"}
-        )
+        allowed_artifact_types = _VULN_SOURCE_FORMAT_ARTIFACT_TYPES[
+            (manifest["evaluation_source"], manifest["source_format"])
+        ]
     try:
         _decode_trivy_report(
             raw_bytes,

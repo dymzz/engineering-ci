@@ -1769,11 +1769,29 @@ def scan_and_observe(
         observation = None
     if report["status"] == "error":
         observation = None
+        had_complete_native_output = (
+            report["scanner"].get("status") == "complete"
+            and type(report["scanner"].get("exit_code")) is int
+            and report["scanner"]["exit_code"] in (0, 1)
+            and _is_hex64(report["scanner"].get("raw_output_sha256"))
+        )
         report["scanner"]["status"] = (
             "error"
             if phase in {"scanner_initialization", "vulnerability_query"}
             else "not_applicable"
         )
+        if had_complete_native_output and report["scanner"]["status"] == "error":
+            # Native scanner output was obtained prior to a post-scan condition
+            # failure (e.g. project_changed_during_scan, missing file on recheck,
+            # exception_expired_during_scan, git_policy_changed_during_scan):
+            # preserve authentic native exit_code and raw_output_sha256 for
+            # attribution while invalidating projection fields so scanner.json
+            # stays explicitly unavailable.
+            report["scanner"]["native_output_status"] = "post_check_failed"
+            report["scanner"].pop("sanitized_projection_sha256", None)
+            report["scanner"].pop("package_identities_sha256", None)
+            report["scanner"].pop("sanitized_projection_rule_version", None)
+            report["scanner"].pop("groups", None)
         if report["integrity"]["status"] == "not_applicable":
             report["integrity"]["status"] = "error"
         timing_key = {
@@ -2038,6 +2056,215 @@ def _analyze_sanitized_projection(
     }
 
 
+def _validate_report_lock_binding(
+    report: Mapping[str, Any],
+    *,
+    require_current_binding: bool,
+    expected_lock_sha256: str | None = None,
+) -> None:
+    """Validate top-level lock_sha256 against input_digests.lock_sha256 and expected root lock.
+
+    Preserves independent semantics of ``input_digests.scanner_lock_sha256``.
+    """
+    top_lock = report.get("lock_sha256")
+    if top_lock is not None and not _is_hex64(top_lock):
+        raise SecurityError("bundle_report_invalid")
+
+    input_digests = report.get("input_digests")
+    inner_lock: Any = None
+    if input_digests is not None:
+        if not isinstance(input_digests, Mapping):
+            raise SecurityError("bundle_report_invalid")
+        inner_lock = input_digests.get("lock_sha256")
+        if inner_lock is not None and not _is_hex64(inner_lock):
+            raise SecurityError("bundle_report_invalid")
+        scanner_lock = input_digests.get("scanner_lock_sha256")
+        if scanner_lock is not None and not _is_hex64(scanner_lock):
+            raise SecurityError("bundle_report_invalid")
+        if inner_lock is not None and top_lock != inner_lock:
+            raise SecurityError("bundle_lock_digest_mismatch")
+        if top_lock is not None and inner_lock is None and require_current_binding:
+            raise SecurityError("bundle_lock_digest_mismatch")
+    elif require_current_binding and top_lock is not None:
+        raise SecurityError("bundle_lock_digest_mismatch")
+
+    if expected_lock_sha256 is not None:
+        if top_lock != expected_lock_sha256:
+            raise SecurityError("bundle_lock_digest_mismatch")
+        if (
+            input_digests is not None or require_current_binding
+        ) and inner_lock != expected_lock_sha256:
+            raise SecurityError("bundle_lock_digest_mismatch")
+
+
+def _validate_report_status_and_exits(
+    report: Mapping[str, Any],
+    *,
+    require_current_binding: bool,
+    expected_lock_sha256: str | None = None,
+) -> None:
+    """Shared strict validation of report schema, gate, lock binding and native exits.
+
+    Enforces exact ``int`` (non-bool, non-float) native exit codes consistent with
+    integrity and scanner statuses across both ``write_scan_bundle`` and
+    ``read_scan_bundle``.
+    """
+    if (
+        not isinstance(report, Mapping)
+        or type(report.get("schema_version")) is not int
+        or report.get("schema_version") != 1
+        or not isinstance(report.get("status"), str)
+        or report["status"] not in {"passed", "failed", "error", "not_applicable"}
+        or not isinstance(report.get("gate"), Mapping)
+        or not isinstance(report.get("integrity"), Mapping)
+        or not isinstance(report.get("scanner"), Mapping)
+        or not isinstance(report.get("diagnostics"), list)
+        or not isinstance(report.get("vulnerabilities"), list)
+        or not isinstance(report.get("timings"), Mapping)
+        or type(report.get("vulnerability_records")) is not int
+        or type(report.get("omitted_findings")) is not int
+    ):
+        raise SecurityError("bundle_report_invalid")
+
+    deps_scanned = report.get("dependencies_scanned")
+    if deps_scanned is not None and (type(deps_scanned) is not int or deps_scanned < 0):
+        raise SecurityError("bundle_report_invalid")
+
+    gate_block = report["gate"]
+    if not isinstance(gate_block.get("mode"), str):
+        raise SecurityError("bundle_gate_inconsistent")
+    expected_gate = derive_gate_decision(report["status"], gate_block["mode"])
+    if dict(gate_block) != expected_gate or any(
+        type(gate_block.get(k)) is not type(v) for k, v in expected_gate.items()
+    ):
+        raise SecurityError("bundle_gate_inconsistent")
+
+    vuln_records = report["vulnerability_records"]
+    vuln_shown = len(report["vulnerabilities"])
+    if vuln_records < 0 or report["omitted_findings"] != max(
+        0, vuln_records - vuln_shown
+    ):
+        raise SecurityError("bundle_report_invalid")
+
+    _validate_report_lock_binding(
+        report,
+        require_current_binding=require_current_binding,
+        expected_lock_sha256=expected_lock_sha256,
+    )
+
+    integrity_block = report["integrity"]
+    int_status = integrity_block.get("status")
+    int_exit = integrity_block.get("exit_code")
+    if (
+        not isinstance(int_status, str)
+        or int_status not in {"passed", "failed", "error", "not_applicable"}
+        or (int_exit is not None and type(int_exit) is not int)
+    ):
+        raise SecurityError("bundle_report_inconsistent")
+    if int_status == "passed":
+        if type(int_exit) is not int or int_exit != 0:
+            raise SecurityError("bundle_report_inconsistent")
+    elif int_status == "failed":
+        if type(int_exit) is not int or int_exit == 0:
+            raise SecurityError("bundle_report_inconsistent")
+    elif int_status == "not_applicable":
+        if int_exit is not None:
+            raise SecurityError("bundle_report_inconsistent")
+    elif int_status == "error" and int_exit is not None and int_exit == 0:
+        raise SecurityError("bundle_report_inconsistent")
+
+    scanner_block = report["scanner"]
+    scan_status = scanner_block.get("status")
+    scan_exit = scanner_block.get("exit_code")
+    native_out_status = scanner_block.get("native_output_status")
+    raw_out_sha = scanner_block.get("raw_output_sha256")
+    if (
+        not isinstance(scan_status, str)
+        or scan_status not in {"complete", "error", "not_applicable"}
+        or (scan_exit is not None and type(scan_exit) is not int)
+    ):
+        raise SecurityError("bundle_report_inconsistent")
+    if scan_status == "complete":
+        if (
+            type(scan_exit) is not int
+            or scan_exit not in (0, 1)
+            or native_out_status is not None
+        ):
+            raise SecurityError("bundle_report_inconsistent")
+    elif scan_status == "not_applicable":
+        if (
+            scan_exit is not None
+            or native_out_status is not None
+            or raw_out_sha is not None
+        ):
+            raise SecurityError("bundle_report_inconsistent")
+    elif scan_status == "error":
+        if native_out_status is None:
+            if raw_out_sha is not None:
+                raise SecurityError("bundle_raw_digest_mismatch")
+        elif native_out_status == "post_check_failed":
+            if (
+                report["status"] != "error"
+                or type(scan_exit) is not int
+                or scan_exit not in (0, 1)
+                or not _is_hex64(raw_out_sha)
+                or any(
+                    scanner_block.get(k) is not None
+                    for k in (
+                        "groups",
+                        "sanitized_projection_sha256",
+                        "package_identities_sha256",
+                        "sanitized_projection_rule_version",
+                    )
+                )
+            ):
+                raise SecurityError("bundle_report_inconsistent")
+        else:
+            raise SecurityError("bundle_report_inconsistent")
+
+    status = report["status"]
+    if status == "passed":
+        no_deps = (
+            report.get("dependencies_scanned") == 0
+            and "no_third_party_dependencies" in report["diagnostics"]
+        )
+        if int_status != "passed" or vuln_records != 0:
+            raise SecurityError("bundle_report_inconsistent")
+        if no_deps:
+            if scan_status != "not_applicable" or scan_exit is not None:
+                raise SecurityError("bundle_report_inconsistent")
+        elif scan_status != "complete" or type(scan_exit) is not int or scan_exit != 0:
+            raise SecurityError("bundle_report_inconsistent")
+    elif status == "failed":
+        if (
+            int_status != "passed"
+            or scan_status != "complete"
+            or type(scan_exit) is not int
+            or scan_exit != 1
+            or vuln_records <= 0
+        ):
+            raise SecurityError("bundle_report_inconsistent")
+    elif status == "not_applicable":
+        mode = report["gate"].get("mode")
+        if mode == "off":
+            if (
+                int_status != "not_applicable"
+                or scan_status != "not_applicable"
+                or vuln_records != 0
+            ):
+                raise SecurityError("bundle_report_inconsistent")
+        elif mode in {"report", "enforce"} and (
+            int_status != "passed"
+            or scan_status != "not_applicable"
+            or report.get("dependencies_scanned") != 0
+            or "no_third_party_dependencies" not in report["diagnostics"]
+            or vuln_records != 0
+        ):
+            raise SecurityError("bundle_report_inconsistent")
+    elif status == "error" and not report["diagnostics"]:
+        raise SecurityError("bundle_report_inconsistent")
+
+
 def _verify_report_projection_consistency(
     report: Mapping[str, Any],
     scanner_projection: Mapping[str, Any] | None,
@@ -2068,13 +2295,16 @@ def _verify_report_projection_consistency(
         if report.get("omitted_findings") != max(0, vuln_records - len(shown_vulns)):
             raise SecurityError("bundle_projection_mismatch")
         has_findings = bool(findings)
+        scan_exit = scanner_block.get("exit_code")
+        if type(scan_exit) is not int:
+            raise SecurityError("bundle_report_inconsistent")
         if has_findings != (report.get("status") == "failed"):
             raise SecurityError("bundle_projection_mismatch")
         if (not has_findings) != (report.get("status") == "passed"):
             raise SecurityError("bundle_projection_mismatch")
-        if has_findings != (scanner_block.get("exit_code") == 1):
+        if has_findings != (scan_exit == 1):
             raise SecurityError("bundle_projection_mismatch")
-        if (not has_findings) != (scanner_block.get("exit_code") == 0):
+        if (not has_findings) != (scan_exit == 0):
             raise SecurityError("bundle_projection_mismatch")
         recorded_groups = scanner_block.get("groups")
         if recorded_groups is None:
@@ -2136,6 +2366,10 @@ def _verify_report_projection_consistency(
     if not isinstance(scanner_projection, Mapping):
         raise SecurityError("bundle_scanner_projection_invalid")
     if scanner_projection.get("available") is False:
+        if scanner_projection.get("native_output_status") != scanner_block.get(
+            "native_output_status"
+        ):
+            raise SecurityError("bundle_projection_mismatch")
         return "unavailable", None
     raise SecurityError("bundle_projection_mismatch")
 
@@ -2159,6 +2393,8 @@ def write_scan_bundle(
     """
     if bundle_format not in _BUNDLE_FORMATS:
         raise SecurityError("bundle_format_invalid")
+    require_binding = bundle_format == "current"
+    _validate_report_status_and_exits(report, require_current_binding=require_binding)
     if observation is not None:
         if raw_result is not None and raw_result != observation.sanitized_projection:
             raise SecurityError("bundle_projection_mismatch")
@@ -2170,9 +2406,12 @@ def write_scan_bundle(
             not isinstance(scanner_block, Mapping)
             or scanner_block.get("status") != "complete"
             or scanner_block.get("raw_output_sha256") != observation.raw_sha256
+            or type(scanner_block.get("exit_code")) is not int
             or scanner_block.get("exit_code") != observation.native_exit_code
             or report.get("status") != observation.status
+            or type(report.get("dependencies_scanned")) is not int
             or report.get("dependencies_scanned") != observation.dependencies_scanned
+            or type(report.get("vulnerability_records")) is not int
             or report.get("vulnerability_records") != observation.vulnerability_records
             or report.get("vulnerabilities") != list(observation.vulnerabilities)
         ):
@@ -2180,20 +2419,28 @@ def write_scan_bundle(
     else:
         effective_projection = raw_result
 
-    require_binding = bundle_format == "current"
     scanner_projection_kind, analyzed = _verify_report_projection_consistency(
         report, effective_projection, require_complete_binding=require_binding
     )
-    scanner_payload: Mapping[str, Any] = (
-        effective_projection
-        if scanner_projection_kind == "sanitized_projection"
+    if (
+        scanner_projection_kind == "sanitized_projection"
         and effective_projection is not None
-        else {
+    ):
+        scanner_payload: Mapping[str, Any] = effective_projection
+    else:
+        unavailable_payload: dict[str, Any] = {
             "available": False,
             "projection_kind": "unavailable",
             "reason": list(report["diagnostics"]),
         }
-    )
+        native_out_status = (
+            report["scanner"].get("native_output_status")
+            if isinstance(report.get("scanner"), Mapping)
+            else None
+        )
+        if isinstance(native_out_status, str):
+            unavailable_payload["native_output_status"] = native_out_status
+        scanner_payload = unavailable_payload
 
     output_dir = Path(output)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2367,28 +2614,14 @@ def read_scan_bundle(
     if not summary_text.strip():
         raise SecurityError("bundle_summary_invalid")
 
-    if (
-        not isinstance(report, dict)
-        or type(report.get("schema_version")) is not int
-        or report.get("schema_version") != 1
-        or not isinstance(report.get("status"), str)
-        or report["status"] not in {"passed", "failed", "error", "not_applicable"}
-        or not isinstance(report.get("gate"), dict)
-        or not isinstance(report.get("integrity"), dict)
-        or not isinstance(report.get("scanner"), dict)
-        or not isinstance(report.get("diagnostics"), list)
-        or not isinstance(report.get("vulnerabilities"), list)
-        or not isinstance(report.get("timings"), dict)
-        or type(report.get("vulnerability_records")) is not int
-        or type(report.get("omitted_findings")) is not int
-    ):
-        raise SecurityError("bundle_report_invalid")
-
-    expected_gate = derive_gate_decision(
-        report["status"], report["gate"].get("mode", "")
+    require_complete_binding = (
+        bundle_format == "current" or require_manifest or manifest_doc is not None
     )
-    if report["gate"] != expected_gate:
-        raise SecurityError("bundle_gate_inconsistent")
+    _validate_report_status_and_exits(
+        report,
+        require_current_binding=require_complete_binding,
+        expected_lock_sha256=expected_lock_sha256,
+    )
 
     if (
         not isinstance(diagnostics, dict)
@@ -2399,57 +2632,10 @@ def read_scan_bundle(
     ):
         raise SecurityError("bundle_invocation_mismatch")
 
-    if (
-        expected_lock_sha256 is not None
-        and report.get("lock_sha256") != expected_lock_sha256
-    ):
-        raise SecurityError("bundle_lock_digest_mismatch")
-
     vuln_records = report["vulnerability_records"]
     vuln_shown = len(report["vulnerabilities"])
-    if vuln_records < 0 or report["omitted_findings"] != max(
-        0, vuln_records - vuln_shown
-    ):
-        raise SecurityError("bundle_report_invalid")
-
     scanner_block = report["scanner"]
-    integrity_block = report["integrity"]
-    if report["status"] == "passed":
-        no_deps = (
-            report.get("dependencies_scanned") == 0
-            and "no_third_party_dependencies" in report["diagnostics"]
-        )
-        if integrity_block.get("status") != "passed" or vuln_records != 0:
-            raise SecurityError("bundle_report_inconsistent")
-        if not no_deps and (
-            scanner_block.get("status") != "complete"
-            or scanner_block.get("exit_code") != 0
-        ):
-            raise SecurityError("bundle_report_inconsistent")
-    elif report["status"] == "failed":
-        if (
-            integrity_block.get("status") != "passed"
-            or scanner_block.get("status") != "complete"
-            or scanner_block.get("exit_code") != 1
-            or vuln_records <= 0
-        ):
-            raise SecurityError("bundle_report_inconsistent")
-    elif report["status"] == "not_applicable" and report["gate"].get("mode") in {
-        "report",
-        "enforce",
-    }:
-        if (
-            integrity_block.get("status") != "passed"
-            or scanner_block.get("status") != "not_applicable"
-            or report.get("dependencies_scanned") != 0
-            or "no_third_party_dependencies" not in report["diagnostics"]
-            or vuln_records != 0
-        ):
-            raise SecurityError("bundle_report_inconsistent")
 
-    require_complete_binding = (
-        bundle_format == "current" or require_manifest or manifest_doc is not None
-    )
     projection_kind, analyzed = _verify_report_projection_consistency(
         report,
         scanner_projection,
@@ -2484,8 +2670,25 @@ def read_scan_bundle(
             ):
                 raise SecurityError("bundle_projection_rule_unsupported")
         else:
-            if manifest_doc.get("raw_scanner_sha256") is not None:
-                raise SecurityError("bundle_raw_digest_mismatch")
+            recorded_raw_sha = scanner_block.get("raw_output_sha256")
+            manifest_raw_sha = manifest_doc.get("raw_scanner_sha256")
+            if recorded_raw_sha is None:
+                if manifest_raw_sha is not None:
+                    raise SecurityError("bundle_raw_digest_mismatch")
+            else:
+                # A non-complete scan may preserve raw_output_sha256 ONLY when
+                # native scanner output was obtained (exit 0/1) before a late
+                # post-scan failure invalidated the scan verdict.
+                if (
+                    report["status"] != "error"
+                    or scanner_block.get("status") != "error"
+                    or scanner_block.get("native_output_status") != "post_check_failed"
+                    or type(scanner_block.get("exit_code")) is not int
+                    or scanner_block["exit_code"] not in (0, 1)
+                    or not _is_hex64(recorded_raw_sha)
+                    or manifest_raw_sha != recorded_raw_sha
+                ):
+                    raise SecurityError("bundle_raw_digest_mismatch")
             if manifest_doc.get("package_identities_sha256") is not None:
                 raise SecurityError("bundle_projection_mismatch")
 
@@ -2515,26 +2718,41 @@ def read_scan_bundle(
             git_sources=git_sources,
             source_inputs=source_inputs,
         )
-        if (
-            raw_obs.status != report["status"]
-            or raw_obs.dependencies_scanned != report.get("dependencies_scanned")
-            or raw_obs.vulnerability_records != vuln_records
-            or raw_obs.omitted_findings != report["omitted_findings"]
-            or list(raw_obs.vulnerabilities) != report["vulnerabilities"]
-            or raw_obs.sanitized_projection != scanner_projection
-            or raw_obs.sanitized_projection_sha256
-            != _canonical_json_sha256(scanner_projection)
-            or (
-                scanner_block.get("groups") is not None
-                and list(raw_obs.groups) != scanner_block.get("groups")
-            )
-        ):
-            raise SecurityError("bundle_raw_projection_mismatch")
-        raw_verified = True
+        if projection_kind == "unavailable":
+            if scanner_block.get("native_output_status") != "post_check_failed":
+                raise SecurityError("bundle_raw_projection_mismatch")
+            if (
+                raw_obs.dependencies_scanned != report.get("dependencies_scanned")
+                or raw_obs.vulnerability_records != vuln_records
+                or raw_obs.omitted_findings != report["omitted_findings"]
+                or list(raw_obs.vulnerabilities) != report["vulnerabilities"]
+            ):
+                raise SecurityError("bundle_raw_projection_mismatch")
+            raw_verified = True
+            limitations.append("post_check_failed")
+        else:
+            if (
+                raw_obs.status != report["status"]
+                or raw_obs.dependencies_scanned != report.get("dependencies_scanned")
+                or raw_obs.vulnerability_records != vuln_records
+                or raw_obs.omitted_findings != report["omitted_findings"]
+                or list(raw_obs.vulnerabilities) != report["vulnerabilities"]
+                or raw_obs.sanitized_projection != scanner_projection
+                or raw_obs.sanitized_projection_sha256
+                != _canonical_json_sha256(scanner_projection)
+                or (
+                    scanner_block.get("groups") is not None
+                    and list(raw_obs.groups) != scanner_block.get("groups")
+                )
+            ):
+                raise SecurityError("bundle_raw_projection_mismatch")
+            raw_verified = True
     elif projection_kind == "sanitized_projection":
         limitations.append("sanitized_projection_only")
     else:
         limitations.append("scanner_output_unavailable")
+        if scanner_block.get("native_output_status") == "post_check_failed":
+            limitations.append("post_check_failed")
 
     return VerifiedScanBundle(
         directory=base,

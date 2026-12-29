@@ -252,11 +252,39 @@ def read_release_inputs(
         or security["gate"].get("mode") != "enforce"
         or security.get("status") != "passed"
         or security.get("lock_sha256") != expected_lock_sha
+        or (
+            security.get("input_digests") is not None
+            and (
+                not isinstance(security.get("input_digests"), Mapping)
+                or security["input_digests"].get("lock_sha256") != expected_lock_sha
+            )
+        )
+        or (
+            security_evidence_format == "current_bundle"
+            and (
+                not isinstance(security.get("input_digests"), Mapping)
+                or security["input_digests"].get("lock_sha256") != expected_lock_sha
+            )
+        )
         or security["gate"].get("passed") is not True
         or not isinstance(security.get("integrity"), dict)
         or security["integrity"].get("status") != "passed"
+        or (
+            security_evidence_format == "current_bundle"
+            and (
+                type(security["integrity"].get("exit_code")) is not int
+                or security["integrity"].get("exit_code") != 0
+            )
+        )
         or not isinstance(security.get("scanner"), dict)
         or security["scanner"].get("status") != "complete"
+        or (
+            security_evidence_format == "current_bundle"
+            and (
+                type(security["scanner"].get("exit_code")) is not int
+                or security["scanner"].get("exit_code") != 0
+            )
+        )
     ):
         raise ValueError("Required real-project security evidence unavailable")
 
