@@ -2226,3 +2226,183 @@ def test_s2_late_failure_bundle_roundtrip_and_raw_conflict_rejection(
             svc_dir, expected_lock_sha256=rep_svc["lock_sha256"], require_manifest=True
         )
     assert svc_raw_err.value.category == "bundle_raw_digest_mismatch"
+
+
+def test_s2_current_format_rejects_missing_both_root_locks_without_expected_lock(
+    project, tmp_path
+):
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        rep_pass, obs_pass = security.scan_and_observe(
+            project, mode="enforce", runner=FakeRunner(native(), code=0), now=NOW
+        )
+        rep_fail, obs_fail = security.scan_and_observe(
+            project,
+            mode="enforce",
+            runner=FakeRunner(native("GHSA-1234-5678-9012"), code=1),
+            now=NOW,
+        )
+    assert obs_pass is not None and obs_fail is not None
+
+    for tag, rep_base, obs_base in (
+        ("passed", rep_pass, obs_pass),
+        ("failed", rep_fail, obs_fail),
+    ):
+        # Baseline intact bundle writes & reads back cleanly WITHOUT external expected_lock_sha256.
+        ok_dir = tmp_path / f"ok-{tag}"
+        receipt = security.write_scan_bundle(ok_dir, rep_base, observation=obs_base)
+        assert receipt.delivery_status == "complete"
+        verified = security.read_scan_bundle(ok_dir, require_manifest=True)
+        assert verified.report["status"] == tag
+
+        def _mut(fn, _base=rep_base):
+            doc = json.loads(json.dumps(_base))
+            fn(doc)
+            return doc
+
+        missing_cases = [
+            ("only-top-deleted", _mut(lambda r: r.pop("lock_sha256"))),
+            (
+                "only-inner-deleted",
+                _mut(lambda r: r["input_digests"].pop("lock_sha256")),
+            ),
+            (
+                "both-deleted",
+                _mut(
+                    lambda r: (
+                        r.pop("lock_sha256"),
+                        r["input_digests"].pop("lock_sha256"),
+                    )
+                ),
+            ),
+            (
+                "both-none",
+                _mut(
+                    lambda r: (
+                        r.__setitem__("lock_sha256", None),
+                        r["input_digests"].__setitem__("lock_sha256", None),
+                    )
+                ),
+            ),
+            (
+                "top-and-input-digests-deleted",
+                _mut(lambda r: (r.pop("lock_sha256"), r.pop("input_digests"))),
+            ),
+        ]
+
+        for label, bad_rep in missing_cases:
+            with pytest.raises(security.SecurityError) as w_obs_err:
+                security.write_scan_bundle(
+                    tmp_path / f"w-obs-{tag}-{label}", bad_rep, observation=obs_base
+                )
+            assert w_obs_err.value.category == "bundle_lock_digest_mismatch"
+
+            with pytest.raises(security.SecurityError) as w_raw_err:
+                security.write_scan_bundle(
+                    tmp_path / f"w-raw-{tag}-{label}",
+                    bad_rep,
+                    obs_base.sanitized_projection,
+                )
+            assert w_raw_err.value.category == "bundle_lock_digest_mismatch"
+
+            tamper_dir = tmp_path / f"tamper-{tag}-{label}"
+            _write_tampered_bundle_with_valid_manifest(
+                tamper_dir,
+                bad_rep,
+                obs_base.sanitized_projection,
+                package_identities_sha256=obs_base.package_identities_sha256,
+            )
+            with pytest.raises(security.SecurityError) as r_strict_err:
+                security.read_scan_bundle(tamper_dir, require_manifest=True)
+            assert r_strict_err.value.category == "bundle_lock_digest_mismatch"
+            with pytest.raises(security.SecurityError) as r_default_err:
+                security.read_scan_bundle(tamper_dir)
+            assert r_default_err.value.category == "bundle_lock_digest_mismatch"
+
+    # Pre-lockfile errors (e.g. missing uv.lock) and mode="off" remain valid without root lock.
+    no_lock_proj = tmp_path / "missing-lock-proj"
+    no_lock_proj.mkdir()
+    (no_lock_proj / "pyproject.toml").write_text(
+        '[project]\nname = "sample"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    rep_err, obs_err = security.scan_and_observe(no_lock_proj, mode="enforce", now=NOW)
+    assert obs_err is None
+    assert rep_err["status"] == "error"
+    assert rep_err.get("lock_sha256") is None
+    assert rep_err.get("input_digests") is None
+    err_dir = tmp_path / "pre-lock-err-bundle"
+    security.write_scan_bundle(err_dir, rep_err, None)
+    v_err = security.read_scan_bundle(err_dir, require_manifest=True)
+    assert v_err.report["status"] == "error"
+
+    rep_off, obs_off = security.scan_and_observe(project, mode="off", now=NOW)
+    assert obs_off is None
+    off_dir = tmp_path / "off-no-lock-bundle"
+    security.write_scan_bundle(off_dir, rep_off, None)
+    v_off = security.read_scan_bundle(off_dir, require_manifest=True)
+    assert v_off.report["status"] == "not_applicable"
+
+
+def test_s2_legacy_v1_defaults_to_four_file_bundle_and_rejects_conflicting_manifest_options(
+    project, tmp_path
+):
+    with patch.object(security, "install_scanner", return_value=("test-scanner", True)):
+        rep, obs = security.scan_and_observe(
+            project, mode="enforce", runner=FakeRunner(native(), code=0), now=NOW
+        )
+    assert obs is not None
+
+    # Historical main@38302bf-style report without input_digests or S2 scanner digest fields.
+    hist_report = json.loads(json.dumps(rep))
+    hist_report.pop("input_digests", None)
+    for field_name in (
+        "groups",
+        "raw_output_sha256",
+        "package_identities_sha256",
+        "sanitized_projection_sha256",
+        "sanitized_projection_rule_version",
+    ):
+        hist_report["scanner"].pop(field_name, None)
+
+    # 1. bundle_format="legacy_v1" alone defaults to 4 files (no manifest) and roundtrips cleanly.
+    legacy_dir = tmp_path / "legacy-default-4file"
+    receipt = security.write_scan_bundle(
+        legacy_dir,
+        hist_report,
+        obs.sanitized_projection,
+        bundle_format="legacy_v1",
+    )
+    assert receipt.delivery_status == "complete"
+    assert receipt.manifest_path is None
+    assert not (legacy_dir / "bundle-manifest.json").exists()
+    v_legacy = security.read_scan_bundle(legacy_dir, bundle_format="legacy_v1")
+    assert v_legacy.report["status"] == "passed"
+    with pytest.raises(security.SecurityError):
+        security.read_scan_bundle(legacy_dir)
+
+    # 2. Explicit contradictory option bundle_format="legacy_v1" + write_manifest=True
+    #    is rejected BEFORE touching disk.
+    bad_dir = tmp_path / "legacy-with-manifest"
+    with pytest.raises(security.SecurityError) as w_conflict:
+        security.write_scan_bundle(
+            bad_dir,
+            hist_report,
+            obs.sanitized_projection,
+            write_manifest=True,
+            bundle_format="legacy_v1",
+        )
+    assert w_conflict.value.category == "bundle_format_invalid"
+    assert not bad_dir.exists()
+
+    # 3. Symmetric reader contradiction bundle_format="legacy_v1" + require_manifest=True rejected.
+    with pytest.raises(security.SecurityError) as r_conflict:
+        security.read_scan_bundle(
+            legacy_dir, require_manifest=True, bundle_format="legacy_v1"
+        )
+    assert r_conflict.value.category == "bundle_format_invalid"
+
+    # 4. Backward-compatible write_bundle helper remains valid.
+    compat_dir = tmp_path / "legacy-write-bundle"
+    security.write_bundle(compat_dir, hist_report, obs.sanitized_projection)
+    assert not (compat_dir / "bundle-manifest.json").exists()
+    v_compat = security.read_scan_bundle(compat_dir, bundle_format="legacy_v1")
+    assert v_compat.report["status"] == "passed"

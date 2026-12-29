@@ -1879,8 +1879,188 @@ def test_s3_vuln_raw_artifact_strict_source_and_format_validation(tmp_path):
     c_man_path.write_bytes(c_orig)
 
 
+def test_s3_filesystem_and_cli_raw_artifact_roundtrip_and_strict_kind_scanners(
+    tmp_path, monkeypatch, capsys
+):
+    _, asset = _make_fake_trivy_asset(tmp_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "package-lock.json").write_text("{}", encoding="utf-8")
+    (root / "note.txt").write_text("clean\n", encoding="utf-8")
+
+    clean_fs_doc = {
+        "SchemaVersion": 2,
+        "Trivy": {"Version": trivy.TRIVY_VERSION},
+        "ArtifactType": "filesystem",
+        "Results": [],
+    }
+    runner = _FakeTrivyRunner(vuln_doc=clean_fs_doc, rule_doc=clean_fs_doc)
+    raw_dir = tmp_path / "fs-cli-raw"
+
+    # 1. scan_filesystem across pure-rule, pure-vuln, and mixed vuln+secret.
+    cases = [
+        (("secret",), "fs-secret-1", "trivy_rule_report_raw", "rule-report.raw.json"),
+        (
+            ("vuln",),
+            "fs-vuln-1",
+            "trivy_filesystem_report_raw",
+            "filesystem-report.raw.json",
+        ),
+        (
+            ("vuln", "secret"),
+            "fs-mixed-1",
+            "trivy_filesystem_report_raw",
+            "filesystem-report.raw.json",
+        ),
+    ]
+    delivered_manifests: dict[str, tuple[Path, trivy.RawArtifactDeliveryReceipt]] = {}
+    for scanners_arg, inv_id, expected_kind, expected_file in cases:
+        res_dict = trivy.scan_filesystem(
+            root,
+            scanners=scanners_arg,
+            raw_artifact_dir=raw_dir,
+            invocation_id=inv_id,
+            tool_asset=asset,
+            runner=runner,
+        )
+        assert res_dict["status"] == "passed" and res_dict["native_exit_code"] == 0
+        rd = res_dict["raw_delivery"]
+        assert rd["status"] == "delivered"
+        assert rd["artifact_kind"] == expected_kind
+        assert Path(rd["artifact_path"]).name == expected_file
+        receipt = trivy.RawArtifactDeliveryReceipt(**rd)
+        # Full receipt read
+        _, full_m = trivy.read_raw_report_artifact(
+            rd["manifest_path"], expected_receipt=receipt
+        )
+        assert full_m["verification"]["manifest_digest_verified"] is True
+        assert full_m["verification"]["unverified_fields"] == []
+        # Partial invocation + sha256 read
+        _, part_m = trivy.read_raw_report_artifact(
+            rd["manifest_path"],
+            expected_invocation_id=inv_id,
+            expected_sha256=res_dict["report_sha256"],
+        )
+        assert part_m["verification"]["manifest_digest_verified"] is False
+        assert "target_sha256" in part_m["verification"]["unverified_fields"]
+        delivered_manifests[inv_id] = (Path(rd["manifest_path"]), receipt)
+
+    # 2. CLI main(argv) with --scanners vuln produces readable trivy_filesystem_report_raw.
+    orig_scan_fs = trivy.scan_filesystem
+
+    def _bound_scan_fs(*args, **kwargs):
+        kwargs.setdefault("tool_asset", asset)
+        kwargs.setdefault("runner", runner)
+        return orig_scan_fs(*args, **kwargs)
+
+    monkeypatch.setattr(trivy, "scan_filesystem", _bound_scan_fs)
+    cli_exit = trivy.main(
+        [
+            "scan",
+            "--root",
+            str(root),
+            "--scanners",
+            "vuln",
+            "--raw-artifact-dir",
+            str(raw_dir),
+            "--invocation-id",
+            "cli-vuln-1",
+            "--json",
+        ]
+    )
+    assert cli_exit == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    cli_rd = cli_payload["raw_delivery"]
+    assert cli_rd["status"] == "delivered"
+    assert cli_rd["artifact_kind"] == "trivy_filesystem_report_raw"
+    cli_receipt = trivy.RawArtifactDeliveryReceipt(**cli_rd)
+    _, cli_full = trivy.read_raw_report_artifact(
+        cli_rd["manifest_path"], expected_receipt=cli_receipt
+    )
+    assert cli_full["verification"]["unverified_fields"] == []
+    _, cli_part = trivy.read_raw_report_artifact(
+        cli_rd["manifest_path"],
+        expected_invocation_id="cli-vuln-1",
+        expected_sha256=cli_payload["report_sha256"],
+    )
+    assert cli_part["verification"]["manifest_digest_verified"] is False
+
+    # 3. Direct evaluate_vulnerabilities remains trivy_vuln_report_raw and readable in both modes.
+    bound = trivy.bind_scan_target(root, tool_asset=asset, runner=runner)
+    ev_direct = trivy.evaluate_vulnerabilities(
+        bound,
+        raw_artifact_dir=raw_dir,
+        invocation_id="direct-eval-1",
+        runner=runner,
+    )
+    assert ev_direct.raw_delivery is not None
+    assert ev_direct.raw_delivery.artifact_kind == "trivy_vuln_report_raw"
+    assert ev_direct.raw_delivery.manifest_path is not None
+    trivy.read_raw_report_artifact(
+        ev_direct.raw_delivery.manifest_path, expected_receipt=ev_direct.raw_delivery
+    )
+    trivy.read_raw_report_artifact(
+        ev_direct.raw_delivery.manifest_path,
+        expected_invocation_id="direct-eval-1",
+        expected_sha256=ev_direct.report_sha256,
+    )
+
+    # 4. Strict kind/scanner enforcement: rule rejects vuln; filesystem requires vuln;
+    #    both reject duplicates, unknown scanners, non-string entries, and kind swaps.
+    rule_man_path, rule_receipt = delivered_manifests["fs-secret-1"]
+    rule_orig = rule_man_path.read_bytes()
+    for bad_patch in (
+        {"scanners": ["vuln"]},
+        {"scanners": ["vuln", "secret"]},
+        {"scanners": ["secret", "secret"]},
+        {"scanners": ["unknown"]},
+        {"scanners": [["secret"]]},
+        {"scanners": []},
+        {"severities": ["HIGH", "HIGH"]},
+        {"severities": [["HIGH"]]},
+        {"artifact_kind": "trivy_filesystem_report_raw"},
+    ):
+        mod = json.loads(rule_orig.decode("utf-8"))
+        mod.update(bad_patch)
+        rule_man_path.write_text(json.dumps(mod, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(trivy.TrivyError) as e_rule:
+            trivy.read_raw_report_artifact(
+                rule_man_path,
+                expected_invocation_id="fs-secret-1",
+                expected_sha256=rule_receipt.sha256,
+            )
+        assert e_rule.value.code == "trivy_raw_artifact_invalid"
+    rule_man_path.write_bytes(rule_orig)
+
+    fs_man_path, fs_receipt = delivered_manifests["fs-vuln-1"]
+    fs_orig = fs_man_path.read_bytes()
+    for bad_patch in (
+        {"scanners": ["secret"]},
+        {"scanners": ["misconfig"]},
+        {"scanners": ["vuln", "vuln"]},
+        {"scanners": ["vuln", "unknown"]},
+        {"scanners": [["vuln"]]},
+        {"scanners": []},
+        {"artifact_kind": "trivy_rule_report_raw"},
+        {"artifact_kind": "trivy_vuln_report_raw"},
+    ):
+        mod = json.loads(fs_orig.decode("utf-8"))
+        mod.update(bad_patch)
+        fs_man_path.write_text(json.dumps(mod, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(trivy.TrivyError) as e_fs:
+            trivy.read_raw_report_artifact(
+                fs_man_path,
+                expected_invocation_id="fs-vuln-1",
+                expected_sha256=fs_receipt.sha256,
+            )
+        assert e_fs.value.code == "trivy_raw_artifact_invalid"
+    fs_man_path.write_bytes(fs_orig)
+
+
 @requires_trivy
-def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_path):
+def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(
+    tmp_path, monkeypatch, capsys
+):
     assert BINARY is not None
     root = tmp_path / "proj"
     root.mkdir()
@@ -2032,3 +2212,67 @@ def test_real_trivy_severity_filter_config_drift_eval_keys_and_raw_delivery(tmp_
                 )
             assert real_err.value.code == "trivy_raw_artifact_invalid"
         real_man_path.write_bytes(real_orig)
+
+        # 5. Real Trivy 0.76.1 roundtrip across all 5 filesystem/CLI/direct-eval raw entries.
+        fs_raw_dir = tmp_path / "real-fs-roundtrip"
+        for scanners_arg, inv_id, exp_kind in (
+            (("secret",), "real-fs-secret", "trivy_rule_report_raw"),
+            (("vuln",), "real-fs-vuln", "trivy_filesystem_report_raw"),
+            (("vuln", "secret"), "real-fs-mixed", "trivy_filesystem_report_raw"),
+        ):
+            r_fs = trivy.scan_filesystem(
+                clean_proj,
+                scanners=scanners_arg,
+                raw_artifact_dir=fs_raw_dir,
+                invocation_id=inv_id,
+                environ=env,
+            )
+            assert r_fs["status"] == "passed" and r_fs["native_exit_code"] == 0
+            rd = r_fs["raw_delivery"]
+            assert rd["status"] == "delivered" and rd["artifact_kind"] == exp_kind
+            rec = trivy.RawArtifactDeliveryReceipt(**rd)
+            _, fm = trivy.read_raw_report_artifact(
+                rd["manifest_path"], expected_receipt=rec
+            )
+            assert fm["verification"]["unverified_fields"] == []
+            _, pm = trivy.read_raw_report_artifact(
+                rd["manifest_path"],
+                expected_invocation_id=inv_id,
+                expected_sha256=r_fs["report_sha256"],
+            )
+            assert pm["verification"]["manifest_digest_verified"] is False
+
+        monkeypatch.setenv("TRIVY_BIN", BINARY)
+        capsys.readouterr()
+        assert (
+            trivy.main(
+                [
+                    "scan",
+                    "--root",
+                    str(clean_proj),
+                    "--scanners",
+                    "vuln",
+                    "--raw-artifact-dir",
+                    str(fs_raw_dir),
+                    "--invocation-id",
+                    "real-cli-vuln",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        cli_out = json.loads(capsys.readouterr().out)
+        cli_rd = cli_out["raw_delivery"]
+        assert (
+            cli_rd["status"] == "delivered"
+            and cli_rd["artifact_kind"] == "trivy_filesystem_report_raw"
+        )
+        cli_rec = trivy.RawArtifactDeliveryReceipt(**cli_rd)
+        trivy.read_raw_report_artifact(
+            cli_rd["manifest_path"], expected_receipt=cli_rec
+        )
+        trivy.read_raw_report_artifact(
+            cli_rd["manifest_path"],
+            expected_invocation_id="real-cli-vuln",
+            expected_sha256=cli_out["report_sha256"],
+        )

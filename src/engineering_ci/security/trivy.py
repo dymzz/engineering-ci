@@ -54,9 +54,19 @@ MAX_TRIVY_REPORT_BYTES = 32 * 1024 * 1024
 MAX_TRIVY_CONFIG_BYTES = 2 * 1024 * 1024
 RAW_ARTIFACT_MANIFEST_KIND = "engineering-ci-trivy-raw-artifact"
 RAW_ARTIFACT_SCHEMA_VERSION = 1
+RawArtifactKind = Literal[
+    "trivy_vuln_report_raw",
+    "trivy_rule_report_raw",
+    "trivy_filesystem_report_raw",
+]
+FsRawArtifactKind = Literal[
+    "trivy_rule_report_raw",
+    "trivy_filesystem_report_raw",
+]
 _RAW_ARTIFACT_KIND_FILENAMES: Mapping[str, str] = {
     "trivy_vuln_report_raw": "vuln-report.raw.json",
     "trivy_rule_report_raw": "rule-report.raw.json",
+    "trivy_filesystem_report_raw": "filesystem-report.raw.json",
 }
 _VULN_SOURCE_FORMAT_ARTIFACT_TYPES: Mapping[tuple[str, str], frozenset[str]] = {
     ("sbom", "cyclonedx"): frozenset({"cyclonedx"}),
@@ -72,6 +82,13 @@ _SEVERITIES = frozenset({"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"})
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]+$")
 _SCANNERS = frozenset({"vuln", "misconfig", "secret"})
 _RULE_SCANNERS = frozenset({"misconfig", "secret"})
+_FS_RAW_ARTIFACT_SCANNER_SPECS: Mapping[
+    FsRawArtifactKind, tuple[frozenset[str], frozenset[str]]
+] = {
+    # (allowed_scanners, required_scanners) shared by producer & independent reader.
+    "trivy_rule_report_raw": (_RULE_SCANNERS, frozenset()),
+    "trivy_filesystem_report_raw": (_SCANNERS, frozenset({"vuln"})),
+}
 _SBOM_FORMATS = frozenset({"cyclonedx", "spdx-json"})
 _OCI_DIGEST_REF = re.compile(
     r"^[A-Za-z0-9._/-]+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
@@ -230,7 +247,7 @@ class RawArtifactDeliveryReceipt:
 
     status: Literal["delivered", "not_requested", "not_available", "failed"]
     invocation_id: str
-    artifact_kind: Literal["trivy_vuln_report_raw", "trivy_rule_report_raw"]
+    artifact_kind: RawArtifactKind
     artifact_path: str | None
     manifest_path: str | None
     sha256: str | None
@@ -1286,13 +1303,38 @@ def _check_post_digests(
     return after_target, after_config, None
 
 
+def _raw_artifact_kind_for_fs_scanners(
+    scanners: Sequence[str],
+) -> FsRawArtifactKind:
+    """Select canonical filesystem raw artifact kind shared by producer & reader."""
+    if "vuln" in scanners:
+        return "trivy_filesystem_report_raw"
+    return "trivy_rule_report_raw"
+
+
+def _validate_fs_raw_artifact_scanners(
+    artifact_kind: FsRawArtifactKind,
+    scanners: object,
+) -> bool:
+    """Validate scanners list against shared kind-specific allow/require spec."""
+    if not isinstance(scanners, list) or not scanners:
+        return False
+    if any(not isinstance(item, str) for item in scanners):
+        return False
+    if len(set(scanners)) != len(scanners):
+        return False
+    allowed, required = _FS_RAW_ARTIFACT_SCANNER_SPECS[artifact_kind]
+    scanner_set = set(scanners)
+    return scanner_set <= allowed and required <= scanner_set
+
+
 def _deliver_raw_report_artifact(
     raw_artifact_dir: Path | str | None,
     *,
     raw: bytes | None,
     report_sha256: str | None,
     invocation_id: str,
-    artifact_kind: Literal["trivy_vuln_report_raw", "trivy_rule_report_raw"],
+    artifact_kind: RawArtifactKind,
     metadata: Mapping[str, Any],
     unavailable_reason: str | None = None,
 ) -> RawArtifactDeliveryReceipt:
@@ -1349,11 +1391,24 @@ def _deliver_raw_report_artifact(
             restricted_access=True,
             error="raw_artifact_dir_invalid",
         )
-    raw_filename = (
-        "vuln-report.raw.json"
-        if artifact_kind == "trivy_vuln_report_raw"
-        else "rule-report.raw.json"
-    )
+    if artifact_kind in (
+        "trivy_rule_report_raw",
+        "trivy_filesystem_report_raw",
+    ) and not _validate_fs_raw_artifact_scanners(
+        artifact_kind, metadata.get("scanners")
+    ):
+        return RawArtifactDeliveryReceipt(
+            status="failed",
+            invocation_id=invocation_id,
+            artifact_kind=artifact_kind,
+            artifact_path=None,
+            manifest_path=None,
+            sha256=report_sha256,
+            size_bytes=len(raw),
+            restricted_access=True,
+            error="raw_artifact_metadata_invalid",
+        )
+    raw_filename = _RAW_ARTIFACT_KIND_FILENAMES[artifact_kind]
     try:
         raw_root.mkdir(parents=True, exist_ok=True)
         inv_dir = raw_root / invocation_id
@@ -1454,8 +1509,7 @@ def read_raw_report_artifact(
     expected_sha256: str | None = None,
     expected_invocation_id: str | None = None,
     expected_manifest_sha256: str | None = None,
-    expected_artifact_kind: Literal["trivy_vuln_report_raw", "trivy_rule_report_raw"]
-    | None = None,
+    expected_artifact_kind: RawArtifactKind | None = None,
     expected_target_sha256: str | None = None,
     expected_source_digest: str | None = None,
     expected_tool_version: str | None = None,
@@ -1571,22 +1625,21 @@ def read_raw_report_artifact(
             )
         ):
             raise TrivyError("trivy_raw_artifact_invalid")
-    else:
+    elif artifact_kind in ("trivy_rule_report_raw", "trivy_filesystem_report_raw"):
         scanners_val = manifest.get("scanners")
         severities_val = manifest.get("severities")
         if (
-            not isinstance(scanners_val, list)
-            or not scanners_val
-            or any(
-                not isinstance(s, str) or s not in _RULE_SCANNERS for s in scanners_val
-            )
+            not _validate_fs_raw_artifact_scanners(artifact_kind, scanners_val)
             or not isinstance(severities_val, list)
             or not severities_val
             or any(
                 not isinstance(s, str) or s not in _SEVERITIES for s in severities_val
             )
+            or len(set(severities_val)) != len(severities_val)
         ):
             raise TrivyError("trivy_raw_artifact_invalid")
+    else:
+        raise TrivyError("trivy_raw_artifact_invalid")
 
     if (
         expected_invocation_id is not None
@@ -1643,12 +1696,12 @@ def read_raw_report_artifact(
 
     # Cross-check decoded Trivy JSON version and ArtifactType against manifest kind.
     allowed_artifact_types: frozenset[str]
-    if artifact_kind == "trivy_rule_report_raw":
-        allowed_artifact_types = frozenset({"filesystem"})
-    else:
+    if artifact_kind == "trivy_vuln_report_raw":
         allowed_artifact_types = _VULN_SOURCE_FORMAT_ARTIFACT_TYPES[
             (manifest["evaluation_source"], manifest["source_format"])
         ]
+    else:
+        allowed_artifact_types = frozenset({"filesystem"})
     try:
         _decode_trivy_report(
             raw_bytes,
@@ -2488,6 +2541,7 @@ def _execute_fs_scanners(
     if invocation_id is not None and not _is_safe_artifact_token(invocation_id):
         raise TrivyError("trivy_invocation_id_invalid")
     effective_invocation_id = invocation_id or f"trivy-rule-{uuid4().hex}"
+    fs_artifact_kind = _raw_artifact_kind_for_fs_scanners(selected_scanners)
     effective_severities = (
         bound_target.severities
         if severities is None
@@ -2522,7 +2576,7 @@ def _execute_fs_scanners(
             raw=None,
             report_sha256=None,
             invocation_id=effective_invocation_id,
-            artifact_kind="trivy_rule_report_raw",
+            artifact_kind=fs_artifact_kind,
             metadata={},
             unavailable_reason=pre_cfg_err,
         )
@@ -2666,7 +2720,7 @@ def _execute_fs_scanners(
             raw=raw,
             report_sha256=report_sha,
             invocation_id=effective_invocation_id,
-            artifact_kind="trivy_rule_report_raw",
+            artifact_kind=fs_artifact_kind,
             metadata={
                 "scanners": list(selected_scanners),
                 "severities": list(effective_severities),

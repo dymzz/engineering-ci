@@ -2060,11 +2060,15 @@ def _validate_report_lock_binding(
     report: Mapping[str, Any],
     *,
     require_current_binding: bool,
+    require_root_lock: bool = False,
     expected_lock_sha256: str | None = None,
 ) -> None:
     """Validate top-level lock_sha256 against input_digests.lock_sha256 and expected root lock.
 
-    Preserves independent semantics of ``input_digests.scanner_lock_sha256``.
+    When ``require_root_lock`` is True (current-format reports whose execution
+    progressed past lockfile reading, including completed passed/failed scans),
+    both ``lock_sha256`` and ``input_digests.lock_sha256`` are mandatory and must
+    match. Preserves independent semantics of ``input_digests.scanner_lock_sha256``.
     """
     top_lock = report.get("lock_sha256")
     if top_lock is not None and not _is_hex64(top_lock):
@@ -2086,6 +2090,11 @@ def _validate_report_lock_binding(
         if top_lock is not None and inner_lock is None and require_current_binding:
             raise SecurityError("bundle_lock_digest_mismatch")
     elif require_current_binding and top_lock is not None:
+        raise SecurityError("bundle_lock_digest_mismatch")
+
+    if require_root_lock and (
+        not _is_hex64(top_lock) or not _is_hex64(inner_lock) or top_lock != inner_lock
+    ):
         raise SecurityError("bundle_lock_digest_mismatch")
 
     if expected_lock_sha256 is not None:
@@ -2145,12 +2154,6 @@ def _validate_report_status_and_exits(
         0, vuln_records - vuln_shown
     ):
         raise SecurityError("bundle_report_invalid")
-
-    _validate_report_lock_binding(
-        report,
-        require_current_binding=require_current_binding,
-        expected_lock_sha256=expected_lock_sha256,
-    )
 
     integrity_block = report["integrity"]
     int_status = integrity_block.get("status")
@@ -2263,6 +2266,21 @@ def _validate_report_status_and_exits(
             raise SecurityError("bundle_report_inconsistent")
     elif status == "error" and not report["diagnostics"]:
         raise SecurityError("bundle_report_inconsistent")
+
+    requires_root_lock = require_current_binding and (
+        status in {"passed", "failed"}
+        or int_status in {"passed", "failed"}
+        or scan_status == "complete"
+        or native_out_status == "post_check_failed"
+        or report.get("phase")
+        in {"integrity", "scanner_initialization", "vulnerability_query"}
+    )
+    _validate_report_lock_binding(
+        report,
+        require_current_binding=require_current_binding,
+        require_root_lock=requires_root_lock,
+        expected_lock_sha256=expected_lock_sha256,
+    )
 
 
 def _verify_report_projection_consistency(
@@ -2381,17 +2399,27 @@ def write_scan_bundle(
     *,
     observation: ScannerObservation | None = None,
     invocation_id: str | None = None,
-    write_manifest: bool = True,
+    write_manifest: bool | None = None,
     bundle_format: BundleFormat = "current",
 ) -> ScanBundleReceipt:
     """Write invocation-bound OSV scan bundle members with exact SHA-256 manifest.
 
     Derives ``scanner.json`` from ``observation`` when provided and verifies
     report-to-projection consistency before committing any bundle member.
-    Current format requires complete group, package-identity, projection and
-    raw-output digest bindings for completed scans.
+    Current format requires complete group, package-identity, projection,
+    root-lock and raw-output digest bindings for completed scans and defaults to
+    writing ``bundle-manifest.json``. Explicit ``legacy_v1`` defaults to the
+    4-file historical format (``write_manifest=False``) and rejects
+    ``write_manifest=True`` before writing to disk.
     """
-    if bundle_format not in _BUNDLE_FORMATS:
+    if bundle_format not in _BUNDLE_FORMATS or (
+        write_manifest is not None and type(write_manifest) is not bool
+    ):
+        raise SecurityError("bundle_format_invalid")
+    effective_write_manifest = (
+        (bundle_format == "current") if write_manifest is None else write_manifest
+    )
+    if bundle_format == "legacy_v1" and effective_write_manifest:
         raise SecurityError("bundle_format_invalid")
     require_binding = bundle_format == "current"
     _validate_report_status_and_exits(report, require_current_binding=require_binding)
@@ -2474,7 +2502,7 @@ def write_scan_bundle(
         else None
     )
     manifest_path: Path | None = None
-    if write_manifest:
+    if effective_write_manifest:
         manifest_doc = {
             "schema_version": BUNDLE_MANIFEST_SCHEMA_VERSION,
             "kind": BUNDLE_MANIFEST_KIND,
@@ -2551,7 +2579,11 @@ def read_scan_bundle(
     source paths. Native coverage re-verification runs only when caller supplies
     authentic unmodified ``raw_native_bytes`` together with ``source_inputs``.
     """
-    if bundle_format not in _BUNDLE_FORMATS:
+    if (
+        bundle_format not in _BUNDLE_FORMATS
+        or type(require_manifest) is not bool
+        or (bundle_format == "legacy_v1" and require_manifest)
+    ):
         raise SecurityError("bundle_format_invalid")
     base = Path(directory)
     if not base.is_dir():
