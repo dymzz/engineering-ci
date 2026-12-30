@@ -4101,3 +4101,154 @@ def test_r1_rejection_identity_rejects_empty_bool_and_nonexistent_job():
         match="receipt_selected_rejected_conflict",
     ):
         reconciliation.validate_receipt(unobserved_doc)
+
+
+def test_r1_selected_observation_consistency_and_input_shapes():
+    _entry, projection, routing, resolution, obs, _res = matched_setup()
+    matched = reconcile(
+        projection,
+        routing=[routing],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    reconciliation.validate_receipt(matched)
+    sel_id = matched["entries"][0]["selected_result_ids"][0]
+    other_report_ref = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "sha256": "f" * 64,
+    }
+
+    def rehash_full(doc):
+        summary, _unrec, all_rec, status = reconciliation._receipt_aggregates(
+            doc["expected_status"],
+            doc["entries"],
+            doc["unexpected"],
+            doc["duplicate"],
+        )
+        doc["summary"] = summary
+        doc["all_observations_reconciled"] = all_rec
+        doc["status"] = status
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    # 1. Primary selected Job observed=False -> rejected.
+    false_obs = copy.deepcopy(matched)
+    false_obs["entries"][0]["job_instances"][0]["observed"] = False
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_selected_unqualified_attempt"
+    ):
+        reconciliation.validate_receipt(rehash_full(false_obs))
+
+    # 2. Primary selected Job omits observed -> rejected.
+    missing_obs = copy.deepcopy(matched)
+    missing_obs["entries"][0]["job_instances"][0].pop("observed")
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_job_instances_invalid"
+    ):
+        reconciliation.validate_receipt(rehash_full(missing_obs))
+
+    # 3. Explicit routing runner_ref mismatch -> rejected.
+    wrong_runner = copy.deepcopy(matched)
+    wrong_runner["entries"][0]["job_instances"][0]["runner_ref"] = "execution:dagger"
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_selected_routing_mismatch"
+    ):
+        reconciliation.validate_receipt(rehash_full(wrong_runner))
+
+    # 4. Explicit routing report_ref mismatch -> rejected.
+    wrong_report = copy.deepcopy(matched)
+    wrong_report["entries"][0]["job_instances"][0]["report_ref"] = other_report_ref
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_selected_routing_mismatch"
+    ):
+        reconciliation.validate_receipt(rehash_full(wrong_report))
+
+    # 5. Selected Job explicitly listed in rejected_observations -> rejected.
+    rej_obs = copy.deepcopy(matched)
+    rej_obs["entries"][0]["rejected_observations"].append(
+        {
+            "reason": "job_scope_mismatch",
+            "job_ref": "job-1",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+        }
+    )
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_selected_rejected_conflict"
+    ):
+        reconciliation.validate_receipt(rehash_full(rej_obs))
+
+    # Positive control: rejected_observations for another Job preserves valid job-1.
+    other_rej_obs = copy.deepcopy(matched)
+    other_rej_obs["entries"][0]["rejected_observations"].append(
+        {
+            "reason": "job_scope_mismatch",
+            "job_ref": "job-other",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+        }
+    )
+    reconciliation.validate_receipt(rehash_full(other_rej_obs))
+
+    # 6. Malformed shapes in duplicate & alternate_observations raise ReconciliationError,
+    #    never TypeError.
+    dup_int = copy.deepcopy(matched)
+    dup_int["duplicate"] = [{"result_id": sel_id, "observations": 123}]
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_observations_invalid"
+    ):
+        reconciliation.validate_receipt(rehash_full(dup_int))
+
+    base_alt = copy.deepcopy(matched["entries"][0]["selected_results"][0])
+    alt_unhashable = copy.deepcopy(matched)
+    alt_unhashable["entries"][0]["alternate_observations"] = [
+        {**copy.deepcopy(base_alt), "job_receipt_ref": ["bad"]}
+    ]
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_evidence_invalid"
+    ):
+        reconciliation.validate_receipt(rehash_full(alt_unhashable))
+
+    alt_badref = copy.deepcopy(matched)
+    alt_badref["entries"][0]["alternate_observations"] = [
+        {
+            **copy.deepcopy(base_alt),
+            "report_ref": {
+                "kind": reconciliation.EXECUTION_REPORT_KIND,
+                "schema_version": 1,
+                "sha256": {"bad": 1},
+            },
+        }
+    ]
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_evidence_invalid"
+    ):
+        reconciliation.validate_receipt(rehash_full(alt_badref))
+
+    alt_incomplete = copy.deepcopy(matched)
+    alt_incomplete["entries"][0]["job_instances"].append(
+        {**copy.deepcopy(matched["entries"][0]["job_instances"][0]), "job_ref": "job-2"}
+    )
+    alt_incomplete["entries"][0]["alternate_observations"] = [
+        {
+            "result_id": sel_id,
+            "job_ref": "job-2",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+        }
+    ]
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_evidence_invalid"
+    ):
+        reconciliation.validate_receipt(rehash_full(alt_incomplete))
+
+    alt_same_triple = copy.deepcopy(matched)
+    alt_same_triple["entries"][0]["alternate_observations"] = [
+        {**copy.deepcopy(base_alt), "job_receipt_ref": "sha256:" + "9" * 64}
+    ]
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_evidence_mismatch"
+    ):
+        reconciliation.validate_receipt(rehash_full(alt_same_triple))

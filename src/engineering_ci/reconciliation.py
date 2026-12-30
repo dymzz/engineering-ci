@@ -2041,6 +2041,93 @@ def _valid_occurrence_triple(item):
     return (job_ref, run_ref, attempt_ref)
 
 
+def _validate_result_evidence_shape(item, *, require_complete=False):
+    """Validate one observed/selected/alternate evidence row before hashing or binding."""
+    if not isinstance(item, dict):
+        raise ReconciliationError("receipt_result_evidence_invalid")
+    rid = item.get("result_id")
+    if type(rid) is not str or not rid.strip():
+        raise ReconciliationError("receipt_result_evidence_invalid")
+    report_ref = item.get("report_ref")
+    if report_ref is not None:
+        _report_ref(report_ref, "receipt_result_evidence_invalid")
+    job_receipt_ref = item.get("job_receipt_ref")
+    if job_receipt_ref is not None:
+        _sha256_ref(job_receipt_ref, "receipt_result_evidence_invalid")
+    for field in ("runner_ref", "status", "result_origin"):
+        val = item.get(field)
+        if val is not None and (type(val) is not str or not val.strip()):
+            raise ReconciliationError("receipt_result_evidence_invalid")
+    if require_complete:
+        if _valid_occurrence_triple(item) is None:
+            raise ReconciliationError("receipt_result_evidence_invalid")
+        if (
+            type(item.get("status")) is not str
+            or not item["status"].strip()
+            or type(item.get("result_origin")) is not str
+            or not item["result_origin"].strip()
+            or type(item.get("runner_ref")) is not str
+            or not item["runner_ref"].strip()
+            or report_ref is None
+            or job_receipt_ref is None
+        ):
+            raise ReconciliationError("receipt_result_evidence_invalid")
+
+
+def _validate_qualified_evidence_binding(
+    item,
+    *,
+    observed_eligible_instances,
+    observed_eligible_attempts,
+    inactive_attempts,
+    rejected_observation_attempts,
+    rejected_entries,
+    selected_by_id=None,
+    is_alternate=False,
+):
+    """Enforce identical observation/routing/rejection invariants on primary & alternate witnesses."""
+    _validate_result_evidence_shape(item, require_complete=True)
+    rid = item["result_id"]
+    if selected_by_id is not None and rid in selected_by_id:
+        if item.get("status") not in {"passed", "advisory"}:
+            raise ReconciliationError("receipt_selected_status_invalid")
+        if is_alternate and (
+            item.get("status") != selected_by_id[rid].get("status")
+            or item.get("result_origin") != selected_by_id[rid].get("result_origin")
+        ):
+            raise ReconciliationError("receipt_result_evidence_mismatch")
+    attempt_key = _valid_occurrence_triple(item)
+    assert attempt_key is not None
+    if attempt_key in inactive_attempts:
+        raise ReconciliationError("receipt_selected_inactive_attempt")
+    inst = observed_eligible_instances.get(attempt_key)
+    if inst is None:
+        raise ReconciliationError(
+            "receipt_result_evidence_mismatch"
+            if is_alternate
+            else "receipt_selected_unqualified_attempt"
+        )
+    if attempt_key in rejected_observation_attempts:
+        raise ReconciliationError("receipt_selected_rejected_conflict")
+    if (
+        inst.get("runner_ref") is not None
+        and item.get("runner_ref") != inst["runner_ref"]
+    ):
+        raise ReconciliationError("receipt_selected_routing_mismatch")
+    if (
+        inst.get("report_ref") is not None
+        and item.get("report_ref") != inst["report_ref"]
+    ):
+        raise ReconciliationError("receipt_selected_routing_mismatch")
+    if _is_rejected_occurrence(
+        rid,
+        item,
+        rejected_entries,
+        valid_observed_attempts=observed_eligible_attempts,
+    ):
+        raise ReconciliationError("receipt_selected_rejected_conflict")
+
+
 def _is_rejected_occurrence(
     result_id, evidence_item, rejected_entries, *, valid_observed_attempts=None
 ):
@@ -2302,21 +2389,17 @@ def validate_receipt(receipt):
             raise ReconciliationError("receipt_result_evidence_mismatch")
         observed_by_id = {}
         for item in observed_results:
-            if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("result_id"), str)
-                or item["result_id"] in observed_by_id
-            ):
+            _validate_result_evidence_shape(item, require_complete=False)
+            if item["result_id"] in observed_by_id:
                 raise ReconciliationError("receipt_result_evidence_mismatch")
             observed_by_id[item["result_id"]] = item
         if set(observed_by_id) != observed_set:
             raise ReconciliationError("receipt_result_evidence_mismatch")
         selected_by_id = {}
         for item in selected_results:
+            _validate_result_evidence_shape(item, require_complete=False)
             if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("result_id"), str)
-                or item["result_id"] in selected_by_id
+                item["result_id"] in selected_by_id
                 or observed_by_id.get(item["result_id"]) != item
             ):
                 raise ReconciliationError("receipt_result_evidence_mismatch")
@@ -2324,19 +2407,26 @@ def validate_receipt(receipt):
         if set(selected_by_id) != selected_set:
             raise ReconciliationError("receipt_result_evidence_mismatch")
         job_instances = entry.get("job_instances")
-        if not isinstance(job_instances, list) or any(
-            _valid_occurrence_triple(item) is None
-            or item.get("attempt_eligibility") not in ATTEMPT_ELIGIBILITY_STATUSES
-            for item in job_instances
-        ):
+        if not isinstance(job_instances, list):
             raise ReconciliationError("receipt_job_instances_invalid")
-        observed_eligible_attempts = {
-            triple
-            for item in job_instances
-            if item.get("attempt_eligibility") == "eligible"
-            and item.get("observed") is True
-            and (triple := _valid_occurrence_triple(item)) is not None
-        }
+        observed_eligible_instances = {}
+        for inst in job_instances:
+            inst_triple = _valid_occurrence_triple(inst)
+            if (
+                inst_triple is None
+                or inst.get("attempt_eligibility") not in ATTEMPT_ELIGIBILITY_STATUSES
+                or type(inst.get("observed")) is not bool
+            ):
+                raise ReconciliationError("receipt_job_instances_invalid")
+            if inst.get("runner_ref") is not None and (
+                type(inst["runner_ref"]) is not str or not inst["runner_ref"].strip()
+            ):
+                raise ReconciliationError("receipt_job_instances_invalid")
+            if inst.get("report_ref") is not None:
+                _report_ref(inst["report_ref"], "receipt_job_instances_invalid")
+            if inst["attempt_eligibility"] == "eligible" and inst["observed"] is True:
+                observed_eligible_instances[inst_triple] = inst
+        observed_eligible_attempts = frozenset(observed_eligible_instances)
         for key in (
             "rejected_results",
             "rejected_observations",
@@ -2344,51 +2434,22 @@ def validate_receipt(receipt):
         ):
             if not isinstance(entry.get(key), list):
                 raise ReconciliationError("receipt_rejected_evidence_invalid")
-        if "alternate_observations" in entry:
-            alt_obs = entry.get("alternate_observations")
-            if not isinstance(alt_obs, list):
-                raise ReconciliationError("receipt_result_evidence_invalid")
-            seen_alt_keys = {
-                (
-                    rid,
-                    _valid_occurrence_triple(item),
-                    (item.get("report_ref") or {}).get("sha256")
-                    if isinstance(item.get("report_ref"), dict)
-                    else None,
-                    item.get("job_receipt_ref"),
-                )
-                for rid, item in observed_by_id.items()
-            }
-            for item in alt_obs:
-                if not isinstance(item, dict):
-                    raise ReconciliationError("receipt_result_evidence_invalid")
-                alt_rid = item.get("result_id")
-                alt_triple = _valid_occurrence_triple(item)
-                if (
-                    type(alt_rid) is not str
-                    or alt_rid not in observed_set
-                    or alt_triple is None
-                    or alt_triple not in observed_eligible_attempts
-                ):
-                    raise ReconciliationError("receipt_result_evidence_mismatch")
-                alt_key = (
-                    alt_rid,
-                    alt_triple,
-                    (item.get("report_ref") or {}).get("sha256")
-                    if isinstance(item.get("report_ref"), dict)
-                    else None,
-                    item.get("job_receipt_ref"),
-                )
-                if alt_key in seen_alt_keys:
-                    raise ReconciliationError("receipt_result_evidence_mismatch")
-                seen_alt_keys.add(alt_key)
-                if _is_rejected_occurrence(
-                    alt_rid,
-                    item,
-                    entry["rejected_results"],
-                    valid_observed_attempts=observed_eligible_attempts,
-                ):
-                    raise ReconciliationError("receipt_selected_rejected_conflict")
+        inactive_attempts = set()
+        for item in entry["inactive_attempts"]:
+            if not isinstance(item, dict):
+                raise ReconciliationError("receipt_rejected_evidence_invalid")
+            triple = _valid_occurrence_triple(item)
+            if triple is not None:
+                inactive_attempts.add(triple)
+        rejected_observation_attempts = set()
+        for item in entry["rejected_observations"]:
+            if not isinstance(item, dict):
+                raise ReconciliationError("receipt_rejected_evidence_invalid")
+            if type(item.get("reason")) is not str or not item["reason"].strip():
+                raise ReconciliationError("receipt_rejected_evidence_invalid")
+            triple = _valid_occurrence_triple(item)
+            if triple is not None:
+                rejected_observation_attempts.add(triple)
         if entry["binding_status"] == "matched" and not selected:
             raise ReconciliationError("receipt_entry_status_inconsistent")
         if entry["binding_status"] != "matched" and selected:
@@ -2437,31 +2498,17 @@ def validate_receipt(receipt):
                 for rid in selected
             ):
                 raise ReconciliationError("receipt_selected_rejected_conflict")
-            inactive_attempts = {
-                (item.get("job_ref"), item.get("run_ref"), item.get("attempt_ref"))
-                for item in entry["inactive_attempts"]
-                if isinstance(item, dict)
-            }
-            eligible_attempts = {
-                (item.get("job_ref"), item.get("run_ref"), item.get("attempt_ref"))
-                for item in job_instances
-                if item.get("attempt_eligibility") == "eligible"
-            }
             for item in selected_results:
-                # Advisory witnesses satisfy Expected with non-blocking findings;
-                # trusted/#61 Required PASS remain separate.
-                if item.get("status") not in {"passed", "advisory"}:
-                    raise ReconciliationError("receipt_selected_status_invalid")
-                attempt_key = (
-                    item.get("job_ref"),
-                    item.get("run_ref"),
-                    item.get("attempt_ref"),
+                _validate_qualified_evidence_binding(
+                    item,
+                    observed_eligible_instances=observed_eligible_instances,
+                    observed_eligible_attempts=observed_eligible_attempts,
+                    inactive_attempts=inactive_attempts,
+                    rejected_observation_attempts=rejected_observation_attempts,
+                    rejected_entries=rejected_entries,
+                    selected_by_id=selected_by_id,
+                    is_alternate=False,
                 )
-                if attempt_key in inactive_attempts:
-                    raise ReconciliationError("receipt_selected_inactive_attempt")
-                # A matched witness must come from an activated eligible attempt.
-                if attempt_key not in eligible_attempts:
-                    raise ReconciliationError("receipt_selected_unqualified_attempt")
             _validate_satisfied_requirements(
                 entry,
                 satisfaction,
@@ -2480,6 +2527,38 @@ def validate_receipt(receipt):
                 or satisfaction.get("trusted") is not False
             ):
                 raise ReconciliationError("receipt_satisfaction_authority_claimed")
+        if "alternate_observations" in entry:
+            alt_obs = entry.get("alternate_observations")
+            if not isinstance(alt_obs, list):
+                raise ReconciliationError("receipt_result_evidence_invalid")
+            seen_alt_keys = {
+                (rid, triple)
+                for rid, item in observed_by_id.items()
+                if (triple := _valid_occurrence_triple(item)) is not None
+            }
+            for item in alt_obs:
+                _validate_result_evidence_shape(item, require_complete=True)
+                alt_rid = item["result_id"]
+                alt_triple = _valid_occurrence_triple(item)
+                assert alt_triple is not None
+                if alt_rid not in observed_set:
+                    raise ReconciliationError("receipt_result_evidence_mismatch")
+                alt_key = (alt_rid, alt_triple)
+                if alt_key in seen_alt_keys:
+                    raise ReconciliationError("receipt_result_evidence_mismatch")
+                seen_alt_keys.add(alt_key)
+                _validate_qualified_evidence_binding(
+                    item,
+                    observed_eligible_instances=observed_eligible_instances,
+                    observed_eligible_attempts=observed_eligible_attempts,
+                    inactive_attempts=inactive_attempts,
+                    rejected_observation_attempts=rejected_observation_attempts,
+                    rejected_entries=entry["rejected_results"],
+                    selected_by_id=(
+                        selected_by_id if entry["binding_status"] == "matched" else None
+                    ),
+                    is_alternate=True,
+                )
         for rej in entry["rejected_results"]:
             if not isinstance(rej, dict):
                 raise ReconciliationError("receipt_rejected_evidence_invalid")
@@ -2496,6 +2575,18 @@ def validate_receipt(receipt):
                     raise ReconciliationError("receipt_rejected_evidence_invalid")
     for key in ("unexpected", "duplicate"):
         if not isinstance(receipt.get(key), list):
+            raise ReconciliationError("receipt_observations_invalid")
+    for item in receipt["unexpected"]:
+        if not isinstance(item, dict):
+            raise ReconciliationError("receipt_observations_invalid")
+    for item in receipt["duplicate"]:
+        if (
+            not isinstance(item, dict)
+            or type(item.get("result_id")) is not str
+            or not item["result_id"].strip()
+            or not isinstance(item.get("observations"), list)
+            or any(not isinstance(obs, dict) for obs in item["observations"])
+        ):
             raise ReconciliationError("receipt_observations_invalid")
     expected_status = receipt.get("expected_status")
     if expected_status not in expected_checks.STATUSES:

@@ -3019,3 +3019,247 @@ def test_r2_rejection_identity_and_b6_index_reuse(monkeypatch):
     # 1 call inside fixture reconcile_expected_results (dep report) + 2 calls inside
     # admit_evidence (dep report + prereq report) regardless of 3 prerequisite receipts.
     assert calls == 3
+
+
+def test_r2_duplicate_qualification_blocks_excluded_and_unreferenced_materials():
+    denied_issuer = {"name": "denied-issuer", "version": "1", "sha256": "1" * 64}
+    entry = make_entry("tach", source=STRONG_SOURCE)
+    projection = make_projection(entry, source=STRONG_SOURCE)
+    res_native = native(source=STRONG_SOURCE)
+    report = report_for(res_native)
+    report_ref = report_ref_for(report)
+    alt_report = {
+        **copy.deepcopy(report),
+        "checks": [
+            {
+                **copy.deepcopy(report["checks"][0]),
+                "name": "tach-alt-report",
+            }
+        ],
+    }
+    alt_report_ref = report_ref_for(alt_report)
+
+    def make_jr(job_ref, *, issuer, ref=report_ref, attempt_ref=ATTEMPT_REF, **extra):
+        doc = {
+            **job_receipt_for(ref, issuer=issuer),
+            "job_ref": job_ref,
+            "attempt_ref": attempt_ref,
+        }
+        doc.update(extra)
+        return doc
+
+    def make_inst(job_ref, *, attempt_ref=ATTEMPT_REF, **extra):
+        doc = {
+            "job_ref": job_ref,
+            "run_ref": RUN_REF,
+            "attempt_ref": attempt_ref,
+            "runner_ref": RUNNER_REF,
+            "attempt_eligibility": "eligible",
+            "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+        }
+        doc.update(extra)
+        return doc
+
+    # Control 1: B excluded by R1 routing/attribution (runner, report, invocation, scope,
+    # expected_set) MUST NOT be resurrected by T1 via receipt["duplicate"].
+    exclusion_cases = (
+        ("runner", {"runner_ref": "execution:dagger"}, {}),
+        ("report", {"report_ref": copy.deepcopy(alt_report_ref)}, {}),
+        (
+            "invocation",
+            {"invocation_ref": "inv/expected"},
+            {"invocation_ref": "inv/other"},
+        ),
+        ("scope", {}, {"scope_id": "sha256:" + "0" * 64}),
+        ("expected_set", {}, {"expected_set_ref": "sha256:" + "0" * 64}),
+    )
+    for _label, inst_b_extra, jr_b_extra in exclusion_cases:
+        jr_a = make_jr("job-a", issuer=denied_issuer)
+        jr_b = make_jr("job-b", issuer=JOB_ISSUER, **jr_b_extra)
+        inst_a = make_inst("job-a")
+        inst_b = make_inst("job-b", **inst_b_extra)
+        obs_a = {**observation_for(report, report_ref, jr_a), "job_ref": "job-a"}
+        obs_b = {**observation_for(report, report_ref, jr_b), "job_ref": "job-b"}
+        for order_jobs, order_insts, order_obs in (
+            (["job-a", "job-b"], [inst_a, inst_b], [obs_a, obs_b]),
+            (["job-b", "job-a"], [inst_b, inst_a], [obs_b, obs_a]),
+        ):
+            receipt = reconciliation.reconcile_expected_results(
+                projection,
+                routing=[
+                    {
+                        "expected_check_ref": entry["expected_check_ref"],
+                        "mapping_status": "routed",
+                        "job_refs": order_jobs,
+                        "job_instances": order_insts,
+                    }
+                ],
+                resolutions=[resolution_for(entry)],
+                observations=order_obs,
+            )
+            reconciliation.validate_receipt(receipt)
+            assert "alternate_observations" not in receipt["entries"][0]
+            checked = []
+            admitted = admit_evidence(
+                projection,
+                receipt,
+                reports=[report],
+                job_receipts=[jr_a, jr_b],
+                policy=policy_for(),
+                authority=lambda ctx, _c=checked: (
+                    _c.append(ctx["job_ref"]) or ctx["issuer_ref"] == JOB_ISSUER
+                ),
+                resolutions=[resolution_for(entry)],
+            )
+            assert checked == ["job-a"]
+            assert admitted["entries"][0]["admitted"] is False
+            assert len(admitted["remaining_work"]) == 1
+
+    # Control 1b: Both trusted, only A matches producer Attempt 1, B rejected by R1 ->
+    # T1 must NOT resurrect B and cause false selected_witness_conflict.
+    jr_a1 = make_jr("job-a", issuer=JOB_ISSUER, attempt_ref="attempt/1")
+    jr_b2 = make_jr("job-b", issuer=JOB_ISSUER, attempt_ref="attempt/2")
+    inst_a1 = make_inst("job-a", attempt_ref="attempt/1")
+    inst_b2 = make_inst("job-b", attempt_ref="attempt/2")
+    obs_a1 = {
+        **observation_for(report, report_ref, jr_a1),
+        "job_ref": "job-a",
+        "attempt_ref": "attempt/1",
+    }
+    obs_b2 = {
+        **observation_for(report, report_ref, jr_b2),
+        "job_ref": "job-b",
+        "attempt_ref": "attempt/2",
+    }
+    prod_res = {
+        **resolution_for(entry),
+        "producer_execution_identity": {"run_ref": RUN_REF, "attempt_ref": "attempt/1"},
+    }
+    for order_jobs, order_insts, order_obs in (
+        (["job-a", "job-b"], [inst_a1, inst_b2], [obs_a1, obs_b2]),
+        (["job-b", "job-a"], [inst_b2, inst_a1], [obs_b2, obs_a1]),
+    ):
+        rec_prod = reconciliation.reconcile_expected_results(
+            projection,
+            routing=[
+                {
+                    "expected_check_ref": entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": order_jobs,
+                    "job_instances": order_insts,
+                }
+            ],
+            resolutions=[prod_res],
+            observations=order_obs,
+        )
+        reconciliation.validate_receipt(rec_prod)
+        t1_prod = admit_evidence(
+            projection,
+            rec_prod,
+            reports=[report],
+            job_receipts=[jr_a1, jr_b2],
+            policy=policy_for(),
+            resolutions=[prod_res],
+        )
+        assert t1_prod["entries"][0]["admitted"] is True
+        assert t1_prod["remaining_work"] == []
+
+    # Control 2: Adding unreferenced trusted job_receipt (same or different report) to
+    # caller's raw materials bag MUST NOT bypass Receipt-bound untrusted job_receipts.
+    jr_a_denied = make_jr("job-a", issuer=denied_issuer)
+    jr_b_denied = make_jr("job-b", issuer=denied_issuer)
+    inst_a_bound = make_inst("job-a", report_ref=copy.deepcopy(report_ref))
+    inst_b_bound = make_inst("job-b", report_ref=copy.deepcopy(report_ref))
+    rec_denied = reconciliation.reconcile_expected_results(
+        projection,
+        routing=[
+            {
+                "expected_check_ref": entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-a", "job-b"],
+                "job_instances": [inst_a_bound, inst_b_bound],
+            }
+        ],
+        resolutions=[resolution_for(entry)],
+        observations=[
+            {**observation_for(report, report_ref, jr_a_denied), "job_ref": "job-a"},
+            {**observation_for(report, report_ref, jr_b_denied), "job_ref": "job-b"},
+        ],
+    )
+    reconciliation.validate_receipt(rec_denied)
+    extra_trusted_same = make_jr("job-b", issuer=JOB_ISSUER, ref=report_ref)
+    extra_trusted_diff = make_jr("job-b", issuer=JOB_ISSUER, ref=alt_report_ref)
+    for raw_reports, raw_jrs in (
+        ([report], [jr_a_denied, jr_b_denied, extra_trusted_same]),
+        ([report, alt_report], [jr_a_denied, jr_b_denied, extra_trusted_diff]),
+        ([alt_report, report], [extra_trusted_diff, jr_b_denied, jr_a_denied]),
+    ):
+        calls = []
+        denied = admit_evidence(
+            projection,
+            rec_denied,
+            reports=raw_reports,
+            job_receipts=raw_jrs,
+            policy=policy_for(),
+            authority=lambda ctx, _c=calls: (
+                _c.append(ctx["job_receipt_ref"]) or ctx["issuer_ref"] == JOB_ISSUER
+            ),
+            resolutions=[resolution_for(entry)],
+        )
+        assert len(calls) == 2
+        assert denied["entries"][0]["admitted"] is False
+        assert len(denied["remaining_work"]) == 1
+
+
+def test_r2_input_shape_isolation_and_zero_raw_parent_lookups(monkeypatch):
+    from engineering_ci.evidence import report as evidence_report
+
+    # Unrelated malformed extra reports (non-list checks) never raise TypeError.
+    projection, receipt, report, job_receipt = setup()
+    for bad_extra in (
+        {"checks": 123},
+        {
+            "kind": reconciliation.EXECUTION_REPORT_KIND,
+            "schema_version": 1,
+            "checks": 123,
+        },
+    ):
+        admitted = admit_evidence(
+            projection,
+            receipt,
+            reports=[report, bad_extra],
+            job_receipts=[job_receipt],
+            policy=policy_for(),
+        )
+        assert admitted["status"] == "admitted"
+        assert admitted["entries"][0]["admitted"] is True
+
+    # B6-index-reuse: 3 prerequisite receipts invoke zero raw _parent_check scans.
+    index_calls = 0
+    parent_calls = 0
+    orig_index = evidence_report.index_report_members
+    orig_parent = admission._parent_check
+
+    def count_index(*args, **kwargs):
+        nonlocal index_calls
+        index_calls += 1
+        return orig_index(*args, **kwargs)
+
+    def count_parent(*args, **kwargs):
+        nonlocal parent_calls
+        parent_calls += 1
+        return orig_parent(*args, **kwargs)
+
+    monkeypatch.setattr(evidence_report, "index_report_members", count_index)
+    monkeypatch.setattr(admission, "_parent_check", count_parent)
+    res, entry_res, _, _ = _prereq_multi_receipt_fixture(
+        receipt_specs=[
+            {"job_ref": "job-prereq-a"},
+            {"job_ref": "job-prereq-b"},
+            {"job_ref": "job-prereq-c"},
+        ]
+    )
+    assert entry_res["admitted"] is True
+    assert res["remaining_work"] == []
+    assert index_calls == 3
+    assert parent_calls == 0

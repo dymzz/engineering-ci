@@ -277,7 +277,10 @@ def _approved_implementation(policy, check, implementation):
 
 def _raw_report_result_ids(report):
     ids = set()
-    sections: list[object] = list(report.get("checks") or ())
+    if not isinstance(report, dict):
+        return frozenset()
+    raw_checks = report.get("checks")
+    sections: list[object] = list(raw_checks) if isinstance(raw_checks, list) else []
     tests = report.get("tests")
     if isinstance(tests, dict):
         sections.append(tests)
@@ -351,7 +354,10 @@ def _report_member_index(report, report_ref, report_indices=None):
 
 
 def _parent_check(report, result_id):
-    sections: list[object] = list(report.get("checks") or ())
+    if not isinstance(report, dict):
+        return None
+    raw_checks = report.get("checks")
+    sections: list[object] = list(raw_checks) if isinstance(raw_checks, list) else []
     tests = report.get("tests")
     if isinstance(tests, dict):
         sections.append(tests)
@@ -735,6 +741,7 @@ def _authenticate_prerequisite(
             expected_entry=expected_entry,
             job_receipts=job_receipts,
             reports=reports,
+            report_indices=report_indices,
         ):
             out_of_scope.append((fact, raw))
         elif _prerequisite_occurrence_rejected(
@@ -850,7 +857,8 @@ def _dependent_consumer_refs(dependent_raw, dep_report):
     owners = []
     dep_id = dependent_raw.get("result_id") if isinstance(dependent_raw, dict) else None
     if isinstance(dep_report, dict) and dep_id:
-        for item in dep_report.get("checks") or ():
+        raw_checks = dep_report.get("checks")
+        for item in raw_checks if isinstance(raw_checks, list) else ():
             if not isinstance(item, dict):
                 continue
             candidates = []
@@ -990,7 +998,7 @@ def _covered_overlay_digests(rel_path, overlays, dir_member_digests):
     return digests, covered
 
 
-def _verified_path_digests(raw_result, report=None):
+def _verified_path_digests(raw_result, report=None, *, report_index=None):
     """Extract and digest-verify per-path SHA256 map when supplied.
 
     Returns ``("none", None)`` when no per-path binding exists,
@@ -1003,8 +1011,13 @@ def _verified_path_digests(raw_result, report=None):
     binding = (
         evidence.get("source_content_binding") if isinstance(evidence, dict) else None
     )
-    if binding is None and isinstance(report, dict) and raw_result.get("result_id"):
-        parent = _parent_check(report, raw_result["result_id"])
+    rid = raw_result.get("result_id")
+    if binding is None and isinstance(rid, str) and rid:
+        parent = None
+        if isinstance(report_index, evidence_report.ReportMemberIndex):
+            parent = report_index.get_parent_check(rid)
+        elif isinstance(report, dict):
+            parent = _parent_check(report, rid)
         if isinstance(parent, dict):
             binding = parent.get("source_content_binding")
     if binding is None:
@@ -1029,6 +1042,8 @@ def _prerequisite_source_mismatch(
     *,
     prereq_report=None,
     dep_report=None,
+    prereq_index=None,
+    dep_index=None,
 ):
     """Compare prerequisite vs dependent source identity and overlapping byte proofs.
 
@@ -1085,8 +1100,12 @@ def _prerequisite_source_mismatch(
     overlays = _generated_overlays(dependent_raw)
     if overlays is None:
         return True
-    prereq_state, prereq_paths = _verified_path_digests(prereq_raw, prereq_report)
-    dep_state, dep_paths = _verified_path_digests(dependent_raw, dep_report)
+    prereq_state, prereq_paths = _verified_path_digests(
+        prereq_raw, prereq_report, report_index=prereq_index
+    )
+    dep_state, dep_paths = _verified_path_digests(
+        dependent_raw, dep_report, report_index=dep_index
+    )
     if prereq_state == "invalid" or dep_state == "invalid":
         return True
     dir_ok, dir_member_digests = _directory_overlay_members(
@@ -1218,6 +1237,19 @@ def _prerequisite_source_mismatch(
     return False
 
 
+def _cached_report_index_for_fact(fact, report_indices):
+    if not isinstance(report_indices, dict) or not isinstance(fact, dict):
+        return None
+    report_ref = fact.get("report_ref")
+    if not isinstance(report_ref, dict):
+        return None
+    sha = report_ref.get("sha256")
+    ver = report_ref.get("schema_version")
+    if type(sha) is not str or type(ver) is not int:
+        return None
+    return report_indices.get((sha, ver))
+
+
 def _prerequisite_scope_mismatch(
     fact,
     prereq_raw,
@@ -1229,6 +1261,7 @@ def _prerequisite_scope_mismatch(
     expected_entry,
     job_receipts,
     reports=None,
+    report_indices=None,
 ):
     if dependent_fact is None or prereq_raw is None:
         return True
@@ -1244,11 +1277,15 @@ def _prerequisite_scope_mismatch(
         d_sha = (dependent_fact.get("report_ref") or {}).get("sha256")
         prereq_report = reports.get("sha256:" + p_sha) if p_sha else None
         dep_report = reports.get("sha256:" + d_sha) if d_sha else None
+    prereq_index = _cached_report_index_for_fact(fact, report_indices)
+    dep_index = _cached_report_index_for_fact(dependent_fact, report_indices)
     if _prerequisite_source_mismatch(
         prereq_raw,
         dependent_raw,
         prereq_report=prereq_report,
         dep_report=dep_report,
+        prereq_index=prereq_index,
+        dep_index=dep_index,
     ):
         return True
     prereq_receipt = job_receipts.get(fact.get("job_receipt_ref")) or {}
@@ -1412,6 +1449,7 @@ def _prerequisite_closure(
                 expected_entry=expected_entry,
                 job_receipts=job_receipts,
                 reports=reports,
+                report_indices=report_indices,
             ):
                 unverified.append("prerequisite_result_scope_mismatch")
                 continue
@@ -1488,14 +1526,19 @@ def _resolve_entry_status(
 
 
 def _evidence_sort_key(item):
+    def _str_field(value):
+        return value if type(value) is str else ""
+
     report_ref = item.get("report_ref")
-    report_sha = report_ref.get("sha256") if isinstance(report_ref, dict) else ""
+    report_sha = (
+        _str_field(report_ref.get("sha256")) if isinstance(report_ref, dict) else ""
+    )
     return (
-        item.get("job_ref") or "",
-        item.get("run_ref") or "",
-        item.get("attempt_ref") or "",
-        report_sha or "",
-        item.get("job_receipt_ref") or "",
+        _str_field(item.get("job_ref")),
+        _str_field(item.get("run_ref")),
+        _str_field(item.get("attempt_ref")),
+        report_sha,
+        _str_field(item.get("job_receipt_ref")),
     )
 
 
@@ -1521,19 +1564,18 @@ def _failure_fact_for(result_id, evidence, failure, *, selected):
     }
 
 
-def _collect_evidence_candidates_for_entry(
-    entry,
-    *,
-    reports,
-    job_receipts,
-    report_result_ids=None,
-    receipt_duplicates_by_id=None,
-):
+def _collect_evidence_candidates_for_entry(entry):
+    """Collect only R1-bound evidence rows (primary + qualified alternates).
+
+    Global ``receipt["duplicate"]`` is never used to resurrect R1-excluded
+    observations or pull unreferenced raw ``job_receipts`` / ``reports`` into
+    the candidate set (R2-duplicate-qualification).
+    """
     candidates_by_id = {}
     seen_keys = set()
 
     def _add(item):
-        if not isinstance(item, dict) or not isinstance(item.get("result_id"), str):
+        if not isinstance(item, dict) or type(item.get("result_id")) is not str:
             return
         rid = item["result_id"]
         key = (rid, _evidence_sort_key(item))
@@ -1548,54 +1590,6 @@ def _collect_evidence_candidates_for_entry(
         _add(item)
     for item in entry.get("alternate_observations") or ():
         _add(item)
-
-    # Also support legacy v1 receipts without alternate_observations when
-    # receipt["duplicate"] declares additional observed eligible job instances.
-    if receipt_duplicates_by_id:
-        observed_eligible = {
-            triple
-            for inst in (entry.get("job_instances") or ())
-            if isinstance(inst, dict)
-            and inst.get("attempt_eligibility") == "eligible"
-            and inst.get("observed") is True
-            and (triple := reconciliation._valid_occurrence_triple(inst)) is not None
-        }
-        for rid, dup_triples in receipt_duplicates_by_id.items():
-            if rid not in candidates_by_id:
-                continue
-            for triple in dup_triples:
-                if triple not in observed_eligible:
-                    continue
-                for receipt_key, receipt in job_receipts.items():
-                    if (
-                        receipt.get("job_ref"),
-                        receipt.get("run_ref"),
-                        receipt.get("attempt_ref"),
-                    ) != triple:
-                        continue
-                    rec_report_ref = receipt.get("report_ref")
-                    if not isinstance(rec_report_ref, dict):
-                        continue
-                    sha = rec_report_ref.get("sha256")
-                    if not isinstance(sha, str):
-                        continue
-                    rkey = "sha256:" + sha
-                    raw_report = reports.get(rkey)
-                    if raw_report is None or not _report_has_result(
-                        rkey, raw_report, rid, report_result_ids
-                    ):
-                        continue
-                    _add(
-                        {
-                            "result_id": rid,
-                            "job_ref": receipt.get("job_ref"),
-                            "run_ref": receipt.get("run_ref"),
-                            "attempt_ref": receipt.get("attempt_ref"),
-                            "runner_ref": receipt.get("runner_ref"),
-                            "report_ref": copy.deepcopy(rec_report_ref),
-                            "job_receipt_ref": receipt_key,
-                        }
-                    )
 
     for items in candidates_by_id.values():
         items.sort(key=_evidence_sort_key)
@@ -1740,7 +1734,6 @@ def _entry_admission_v2(
     resolution_override=None,
     report_indices=None,
     report_result_ids=None,
-    receipt_duplicates_by_id=None,
     rejected_result_ids=(),
     rejected_occurrences=None,
     matched_selected_occurrences=frozenset(),
@@ -1776,13 +1769,7 @@ def _entry_admission_v2(
         )
     selected_ids = list(entry.get("selected_result_ids") or ())
     observed_ids = list(entry.get("observed_result_ids") or ())
-    candidates_by_id = _collect_evidence_candidates_for_entry(
-        entry,
-        reports=reports,
-        job_receipts=job_receipts,
-        report_result_ids=report_result_ids,
-        receipt_duplicates_by_id=receipt_duplicates_by_id,
-    )
+    candidates_by_id = _collect_evidence_candidates_for_entry(entry)
     ordered_ids = []
     for result_id in observed_ids + selected_ids:
         if result_id not in ordered_ids:
@@ -2152,17 +2139,6 @@ def admit_evidence(
         raise AdmissionError("admission_receipt_invalid")
     if {item.get("expected_check_ref") for item in raw_entries} != set(expected_by_ref):
         raise AdmissionError("admission_receipt_entries_mismatch")
-    receipt_duplicates_by_id = {}
-    for dup in receipt.get("duplicate") or ():
-        if not isinstance(dup, dict) or not isinstance(dup.get("result_id"), str):
-            continue
-        triples = [
-            triple
-            for obs in (dup.get("observations") or ())
-            if (triple := reconciliation._valid_occurrence_triple(obs)) is not None
-        ]
-        if triples:
-            receipt_duplicates_by_id[dup["result_id"]] = tuple(triples)
     rejected_occurrences = {}
     matched_selected_occurrences = set()
     inapplicable_result_ids = set()
@@ -2268,7 +2244,6 @@ def admit_evidence(
             resolution_override=resolved_by_ref[ref],
             report_indices=report_indices,
             report_result_ids=report_result_ids,
-            receipt_duplicates_by_id=receipt_duplicates_by_id,
             rejected_occurrences=rejected_occurrences,
             matched_selected_occurrences=frozenset(matched_selected_occurrences),
             inapplicable_result_ids=inapplicable_result_ids,
