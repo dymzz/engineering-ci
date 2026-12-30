@@ -4064,6 +4064,7 @@ def test_r1_rejection_identity_rejects_empty_bool_and_nonexistent_job():
 
     # Even when referencing an unobserved eligible instance, it must still fail closed.
     unobserved_doc = copy.deepcopy(matched)
+    unobserved_doc["entries"][0]["job_refs"].append("job-unobserved")
     unobserved_doc["entries"][0]["job_instances"].append(
         {
             "job_ref": "job-unobserved",
@@ -4228,6 +4229,7 @@ def test_r1_selected_observation_consistency_and_input_shapes():
         reconciliation.validate_receipt(rehash_full(alt_badref))
 
     alt_incomplete = copy.deepcopy(matched)
+    alt_incomplete["entries"][0]["job_refs"].append("job-2")
     alt_incomplete["entries"][0]["job_instances"].append(
         {**copy.deepcopy(matched["entries"][0]["job_instances"][0]), "job_ref": "job-2"}
     )
@@ -4252,3 +4254,278 @@ def test_r1_selected_observation_consistency_and_input_shapes():
         reconciliation.ReconciliationError, match="receipt_result_evidence_mismatch"
     ):
         reconciliation.validate_receipt(rehash_full(alt_same_triple))
+
+
+def test_r1_selected_observation_whole_group_qualification_and_enum_shapes():
+    _entry, projection, routing, resolution, obs, _res = matched_setup()
+    matched = reconcile(
+        projection,
+        routing=[routing],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    reconciliation.validate_receipt(matched)
+    base_inst = copy.deepcopy(matched["entries"][0]["job_instances"][0])
+    base_route_inst = copy.deepcopy(routing["job_instances"][0])
+
+    def rehash(doc):
+        summary, _unrec, all_rec, status = reconciliation._receipt_aggregates(
+            doc["expected_status"],
+            doc["entries"],
+            doc["unexpected"],
+            doc["duplicate"],
+        )
+        doc["summary"] = summary
+        doc["all_observations_reconciled"] = all_rec
+        doc["status"] = status
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    # 1. Duplicate (job_ref, run_ref, attempt_ref) triples: wrong_first, wrong_last,
+    #    and equal_duplicate MUST all be rejected in both R1 production & validate_receipt.
+    wrong_runner_inst = {**copy.deepcopy(base_inst), "runner_ref": "execution:dagger"}
+    wrong_runner_route = {
+        **copy.deepcopy(base_route_inst),
+        "runner_ref": "execution:dagger",
+    }
+    for dup_pair, route_pair in (
+        (
+            [wrong_runner_inst, copy.deepcopy(base_inst)],
+            [wrong_runner_route, base_route_inst],
+        ),
+        (
+            [copy.deepcopy(base_inst), wrong_runner_inst],
+            [base_route_inst, wrong_runner_route],
+        ),
+        (
+            [copy.deepcopy(base_inst), copy.deepcopy(base_inst)],
+            [base_route_inst, base_route_inst],
+        ),
+    ):
+        bad_route = {**copy.deepcopy(routing), "job_instances": route_pair}
+        with pytest.raises(
+            reconciliation.ReconciliationError, match="routing_job_instance_duplicate"
+        ):
+            reconcile(
+                projection,
+                routing=[bad_route],
+                resolutions=[resolution],
+                observations=[obs],
+            )
+        tampered = copy.deepcopy(matched)
+        tampered["entries"][0]["job_instances"] = dup_pair
+        with pytest.raises(
+            reconciliation.ReconciliationError, match="receipt_job_instance_duplicate"
+        ):
+            reconciliation.validate_receipt(rehash(tampered))
+
+    # 2. Multiple eligible attempts for the same job_ref:
+    #    produced unknown receipt passes validate_receipt; tampered matched is rejected.
+    second_eligible_route = {
+        **copy.deepcopy(base_route_inst),
+        "attempt_ref": "attempt/2",
+    }
+    produced_multi = reconcile(
+        projection,
+        routing=[
+            {
+                **copy.deepcopy(routing),
+                "job_instances": [base_route_inst, second_eligible_route],
+            }
+        ],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    assert produced_multi["entries"][0]["binding_status"] == "unknown"
+    assert produced_multi["entries"][0]["reason"] == "multiple_eligible_attempts"
+    reconciliation.validate_receipt(produced_multi)
+
+    tampered_multi = copy.deepcopy(matched)
+    tampered_multi["entries"][0]["job_instances"].append(
+        {**copy.deepcopy(base_inst), "attempt_ref": "attempt/2", "observed": False}
+    )
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_multiple_eligible_attempts"
+    ):
+        reconciliation.validate_receipt(rehash(tampered_multi))
+
+    # 3. Unknown-eligibility sibling attempt:
+    #    produced unknown receipt passes validate_receipt; tampered matched is rejected.
+    unknown_sibling_route = {
+        "job_ref": "job-1",
+        "run_ref": RUN_REF,
+        "attempt_ref": "attempt/2",
+        "runner_ref": RUNNER_REF,
+        "attempt_eligibility": "unknown",
+        "qualification_ref": None,
+    }
+    produced_unk = reconcile(
+        projection,
+        routing=[
+            {
+                **copy.deepcopy(routing),
+                "job_instances": [base_route_inst, unknown_sibling_route],
+            }
+        ],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    assert produced_unk["entries"][0]["binding_status"] == "unknown"
+    assert produced_unk["entries"][0]["reason"] == "effective_attempt_unqualified"
+    reconciliation.validate_receipt(produced_unk)
+
+    tampered_unk = copy.deepcopy(matched)
+    tampered_unk["entries"][0]["job_instances"].append(
+        {**unknown_sibling_route, "report_ref": None, "observed": False}
+    )
+    with pytest.raises(
+        reconciliation.ReconciliationError,
+        match="receipt_effective_attempt_unqualified",
+    ):
+        reconciliation.validate_receipt(rehash(tampered_unk))
+
+    # 4. Missing qualification_ref on non-unknown eligibility -> rejected by both.
+    unqual_route = {**copy.deepcopy(base_route_inst), "qualification_ref": None}
+    with pytest.raises(
+        reconciliation.ReconciliationError,
+        match="routing_attempt_qualification_missing",
+    ):
+        reconcile(
+            projection,
+            routing=[{**copy.deepcopy(routing), "job_instances": [unqual_route]}],
+            resolutions=[resolution],
+            observations=[obs],
+        )
+    tampered_unqual = copy.deepcopy(matched)
+    tampered_unqual["entries"][0]["job_instances"][0]["qualification_ref"] = None
+    with pytest.raises(
+        reconciliation.ReconciliationError,
+        match="receipt_job_instance_qualification_missing",
+    ):
+        reconciliation.validate_receipt(rehash(tampered_unqual))
+
+    # 5. Instance job_ref outside declared job_refs -> rejected by both.
+    other_job_route = {**copy.deepcopy(base_route_inst), "job_ref": "job-unexpected"}
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="routing_job_instance_unexpected"
+    ):
+        reconcile(
+            projection,
+            routing=[
+                {
+                    **copy.deepcopy(routing),
+                    "job_instances": [base_route_inst, other_job_route],
+                }
+            ],
+            resolutions=[resolution],
+            observations=[obs],
+        )
+    tampered_other_job = copy.deepcopy(matched)
+    tampered_other_job["entries"][0]["job_instances"].append(
+        {**copy.deepcopy(base_inst), "job_ref": "job-unexpected", "observed": False}
+    )
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_job_instance_unexpected"
+    ):
+        reconciliation.validate_receipt(rehash(tampered_other_job))
+
+    # 6. Routing instance scope_id / event_ref / invocation_ref mismatch on matched entry.
+    for field, bad_val, rec_extra in (
+        ("scope_id", "sha256:" + "0" * 64, {}),
+        ("event_ref", {"kind": "pull_request", "name": "other"}, {}),
+        ("invocation_ref", "inv/other", {"expected_invocation_ref": "inv/expected"}),
+    ):
+        bad_attr = copy.deepcopy(matched)
+        bad_attr.update(rec_extra)
+        bad_attr["entries"][0]["job_instances"][0][field] = bad_val
+        with pytest.raises(
+            reconciliation.ReconciliationError,
+            match="receipt_selected_routing_mismatch",
+        ):
+            reconciliation.validate_receipt(rehash(bad_attr))
+
+    # 7. Positive controls:
+    #    (a) matched entry with superseded inactive_attempts diagnostic passes.
+    superseded_route = {
+        **copy.deepcopy(base_route_inst),
+        "attempt_ref": "attempt/0",
+        "attempt_eligibility": "superseded",
+    }
+    with_inactive = reconcile(
+        projection,
+        routing=[
+            {
+                **copy.deepcopy(routing),
+                "job_instances": [superseded_route, base_route_inst],
+            }
+        ],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    assert with_inactive["entries"][0]["binding_status"] == "matched"
+    assert len(with_inactive["entries"][0]["inactive_attempts"]) == 1
+    reconciliation.validate_receipt(with_inactive)
+
+    #    (b) redundant eligible observations across two distinct Jobs pass.
+    obs_job2 = copy.deepcopy(obs)
+    obs_job2["job_ref"] = "job-2"
+    obs_job2["job_receipt"]["job_ref"] = "job-2"
+    inst_job2 = {**copy.deepcopy(base_route_inst), "job_ref": "job-2"}
+    dual_jobs = reconcile(
+        projection,
+        routing=[
+            {
+                **copy.deepcopy(routing),
+                "job_refs": ["job-1", "job-2"],
+                "job_instances": [base_route_inst, inst_job2],
+            }
+        ],
+        resolutions=[resolution],
+        observations=[obs, obs_job2],
+    )
+    assert dual_jobs["entries"][0]["binding_status"] == "matched"
+    assert len(dual_jobs["entries"][0]["alternate_observations"]) == 1
+    reconciliation.validate_receipt(dual_jobs)
+
+    # 8. Unhashable enum shapes (list/dict) raise ReconciliationError, never TypeError.
+    for bad_elig in (["eligible"], {"status": "eligible"}):
+        with pytest.raises(
+            reconciliation.ReconciliationError, match="routing_job_instance_invalid"
+        ):
+            reconcile(
+                projection,
+                routing=[
+                    {
+                        **copy.deepcopy(routing),
+                        "job_instances": [
+                            {
+                                **copy.deepcopy(base_route_inst),
+                                "attempt_eligibility": bad_elig,
+                            }
+                        ],
+                    }
+                ],
+                resolutions=[resolution],
+                observations=[obs],
+            )
+        bad_rec = copy.deepcopy(matched)
+        bad_rec["entries"][0]["job_instances"][0]["attempt_eligibility"] = bad_elig
+        with pytest.raises(
+            reconciliation.ReconciliationError, match="receipt_job_instances_invalid"
+        ):
+            reconciliation.validate_receipt(rehash(bad_rec))
+
+    for field, target_is_entry, expected_err in (
+        ("status", False, "receipt_status_invalid"),
+        ("expected_status", False, "receipt_expected_status_invalid"),
+        ("binding_status", True, "receipt_entry_status_invalid"),
+        ("mapping_status", True, "receipt_routing_invalid"),
+    ):
+        bad_enum = copy.deepcopy(matched)
+        if target_is_entry:
+            bad_enum["entries"][0][field] = ["matched"]
+        else:
+            bad_enum[field] = {"bad": 1}
+        with pytest.raises(reconciliation.ReconciliationError, match=expected_err):
+            reconciliation.validate_receipt(bad_enum)

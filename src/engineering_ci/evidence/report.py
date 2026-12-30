@@ -126,11 +126,12 @@ def test_check(
         item["plan_authorized"] = plan_authorized
     binding_map = binding or {}
     results: list[dict[str, Any]] = []
-    if type(item.get("exit_code")) is int and item.get("status") in {
-        "passed",
-        "failed",
-        "advisory",
-    }:
+    item_status = item.get("status")
+    if (
+        type(item.get("exit_code")) is int
+        and isinstance(item_status, str)
+        and item_status in {"passed", "failed", "advisory"}
+    ):
         access = "python/" + framework
         rule = binding_map.get("rule_ref") or check_contract.rule_ref(
             "selected-" + framework,
@@ -502,7 +503,10 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
         contract = item.get("check_contract")
         if (
             isinstance(contract, Mapping)
-            and contract.get("status") not in _VALID_CONTRACT_STATUSES
+            and (
+                not isinstance(contract.get("status"), str)
+                or contract.get("status") not in _VALID_CONTRACT_STATUSES
+            )
         ) or (contract is not None and not isinstance(contract, Mapping)):
             invalid_contracts.append(dict(item))
 
@@ -582,7 +586,11 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
     host_unfinished = [
         dict(item) for item in checks if item.get("status") == "not_executed"
     ] + [dict(item) for item in prerequisites if item.get("status") == "not_executed"]
-    if has_targets and tests.get("status") in {"not_executed", "unknown"}:
+    if (
+        has_targets
+        and isinstance(tests.get("status"), str)
+        and tests.get("status") in {"not_executed", "unknown"}
+    ):
         host_unfinished.append(dict(tests))
     host_unresolved = tuple(
         dict(item) for item in checks if item.get("status") == "unknown"
@@ -596,7 +604,8 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
     dagger_pending = tuple(
         dict(item)
         for item in dagger_pending_candidates
-        if item.get("status") not in _NON_BLOCKING_STATUSES
+        if not isinstance(item.get("status"), str)
+        or item.get("status") not in _NON_BLOCKING_STATUSES
     )
 
     metadata_unavailable = tuple(
@@ -1168,9 +1177,25 @@ def index_report_members(
     checks = report.get("checks")
     if not isinstance(checks, list):
         raise ReportValidationError("observation_report_invalid")
+    raw_report_status = report.get("status")
+    if raw_report_status is not None and type(raw_report_status) is not str:
+        raise ReportValidationError("observation_report_invalid")
+    raw_inv = report.get("invocation_ref")
+    if raw_inv is not None and type(raw_inv) is not str:
+        raise ReportValidationError("observation_report_invalid")
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ReportValidationError("observation_report_invalid")
+        raw_check_status = check.get("status")
+        if raw_check_status is not None and type(raw_check_status) is not str:
+            raise ReportValidationError("observation_report_invalid")
     raw_tests = report.get("tests")
     if raw_tests is not None and not isinstance(raw_tests, dict):
         raise ReportValidationError("observation_report_invalid")
+    if isinstance(raw_tests, dict):
+        raw_tests_status = raw_tests.get("status")
+        if raw_tests_status is not None and type(raw_tests_status) is not str:
+            raise ReportValidationError("observation_report_invalid")
 
     is_eci_report = (
         any(
@@ -1206,7 +1231,8 @@ def index_report_members(
         item["name"]
         for item in checks
         if isinstance(item, dict)
-        and item.get("status") in {"failed", "not_executed"}
+        and isinstance(item.get("status"), str)
+        and item["status"] in {"failed", "not_executed"}
         and isinstance(item.get("name"), str)
         and item["name"]
     )
@@ -1280,7 +1306,6 @@ def index_report_members(
                 if test_rejection is not None:
                     rejections[rid] = test_rejection
 
-    raw_inv = report.get("invocation_ref")
     invocation_ref = raw_inv if isinstance(raw_inv, str) else None
     return ReportMemberIndex(
         report_digest=report_digest,

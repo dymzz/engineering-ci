@@ -123,6 +123,10 @@ def _optional_text(value, code):
     return _text(value, code)
 
 
+def _in_str_set(value, allowed):
+    return type(value) is str and value in allowed
+
+
 def _verified_deleted_paths(value, code):
     if not isinstance(value, (list, tuple)) or any(
         not source_inventory.is_valid_logical_member_path(path) for path in value
@@ -293,7 +297,7 @@ def _job_receipt(value, *, job_ref, run_ref, attempt_ref, runner_ref, report_ref
 
 def _matches_job_runner(result, runner_ref, report):
     observed_runner = result.get("runner_ref")
-    if runner_ref is None or observed_runner in {None, runner_ref}:
+    if runner_ref is None or observed_runner is None or observed_runner == runner_ref:
         return True
     if (
         runner_ref != "execution:dagger"
@@ -445,7 +449,7 @@ def _job_instance(value):
     }:
         raise ReconciliationError("routing_job_instance_invalid")
     eligibility = value.get("attempt_eligibility", "unknown")
-    if eligibility not in ATTEMPT_ELIGIBILITY_STATUSES:
+    if not _in_str_set(eligibility, ATTEMPT_ELIGIBILITY_STATUSES):
         raise ReconciliationError("routing_job_instance_invalid")
     qualification_ref = value.get("qualification_ref")
     if eligibility != "unknown" and qualification_ref is None:
@@ -497,7 +501,7 @@ def _normalize_routing(routing, expected_refs):
         if ref in bindings:
             raise ReconciliationError("routing_duplicate")
         status = item.get("mapping_status")
-        if status not in ROUTING_STATUSES:
+        if not _in_str_set(status, ROUTING_STATUSES):
             raise ReconciliationError("routing_status_invalid")
         jobs = item.get("job_refs", [])
         if not isinstance(jobs, (list, tuple)):
@@ -566,12 +570,15 @@ def _normalize_resolutions(resolutions, expected_refs):
         ):
             raise ReconciliationError("resolution_input_refs_invalid")
         res_status = item.get("resolution_status")
-        if res_status is not None and res_status not in {
-            "verified",
-            "unverified",
-            "insufficient",
-            "contradicted",
-        }:
+        if res_status is not None and not _in_str_set(
+            res_status,
+            {
+                "verified",
+                "unverified",
+                "insufficient",
+                "contradicted",
+            },
+        ):
             raise ReconciliationError("resolution_status_invalid")
         prod_ident = item.get("producer_execution_identity")
         if prod_ident is not None and not isinstance(prod_ident, dict):
@@ -866,10 +873,14 @@ def derive_strict_expected(entry, resolved):
             return None, "insufficient", error.code
         if (
             expected_source.get("scope_kind") != "changed_paths"
-            or resolved_source.get("scope_kind")
-            not in {"check_input_closure", "full_input_closure"}
-            or resolved_source.get("binding_status")
-            not in {"byte_tree", "content_digest"}
+            or not _in_str_set(
+                resolved_source.get("scope_kind"),
+                {"check_input_closure", "full_input_closure"},
+            )
+            or not _in_str_set(
+                resolved_source.get("binding_status"),
+                {"byte_tree", "content_digest"},
+            )
         ):
             return None, "insufficient", "resolution_deleted_scope_unproven"
         verified_absent = set(deleted_list)
@@ -884,8 +895,10 @@ def derive_strict_expected(entry, resolved):
         res_digest = resolved_source.get("content_digest")
         expanded_closure = (
             expected_source.get("scope_kind") == "changed_paths"
-            and resolved_source.get("scope_kind")
-            in {"check_input_closure", "full_input_closure"}
+            and _in_str_set(
+                resolved_source.get("scope_kind"),
+                {"check_input_closure", "full_input_closure"},
+            )
             and (
                 covered_exp_scope < res_scope_set
                 or (bool(verified_absent) and covered_exp_scope <= res_scope_set)
@@ -932,11 +945,14 @@ def derive_strict_expected(entry, resolved):
                 or resolved_baseline.get("base_commit") != base_commit
             ):
                 return None, "insufficient", "expected_baseline_mismatch"
-        elif expected_baseline.get("baseline_status") in {
-            "unknown",
-            "old_object_unavailable",
-            "policy",
-        } or expected_baseline.get("raw_before") in (None, ""):
+        elif _in_str_set(
+            expected_baseline.get("baseline_status"),
+            {
+                "unknown",
+                "old_object_unavailable",
+                "policy",
+            },
+        ) or expected_baseline.get("raw_before") in (None, ""):
             return None, "unknown", "expected_baseline_unresolved"
 
     if resolved_rule is None:
@@ -1002,65 +1018,85 @@ def _resolve_expected(entry, resolution):
     return strict, status, reason, evidence
 
 
-def _attribution_problem(instance, observation, *, scope=None, invocation_ref=None):
+def job_attribution_problem(
+    instance,
+    *,
+    job_receipt=None,
+    report_invocation_ref=None,
+    scope=None,
+    invocation_ref=None,
+):
+    """Evaluate R1 Job/Attempt attribution against current Expected scope & routing.
+
+    Shared by R1 reconciliation (``index_qualified_observations``) and T1
+    evidence admission (``admission._authenticate_evidence``) so both layers
+    enforce identical invocation, event, scope, and expected-set binding.
+    """
+    inst = instance if isinstance(instance, dict) else {}
     expected_inv = (
-        invocation_ref if invocation_ref is not None else instance.get("invocation_ref")
+        invocation_ref if invocation_ref is not None else inst.get("invocation_ref")
     )
     if (
         invocation_ref is not None
-        and instance.get("invocation_ref") is not None
-        and instance["invocation_ref"] != invocation_ref
+        and inst.get("invocation_ref") is not None
+        and inst["invocation_ref"] != invocation_ref
     ):
         return "job_invocation_mismatch"
-    receipt = observation.get("job_receipt")
-    if receipt is not None:
+    if isinstance(job_receipt, dict):
         if expected_inv is not None:
-            rec_inv = receipt.get("invocation_ref")
+            rec_inv = job_receipt.get("invocation_ref")
             if rec_inv is None:
                 return "job_invocation_unproven"
             if rec_inv != expected_inv:
                 return "job_invocation_mismatch"
             if scope is not None:
-                if receipt.get("event_ref") is None:
+                if job_receipt.get("event_ref") is None:
                     return "job_event_unproven"
-                if receipt.get("scope_id") is None:
+                if job_receipt.get("scope_id") is None:
                     return "job_scope_unproven"
-                if receipt.get("expected_set_ref") is None:
+                if job_receipt.get("expected_set_ref") is None:
                     return "job_expected_set_unproven"
         if scope is not None:
             if (
-                receipt.get("event_ref") is not None
-                and receipt["event_ref"] != scope["event_ref"]
+                job_receipt.get("event_ref") is not None
+                and job_receipt["event_ref"] != scope["event_ref"]
             ):
                 return "job_event_mismatch"
             if (
-                receipt.get("scope_id") is not None
-                and receipt["scope_id"] != scope["scope_id"]
+                job_receipt.get("scope_id") is not None
+                and job_receipt["scope_id"] != scope["scope_id"]
             ):
                 return "job_scope_mismatch"
             if (
-                receipt.get("expected_set_ref") is not None
-                and receipt["expected_set_ref"] != scope["expected_set_ref"]
+                job_receipt.get("expected_set_ref") is not None
+                and job_receipt["expected_set_ref"] != scope["expected_set_ref"]
             ):
                 return "job_expected_set_mismatch"
     if scope is not None:
         if (
-            instance.get("event_ref") is not None
-            and instance["event_ref"] != scope["event_ref"]
+            inst.get("event_ref") is not None
+            and inst["event_ref"] != scope["event_ref"]
         ):
             return "job_event_mismatch"
-        if (
-            instance.get("scope_id") is not None
-            and instance["scope_id"] != scope["scope_id"]
-        ):
+        if inst.get("scope_id") is not None and inst["scope_id"] != scope["scope_id"]:
             return "job_scope_mismatch"
     if (
-        observation.get("report_invocation_ref") is not None
+        report_invocation_ref is not None
         and expected_inv is not None
-        and observation["report_invocation_ref"] != expected_inv
+        and report_invocation_ref != expected_inv
     ):
         return "job_invocation_mismatch"
     return None
+
+
+def _attribution_problem(instance, observation, *, scope=None, invocation_ref=None):
+    return job_attribution_problem(
+        instance,
+        job_receipt=observation.get("job_receipt"),
+        report_invocation_ref=observation.get("report_invocation_ref"),
+        scope=scope,
+        invocation_ref=invocation_ref,
+    )
 
 
 def index_qualified_observations(
@@ -1336,6 +1372,36 @@ def _sort_rejected_results(rejected):
     )
 
 
+def _evaluate_attempt_qualification(instances):
+    """Evaluate whole-group attempt eligibility for one routed Expected entry.
+
+    Shared by R1 production (``_reconcile_entry``) and independent receipt
+    validation (``validate_receipt``) so both apply identical activation rules.
+    """
+    if not instances:
+        return "job_activation_identity_missing", [], []
+    eligibility = {instance["attempt_eligibility"] for instance in instances}
+    if "unknown" in eligibility:
+        return "effective_attempt_unqualified", [], []
+    eligible_instances = [
+        instance
+        for instance in instances
+        if instance["attempt_eligibility"] == "eligible"
+    ]
+    inactive_instances = [
+        instance
+        for instance in instances
+        if instance["attempt_eligibility"] != "eligible"
+    ]
+    if not eligible_instances:
+        return "effective_attempt_unqualified", [], []
+    if len({instance["job_ref"] for instance in eligible_instances}) != len(
+        eligible_instances
+    ):
+        return "multiple_eligible_attempts", [], []
+    return None, eligible_instances, inactive_instances
+
+
 def _reconcile_entry(
     entry,
     binding,
@@ -1377,7 +1443,7 @@ def _reconcile_entry(
     }
     applicability = entry["applicability"]
     application_status = applicability.get("status")
-    if application_status in _NOT_APPLICABLE_STATUSES:
+    if _in_str_set(application_status, _NOT_APPLICABLE_STATUSES):
         output.update(
             binding_status="not_applicable",
             reason=applicability.get("reason") or "not_applicable",
@@ -1390,7 +1456,7 @@ def _reconcile_entry(
             unknown_fields=_unknown_fields("check_definition_unresolved"),
         )
         return output
-    if application_status not in _RECONCILABLE_APPLICABILITY:
+    if not _in_str_set(application_status, _RECONCILABLE_APPLICABILITY):
         if not terminal_applicability_authorized(entry, terminal_binding):
             output.update(
                 binding_status="unknown",
@@ -1423,45 +1489,14 @@ def _reconcile_entry(
             unknown_fields=_unknown_fields(reason) if status == "unknown" else [],
         )
         return output
-    if not instances:
+    qual_problem, eligible_instances, inactive_instances = (
+        _evaluate_attempt_qualification(instances)
+    )
+    if qual_problem is not None:
         output.update(
             binding_status="unknown",
-            reason="job_activation_identity_missing",
-            unknown_fields=_unknown_fields("job_activation_identity_missing"),
-        )
-        return output
-    eligibility = {instance["attempt_eligibility"] for instance in instances}
-    if "unknown" in eligibility:
-        output.update(
-            binding_status="unknown",
-            reason="effective_attempt_unqualified",
-            unknown_fields=_unknown_fields("effective_attempt_unqualified"),
-        )
-        return output
-    eligible_instances = [
-        instance
-        for instance in instances
-        if instance["attempt_eligibility"] == "eligible"
-    ]
-    inactive_instances = [
-        instance
-        for instance in instances
-        if instance["attempt_eligibility"] != "eligible"
-    ]
-    if not eligible_instances:
-        output.update(
-            binding_status="unknown",
-            reason="effective_attempt_unqualified",
-            unknown_fields=_unknown_fields("effective_attempt_unqualified"),
-        )
-        return output
-    if len({instance["job_ref"] for instance in eligible_instances}) != len(
-        eligible_instances
-    ):
-        output.update(
-            binding_status="unknown",
-            reason="multiple_eligible_attempts",
-            unknown_fields=_unknown_fields("multiple_eligible_attempts"),
+            reason=qual_problem,
+            unknown_fields=_unknown_fields(qual_problem),
         )
         return output
     inactive_identities = set()
@@ -2082,6 +2117,9 @@ def _validate_qualified_evidence_binding(
     inactive_attempts,
     rejected_observation_attempts,
     rejected_entries,
+    receipt_scope_id=None,
+    receipt_event_ref=None,
+    receipt_invocation_ref=None,
     selected_by_id=None,
     is_alternate=False,
 ):
@@ -2089,7 +2127,7 @@ def _validate_qualified_evidence_binding(
     _validate_result_evidence_shape(item, require_complete=True)
     rid = item["result_id"]
     if selected_by_id is not None and rid in selected_by_id:
-        if item.get("status") not in {"passed", "advisory"}:
+        if not _in_str_set(item.get("status"), {"passed", "advisory"}):
             raise ReconciliationError("receipt_selected_status_invalid")
         if is_alternate and (
             item.get("status") != selected_by_id[rid].get("status")
@@ -2117,6 +2155,24 @@ def _validate_qualified_evidence_binding(
     if (
         inst.get("report_ref") is not None
         and item.get("report_ref") != inst["report_ref"]
+    ):
+        raise ReconciliationError("receipt_selected_routing_mismatch")
+    if (
+        receipt_scope_id is not None
+        and inst.get("scope_id") is not None
+        and inst["scope_id"] != receipt_scope_id
+    ):
+        raise ReconciliationError("receipt_selected_routing_mismatch")
+    if (
+        receipt_event_ref is not None
+        and inst.get("event_ref") is not None
+        and inst["event_ref"] != receipt_event_ref
+    ):
+        raise ReconciliationError("receipt_selected_routing_mismatch")
+    if (
+        receipt_invocation_ref is not None
+        and inst.get("invocation_ref") is not None
+        and inst["invocation_ref"] != receipt_invocation_ref
     ):
         raise ReconciliationError("receipt_selected_routing_mismatch")
     if _is_rejected_occurrence(
@@ -2335,8 +2391,16 @@ def validate_receipt(receipt):
     ):
         raise ReconciliationError("receipt_schema_unsupported")
     _sha256_ref(receipt.get("expected_set_ref"), "receipt_expected_set_ref_invalid")
-    _sha256_ref(receipt.get("scope_id"), "receipt_scope_id_invalid")
-    if receipt.get("status") not in RECEIPT_STATUSES:
+    receipt_scope_id = _sha256_ref(receipt.get("scope_id"), "receipt_scope_id_invalid")
+    receipt_event_ref = receipt.get("expected_event_ref")
+    if not isinstance(receipt_event_ref, dict):
+        raise ReconciliationError("receipt_scope_invalid")
+    receipt_invocation_ref = receipt.get("expected_invocation_ref")
+    if receipt_invocation_ref is not None and (
+        type(receipt_invocation_ref) is not str or not receipt_invocation_ref.strip()
+    ):
+        raise ReconciliationError("receipt_expected_invocation_ref_invalid")
+    if not _in_str_set(receipt.get("status"), RECEIPT_STATUSES):
         raise ReconciliationError("receipt_status_invalid")
     if receipt.get("trusted") is not False or receipt.get("required") is not False:
         raise ReconciliationError("receipt_authority_claimed")
@@ -2361,8 +2425,25 @@ def validate_receipt(receipt):
         if expected_ref in seen_expected_refs:
             raise ReconciliationError("receipt_expected_check_ref_duplicate")
         seen_expected_refs.add(expected_ref)
-        if entry.get("binding_status") not in ENTRY_STATUSES:
+        if not _in_str_set(entry.get("binding_status"), ENTRY_STATUSES):
             raise ReconciliationError("receipt_entry_status_invalid")
+        mapping_status = entry.get("mapping_status")
+        if not _in_str_set(mapping_status, ROUTING_STATUSES):
+            raise ReconciliationError("receipt_routing_invalid")
+        raw_job_refs = entry.get("job_refs")
+        if not isinstance(raw_job_refs, list):
+            raise ReconciliationError("receipt_routing_invalid")
+        job_ref_set = set()
+        for job_ref in raw_job_refs:
+            if (
+                type(job_ref) is not str
+                or not job_ref.strip()
+                or job_ref in job_ref_set
+            ):
+                raise ReconciliationError("receipt_routing_invalid")
+            job_ref_set.add(job_ref)
+        if mapping_status == "routed" and not job_ref_set:
+            raise ReconciliationError("receipt_routing_invalid")
         observed = _result_id_list(
             entry.get("observed_result_ids"),
             "receipt_result_ids_invalid",
@@ -2409,23 +2490,51 @@ def validate_receipt(receipt):
         job_instances = entry.get("job_instances")
         if not isinstance(job_instances, list):
             raise ReconciliationError("receipt_job_instances_invalid")
+        validated_instances = []
+        seen_instance_keys = set()
         observed_eligible_instances = {}
         for inst in job_instances:
-            inst_triple = _valid_occurrence_triple(inst)
             if (
-                inst_triple is None
-                or inst.get("attempt_eligibility") not in ATTEMPT_ELIGIBILITY_STATUSES
+                not isinstance(inst, dict)
                 or type(inst.get("observed")) is not bool
+                or not _in_str_set(
+                    inst.get("attempt_eligibility"), ATTEMPT_ELIGIBILITY_STATUSES
+                )
+                or _valid_occurrence_triple(inst) is None
             ):
                 raise ReconciliationError("receipt_job_instances_invalid")
-            if inst.get("runner_ref") is not None and (
-                type(inst["runner_ref"]) is not str or not inst["runner_ref"].strip()
+            raw_inst = {k: v for k, v in inst.items() if k != "observed"}
+            try:
+                normalized_inst = _job_instance(raw_inst)
+            except ReconciliationError as error:
+                if error.code == "routing_attempt_qualification_missing":
+                    raise ReconciliationError(
+                        "receipt_job_instance_qualification_missing"
+                    ) from None
+                if error.code == "routing_attempt_qualification_invalid":
+                    raise ReconciliationError(
+                        "receipt_job_instance_qualification_invalid"
+                    ) from None
+                raise ReconciliationError("receipt_job_instances_invalid") from None
+            for opt_str_field in ("runner_ref", "invocation_ref"):
+                opt_val = normalized_inst.get(opt_str_field)
+                if opt_val is not None and not opt_val.strip():
+                    raise ReconciliationError("receipt_job_instances_invalid")
+            if normalized_inst["job_ref"] not in job_ref_set:
+                raise ReconciliationError("receipt_job_instance_unexpected")
+            inst_triple = _instance_key(normalized_inst)
+            if inst_triple in seen_instance_keys:
+                raise ReconciliationError("receipt_job_instance_duplicate")
+            seen_instance_keys.add(inst_triple)
+            validated_instances.append(normalized_inst)
+            if (
+                normalized_inst["attempt_eligibility"] == "eligible"
+                and inst["observed"] is True
             ):
-                raise ReconciliationError("receipt_job_instances_invalid")
-            if inst.get("report_ref") is not None:
-                _report_ref(inst["report_ref"], "receipt_job_instances_invalid")
-            if inst["attempt_eligibility"] == "eligible" and inst["observed"] is True:
-                observed_eligible_instances[inst_triple] = inst
+                observed_eligible_instances[inst_triple] = normalized_inst
+        qual_problem, _eligible_insts, _inactive_insts = (
+            _evaluate_attempt_qualification(validated_instances)
+        )
         observed_eligible_attempts = frozenset(observed_eligible_instances)
         for key in (
             "rejected_results",
@@ -2474,7 +2583,18 @@ def validate_receipt(receipt):
         elif resolved_ref is not None:
             raise ReconciliationError("receipt_resolved_expected_mismatch")
         satisfaction = entry.get("native_satisfaction")
+        qual_receipt_errors = {
+            "job_activation_identity_missing": "receipt_selected_unqualified_attempt",
+            "effective_attempt_unqualified": "receipt_effective_attempt_unqualified",
+            "multiple_eligible_attempts": "receipt_multiple_eligible_attempts",
+        }
         if entry["binding_status"] == "matched":
+            if mapping_status != "routed":
+                raise ReconciliationError("receipt_entry_status_inconsistent")
+            if qual_problem is not None:
+                raise ReconciliationError(
+                    qual_receipt_errors.get(qual_problem, f"receipt_{qual_problem}")
+                )
             if resolved_expected is None or not resolved_ref:
                 raise ReconciliationError("receipt_resolved_expected_missing")
             if (
@@ -2485,7 +2605,8 @@ def validate_receipt(receipt):
                 != entry.get("definition_version")
             ):
                 raise ReconciliationError("receipt_satisfaction_invalid")
-            if list(satisfaction.get("selected_result_ids") or ()) != selected:
+            raw_sat_selected = satisfaction.get("selected_result_ids")
+            if not isinstance(raw_sat_selected, list) or raw_sat_selected != selected:
                 raise ReconciliationError("receipt_witness_mismatch")
             rejected_entries = entry["rejected_results"]
             if any(
@@ -2506,6 +2627,9 @@ def validate_receipt(receipt):
                     inactive_attempts=inactive_attempts,
                     rejected_observation_attempts=rejected_observation_attempts,
                     rejected_entries=rejected_entries,
+                    receipt_scope_id=receipt_scope_id,
+                    receipt_event_ref=receipt_event_ref,
+                    receipt_invocation_ref=receipt_invocation_ref,
                     selected_by_id=selected_by_id,
                     is_alternate=False,
                 )
@@ -2531,6 +2655,13 @@ def validate_receipt(receipt):
             alt_obs = entry.get("alternate_observations")
             if not isinstance(alt_obs, list):
                 raise ReconciliationError("receipt_result_evidence_invalid")
+            if alt_obs:
+                if mapping_status != "routed":
+                    raise ReconciliationError("receipt_entry_status_inconsistent")
+                if qual_problem is not None:
+                    raise ReconciliationError(
+                        qual_receipt_errors.get(qual_problem, f"receipt_{qual_problem}")
+                    )
             seen_alt_keys = {
                 (rid, triple)
                 for rid, item in observed_by_id.items()
@@ -2554,6 +2685,9 @@ def validate_receipt(receipt):
                     inactive_attempts=inactive_attempts,
                     rejected_observation_attempts=rejected_observation_attempts,
                     rejected_entries=entry["rejected_results"],
+                    receipt_scope_id=receipt_scope_id,
+                    receipt_event_ref=receipt_event_ref,
+                    receipt_invocation_ref=receipt_invocation_ref,
                     selected_by_id=(
                         selected_by_id if entry["binding_status"] == "matched" else None
                     ),
@@ -2589,7 +2723,7 @@ def validate_receipt(receipt):
         ):
             raise ReconciliationError("receipt_observations_invalid")
     expected_status = receipt.get("expected_status")
-    if expected_status not in expected_checks.STATUSES:
+    if not _in_str_set(expected_status, expected_checks.STATUSES):
         raise ReconciliationError("receipt_expected_status_invalid")
     (
         expected_summary,

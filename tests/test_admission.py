@@ -3263,3 +3263,435 @@ def test_r2_input_shape_isolation_and_zero_raw_parent_lookups(monkeypatch):
     assert res["remaining_work"] == []
     assert index_calls == 3
     assert parent_calls == 0
+
+
+def test_r2_job_attribution_rejects_cross_scope_rebind_and_enforces_r1_fields():
+    # Dual-scope A / B setup with distinct scope_id and expected_set_ref sharing
+    # the exact same Native Result, Report, Event, and Job/Run/Attempt identity.
+    res = native()
+    report = report_for(res)
+    report_ref = report_ref_for(report)
+
+    sel_rule_b = {
+        "name": "engineering-ci.selection-b",
+        "version": "1",
+        "sha256": "9" * 64,
+    }
+    entry_a = make_entry()
+    entry_b = make_entry(selection_rule_ref=sel_rule_b)
+    proj_a = make_projection(entry_a)
+    proj_b = make_projection(entry_b)
+    proj_b["selection_rule_ref"] = copy.deepcopy(sel_rule_b)
+    proj_b["scope_id"] = expected_checks.scope_identity(
+        None, None, None, EVENT, WEAK_SOURCE, sel_rule_b
+    )
+    assert proj_a["scope_id"] != proj_b["scope_id"]
+    assert proj_a["expected_set_ref"] != proj_b["expected_set_ref"]
+
+    def make_scoped_jr(proj, *, job_ref="job-1", **overrides):
+        doc = {
+            **job_receipt_for(report_ref),
+            "job_ref": job_ref,
+            "event_ref": copy.deepcopy(proj["event_ref"]),
+            "scope_id": proj["scope_id"],
+            "expected_set_ref": proj["expected_set_ref"],
+        }
+        doc.update(overrides)
+        return doc
+
+    def rebind_receipt(receipt, new_job_receipt, *, entry_idx=0, target_job="job-1"):
+        doc = copy.deepcopy(receipt)
+        new_ref = reconciliation._digest(new_job_receipt)
+        entry_doc = doc["entries"][entry_idx]
+        for bucket in (
+            "observed_results",
+            "selected_results",
+            "alternate_observations",
+        ):
+            for item in entry_doc.get(bucket) or ():
+                if item.get("job_ref") == target_job:
+                    item["job_receipt_ref"] = new_ref
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    jr_a = make_scoped_jr(proj_a)
+    jr_b = make_scoped_jr(proj_b)
+    res_a = resolution_for(entry_a)
+    res_b = resolution_for(entry_b)
+
+    rec_a = reconciliation.reconcile_expected_results(
+        proj_a,
+        routing=[routing_for(entry_a)],
+        resolutions=[res_a],
+        observations=[observation_for(report, report_ref, jr_a)],
+    )
+    rec_b = reconciliation.reconcile_expected_results(
+        proj_b,
+        routing=[routing_for(entry_b)],
+        resolutions=[res_b],
+        observations=[observation_for(report, report_ref, jr_b)],
+    )
+    assert rec_a["entries"][0]["binding_status"] == "matched"
+    assert rec_b["entries"][0]["binding_status"] == "matched"
+
+    # Positive controls: A with raw A and B with raw B both admit.
+    adm_a = admit_evidence(
+        proj_a,
+        rec_a,
+        reports=[report],
+        job_receipts=[jr_a],
+        policy=policy_for(),
+        resolutions=[res_a],
+    )
+    assert adm_a["status"] == "admitted"
+    assert adm_a["remaining_work"] == []
+
+    adm_b = admit_evidence(
+        proj_b,
+        rec_b,
+        reports=[report],
+        job_receipts=[jr_b],
+        policy=policy_for(),
+        resolutions=[res_b],
+    )
+    assert adm_b["status"] == "admitted"
+    assert adm_b["remaining_work"] == []
+
+    # Unrebound mismatch: A receipt referencing A, given raw B -> job_receipt_identity_mismatch.
+    adm_a_orig_b = admit_evidence(
+        proj_a,
+        rec_a,
+        reports=[report],
+        job_receipts=[jr_b],
+        policy=policy_for(),
+        resolutions=[res_a],
+    )
+    assert adm_a_orig_b["status"] == "rejected"
+    assert len(adm_a_orig_b["remaining_work"]) == 1
+    assert "job_receipt_identity_mismatch" in adm_a_orig_b["entries"][0]["reasons"]
+
+    # Cross-scope rebind: A rebound to raw B (same report, scope B) -> rejected, remaining=1.
+    rec_a_rebound = rebind_receipt(rec_a, jr_b)
+    reconciliation.validate_receipt(rec_a_rebound)
+    adm_a_rebound = admit_evidence(
+        proj_a,
+        rec_a_rebound,
+        reports=[report],
+        job_receipts=[jr_b],
+        policy=policy_for(),
+        resolutions=[res_a],
+    )
+    assert adm_a_rebound["status"] == "rejected"
+    assert adm_a_rebound["entries"][0]["admitted"] is False
+    assert len(adm_a_rebound["remaining_work"]) == 1
+    assert "job_scope_mismatch" in adm_a_rebound["entries"][0]["reasons"]
+
+    # Cross-scope rebind: B rebound to raw A -> rejected, remaining=1.
+    rec_b_rebound = rebind_receipt(rec_b, jr_a)
+    reconciliation.validate_receipt(rec_b_rebound)
+    adm_b_rebound = admit_evidence(
+        proj_b,
+        rec_b_rebound,
+        reports=[report],
+        job_receipts=[jr_a],
+        policy=policy_for(),
+        resolutions=[res_b],
+    )
+    assert adm_b_rebound["status"] == "rejected"
+    assert adm_b_rebound["entries"][0]["admitted"] is False
+    assert len(adm_b_rebound["remaining_work"]) == 1
+    assert "job_scope_mismatch" in adm_b_rebound["entries"][0]["reasons"]
+
+    # Single-field raw binding checks with bound invocation_ref:
+    bound_jr = make_scoped_jr(proj_a, invocation_ref="inv/curr")
+    bound_routing = copy.deepcopy(routing_for(entry_a))
+    bound_routing["job_instances"][0]["invocation_ref"] = "inv/curr"
+    bound_rec = reconciliation.reconcile_expected_results(
+        proj_a,
+        routing=[bound_routing],
+        resolutions=[res_a],
+        observations=[observation_for(report, report_ref, bound_jr)],
+        invocation_ref="inv/curr",
+    )
+    adm_bound_ok = admit_evidence(
+        proj_a,
+        bound_rec,
+        reports=[report],
+        job_receipts=[bound_jr],
+        policy=policy_for(),
+        resolutions=[res_a],
+    )
+    assert adm_bound_ok["status"] == "admitted"
+    assert adm_bound_ok["remaining_work"] == []
+
+    field_cases = (
+        (
+            "other_scope",
+            {"scope_id": "sha256:" + "0" * 64},
+            "job_scope_mismatch",
+            "rejected",
+        ),
+        (
+            "other_expected",
+            {"expected_set_ref": "sha256:" + "0" * 64},
+            "job_expected_set_mismatch",
+            "rejected",
+        ),
+        (
+            "other_event",
+            {"event_ref": {"kind": "pull_request", "name": "other"}},
+            "job_event_mismatch",
+            "rejected",
+        ),
+        (
+            "other_invocation",
+            {"invocation_ref": "inv/other"},
+            "job_invocation_mismatch",
+            "rejected",
+        ),
+        (
+            "missing_invocation",
+            {"invocation_ref": None},
+            "job_invocation_unproven",
+            "unknown",
+        ),
+        ("missing_scope", {"scope_id": None}, "job_scope_unproven", "unknown"),
+        ("missing_event", {"event_ref": None}, "job_event_unproven", "unknown"),
+        (
+            "missing_expected_set",
+            {"expected_set_ref": None},
+            "job_expected_set_unproven",
+            "unknown",
+        ),
+    )
+    for _label, overrides, expected_reason, expected_status in field_cases:
+        bad_jr = {k: v for k, v in {**bound_jr, **overrides}.items() if v is not None}
+        rebound = rebind_receipt(bound_rec, bad_jr)
+        reconciliation.validate_receipt(rebound)
+        adm = admit_evidence(
+            proj_a,
+            rebound,
+            reports=[report],
+            job_receipts=[bad_jr],
+            policy=policy_for(),
+            resolutions=[res_a],
+        )
+        assert adm["status"] == expected_status
+        assert adm["entries"][0]["admitted"] is False
+        assert len(adm["remaining_work"]) == 1
+        assert expected_reason in adm["entries"][0]["reasons"]
+
+    # Instance-level invocation_ref (without top-level expected_invocation_ref) +
+    # raw job_receipt omitting invocation_ref -> not admitted, job_invocation_unproven.
+    inst_only_rec = copy.deepcopy(rec_a)
+    inst_only_rec["entries"][0]["job_instances"][0]["invocation_ref"] = "inv/inst"
+    payload = {k: v for k, v in inst_only_rec.items() if k != "receipt_ref"}
+    inst_only_rec["receipt_ref"] = reconciliation._digest(payload)
+    reconciliation.validate_receipt(inst_only_rec)
+    adm_inst_inv = admit_evidence(
+        proj_a,
+        inst_only_rec,
+        reports=[report],
+        job_receipts=[jr_a],
+        policy=policy_for(),
+        resolutions=[res_a],
+    )
+    assert adm_inst_inv["entries"][0]["admitted"] is False
+    assert len(adm_inst_inv["remaining_work"]) == 1
+    assert "job_invocation_unproven" in adm_inst_inv["entries"][0]["reasons"]
+
+    # Multi-source (primary + alternate_observations): attribution is verified per
+    # observation BEFORE merge/conflict adjudication in both job orderings.
+    jr_job1 = make_scoped_jr(proj_a, job_ref="job-1")
+    jr_job2_ok = make_scoped_jr(proj_a, job_ref="job-2")
+    jr_job2_bad = make_scoped_jr(proj_b, job_ref="job-2")
+    inst_1 = copy.deepcopy(routing_for(entry_a)["job_instances"][0])
+    inst_2 = {**copy.deepcopy(inst_1), "job_ref": "job-2"}
+    for job_order, inst_order, obs_order in (
+        (
+            ["job-1", "job-2"],
+            [inst_1, inst_2],
+            [
+                observation_for(report, report_ref, jr_job1),
+                {**observation_for(report, report_ref, jr_job2_ok), "job_ref": "job-2"},
+            ],
+        ),
+        (
+            ["job-2", "job-1"],
+            [inst_2, inst_1],
+            [
+                {**observation_for(report, report_ref, jr_job2_ok), "job_ref": "job-2"},
+                observation_for(report, report_ref, jr_job1),
+            ],
+        ),
+    ):
+        dual_rec = reconciliation.reconcile_expected_results(
+            proj_a,
+            routing=[
+                {
+                    "expected_check_ref": entry_a["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": job_order,
+                    "job_instances": inst_order,
+                }
+            ],
+            resolutions=[res_a],
+            observations=obs_order,
+        )
+        # Rebind job-2's compact reference to Scope B raw receipt while job-1 stays Scope A:
+        rebound_one = rebind_receipt(dual_rec, jr_job2_bad, target_job="job-2")
+        reconciliation.validate_receipt(rebound_one)
+        adm_one = admit_evidence(
+            proj_a,
+            rebound_one,
+            reports=[report],
+            job_receipts=[jr_job1, jr_job2_bad],
+            policy=policy_for(),
+            resolutions=[res_a],
+        )
+        assert adm_one["status"] == "admitted"
+        assert adm_one["entries"][0]["admitted"] is True
+        assert adm_one["remaining_work"] == []
+
+        # Rebind BOTH job-1 and job-2 to Scope B -> rejected, remaining=1.
+        jr_job1_bad = make_scoped_jr(proj_b, job_ref="job-1")
+        rebound_both = rebind_receipt(rebound_one, jr_job1_bad, target_job="job-1")
+        reconciliation.validate_receipt(rebound_both)
+        adm_both = admit_evidence(
+            proj_a,
+            rebound_both,
+            reports=[report],
+            job_receipts=[jr_job1_bad, jr_job2_bad],
+            policy=policy_for(),
+            resolutions=[res_a],
+        )
+        assert adm_both["status"] == "rejected"
+        assert adm_both["entries"][0]["admitted"] is False
+        assert len(adm_both["remaining_work"]) == 1
+        assert "job_scope_mismatch" in adm_both["entries"][0]["reasons"]
+
+    # Positive control: legitimate receipt without extra invocation_ref constraint admits.
+    plain_proj, plain_rec, plain_report, plain_jr = setup()
+    adm_plain = admit_evidence(
+        plain_proj,
+        plain_rec,
+        reports=[plain_report],
+        job_receipts=[plain_jr],
+        policy=policy_for(),
+    )
+    assert adm_plain["status"] == "admitted"
+    assert adm_plain["remaining_work"] == []
+
+
+def test_r2_input_shape_enum_types_and_referenced_vs_extra_bad_report_status():
+    projection, receipt, report, job_receipt = setup()
+
+    def rehash_rec(doc):
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    # 1. Unhashable attempt_eligibility in receipt -> AdmissionError, never TypeError.
+    for bad_elig in (["eligible"], {"bad": 1}):
+        bad_rec = copy.deepcopy(receipt)
+        bad_rec["entries"][0]["job_instances"][0]["attempt_eligibility"] = bad_elig
+        with pytest.raises(admission.AdmissionError, match="admission_receipt_invalid"):
+            admit_evidence(
+                projection,
+                rehash_rec(bad_rec),
+                reports=[report],
+                job_receipts=[job_receipt],
+                policy=policy_for(),
+            )
+
+    # 2. Unrelated extra report with dict/list checks[].status -> cleanly isolated,
+    #    valid referenced report still admits (never TypeError).
+    for bad_status in ({"bad": 1}, ["passed"]):
+        extra_bad_report = {
+            "kind": reconciliation.EXECUTION_REPORT_KIND,
+            "schema_version": 1,
+            "checks": [{"name": "unrelated", "status": bad_status}],
+        }
+        adm_iso = admit_evidence(
+            projection,
+            receipt,
+            reports=[report, extra_bad_report],
+            job_receipts=[job_receipt],
+            policy=policy_for(),
+        )
+        assert adm_iso["status"] == "admitted"
+        assert adm_iso["entries"][0]["admitted"] is True
+        assert adm_iso["remaining_work"] == []
+
+    # 3. Referenced report with dict checks[].status -> cleanly rejected as
+    #    observation_report_invalid (never TypeError).
+    bad_ref_report = copy.deepcopy(report)
+    bad_ref_report["checks"][0]["status"] = {"bad": 1}
+    bad_ref_report_ref = report_ref_for(bad_ref_report)
+    bad_ref_jr = job_receipt_for(bad_ref_report_ref)
+    bad_ref_rec = copy.deepcopy(receipt)
+    for bucket in ("observed_results", "selected_results"):
+        bad_ref_rec["entries"][0][bucket][0]["report_ref"] = copy.deepcopy(
+            bad_ref_report_ref
+        )
+        bad_ref_rec["entries"][0][bucket][0]["job_receipt_ref"] = (
+            reconciliation._digest(bad_ref_jr)
+        )
+    adm_ref_bad = admit_evidence(
+        projection,
+        rehash_rec(bad_ref_rec),
+        reports=[bad_ref_report],
+        job_receipts=[bad_ref_jr],
+        policy=policy_for(),
+    )
+    assert adm_ref_bad["status"] == "rejected"
+    assert adm_ref_bad["entries"][0]["admitted"] is False
+    assert len(adm_ref_bad["remaining_work"]) == 1
+    assert "observation_report_invalid" in adm_ref_bad["entries"][0]["reasons"]
+
+    # 4. Whole-group routing tamperings (wrong_first, wrong_last, two_eligible,
+    #    unknown_sibling, missing_qualification_ref, other_job) rejected by T1.
+    base_inst = copy.deepcopy(receipt["entries"][0]["job_instances"][0])
+    wrong_runner = {**copy.deepcopy(base_inst), "runner_ref": "execution:dagger"}
+    tampered_variants = (
+        [wrong_runner, copy.deepcopy(base_inst)],
+        [copy.deepcopy(base_inst), wrong_runner],
+        [
+            copy.deepcopy(base_inst),
+            {**copy.deepcopy(base_inst), "attempt_ref": "attempt/2", "observed": False},
+        ],
+        [
+            copy.deepcopy(base_inst),
+            {
+                "job_ref": "job-1",
+                "run_ref": RUN_REF,
+                "attempt_ref": "attempt/2",
+                "runner_ref": RUNNER_REF,
+                "report_ref": None,
+                "attempt_eligibility": "unknown",
+                "qualification_ref": None,
+                "observed": False,
+            },
+        ],
+        [{**copy.deepcopy(base_inst), "qualification_ref": None}],
+        [
+            copy.deepcopy(base_inst),
+            {
+                **copy.deepcopy(base_inst),
+                "job_ref": "job-unexpected",
+                "observed": False,
+            },
+        ],
+    )
+    for variant in tampered_variants:
+        tampered = copy.deepcopy(receipt)
+        tampered["entries"][0]["job_instances"] = variant
+        with pytest.raises(admission.AdmissionError, match="admission_receipt_invalid"):
+            admit_evidence(
+                projection,
+                rehash_rec(tampered),
+                reports=[report],
+                job_receipts=[job_receipt],
+                policy=policy_for(),
+            )
