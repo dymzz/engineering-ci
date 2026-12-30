@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from .. import pytest_contracts
+from .. import dependency_security, pytest_contracts
 from .._io import ReadContract, observe_bytes
 from ..github_cli import ApiError, GitHub
 from . import manifest as release_manifest
@@ -36,6 +36,8 @@ MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
 MAX_RELEASE_ASSET_BYTES = 1024 * 1024
 MAX_REMOTE_METADATA_BYTES = 1024 * 1024
 MANIFEST_ASSET_NAME = "release-manifest.json"
+SecurityEvidenceFormat = Literal["current_bundle", "legacy_report_only"]
+_SECURITY_EVIDENCE_FORMATS = frozenset({"current_bundle", "legacy_report_only"})
 
 
 class ReleaseAssetTrustError(ValueError):
@@ -170,8 +172,11 @@ def read_release_inputs(
     *,
     root: Path | None = None,
     lock_sha256: str | None = None,
+    security_evidence_format: SecurityEvidenceFormat = "current_bundle",
 ) -> VerifiedReleaseInputs:
     """Validate and return local release evidence files using a single read per file."""
+    if security_evidence_format not in _SECURITY_EVIDENCE_FORMATS:
+        raise ValueError("Invalid security evidence format")
     base = Path(directory)
     digests: dict[str, str] = {}
 
@@ -209,15 +214,6 @@ def read_release_inputs(
     ):
         raise ValueError("Pytest evidence missing, inconsistent, or duplicated")
 
-    security_text, digests["security/report.json"] = _read_evidence_text(
-        base / "security/report.json", "Release evidence exceeds limit"
-    )
-    security = json.loads(
-        security_text,
-        object_pairs_hook=_unique_object,
-        parse_constant=_finite_number,
-        parse_float=_finite_number,
-    )
     if lock_sha256 is not None:
         expected_lock_sha = lock_sha256
     else:
@@ -225,17 +221,70 @@ def read_release_inputs(
             (Path(root) if root is not None else release_version.ROOT) / "uv.lock",
             "Root lockfile exceeds limit",
         )
+    security_dir = base / "security"
+    if security_evidence_format == "current_bundle":
+        try:
+            verified_bundle = dependency_security.read_scan_bundle(
+                security_dir,
+                expected_lock_sha256=expected_lock_sha,
+                require_manifest=True,
+            )
+        except dependency_security.SecurityError as exc:
+            raise ValueError(
+                f"Required real-project security evidence invalid: {exc.category}"
+            ) from exc
+        security = verified_bundle.report
+        for member_name, member_sha in verified_bundle.member_digests.items():
+            digests[f"security/{member_name}"] = member_sha
+    else:
+        security_text, digests["security/report.json"] = _read_evidence_text(
+            security_dir / "report.json", "Release evidence exceeds limit"
+        )
+        security = json.loads(
+            security_text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_finite_number,
+            parse_float=_finite_number,
+        )
     if (
         not isinstance(security, dict)
         or not isinstance(security.get("gate"), dict)
         or security["gate"].get("mode") != "enforce"
         or security.get("status") != "passed"
         or security.get("lock_sha256") != expected_lock_sha
+        or (
+            security.get("input_digests") is not None
+            and (
+                not isinstance(security.get("input_digests"), Mapping)
+                or security["input_digests"].get("lock_sha256") != expected_lock_sha
+            )
+        )
+        or (
+            security_evidence_format == "current_bundle"
+            and (
+                not isinstance(security.get("input_digests"), Mapping)
+                or security["input_digests"].get("lock_sha256") != expected_lock_sha
+            )
+        )
         or security["gate"].get("passed") is not True
         or not isinstance(security.get("integrity"), dict)
         or security["integrity"].get("status") != "passed"
+        or (
+            security_evidence_format == "current_bundle"
+            and (
+                type(security["integrity"].get("exit_code")) is not int
+                or security["integrity"].get("exit_code") != 0
+            )
+        )
         or not isinstance(security.get("scanner"), dict)
         or security["scanner"].get("status") != "complete"
+        or (
+            security_evidence_format == "current_bundle"
+            and (
+                type(security["scanner"].get("exit_code")) is not int
+                or security["scanner"].get("exit_code") != 0
+            )
+        )
     ):
         raise ValueError("Required real-project security evidence unavailable")
 
@@ -278,9 +327,15 @@ def require_evidence(
     *,
     root: Path | None = None,
     lock_sha256: str | None = None,
+    security_evidence_format: SecurityEvidenceFormat = "current_bundle",
 ) -> VerifiedReleaseInputs:
     """Validate required local release evidence files and return verified inputs."""
-    return read_release_inputs(directory, root=root, lock_sha256=lock_sha256)
+    return read_release_inputs(
+        directory,
+        root=root,
+        lock_sha256=lock_sha256,
+        security_evidence_format=security_evidence_format,
+    )
 
 
 def facts(
@@ -289,11 +344,17 @@ def facts(
     root: Path | None = None,
     lock_sha256: str | None = None,
     verify: bool = True,
+    security_evidence_format: SecurityEvidenceFormat = "current_bundle",
 ) -> dict[str, Any]:
     """Extract verified tool versions and Dagger policy check facts in one pass."""
     base = Path(directory)
     if verify:
-        verified = read_release_inputs(base, root=root, lock_sha256=lock_sha256)
+        verified = read_release_inputs(
+            base,
+            root=root,
+            lock_sha256=lock_sha256,
+            security_evidence_format=security_evidence_format,
+        )
         security = verified.security_report
     else:
         security = read_json(base / "security/report.json")
@@ -796,9 +857,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("facts",))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--security-evidence-format",
+        choices=("current_bundle", "legacy_report_only"),
+        default="current_bundle",
+    )
     args = parser.parse_args(argv)
     try:
-        release_manifest.write(args.output, facts(args.directory))
+        release_manifest.write(
+            args.output,
+            facts(
+                args.directory,
+                security_evidence_format=args.security_evidence_format,
+            ),
+        )
         return 0
     except (
         ValueError,

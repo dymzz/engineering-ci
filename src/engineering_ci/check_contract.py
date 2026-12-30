@@ -67,6 +67,7 @@ PROCESS_CHECK_IDS = frozenset(
         "eci/shell/shellcheck",
         "eci/workflow/shellcheck",
         "eci/workflow/zizmor",
+        "eci/security/trivy-scan",
     }
 )
 INTERNAL_CHECK_IDS = frozenset({"eci/hygiene/forwarding", "eci/sources/reconcile"})
@@ -99,6 +100,7 @@ CHECK_IDS = MappingProxyType(
         "shellcheck": "eci/shell/shellcheck",
         "workflow_shellcheck": "eci/workflow/shellcheck",
         "zizmor": "eci/workflow/zizmor",
+        "trivy": "eci/security/trivy-scan",
     }
 )
 
@@ -514,6 +516,25 @@ _TOOL_REQUIREMENTS = {
         ),
     ),
     "zizmor": (ToolRequirement("actions-security", (ToolIdentity("zizmor/check"),)),),
+    "trivy": (
+        ToolRequirement(
+            "security-scan",
+            (
+                ToolIdentity(
+                    "trivy/scan",
+                    tool_id="trivy",
+                    tool_id_source="eci_pinned_asset",
+                    version="0.76.1",
+                ),
+                ToolIdentity(
+                    "trivy/sbom",
+                    tool_id="trivy",
+                    tool_id_source="eci_pinned_asset",
+                    version="0.76.1",
+                ),
+            ),
+        ),
+    ),
 }
 # Declaring tool requirements changes when a Check can be satisfied, so it is a
 # definition-version change, not only a Result schema change. Version 1 remains
@@ -542,6 +563,7 @@ _CURRENT_DEFINITION_VERSION = {
     "shellcheck": 1,
     "workflow_shellcheck": 2,
     "zizmor": 1,
+    "trivy": 1,
 }
 
 

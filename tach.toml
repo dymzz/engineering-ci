@@ -236,7 +236,7 @@ depends_on = []
 
 [[modules]]
 path = "engineering_ci.release.evidence"
-depends_on = ["engineering_ci._io", "engineering_ci.github_cli", "engineering_ci.pytest_contracts", "engineering_ci.release.manifest", "engineering_ci.release.registry", "engineering_ci.release.version"]
+depends_on = ["engineering_ci._io", "engineering_ci.dependency_security", "engineering_ci.github_cli", "engineering_ci.pytest_contracts", "engineering_ci.release.manifest", "engineering_ci.release.registry", "engineering_ci.release.version"]
 
 [[modules]]
 path = "engineering_ci.release.manifest"
@@ -285,6 +285,14 @@ depends_on = ["engineering_ci.required_assessment_check", "engineering_ci.identi
 [[modules]]
 path = "engineering_ci.required_assessment_release"
 depends_on = ["engineering_ci.github_cli", "engineering_ci.release.evidence", "engineering_ci.release.registry", "engineering_ci.required_assessment", "engineering_ci.release.manifest", "engineering_ci.providers.github.attempts", "engineering_ci.identity.time"]
+
+[[modules]]
+path = "engineering_ci.security"
+depends_on = ["engineering_ci.security.trivy"]
+
+[[modules]]
+path = "engineering_ci.security.trivy"
+depends_on = ["engineering_ci._io", "engineering_ci.check_contract", "engineering_ci.evidence.process", "engineering_ci.identity.wire", "engineering_ci.tool_assets"]
 
 [[modules]]
 path = "engineering_ci.security_policy"
