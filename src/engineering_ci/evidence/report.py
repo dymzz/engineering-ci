@@ -16,6 +16,7 @@ This module implements the IP07.B1/B3 evidence report boundary:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -959,17 +960,48 @@ class ReportMemberIndex:
     alias deduplication (X06), duplicate/conflict rejection, and Check-level
     report rejection classification. Does not decide observation eligibility,
     Admission, or Required authority.
+
+    Both input payloads and read-out dicts are isolated via snapshot copies so
+    post-index caller mutations or consumer mutations cannot alter stored facts.
     """
 
     report_digest: str
     schema_version: int
     invocation_ref: str | None
-    results: tuple[dict[str, Any], ...]
-    by_result_id: Mapping[str, dict[str, Any]]
-    parent_check_by_result_id: Mapping[str, dict[str, Any]]
-    rejections: Mapping[str, str]
+    _results: tuple[dict[str, Any], ...]
+    _by_result_id: Mapping[str, dict[str, Any]]
+    _parent_check_by_result_id: Mapping[str, dict[str, Any]]
+    _rejections: Mapping[str, str]
     alias_result_ids: frozenset[str]
     source_section_by_id: Mapping[str, Literal["checks", "tests"]]
+
+    @property
+    def result_ids(self) -> frozenset[str]:
+        return frozenset(self._by_result_id)
+
+    @property
+    def results(self) -> tuple[dict[str, Any], ...]:
+        return copy.deepcopy(self._results)
+
+    @property
+    def by_result_id(self) -> Mapping[str, dict[str, Any]]:
+        return MappingProxyType(copy.deepcopy(dict(self._by_result_id)))
+
+    @property
+    def parent_check_by_result_id(self) -> Mapping[str, dict[str, Any]]:
+        return MappingProxyType(copy.deepcopy(dict(self._parent_check_by_result_id)))
+
+    @property
+    def rejections(self) -> Mapping[str, str]:
+        return MappingProxyType(dict(self._rejections))
+
+    def get_result(self, result_id: str) -> dict[str, Any] | None:
+        item = self._by_result_id.get(result_id)
+        return copy.deepcopy(item) if item is not None else None
+
+    def get_parent_check(self, result_id: str) -> dict[str, Any] | None:
+        item = self._parent_check_by_result_id.get(result_id)
+        return copy.deepcopy(item) if item is not None else None
 
 
 def _dep_name(dep: object) -> str | None:
@@ -1199,14 +1231,16 @@ def index_report_members(
         if extracted is None:
             continue
         check_results, rejection = extracted
+        check_snapshot = copy.deepcopy(check)
         for result in check_results:
             rid = result["result_id"]
             if rid in by_result_id:
                 raise ReportValidationError("observation_report_result_duplicate")
-            results.append(result)
-            by_result_id[rid] = result
-            canonical_by_id[rid] = _canonical_json(result)
-            parent_check_by_result_id[rid] = check
+            result_snapshot = copy.deepcopy(result)
+            results.append(result_snapshot)
+            by_result_id[rid] = result_snapshot
+            canonical_by_id[rid] = _canonical_json(result_snapshot)
+            parent_check_by_result_id[rid] = check_snapshot
             source_section_by_id[rid] = "checks"
             if rejection is not None:
                 rejections[rid] = rejection
@@ -1220,13 +1254,15 @@ def index_report_members(
         )
         if extracted_tests is not None:
             test_results, test_rejection = extracted_tests
+            tests_snapshot = copy.deepcopy(raw_tests)
             seen_in_tests: set[str] = set()
             for result in test_results:
                 rid = result["result_id"]
                 if rid in seen_in_tests:
                     raise ReportValidationError("observation_report_result_duplicate")
                 seen_in_tests.add(rid)
-                canon = _canonical_json(result)
+                result_snapshot = copy.deepcopy(result)
+                canon = _canonical_json(result_snapshot)
                 if rid in by_result_id:
                     if canonical_by_id[rid] != canon:
                         raise ReportValidationError(
@@ -1236,10 +1272,10 @@ def index_report_members(
                     if test_rejection is not None and rid not in rejections:
                         rejections[rid] = test_rejection
                     continue
-                results.append(result)
-                by_result_id[rid] = result
+                results.append(result_snapshot)
+                by_result_id[rid] = result_snapshot
                 canonical_by_id[rid] = canon
-                parent_check_by_result_id[rid] = raw_tests
+                parent_check_by_result_id[rid] = tests_snapshot
                 source_section_by_id[rid] = "tests"
                 if test_rejection is not None:
                     rejections[rid] = test_rejection
@@ -1250,10 +1286,10 @@ def index_report_members(
         report_digest=report_digest,
         schema_version=raw_version,
         invocation_ref=invocation_ref,
-        results=tuple(results),
-        by_result_id=MappingProxyType(by_result_id),
-        parent_check_by_result_id=MappingProxyType(parent_check_by_result_id),
-        rejections=MappingProxyType(rejections),
+        _results=tuple(results),
+        _by_result_id=MappingProxyType(by_result_id),
+        _parent_check_by_result_id=MappingProxyType(parent_check_by_result_id),
+        _rejections=MappingProxyType(rejections),
         alias_result_ids=frozenset(alias_result_ids),
         source_section_by_id=MappingProxyType(source_section_by_id),
     )

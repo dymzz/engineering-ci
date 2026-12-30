@@ -3773,3 +3773,331 @@ def test_b6_x06_index_report_members_tests_checks_alias_and_conflict():
             evidence_report.ReportValidationError, match="observation_report_invalid"
         ):
             evidence_report.index_report_members(bad_report)
+
+
+def test_b6_index_snapshot_bidirectional_isolation_and_reuse(monkeypatch):
+    from engineering_ci.evidence import report as evidence_report
+
+    res = native("tach", tool_access="tach/check", instance="tach-snap")
+    report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "tach",
+                "status": "passed",
+                "plan_authorized": True,
+                "check_contract": {"status": "valid"},
+                "native_results": [copy.deepcopy(res)],
+                "native_result": copy.deepcopy(res),
+            }
+        ],
+    }
+    ref = report_ref_for(report)
+    index = evidence_report.index_report_members(report, report_ref=ref)
+    rid = res["result_id"]
+
+    # Direction 1: mutating input report after indexing must not alter stored index.
+    report["checks"][0]["native_results"][0]["status"] = "failed"
+    report["checks"][0]["status"] = "failed"
+    assert index.report_digest == "sha256:" + ref["sha256"]
+    assert index.by_result_id[rid]["status"] == "passed"
+    assert index.results[0]["status"] == "passed"
+    assert index.get_result(rid)["status"] == "passed"
+    assert index.parent_check_by_result_id[rid]["status"] == "passed"
+    assert index.get_parent_check(rid)["status"] == "passed"
+
+    # Direction 2: mutating read-out dicts must not alter stored index.
+    read_by_id = index.by_result_id[rid]
+    read_by_id["status"] = "failed"
+    read_results = index.results[0]
+    read_results["status"] = "failed"
+    read_get = index.get_result(rid)
+    read_get["status"] = "failed"
+    read_parent = index.get_parent_check(rid)
+    read_parent["status"] = "failed"
+    assert index.by_result_id[rid]["status"] == "passed"
+    assert index.results[0]["status"] == "passed"
+    assert index.get_result(rid)["status"] == "passed"
+    assert index.get_parent_check(rid)["status"] == "passed"
+
+    # B6-index-reuse: two Jobs observing the identical verified Report only index once.
+    clean_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "tach",
+                "status": "passed",
+                "plan_authorized": True,
+                "check_contract": {"status": "valid"},
+                "native_results": [res],
+            }
+        ],
+    }
+    clean_ref = report_ref_for(clean_report)
+    entry = make_entry("tach")
+    projection = make_projection([entry])
+    obs_a = {
+        "job_ref": "job-a",
+        "run_ref": RUN_REF,
+        "attempt_ref": ATTEMPT_REF,
+        "runner_ref": RUNNER_REF,
+        "report": copy.deepcopy(clean_report),
+        "report_ref": copy.deepcopy(clean_ref),
+        "job_receipt": job_receipt_for(
+            "job-a", RUN_REF, ATTEMPT_REF, RUNNER_REF, clean_ref
+        ),
+    }
+    obs_b = {
+        "job_ref": "job-b",
+        "run_ref": RUN_REF,
+        "attempt_ref": ATTEMPT_REF,
+        "runner_ref": RUNNER_REF,
+        "report": copy.deepcopy(clean_report),
+        "report_ref": copy.deepcopy(clean_ref),
+        "job_receipt": job_receipt_for(
+            "job-b", RUN_REF, ATTEMPT_REF, RUNNER_REF, clean_ref
+        ),
+    }
+    calls = 0
+    original_index = evidence_report.index_report_members
+
+    def counting_index(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_index(*args, **kwargs)
+
+    monkeypatch.setattr(evidence_report, "index_report_members", counting_index)
+    receipt = reconcile(
+        projection,
+        routing=[make_routing(entry, jobs=["job-a", "job-b"])],
+        resolutions=[make_resolution(entry, rule=RULE_TACH)],
+        observations=[obs_a, obs_b],
+    )
+    reconciliation.validate_receipt(receipt)
+    assert calls == 1
+
+    # Tampering report bytes on the second observation still fails digest verification.
+    tampered_b = copy.deepcopy(obs_b)
+    tampered_b["report"]["status"] = "tampered"
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="observation_report_digest_mismatch"
+    ):
+        reconcile(
+            projection,
+            routing=[make_routing(entry, jobs=["job-a", "job-b"])],
+            resolutions=[make_resolution(entry, rule=RULE_TACH)],
+            observations=[obs_a, tampered_b],
+        )
+
+
+def test_r1_occurrence_order_and_half_specified_producer_identity():
+    entry = make_entry("tach")
+    projection = make_projection([entry])
+    result = native("tach", tool_access="tach/check", instance="tach-order")
+    report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "tach",
+                "status": "passed",
+                "plan_authorized": True,
+                "check_contract": {"status": "valid"},
+                "native_results": [result],
+            }
+        ],
+    }
+    ref = report_ref_for(report)
+
+    def inst(job_ref, attempt_ref):
+        return {
+            "job_ref": job_ref,
+            "run_ref": "run-99",
+            "attempt_ref": attempt_ref,
+            "runner_ref": RUNNER_REF,
+            "attempt_eligibility": "eligible",
+            "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+        }
+
+    def obs(job_ref, attempt_ref):
+        return {
+            "job_ref": job_ref,
+            "run_ref": "run-99",
+            "attempt_ref": attempt_ref,
+            "runner_ref": RUNNER_REF,
+            "report": copy.deepcopy(report),
+            "report_ref": copy.deepcopy(ref),
+            "job_receipt": job_receipt_for(
+                job_ref, "run-99", attempt_ref, RUNNER_REF, ref
+            ),
+        }
+
+    inst_1 = inst("job-a1", "1")
+    inst_2 = inst("job-a2", "2")
+    obs_1 = obs("job-a1", "1")
+    obs_2 = obs("job-a2", "2")
+    resolution = {
+        **make_resolution(entry, rule=RULE_TACH),
+        "producer_execution_identity": {"run_ref": "run-99", "attempt_ref": "1"},
+    }
+
+    receipts = []
+    for route_jobs, route_insts in (
+        (["job-a1", "job-a2"], [inst_1, inst_2]),
+        (["job-a2", "job-a1"], [inst_2, inst_1]),
+    ):
+        for obs_list in ([obs_1, obs_2], [obs_2, obs_1]):
+            routing = {
+                "expected_check_ref": entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": route_jobs,
+                "job_instances": route_insts,
+            }
+            rec = reconcile(
+                projection,
+                routing=[routing],
+                resolutions=[resolution],
+                observations=obs_list,
+            )
+            reconciliation.validate_receipt(rec)
+            rec_entry = rec["entries"][0]
+            assert rec_entry["binding_status"] == "matched"
+            assert rec_entry["selected_result_ids"] == [result["result_id"]]
+            assert rec_entry["selected_results"][0]["job_ref"] == "job-a1"
+            assert rec_entry["selected_results"][0]["attempt_ref"] == "1"
+            assert rec_entry["rejected_results"] == [
+                {
+                    "result_id": result["result_id"],
+                    "reason": "producer_handoff_attempt_mismatch",
+                    "job_ref": "job-a2",
+                    "run_ref": "run-99",
+                    "attempt_ref": "2",
+                }
+            ]
+            receipts.append(rec)
+
+    # Half-specified producer_execution_identity fails closed as unverified.
+    for half_ident in (
+        {"run_ref": "run-99"},
+        {"attempt_ref": "1"},
+        {"run_ref": "run-99", "attempt_ref": ""},
+    ):
+        bad_res = {
+            **make_resolution(entry, rule=RULE_TACH),
+            "producer_execution_identity": half_ident,
+        }
+        rec_half = reconcile(
+            projection,
+            routing=[
+                {
+                    "expected_check_ref": entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": ["job-a1"],
+                    "job_instances": [inst_1],
+                }
+            ],
+            resolutions=[bad_res],
+            observations=[obs_1],
+        )
+        reconciliation.validate_receipt(rec_half)
+        assert rec_half["entries"][0]["binding_status"] == "unknown"
+        assert rec_half["entries"][0]["reason"] == "producer_handoff_attempt_unverified"
+
+
+def test_r1_rejection_identity_rejects_empty_bool_and_nonexistent_job():
+    _entry, projection, routing, resolution, obs, _res = matched_setup()
+    matched = reconcile(
+        projection,
+        routing=[routing],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    reconciliation.validate_receipt(matched)
+    sel_id = matched["entries"][0]["selected_result_ids"][0]
+
+    def rebuild_with_rejection(rej_row):
+        doc = copy.deepcopy(matched)
+        doc["entries"][0]["rejected_results"].append(rej_row)
+        summary, _unrec, all_rec, status = reconciliation._receipt_aggregates(
+            doc["expected_status"],
+            doc["entries"],
+            doc["unexpected"],
+            doc["duplicate"],
+        )
+        doc["summary"] = summary
+        doc["all_observations_reconciled"] = all_rec
+        doc["status"] = status
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    for invalid_rej in (
+        {
+            "result_id": sel_id,
+            "reason": "report_check_unauthorized",
+            "job_ref": "",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+        },
+        {
+            "result_id": sel_id,
+            "reason": "report_check_unauthorized",
+            "job_ref": True,
+            "run_ref": True,
+            "attempt_ref": True,
+        },
+        {
+            "result_id": sel_id,
+            "reason": "report_check_unauthorized",
+            "job_ref": "no-such-job",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+        },
+    ):
+        with pytest.raises(
+            reconciliation.ReconciliationError,
+            match="receipt_selected_rejected_conflict",
+        ):
+            reconciliation.validate_receipt(rebuild_with_rejection(invalid_rej))
+
+    # Even when referencing an unobserved eligible instance, it must still fail closed.
+    unobserved_doc = copy.deepcopy(matched)
+    unobserved_doc["entries"][0]["job_instances"].append(
+        {
+            "job_ref": "job-unobserved",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+            "runner_ref": RUNNER_REF,
+            "report_ref": None,
+            "attempt_eligibility": "eligible",
+            "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+            "observed": False,
+        }
+    )
+    unobserved_doc["entries"][0]["rejected_results"].append(
+        {
+            "result_id": sel_id,
+            "reason": "report_check_unauthorized",
+            "job_ref": "job-unobserved",
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+        }
+    )
+    summary, _unrec, all_rec, status = reconciliation._receipt_aggregates(
+        unobserved_doc["expected_status"],
+        unobserved_doc["entries"],
+        unobserved_doc["unexpected"],
+        unobserved_doc["duplicate"],
+    )
+    unobserved_doc["summary"] = summary
+    unobserved_doc["all_observations_reconciled"] = all_rec
+    unobserved_doc["status"] = status
+    payload = {k: v for k, v in unobserved_doc.items() if k != "receipt_ref"}
+    unobserved_doc["receipt_ref"] = reconciliation._digest(payload)
+    with pytest.raises(
+        reconciliation.ReconciliationError,
+        match="receipt_selected_rejected_conflict",
+    ):
+        reconciliation.validate_receipt(unobserved_doc)

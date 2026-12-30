@@ -1136,3 +1136,38 @@ def test_ip08_r2_authority_exceptions_handoff_ref_echo_and_schema_version_type()
             handoff.LocalActionsHandoffError, match="handoff_schema_unsupported"
         ):
             handoff.validate_local_handoff_package(bad_pkg)
+
+
+def test_r2_authority_timeout_fails_closed_and_preserves_cancellation():
+    import asyncio
+
+    package = build_package()
+
+    def timeout_cb(_arg):
+        raise TimeoutError("fixture timeout")
+
+    for kwarg, expected_reason in (
+        ("issuer_authority", "issuer_authority_rejected"),
+        ("execution_authority", "execution_authority_rejected"),
+        ("authorization_authority", "authorization_authority_rejected"),
+    ):
+        result = verify(package, **{kwarg: timeout_cb})
+        assert result["status"] == "rejected"
+        assert result["admitted_for_t1a"] is False
+        assert result["materials"] is None
+        assert expected_reason in result["reasons"]
+        assert result["remaining_work"] == [
+            {"check_id": "eci/hygiene/tach", "reason": expected_reason}
+        ]
+
+    # Cancellation (BaseException) must propagate rather than be swallowed.
+    def cancel_cb(_arg):
+        raise asyncio.CancelledError("cancelled")
+
+    for kwarg in (
+        "issuer_authority",
+        "execution_authority",
+        "authorization_authority",
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            verify(package, **{kwarg: cancel_cb})

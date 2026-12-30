@@ -314,8 +314,40 @@ def _matches_job_runner(result, runner_ref, report):
     )
 
 
-def _index_execution_report(value, report_ref):
-    """Verify one Execution Report through the shared B6 member index."""
+def _index_execution_report(value, report_ref, *, report_index_cache=None):
+    """Verify one Execution Report through the shared B6 member index.
+
+    When ``report_index_cache`` is supplied within a single reconciliation
+    pass, each observation's raw Report dict is still independently verified
+    against ``report_ref`` (kind, strict ``int`` ``schema_version``, and
+    canonical SHA-256 digest) before reusing an already-built immutable
+    ``ReportMemberIndex`` for the identical verified bytes.
+    """
+    if (
+        isinstance(report_index_cache, dict)
+        and isinstance(value, dict)
+        and value.get("kind") == EXECUTION_REPORT_KIND
+        and type(value.get("schema_version")) is int
+        and value.get("schema_version") == report_ref.get("schema_version")
+    ):
+        actual_digest = _digest(value)
+        if actual_digest == "sha256:" + report_ref["sha256"]:
+            cache_key = (actual_digest, value["schema_version"])
+            cached = report_index_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            try:
+                index = evidence_report.index_report_members(
+                    value,
+                    report_ref=report_ref,
+                    expected_kind=EXECUTION_REPORT_KIND,
+                )
+            except evidence_report.ReportValidationError as error:
+                raise ReconciliationError(
+                    error.code, native_code=error.native_code
+                ) from None
+            report_index_cache[cache_key] = index
+            return index
     try:
         return evidence_report.index_report_members(
             value,
@@ -324,6 +356,41 @@ def _index_execution_report(value, report_ref):
         )
     except evidence_report.ReportValidationError as error:
         raise ReconciliationError(error.code, native_code=error.native_code) from None
+
+
+def producer_execution_identity_problem(resolution, *, run_ref, attempt_ref):
+    """Return a mismatch/unverified reason when Run/Attempt breaks producer binding.
+
+    Shared by R1 reconciliation and T1 admission so both layers enforce the
+    exact same producer execution identity contract:
+    - Omitted ``producer_execution_identity`` or both fields ``None`` imposes
+      no cross-attempt constraint (local identity-free handoff).
+    - Half-specified identity (only ``run_ref`` or only ``attempt_ref`` present,
+      empty/non-string, or missing on the observation/fact) fails closed as
+      ``producer_handoff_attempt_unverified``.
+    - Differing ``run_ref`` or ``attempt_ref`` fails closed as
+      ``producer_handoff_attempt_mismatch``.
+    """
+    producer_ident = (resolution or {}).get("producer_execution_identity")
+    if producer_ident is None:
+        return None
+    if not isinstance(producer_ident, dict):
+        return "producer_handoff_attempt_unverified"
+    p_run = producer_ident.get("run_ref")
+    p_attempt = producer_ident.get("attempt_ref")
+    if p_run is None and p_attempt is None:
+        return None
+    p_run_ok = type(p_run) is str and bool(p_run.strip())
+    p_attempt_ok = type(p_attempt) is str and bool(p_attempt.strip())
+    if not p_run_ok or not p_attempt_ok:
+        return "producer_handoff_attempt_unverified"
+    obs_run_ok = type(run_ref) is str and bool(run_ref.strip())
+    obs_attempt_ok = type(attempt_ref) is str and bool(attempt_ref.strip())
+    if not obs_run_ok or not obs_attempt_ok:
+        return "producer_handoff_attempt_unverified"
+    if run_ref != p_run or attempt_ref != p_attempt:
+        return "producer_handoff_attempt_mismatch"
+    return None
 
 
 def _execution_report(value, report_ref):
@@ -564,12 +631,12 @@ def terminal_applicability_authorized(entry, terminal_binding):
     )
 
 
-def bind_job_observation(item):
+def bind_job_observation(item, *, report_index_cache=None):
     """Validate and bind one scheduler Job observation to its Report and Receipt.
 
     Consumes the shared B6 ``evidence.report.index_report_members`` structural
-    index once per observation without deciding witness eligibility or
-    Admission authority.
+    index once per distinct verified Report without deciding witness
+    eligibility or Admission authority.
     """
     if not isinstance(item, dict):
         raise ReconciliationError("observation_invalid")
@@ -587,7 +654,9 @@ def bind_job_observation(item):
     if item.get("report") is not None:
         if report_ref is None:
             raise ReconciliationError("observation_report_ref_missing")
-        report_index = _index_execution_report(item["report"], report_ref)
+        report_index = _index_execution_report(
+            item["report"], report_ref, report_index_cache=report_index_cache
+        )
         report_results = list(report_index.results)
         report_rejections = dict(report_index.rejections)
         report_invocation_ref = report_index.invocation_ref
@@ -662,8 +731,9 @@ def _normalize_observations(observations):
     normalized = []
     seen = set()
     occurrences = {}
+    report_index_cache = {}
     for item in observations:
-        bound = bind_job_observation(item)
+        bound = bind_job_observation(item, report_index_cache=report_index_cache)
         identity = _observation_key(bound)
         if identity in seen:
             raise ReconciliationError("observation_identity_duplicate")
@@ -1017,7 +1087,6 @@ def index_qualified_observations(
     problems = []
     observed_identities = set()
     seen_occurrences = set()
-    seen_qualified_ids = set()
     for instance in instances:
         key = _instance_key(instance)
         observation = observations_by_identity.get(key)
@@ -1107,9 +1176,6 @@ def index_qualified_observations(
             if rejection_reason is not None:
                 report_rejected.append((result, observation, rejection_reason))
                 continue
-            if rid in seen_qualified_ids:
-                continue
-            seen_qualified_ids.add(rid)
             candidates.append((result, observation))
 
     for observation in observations_by_identity.values():
@@ -1225,6 +1291,49 @@ def _unsatisfied_status(reasons):
     ):
         return "unknown"
     return "insufficient"
+
+
+def _observation_sort_key(observation):
+    receipt = observation.get("job_receipt")
+    return (
+        observation.get("job_ref") or "",
+        observation.get("run_ref") or "",
+        observation.get("attempt_ref") or "",
+        (observation.get("report_ref") or {}).get("sha256") or "",
+        _digest(receipt) if receipt is not None else "",
+    )
+
+
+def _set_observed_evidence(output, primary_pairs, fallback_pairs=()):
+    observed = []
+    observed_seen = set()
+    for res, obs in primary_pairs:
+        rid = res["result_id"]
+        if rid not in observed_seen:
+            observed_seen.add(rid)
+            observed.append((res, obs))
+    for res, obs in fallback_pairs:
+        rid = res["result_id"]
+        if rid not in observed_seen:
+            observed_seen.add(rid)
+            observed.append((res, obs))
+    output["observed_result_ids"] = [result["result_id"] for result, _ in observed]
+    output["observed_results"] = [
+        _result_evidence(result, observation) for result, observation in observed
+    ]
+    output["native_status"] = _native_status([result for result, _ in observed])
+
+
+def _sort_rejected_results(rejected):
+    rejected.sort(
+        key=lambda item: (
+            item.get("job_ref") or "",
+            item.get("run_ref") or "",
+            item.get("attempt_ref") or "",
+            item.get("result_id") or "",
+            item.get("reason") or "",
+        )
+    )
 
 
 def _reconcile_entry(
@@ -1386,27 +1495,24 @@ def _reconcile_entry(
             invocation_ref=invocation_ref,
         )
     )
-    observed = []
-    observed_seen = set()
-    for res, obs in candidates:
-        rid = res["result_id"]
-        if rid not in observed_seen:
-            observed_seen.add(rid)
-            observed.append((res, obs))
-    for res, obs in version_mismatch:
-        rid = res["result_id"]
-        if rid not in observed_seen:
-            observed_seen.add(rid)
-            observed.append((res, obs))
-    for res, obs, _ in report_rejected:
-        rid = res["result_id"]
-        if rid not in observed_seen:
-            observed_seen.add(rid)
-            observed.append((res, obs))
-    output["observed_result_ids"] = [result["result_id"] for result, _ in observed]
-    output["observed_results"] = [
-        _result_evidence(result, observation) for result, observation in observed
+    candidates.sort(
+        key=lambda pair: (pair[0]["result_id"], _observation_sort_key(pair[1]))
+    )
+    version_mismatch.sort(
+        key=lambda pair: (pair[0]["result_id"], _observation_sort_key(pair[1]))
+    )
+    report_rejected.sort(
+        key=lambda triple: (
+            triple[0]["result_id"],
+            _observation_sort_key(triple[1]),
+            triple[2],
+        )
+    )
+    fallback_unqualified = [
+        *version_mismatch,
+        *((res, obs) for res, obs, _ in report_rejected),
     ]
+    _set_observed_evidence(output, candidates, fallback_unqualified)
     for result, observation, rej_reason in report_rejected:
         output["rejected_results"].append(
             {
@@ -1417,8 +1523,8 @@ def _reconcile_entry(
                 "attempt_ref": observation["attempt_ref"],
             }
         )
+    _sort_rejected_results(output["rejected_results"])
     output["rejected_observations"] = list(problems)
-    output["native_status"] = _native_status([result for result, _ in observed])
     if not candidates:
         if problems:
             first_reason = problems[0]["reason"]
@@ -1484,60 +1590,53 @@ def _reconcile_entry(
     output["resolved_expected"] = strict
     output["resolved_expected_ref"] = _digest(strict)
 
-    producer_ident = (resolution or {}).get("producer_execution_identity")
-    if isinstance(producer_ident, dict):
-        p_run = producer_ident.get("run_ref")
-        p_attempt = producer_ident.get("attempt_ref")
-        if p_run is not None or p_attempt is not None:
-            attempt_bound = []
-            for result, observation in candidates:
-                obs_run = observation.get("run_ref")
-                obs_attempt = observation.get("attempt_ref")
-                if obs_run == p_run and obs_attempt == p_attempt:
-                    attempt_bound.append((result, observation))
-                    continue
-                output["rejected_results"].append(
-                    {
-                        "result_id": result["result_id"],
-                        "reason": (
-                            "producer_handoff_attempt_unverified"
-                            if not obs_run or not obs_attempt
-                            else "producer_handoff_attempt_mismatch"
-                        ),
-                        "job_ref": observation["job_ref"],
-                        "run_ref": obs_run,
-                        "attempt_ref": obs_attempt,
-                    }
-                )
-            if not attempt_bound:
-                rej_reasons = {
-                    item["reason"]
-                    for item in output["rejected_results"]
-                    if item["reason"]
-                    in {
-                        "producer_handoff_attempt_unverified",
-                        "producer_handoff_attempt_mismatch",
-                    }
-                }
-                fail_reason = (
-                    "producer_handoff_attempt_mismatch"
-                    if "producer_handoff_attempt_mismatch" in rej_reasons
-                    else "producer_handoff_attempt_unverified"
-                )
-                fail_status = (
-                    "insufficient"
-                    if fail_reason == "producer_handoff_attempt_mismatch"
-                    else "unknown"
-                )
-                output.update(
-                    binding_status=fail_status,
-                    reason=fail_reason,
-                    unknown_fields=(
-                        _unknown_fields(fail_reason) if fail_status == "unknown" else []
-                    ),
-                )
-                return output
-            candidates = attempt_bound
+    rejected_candidates = []
+    attempt_bound = []
+    attempt_rej_reasons = set()
+    for result, observation in candidates:
+        prod_problem = producer_execution_identity_problem(
+            resolution,
+            run_ref=observation.get("run_ref"),
+            attempt_ref=observation.get("attempt_ref"),
+        )
+        if prod_problem is None:
+            attempt_bound.append((result, observation))
+            continue
+        rejected_candidates.append((result, observation))
+        attempt_rej_reasons.add(prod_problem)
+        output["rejected_results"].append(
+            {
+                "result_id": result["result_id"],
+                "reason": prod_problem,
+                "job_ref": observation["job_ref"],
+                "run_ref": observation.get("run_ref"),
+                "attempt_ref": observation.get("attempt_ref"),
+            }
+        )
+    if not attempt_bound:
+        _set_observed_evidence(
+            output, [], [*rejected_candidates, *fallback_unqualified]
+        )
+        _sort_rejected_results(output["rejected_results"])
+        fail_reason = (
+            "producer_handoff_attempt_mismatch"
+            if "producer_handoff_attempt_mismatch" in attempt_rej_reasons
+            else "producer_handoff_attempt_unverified"
+        )
+        fail_status = (
+            "insufficient"
+            if fail_reason == "producer_handoff_attempt_mismatch"
+            else "unknown"
+        )
+        output.update(
+            binding_status=fail_status,
+            reason=fail_reason,
+            unknown_fields=(
+                _unknown_fields(fail_reason) if fail_status == "unknown" else []
+            ),
+        )
+        return output
+    candidates = attempt_bound
 
     expected_profile = entry.get("profile_ref")
     if expected_profile is not None:
@@ -1547,6 +1646,7 @@ def _reconcile_entry(
             if profile == expected_profile:
                 bound_candidates.append((result, observation))
                 continue
+            rejected_candidates.append((result, observation))
             output["rejected_results"].append(
                 {
                     "result_id": result["result_id"],
@@ -1561,6 +1661,10 @@ def _reconcile_entry(
                 }
             )
         if not bound_candidates:
+            _set_observed_evidence(
+                output, [], [*rejected_candidates, *fallback_unqualified]
+            )
+            _sort_rejected_results(output["rejected_results"])
             reasons = {item["reason"] for item in output["rejected_results"]}
             output.update(
                 binding_status="unknown",
@@ -1580,6 +1684,7 @@ def _reconcile_entry(
         if reason is None:
             eligible.append((result, observation))
             continue
+        rejected_candidates.append((result, observation))
         output["rejected_results"].append(
             {
                 "result_id": result["result_id"],
@@ -1589,16 +1694,28 @@ def _reconcile_entry(
                 "attempt_ref": observation["attempt_ref"],
             }
         )
+    _sort_rejected_results(output["rejected_results"])
     if not eligible:
+        _set_observed_evidence(
+            output, [], [*rejected_candidates, *fallback_unqualified]
+        )
         output.update(
             binding_status="insufficient",
             reason="execution_object_mismatch",
         )
         return output
 
+    eligible_by_id = {}
+    for result, observation in eligible:
+        eligible_by_id.setdefault(result["result_id"], []).append((result, observation))
+    primary_eligible = [pairs[0] for pairs in eligible_by_id.values()]
+    _set_observed_evidence(
+        output, primary_eligible, [*rejected_candidates, *fallback_unqualified]
+    )
+
     decision, error = evaluate_candidates(
         strict,
-        [result for result, _ in eligible],
+        [result for result, _ in primary_eligible],
         eligible_statuses=eligible_statuses,
     )
     if error is not None or decision is None:
@@ -1609,6 +1726,14 @@ def _reconcile_entry(
         )
         return output
     output["native_satisfaction"] = decision
+    alternate_observations = [
+        _result_evidence(result, observation)
+        for rid in output["observed_result_ids"]
+        if rid in eligible_by_id
+        for result, observation in eligible_by_id[rid][1:]
+    ]
+    if alternate_observations:
+        output["alternate_observations"] = alternate_observations
     if decision["status"] == "satisfied":
         selected_ids = list(decision.get("selected_result_ids") or ())
         output.update(
@@ -1616,9 +1741,9 @@ def _reconcile_entry(
             reason="native_witness_satisfied",
             selected_result_ids=selected_ids,
             selected_results=[
-                _result_evidence(result, observation)
-                for result, observation in eligible
-                if result["result_id"] in selected_ids
+                _result_evidence(*eligible_by_id[rid][0])
+                for rid in selected_ids
+                if rid in eligible_by_id
             ],
         )
         return output
@@ -1897,30 +2022,49 @@ def _result_id_list(value, code, *, allow_empty=False):
     return value
 
 
-def _is_rejected_occurrence(result_id, evidence_item, rejected_entries):
+def _valid_occurrence_triple(item):
+    """Return strict non-empty string ``(job_ref, run_ref, attempt_ref)`` or None."""
+    if not isinstance(item, dict):
+        return None
+    job_ref = item.get("job_ref")
+    run_ref = item.get("run_ref")
+    attempt_ref = item.get("attempt_ref")
+    if (
+        type(job_ref) is not str
+        or not job_ref.strip()
+        or type(run_ref) is not str
+        or not run_ref.strip()
+        or type(attempt_ref) is not str
+        or not attempt_ref.strip()
+    ):
+        return None
+    return (job_ref, run_ref, attempt_ref)
+
+
+def _is_rejected_occurrence(
+    result_id, evidence_item, rejected_entries, *, valid_observed_attempts=None
+):
     """Return True when ``result_id``'s observed/selected occurrence was rejected.
 
-    Occurrence-scoped rejections carry ``(job_ref, run_ref, attempt_ref)`` so a
-    valid sibling occurrence of the same Result on a different eligible Job is
-    not falsely treated as conflicting (X10). Untagged rejected records without
-    job/run/attempt attribution fail closed for all occurrences of ``result_id``.
+    Occurrence-scoped exclusions require a strict non-empty string
+    ``(job_ref, run_ref, attempt_ref)`` triple that belongs to the entry's
+    actually observed eligible ``job_instances`` and differs from the selected
+    occurrence. Missing, empty, non-string, or nonexistent job attributions
+    fail closed as conflicting (X10 / R1-rejection-identity).
     """
-    occ = None
-    if isinstance(evidence_item, dict):
-        occ = (
-            evidence_item.get("job_ref"),
-            evidence_item.get("run_ref"),
-            evidence_item.get("attempt_ref"),
-        )
+    occ = _valid_occurrence_triple(evidence_item)
     for item in rejected_entries:
         if not isinstance(item, dict) or item.get("result_id") != result_id:
             continue
-        rej_job = item.get("job_ref")
-        rej_run = item.get("run_ref")
-        rej_attempt = item.get("attempt_ref")
-        if rej_job is None or rej_run is None or rej_attempt is None:
+        rej_triple = _valid_occurrence_triple(item)
+        if rej_triple is None:
             return True
-        if occ is None or occ == (rej_job, rej_run, rej_attempt):
+        if (
+            valid_observed_attempts is not None
+            and rej_triple not in valid_observed_attempts
+        ):
+            return True
+        if occ is None or occ == rej_triple:
             return True
     return False
 
@@ -1934,6 +2078,7 @@ def _validate_satisfied_requirements(
     observed_by_id,
     selected_by_id,
     rejected_entries,
+    valid_observed_attempts=None,
 ):
     """Verify matched native_satisfaction and requirements[] consistency."""
     if (
@@ -1953,7 +2098,12 @@ def _validate_satisfied_requirements(
     )
     sat_result_ids_set = set(sat_result_ids)
     if any(
-        _is_rejected_occurrence(rid, observed_by_id.get(rid), rejected_entries)
+        _is_rejected_occurrence(
+            rid,
+            observed_by_id.get(rid),
+            rejected_entries,
+            valid_observed_attempts=valid_observed_attempts,
+        )
         for rid in sat_result_ids
     ):
         raise ReconciliationError("receipt_satisfaction_rejected_conflict")
@@ -2030,6 +2180,7 @@ def _validate_satisfied_requirements(
             sat_by,
             selected_by_id.get(sat_by) or observed_by_id.get(sat_by),
             rejected_entries,
+            valid_observed_attempts=valid_observed_attempts,
         ):
             raise ReconciliationError("receipt_selected_rejected_conflict")
         if sat_by not in selected_set or sat_by not in selected_by_id:
@@ -2050,7 +2201,12 @@ def _validate_satisfied_requirements(
         )
         req_observed_set = set(req_observed)
         if any(
-            _is_rejected_occurrence(rid, observed_by_id.get(rid), rejected_entries)
+            _is_rejected_occurrence(
+                rid,
+                observed_by_id.get(rid),
+                rejected_entries,
+                valid_observed_attempts=valid_observed_attempts,
+            )
             for rid in req_observed
         ):
             raise ReconciliationError("receipt_requirement_rejected_conflict")
@@ -2169,14 +2325,18 @@ def validate_receipt(receipt):
             raise ReconciliationError("receipt_result_evidence_mismatch")
         job_instances = entry.get("job_instances")
         if not isinstance(job_instances, list) or any(
-            not isinstance(item, dict)
-            or not item.get("job_ref")
-            or not item.get("run_ref")
-            or not item.get("attempt_ref")
+            _valid_occurrence_triple(item) is None
             or item.get("attempt_eligibility") not in ATTEMPT_ELIGIBILITY_STATUSES
             for item in job_instances
         ):
             raise ReconciliationError("receipt_job_instances_invalid")
+        observed_eligible_attempts = {
+            triple
+            for item in job_instances
+            if item.get("attempt_eligibility") == "eligible"
+            and item.get("observed") is True
+            and (triple := _valid_occurrence_triple(item)) is not None
+        }
         for key in (
             "rejected_results",
             "rejected_observations",
@@ -2184,6 +2344,51 @@ def validate_receipt(receipt):
         ):
             if not isinstance(entry.get(key), list):
                 raise ReconciliationError("receipt_rejected_evidence_invalid")
+        if "alternate_observations" in entry:
+            alt_obs = entry.get("alternate_observations")
+            if not isinstance(alt_obs, list):
+                raise ReconciliationError("receipt_result_evidence_invalid")
+            seen_alt_keys = {
+                (
+                    rid,
+                    _valid_occurrence_triple(item),
+                    (item.get("report_ref") or {}).get("sha256")
+                    if isinstance(item.get("report_ref"), dict)
+                    else None,
+                    item.get("job_receipt_ref"),
+                )
+                for rid, item in observed_by_id.items()
+            }
+            for item in alt_obs:
+                if not isinstance(item, dict):
+                    raise ReconciliationError("receipt_result_evidence_invalid")
+                alt_rid = item.get("result_id")
+                alt_triple = _valid_occurrence_triple(item)
+                if (
+                    type(alt_rid) is not str
+                    or alt_rid not in observed_set
+                    or alt_triple is None
+                    or alt_triple not in observed_eligible_attempts
+                ):
+                    raise ReconciliationError("receipt_result_evidence_mismatch")
+                alt_key = (
+                    alt_rid,
+                    alt_triple,
+                    (item.get("report_ref") or {}).get("sha256")
+                    if isinstance(item.get("report_ref"), dict)
+                    else None,
+                    item.get("job_receipt_ref"),
+                )
+                if alt_key in seen_alt_keys:
+                    raise ReconciliationError("receipt_result_evidence_mismatch")
+                seen_alt_keys.add(alt_key)
+                if _is_rejected_occurrence(
+                    alt_rid,
+                    item,
+                    entry["rejected_results"],
+                    valid_observed_attempts=observed_eligible_attempts,
+                ):
+                    raise ReconciliationError("receipt_selected_rejected_conflict")
         if entry["binding_status"] == "matched" and not selected:
             raise ReconciliationError("receipt_entry_status_inconsistent")
         if entry["binding_status"] != "matched" and selected:
@@ -2223,7 +2428,12 @@ def validate_receipt(receipt):
                 raise ReconciliationError("receipt_witness_mismatch")
             rejected_entries = entry["rejected_results"]
             if any(
-                _is_rejected_occurrence(rid, selected_by_id.get(rid), rejected_entries)
+                _is_rejected_occurrence(
+                    rid,
+                    selected_by_id.get(rid),
+                    rejected_entries,
+                    valid_observed_attempts=observed_eligible_attempts,
+                )
                 for rid in selected
             ):
                 raise ReconciliationError("receipt_selected_rejected_conflict")
@@ -2260,6 +2470,7 @@ def validate_receipt(receipt):
                 observed_by_id=observed_by_id,
                 selected_by_id=selected_by_id,
                 rejected_entries=rejected_entries,
+                valid_observed_attempts=observed_eligible_attempts,
             )
         elif isinstance(satisfaction, dict):
             if satisfaction.get("status") == "satisfied":
@@ -2269,6 +2480,20 @@ def validate_receipt(receipt):
                 or satisfaction.get("trusted") is not False
             ):
                 raise ReconciliationError("receipt_satisfaction_authority_claimed")
+        for rej in entry["rejected_results"]:
+            if not isinstance(rej, dict):
+                raise ReconciliationError("receipt_rejected_evidence_invalid")
+            if (
+                type(rej.get("result_id")) is not str
+                or not rej["result_id"].strip()
+                or type(rej.get("reason")) is not str
+                or not rej["reason"].strip()
+            ):
+                raise ReconciliationError("receipt_rejected_evidence_invalid")
+            if any(field in rej for field in ("job_ref", "run_ref", "attempt_ref")):
+                rej_triple = _valid_occurrence_triple(rej)
+                if rej_triple is None or rej_triple not in observed_eligible_attempts:
+                    raise ReconciliationError("receipt_rejected_evidence_invalid")
     for key in ("unexpected", "duplicate"):
         if not isinstance(receipt.get(key), list):
             raise ReconciliationError("receipt_observations_invalid")

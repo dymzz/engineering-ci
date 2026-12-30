@@ -807,7 +807,7 @@ def verify_local_handoff(
             raw_exec_decision = execution_authority(
                 copy.deepcopy(exec_request.context_snapshot)
             )
-        except (KeyError, RuntimeError, TypeError, ValueError):
+        except (KeyError, RuntimeError, TimeoutError, TypeError, ValueError):
             blocking.append("execution_authority_rejected")
         else:
             executed_at, exec_reason = _resolve_authenticated_execution_time(
@@ -842,7 +842,7 @@ def verify_local_handoff(
             auth_decision = authorization_authority(
                 copy.deepcopy(auth_request.context_snapshot)
             )
-        except (KeyError, RuntimeError, TypeError, ValueError):
+        except (KeyError, RuntimeError, TimeoutError, TypeError, ValueError):
             blocking.append("authorization_authority_rejected")
         else:
             if not _accept_authorization_authority_decision(
