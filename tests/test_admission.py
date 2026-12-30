@@ -2288,3 +2288,440 @@ def test_t1a_rejects_local_hook_job_receipt_under_external_issuer_policy():
     assert lax_entry["origin_status"] == "rejected"
     assert "issuer_untrusted" in lax_entry["reasons"]
     assert lax_entry["admitted"] is False
+
+
+def test_ip08_r2_x10_occurrence_scoped_rejection_does_not_poison_valid_prerequisite():
+    prereq_def = check_contract.definition_for("vulture")
+    prereq_rule = copy.deepcopy(RULE_VULTURE)
+    other_prereq_rule = check_contract.rule_ref("vulture", 1, digest="e" * 64)
+    prereq = check_contract.native_result(
+        prereq_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="prereq-x10",
+        native_exit_code=0,
+        evidence={"stdout": "vulture ok"},
+        rule_ref=copy.deepcopy(prereq_rule),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    prereq_input = [{"kind": "check_result", "result_id": prereq["result_id"]}]
+    prereq_entry = make_entry("vulture", rule_ref=prereq_rule, source=STRONG_SOURCE)
+    other_prereq_entry = make_entry(
+        "vulture", rule_ref=other_prereq_rule, source=STRONG_SOURCE
+    )
+    dep_entry = make_entry("tach", source=STRONG_SOURCE, input_refs=prereq_input)
+    dependent = check_contract.native_result(
+        check_contract.definition_for("tach"),
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="dep-x10",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(prereq_input),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    bad_prereq_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "vulture",
+                "status": "passed",
+                "plan_authorized": False,
+                "check_contract": {"status": "valid"},
+                "verification_implementation": copy.deepcopy(IMPLEMENTATION),
+                "native_results": [prereq],
+            }
+        ],
+    }
+    good_prereq_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "vulture",
+                "status": "passed",
+                "plan_authorized": True,
+                "check_contract": {"status": "valid"},
+                "verification_implementation": copy.deepcopy(IMPLEMENTATION),
+                "native_results": [prereq],
+            }
+        ],
+    }
+    dep_report = report_for(dependent)
+    bad_ref = report_ref_for(bad_prereq_report)
+    good_ref = report_ref_for(good_prereq_report)
+    dep_ref = report_ref_for(dep_report)
+    bad_jr = {**job_receipt_for(bad_ref), "job_ref": "job-bad"}
+    good_jr = {**job_receipt_for(good_ref), "job_ref": "job-good"}
+    dep_jr = job_receipt_for(dep_ref)
+    assert len(admission.index_job_receipts([bad_jr, good_jr, dep_jr])) == 3
+
+    # Case 1: Cross-Job X10 — job-bad report-rejected prereq while job-good validly observed it.
+    proj_x10 = make_projection([prereq_entry, dep_entry], source=STRONG_SOURCE)
+    prereq_routing = {
+        "expected_check_ref": prereq_entry["expected_check_ref"],
+        "mapping_status": "routed",
+        "job_refs": ["job-bad", "job-good"],
+        "job_instances": [
+            {
+                "job_ref": "job-bad",
+                "run_ref": RUN_REF,
+                "attempt_ref": ATTEMPT_REF,
+                "attempt_eligibility": "eligible",
+                "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+            },
+            {
+                "job_ref": "job-good",
+                "run_ref": RUN_REF,
+                "attempt_ref": ATTEMPT_REF,
+                "attempt_eligibility": "eligible",
+                "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+            },
+        ],
+    }
+    resolutions_x10 = [
+        {**resolution_for(prereq_entry), "rule_ref": copy.deepcopy(prereq_rule)},
+        {**resolution_for(dep_entry), "input_refs": copy.deepcopy(prereq_input)},
+    ]
+    receipt_x10 = reconciliation.reconcile_expected_results(
+        proj_x10,
+        routing=[prereq_routing, routing_for(dep_entry)],
+        resolutions=resolutions_x10,
+        observations=[
+            {
+                **observation_for(bad_prereq_report, bad_ref, bad_jr),
+                "job_ref": "job-bad",
+            },
+            {
+                **observation_for(good_prereq_report, good_ref, good_jr),
+                "job_ref": "job-good",
+            },
+            observation_for(dep_report, dep_ref, dep_jr),
+        ],
+    )
+    policy = policy_for()
+    policy["approved_implementations"].append(
+        {
+            "check_id": prereq_def.check_id,
+            "definition_version": prereq_def.definition_version,
+            **IMPLEMENTATION,
+        }
+    )
+    admitted_x10 = admit_evidence(
+        proj_x10,
+        receipt_x10,
+        reports=[bad_prereq_report, good_prereq_report, dep_report],
+        job_receipts=[bad_jr, good_jr, dep_jr],
+        policy=policy,
+        resolutions=resolutions_x10,
+    )
+    dep_res = next(
+        item
+        for item in admitted_x10["entries"]
+        if item["expected_check_ref"] == dep_entry["expected_check_ref"]
+    )
+    assert dep_res["admitted"] is True
+    assert "prerequisite_result_rejected" not in dep_res["reasons"]
+
+    # Case 2: Cross-Check rule_mismatch on an unrelated sibling entry must not poison
+    # a prerequisite matched by its own Expected entry.
+    proj_sibling = make_projection(
+        [prereq_entry, other_prereq_entry, dep_entry], source=STRONG_SOURCE
+    )
+    resolutions_sib = [
+        {**resolution_for(prereq_entry), "rule_ref": copy.deepcopy(prereq_rule)},
+        {
+            **resolution_for(other_prereq_entry),
+            "rule_ref": copy.deepcopy(other_prereq_rule),
+        },
+        {**resolution_for(dep_entry), "input_refs": copy.deepcopy(prereq_input)},
+    ]
+    receipt_sib = reconciliation.reconcile_expected_results(
+        proj_sibling,
+        routing=[
+            {
+                **routing_for(prereq_entry),
+                "job_refs": ["job-good"],
+                "job_instances": [prereq_routing["job_instances"][1]],
+            },
+            {
+                **routing_for(other_prereq_entry),
+                "job_refs": ["job-good"],
+                "job_instances": [prereq_routing["job_instances"][1]],
+            },
+            routing_for(dep_entry),
+        ],
+        resolutions=resolutions_sib,
+        observations=[
+            {
+                **observation_for(good_prereq_report, good_ref, good_jr),
+                "job_ref": "job-good",
+            },
+            observation_for(dep_report, dep_ref, dep_jr),
+        ],
+    )
+    assert receipt_sib["entries"][0]["binding_status"] == "matched"
+    assert receipt_sib["entries"][1]["rejected_results"][0]["reason"] == "rule_mismatch"
+    admitted_sib = admit_evidence(
+        proj_sibling,
+        receipt_sib,
+        reports=[good_prereq_report, dep_report],
+        job_receipts=[good_jr, dep_jr],
+        policy=policy,
+        resolutions=resolutions_sib,
+    )
+    dep_sib = next(
+        item
+        for item in admitted_sib["entries"]
+        if item["expected_check_ref"] == dep_entry["expected_check_ref"]
+    )
+    assert dep_sib["admitted"] is True
+    assert "prerequisite_result_rejected" not in dep_sib["reasons"]
+
+    # Case 3: Genuine prerequisite rejection (no Expected entry selected prereq; its own
+    # Expected entry rejected that occurrence for rule_mismatch) MUST still block.
+    proj_rej = make_projection([other_prereq_entry, dep_entry], source=STRONG_SOURCE)
+    resolutions_rej = [
+        {
+            **resolution_for(other_prereq_entry),
+            "rule_ref": copy.deepcopy(other_prereq_rule),
+        },
+        {**resolution_for(dep_entry), "input_refs": copy.deepcopy(prereq_input)},
+    ]
+    receipt_rej = reconciliation.reconcile_expected_results(
+        proj_rej,
+        routing=[
+            {
+                **routing_for(other_prereq_entry),
+                "job_refs": ["job-good"],
+                "job_instances": [prereq_routing["job_instances"][1]],
+            },
+            routing_for(dep_entry),
+        ],
+        resolutions=resolutions_rej,
+        observations=[
+            {
+                **observation_for(good_prereq_report, good_ref, good_jr),
+                "job_ref": "job-good",
+            },
+            observation_for(dep_report, dep_ref, dep_jr),
+        ],
+    )
+    admitted_rej = admit_evidence(
+        proj_rej,
+        receipt_rej,
+        reports=[good_prereq_report, dep_report],
+        job_receipts=[good_jr, dep_jr],
+        policy=policy,
+        resolutions=resolutions_rej,
+    )
+    dep_rej = next(
+        item
+        for item in admitted_rej["entries"]
+        if item["expected_check_ref"] == dep_entry["expected_check_ref"]
+    )
+    assert dep_rej["admitted"] is False
+    assert "prerequisite_result_rejected" in dep_rej["reasons"]
+
+
+def test_ip08_r2_callback_mutation_cannot_bypass_trusted_issuer_or_resolution():
+    untrusted_issuer = {"name": "rogue-issuer", "version": "1", "sha256": "f" * 64}
+    projection, receipt, report, job_receipt = setup(issuer=untrusted_issuer)
+    original_issuer = copy.deepcopy(job_receipt["issuer_ref"])
+
+    def mutating_authority(ctx):
+        ctx["issuer_ref"]["name"] = JOB_ISSUER["name"]
+        ctx["issuer_ref"]["sha256"] = JOB_ISSUER["sha256"]
+        return True
+
+    result = admit_evidence(
+        projection,
+        receipt,
+        reports=[report],
+        job_receipts=[job_receipt],
+        policy=policy_for(issuer=JOB_ISSUER),
+        authority=mutating_authority,
+    )
+    entry = result["entries"][0]
+    assert entry["admitted"] is False
+    assert entry["origin_status"] == "rejected"
+    assert "issuer_untrusted" in entry["reasons"]
+    assert job_receipt["issuer_ref"] == original_issuer
+
+    # Mutating resolution_authority must not corrupt caller's resolution object.
+    projection_ok, receipt_ok, report_ok, job_receipt_ok = setup()
+    caller_resolution = resolution_for(projection_ok["checks"][0])
+    original_resolution = copy.deepcopy(caller_resolution)
+
+    def mutating_resolution_authority(ctx):
+        ctx["resolution"]["rule_ref"]["digest"] = "0" * 64
+        return True
+
+    ok = admit_evidence(
+        projection_ok,
+        receipt_ok,
+        reports=[report_ok],
+        job_receipts=[job_receipt_ok],
+        policy=policy_for(),
+        resolutions=[caller_resolution],
+        resolution_authority=mutating_resolution_authority,
+    )
+    assert ok["status"] == "admitted"
+    assert caller_resolution == original_resolution
+
+
+def test_ip08_r2_sc07_sc15_shared_tree_strict_and_posix_backslash_preserved():
+    # 1. Ambiguous non-sha256 materialization_ref, weak identity_only binding, two
+    #    non-byte_tree content_digest scopes without per-path bindings, or mismatched
+    #    actual_execution_source without per-path bindings MUST fail closed.
+    mat_sha = "sha256:" + "e" * 64
+    weak_mat_prereq = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest="1" * 64,
+        verified_scope=["docs/shared.md", "docs/only.md"],
+        scope_kind="full_input_closure",
+        binding_status="byte_tree",
+        materialization_ref="tree-v1-ambiguous",
+    )
+    weak_mat_dep = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest="1" * 64,
+        verified_scope=["docs/shared.md", "src/app.py"],
+        scope_kind="full_input_closure",
+        binding_status="byte_tree",
+        materialization_ref="tree-v1-ambiguous",
+    )
+    identity_only_prereq = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        verified_scope=["docs/shared.md", "docs/only.md"],
+        scope_kind="check_input_closure",
+        binding_status="identity_only",
+        materialization_ref=mat_sha,
+    )
+    non_byte_tree_prereq = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest="1" * 64,
+        verified_scope=["docs/shared.md", "docs/only.md"],
+        scope_kind="check_input_closure",
+        binding_status="content_digest",
+        materialization_ref=mat_sha,
+    )
+    non_byte_tree_dep = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest="2" * 64,
+        verified_scope=["docs/shared.md", "src/app.py"],
+        scope_kind="check_input_closure",
+        binding_status="content_digest",
+        materialization_ref=mat_sha,
+    )
+    byte_tree_dep = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest="2" * 64,
+        verified_scope=["docs/shared.md", "src/app.py"],
+        scope_kind="full_input_closure",
+        binding_status="byte_tree",
+        materialization_ref=mat_sha,
+    )
+    diff_actual_prereq = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="dagger_directory",
+        head_commit="2" * 40,
+        content_digest="1" * 64,
+        verified_scope=["docs/shared.md", "docs/only.md"],
+        scope_kind="check_input_closure",
+        binding_status="content_digest",
+        materialization_ref=mat_sha,
+    )
+    for bad_prereq, bad_dep in (
+        (weak_mat_prereq, weak_mat_dep),
+        (identity_only_prereq, byte_tree_dep),
+        (non_byte_tree_prereq, non_byte_tree_dep),
+        (diff_actual_prereq, byte_tree_dep),
+    ):
+        _r, bad_entry, _, _ = _prereq_multi_receipt_fixture(
+            prereq_source=bad_prereq,
+            dep_source=bad_dep,
+            receipt_specs=[{"job_ref": "job-prereq"}],
+        )
+        assert bad_entry["admitted"] is False
+        assert "prerequisite_result_scope_mismatch" in bad_entry["reasons"]
+
+    # 2. Shared immutable sha256 byte_tree materialization with matching execution source passes.
+    res_ok, ok_entry, _, _ = _prereq_multi_receipt_fixture(
+        prereq_source=non_byte_tree_prereq,
+        dep_source=byte_tree_dep,
+        receipt_specs=[{"job_ref": "job-prereq"}],
+    )
+    assert ok_entry["admitted"] is True
+    assert res_ok["remaining_work"] == []
+
+    # 3. POSIX literal backslash paths remain distinct from forward-slash paths.
+    bs_paths = {"docs\\literal.md": "1" * 64, "docs/shared.md": "2" * 64}
+    bs_digest = reconciliation._digest(bs_paths).removeprefix("sha256:")
+    bs_source = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest=bs_digest,
+        verified_scope=sorted(bs_paths),
+        scope_kind="check_input_closure",
+    )
+    bs_binding = {
+        "algorithm": "sha256-paths",
+        "digest": bs_digest,
+        "paths": dict(sorted(bs_paths.items())),
+    }
+    slash_paths = {"docs/literal.md": "9" * 64, "docs/shared.md": "2" * 64}
+    slash_digest = reconciliation._digest(slash_paths).removeprefix("sha256:")
+    slash_source = check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        head_commit="2" * 40,
+        content_digest=slash_digest,
+        verified_scope=sorted(slash_paths),
+        scope_kind="check_input_closure",
+    )
+    slash_binding = {
+        "algorithm": "sha256-paths",
+        "digest": slash_digest,
+        "paths": dict(sorted(slash_paths.items())),
+    }
+    res_bs, bs_entry, _, _ = _prereq_multi_receipt_fixture(
+        prereq_source=bs_source,
+        dep_source=slash_source,
+        prereq_binding=bs_binding,
+        dep_binding=slash_binding,
+        receipt_specs=[{"job_ref": "job-prereq"}],
+    )
+    # Only docs/shared.md overlaps (matching bytes); docs\literal.md != docs/literal.md.
+    assert bs_entry["admitted"] is True
+    assert res_bs["remaining_work"] == []

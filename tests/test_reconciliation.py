@@ -3543,3 +3543,233 @@ def test_reconcile_verified_deleted_scope_validation_and_guards():
                 resolutions=[bad_res],
                 observations=[],
             )
+
+
+def test_ip08_r1_x10_rejected_observation_does_not_swallow_valid_sibling():
+    entry = make_entry("tach")
+    projection = make_projection([entry])
+    result = native("tach", tool_access="tach/check", instance="tach-x10")
+
+    bad_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "tach",
+                "status": "passed",
+                "plan_authorized": False,
+                "check_contract": {"status": "valid"},
+                "native_results": [result],
+            }
+        ],
+    }
+    good_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "tach",
+                "status": "passed",
+                "plan_authorized": True,
+                "check_contract": {"status": "valid"},
+                "native_results": [result],
+            }
+        ],
+    }
+
+    def obs_for(job_ref, report):
+        ref = report_ref_for(report)
+        return {
+            "job_ref": job_ref,
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+            "runner_ref": RUNNER_REF,
+            "report": report,
+            "report_ref": ref,
+            "job_receipt": job_receipt_for(
+                job_ref, RUN_REF, ATTEMPT_REF, RUNNER_REF, ref
+            ),
+        }
+
+    bad_obs = obs_for("job-a", bad_report)
+    good_obs = obs_for("job-b", good_report)
+
+    bound_bad = reconciliation.bind_job_observation(bad_obs)
+    assert bound_bad["report_rejections"] == {
+        result["result_id"]: "report_check_unauthorized"
+    }
+    bound_good = reconciliation.bind_job_observation(good_obs)
+    assert bound_good["report_rejections"] == {}
+
+    for job_order, obs_order in (
+        (["job-a", "job-b"], [bad_obs, good_obs]),
+        (["job-b", "job-a"], [good_obs, bad_obs]),
+    ):
+        routing = make_routing(entry, jobs=job_order)
+        receipt = reconcile(
+            projection,
+            routing=[routing],
+            resolutions=[make_resolution(entry, rule=RULE_TACH)],
+            observations=obs_order,
+        )
+        reconciliation.validate_receipt(receipt)
+        rec_entry = receipt["entries"][0]
+        assert rec_entry["binding_status"] == "matched"
+        assert rec_entry["selected_result_ids"] == [result["result_id"]]
+        assert rec_entry["selected_results"][0]["job_ref"] == "job-b"
+        assert rec_entry["observed_result_ids"] == [result["result_id"]]
+        assert rec_entry["rejected_results"] == [
+            {
+                "result_id": result["result_id"],
+                "reason": "report_check_unauthorized",
+                "job_ref": "job-a",
+                "run_ref": RUN_REF,
+                "attempt_ref": ATTEMPT_REF,
+            }
+        ]
+        assert receipt["all_observations_reconciled"] is False
+        assert receipt["status"] == "partial"
+
+        # Tampering the SAME occurrence (job-b) into rejected_results still fails.
+        same_occ_conflict = copy.deepcopy(receipt)
+        same_occ_conflict["entries"][0]["rejected_results"].append(
+            {
+                "result_id": result["result_id"],
+                "reason": "report_check_unauthorized",
+                "job_ref": "job-b",
+                "run_ref": RUN_REF,
+                "attempt_ref": ATTEMPT_REF,
+            }
+        )
+        payload = {k: v for k, v in same_occ_conflict.items() if k != "receipt_ref"}
+        same_occ_conflict["receipt_ref"] = reconciliation._digest(payload)
+        with pytest.raises(
+            reconciliation.ReconciliationError,
+            match="receipt_selected_rejected_conflict",
+        ):
+            reconciliation.validate_receipt(same_occ_conflict)
+
+
+def test_ip08_r1_validate_receipt_rejects_duplicate_ids_rows_and_non_int_schema_version():
+    _entry, projection, routing, resolution, obs, _res = matched_setup()
+    matched = reconcile(
+        projection,
+        routing=[routing],
+        resolutions=[resolution],
+        observations=[obs],
+    )
+    reconciliation.validate_receipt(matched)
+
+    def rehash(doc):
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    for bad_version in (True, 1.0):
+        bad_schema = copy.deepcopy(matched)
+        bad_schema["schema_version"] = bad_version
+        with pytest.raises(
+            reconciliation.ReconciliationError, match="receipt_schema_unsupported"
+        ):
+            reconciliation.validate_receipt(rehash(bad_schema))
+
+    dup_obs_ids = copy.deepcopy(matched)
+    sel_id = dup_obs_ids["entries"][0]["selected_result_ids"][0]
+    dup_obs_ids["entries"][0]["observed_result_ids"].append(sel_id)
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_ids_invalid"
+    ):
+        reconciliation.validate_receipt(rehash(dup_obs_ids))
+
+    dup_sel_ids = copy.deepcopy(matched)
+    dup_sel_ids["entries"][0]["selected_result_ids"].append(sel_id)
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_ids_invalid"
+    ):
+        reconciliation.validate_receipt(rehash(dup_sel_ids))
+
+    dup_sel_rows = copy.deepcopy(matched)
+    dup_sel_rows["entries"][0]["selected_results"].append(
+        copy.deepcopy(dup_sel_rows["entries"][0]["selected_results"][0])
+    )
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_result_evidence_mismatch"
+    ):
+        reconciliation.validate_receipt(rehash(dup_sel_rows))
+
+    bad_job_rec = copy.deepcopy(obs)
+    bad_job_rec["job_receipt"]["schema_version"] = True
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="observation_job_receipt_invalid"
+    ):
+        reconciliation.bind_job_observation(bad_job_rec)
+
+
+def test_b6_x06_index_report_members_tests_checks_alias_and_conflict():
+    from engineering_ci.evidence import report as evidence_report
+
+    pytest_result = native("pytest", tool_access="python/pytest", instance="pytest-1")
+    check_block = {
+        "name": "pytest",
+        "status": "passed",
+        "plan_authorized": True,
+        "check_contract": {"status": "valid"},
+        "native_results": [pytest_result],
+        "native_result": pytest_result,
+    }
+    alias_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [copy.deepcopy(check_block)],
+        "tests": {k: v for k, v in copy.deepcopy(check_block).items() if k != "name"},
+    }
+    ref = report_ref_for(alias_report)
+    index = evidence_report.index_report_members(alias_report, report_ref=ref)
+    assert len(index.results) == 1
+    assert index.alias_result_ids == frozenset({pytest_result["result_id"]})
+    assert index.by_result_id[pytest_result["result_id"]] == pytest_result
+    assert index.rejections == {}
+
+    # Tampered payload under tests vs checks with same result_id is refused.
+    conflicting = copy.deepcopy(alias_report)
+    conflicting["tests"]["native_results"][0]["evidence"] = {"tampered": True}
+    conflicting["tests"]["native_result"] = conflicting["tests"]["native_results"][0]
+    with pytest.raises(
+        evidence_report.ReportValidationError,
+        match="native_result_invalid",
+    ):
+        evidence_report.index_report_members(
+            conflicting, report_ref=report_ref_for(conflicting)
+        )
+
+    # Contradictory tests wrapper authorization (plan_authorized=False) propagates rejection.
+    disagreeing_tests = copy.deepcopy(alias_report)
+    disagreeing_tests["tests"]["plan_authorized"] = False
+    disagreeing_index = evidence_report.index_report_members(
+        disagreeing_tests, report_ref=report_ref_for(disagreeing_tests)
+    )
+    assert disagreeing_index.rejections == {
+        pytest_result["result_id"]: "report_check_unauthorized"
+    }
+
+    # Identical duplicate inside checks[] itself is still refused.
+    dup_checks = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [copy.deepcopy(check_block), copy.deepcopy(check_block)],
+    }
+    with pytest.raises(
+        evidence_report.ReportValidationError,
+        match="observation_report_result_duplicate",
+    ):
+        evidence_report.index_report_members(
+            dup_checks, report_ref=report_ref_for(dup_checks)
+        )
+
+    # Boolean / float schema_version is refused.
+    for bad_sv in (True, 1.0):
+        bad_report = {**copy.deepcopy(alias_report), "schema_version": bad_sv}
+        with pytest.raises(
+            evidence_report.ReportValidationError, match="observation_report_invalid"
+        ):
+            evidence_report.index_report_members(bad_report)

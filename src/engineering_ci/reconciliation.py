@@ -29,6 +29,7 @@ import json
 import re
 
 from . import check_contract, expected_checks, source_inventory, terminal_expected
+from .evidence import report as evidence_report
 from .identity import wire
 from .planning import view as planning_view
 
@@ -266,6 +267,7 @@ def _job_receipt(value, *, job_ref, run_ref, attempt_ref, runner_ref, report_ref
         raise ReconciliationError("observation_job_receipt_invalid")
     if (
         value.get("kind") != JOB_RECEIPT_KIND
+        or type(value.get("schema_version")) is not int
         or value.get("schema_version") != JOB_RECEIPT_SCHEMA_VERSION
     ):
         raise ReconciliationError("observation_job_receipt_invalid")
@@ -312,186 +314,22 @@ def _matches_job_runner(result, runner_ref, report):
     )
 
 
-def _check_report_rejection(
-    check,
-    native_list,
-    primary,
-    check_results,
-    *,
-    is_eci_report=False,
-    report_reason=None,
-    failed_checks=(),
-):
-    """Return a Check-level admissibility rejection reason, or None if valid."""
-    if report_reason is not None:
-        return report_reason
-    if check.get("plan_authorized") is False:
-        return "report_check_unauthorized"
-    if is_eci_report and check.get("plan_authorized") is not True:
-        return "report_check_unauthorized"
-    if "check_contract" in check or is_eci_report:
-        contract = check.get("check_contract")
-        if not isinstance(contract, dict) or contract.get("status") != "valid":
-            return "report_check_contract_invalid"
-    blocked_by = check.get("blocked_by")
-    deps = (
-        [blocked_by]
-        if isinstance(blocked_by, str)
-        else list(blocked_by)
-        if isinstance(blocked_by, list)
-        else []
-    )
-
-    def _dep_name(dep):
-        if isinstance(dep, str):
-            return dep
-        if isinstance(dep, dict):
-            ref = dep.get("producer_ref")
-            if isinstance(ref, dict) and isinstance(ref.get("name"), str):
-                return ref["name"]
-            if isinstance(dep.get("name"), str):
-                return dep["name"]
-        return None
-
-    if check.get("reason") == "pre_execution_prerequisite_failed" or any(
-        _dep_name(dep) in failed_checks
-        or (
-            isinstance(dep, dict)
-            and dep.get("reason") == "pre_execution_prerequisite_failed"
+def _index_execution_report(value, report_ref):
+    """Verify one Execution Report through the shared B6 member index."""
+    try:
+        return evidence_report.index_report_members(
+            value,
+            report_ref=report_ref,
+            expected_kind=EXECUTION_REPORT_KIND,
         )
-        for dep in deps
-    ):
-        return "report_prerequisite_failed"
-    if primary is not None and native_list is not None:
-        try:
-            check_contract.validate_result(primary)
-        except check_contract.CheckContractError:
-            return "report_primary_result_mismatch"
-        canonical_items = [_canonical(item) for item in native_list]
-        primary_canon = _canonical(primary)
-        if primary_canon not in canonical_items or (
-            len(native_list) == 1 and primary_canon != canonical_items[0]
-        ):
-            return "report_primary_result_mismatch"
-    declared_check_id = check.get("check_id")
-    if declared_check_id is not None and any(
-        result["check"]["check_id"] != declared_check_id for result in check_results
-    ):
-        return "report_check_id_mismatch"
-    declared_status = check.get("status")
-    if (
-        declared_status is not None
-        and primary is not None
-        and declared_status != primary["status"]
-    ):
-        return "report_check_status_mismatch"
-    return None
+    except evidence_report.ReportValidationError as error:
+        raise ReconciliationError(error.code, native_code=error.native_code) from None
 
 
 def _execution_report(value, report_ref):
     """Verify the digest of one Execution Report and extract its Native Results."""
-    if not isinstance(value, dict):
-        raise ReconciliationError("observation_report_invalid")
-    if value.get("kind") != EXECUTION_REPORT_KIND:
-        raise ReconciliationError("observation_report_invalid")
-    if value.get("schema_version") != report_ref["schema_version"]:
-        raise ReconciliationError("observation_report_invalid")
-    if _digest(value) != "sha256:" + report_ref["sha256"]:
-        raise ReconciliationError("observation_report_digest_mismatch")
-    checks = value.get("checks")
-    if not isinstance(checks, list):
-        raise ReconciliationError("observation_report_invalid")
-    is_eci_report = (
-        any(
-            key in value
-            for key in (
-                "check_contract",
-                "execution_context",
-                "plan",
-                "plan_declaration_consistent",
-            )
-        )
-        or any(
-            isinstance(item, dict)
-            and any(
-                field in item
-                for field in ("plan_authorized", "check_contract", "blocked_by")
-            )
-            for item in checks
-        )
-        or value.get("schema_version", 1) >= 2
-    )
-    report_reason = None
-    if value.get("plan_declaration_consistent") is False:
-        report_reason = "report_plan_declaration_inconsistent"
-    elif isinstance(value.get("check_contract"), dict) and (
-        value["check_contract"].get("kind") != check_contract.CHECK_CONTRACT_KIND
-    ):
-        report_reason = "report_contract_invalid"
-    elif value.get("status") == "not_executed":
-        report_reason = "report_not_executed"
-    failed_checks = {
-        item.get("name")
-        for item in checks
-        if isinstance(item, dict)
-        and item.get("status") in {"failed", "not_executed"}
-        and item.get("name")
-    }
-    results = []
-    rejections = {}
-    seen = set()
-    for check in checks:
-        if not isinstance(check, dict):
-            raise ReconciliationError("observation_report_invalid")
-        native_list = check.get("native_results")
-        primary = check.get("native_result")
-        if native_list is not None and not isinstance(native_list, list):
-            raise ReconciliationError("observation_report_invalid")
-        if primary is not None and not isinstance(primary, dict):
-            raise ReconciliationError("observation_report_invalid")
-        if native_list is None and primary is None:
-            continue
-        check_results = list(native_list) if native_list is not None else [primary]
-        if primary is not None and native_list == []:
-            # Contradiction: non-empty primary native_result alongside empty native_results.
-            try:
-                check_contract.validate_result(primary)
-            except check_contract.CheckContractError as error:
-                raise ReconciliationError(
-                    "native_result_invalid", native_code=error.code
-                ) from None
-            if primary["result_id"] in seen:
-                raise ReconciliationError("observation_report_result_duplicate")
-            seen.add(primary["result_id"])
-            results.append(primary)
-            rejections[primary["result_id"]] = (
-                report_reason or "report_primary_result_mismatch"
-            )
-            continue
-        for result in check_results:
-            try:
-                check_contract.validate_result(result)
-            except check_contract.CheckContractError as error:
-                raise ReconciliationError(
-                    "native_result_invalid", native_code=error.code
-                ) from None
-            if result["result_id"] in seen:
-                raise ReconciliationError("observation_report_result_duplicate")
-            seen.add(result["result_id"])
-            results.append(result)
-        rejection = _check_report_rejection(
-            check,
-            native_list,
-            primary,
-            check_results,
-            is_eci_report=is_eci_report,
-            report_reason=report_reason,
-            failed_checks=failed_checks,
-        )
-        if rejection is not None:
-            for result in check_results:
-                rejections[result["result_id"]] = rejection
-    return results, rejections
+    index = _index_execution_report(value, report_ref)
+    return list(index.results), dict(index.rejections)
 
 
 def _select_scope(expected, ref_scope_id):
@@ -726,6 +564,98 @@ def terminal_applicability_authorized(entry, terminal_binding):
     )
 
 
+def bind_job_observation(item):
+    """Validate and bind one scheduler Job observation to its Report and Receipt.
+
+    Consumes the shared B6 ``evidence.report.index_report_members`` structural
+    index once per observation without deciding witness eligibility or
+    Admission authority.
+    """
+    if not isinstance(item, dict):
+        raise ReconciliationError("observation_invalid")
+    job_ref = _text(item.get("job_ref"), "observation_job_invalid")
+    run_ref = _optional_text(item.get("run_ref"), "observation_run_invalid")
+    attempt_ref = _optional_text(item.get("attempt_ref"), "observation_attempt_invalid")
+    runner_ref = _optional_text(item.get("runner_ref"), "observation_runner_invalid")
+    report_ref = None
+    if item.get("report_ref") is not None:
+        report_ref = _report_ref(item["report_ref"], "observation_report_invalid")
+    report_index = None
+    report_results = None
+    report_rejections = {}
+    report_invocation_ref = None
+    if item.get("report") is not None:
+        if report_ref is None:
+            raise ReconciliationError("observation_report_ref_missing")
+        report_index = _index_execution_report(item["report"], report_ref)
+        report_results = list(report_index.results)
+        report_rejections = dict(report_index.rejections)
+        report_invocation_ref = report_index.invocation_ref
+    provided = item.get("native_results")
+    if provided is not None and not isinstance(provided, (list, tuple)):
+        raise ReconciliationError("observation_results_invalid")
+    if provided is None:
+        job_results = list(report_results) if report_results is not None else []
+    else:
+        job_results = list(provided)
+    received_results = {}
+    for result in job_results:
+        try:
+            check_contract.validate_result(result)
+        except check_contract.CheckContractError as error:
+            raise ReconciliationError(
+                "native_result_invalid", native_code=error.code
+            ) from None
+        if not _matches_job_runner(result, runner_ref, item.get("report")):
+            raise ReconciliationError("observation_runner_mismatch")
+        received_results[result["result_id"]] = _canonical(result)
+    if report_results is not None and provided is not None:
+        extracted_results = {
+            result["result_id"]: _canonical(result) for result in report_results
+        }
+        if received_results != extracted_results:
+            raise ReconciliationError("observation_report_results_mismatch")
+    receipt = None
+    if item.get("job_receipt") is not None:
+        if report_ref is None:
+            raise ReconciliationError("observation_job_receipt_invalid")
+        receipt = _job_receipt(
+            item["job_receipt"],
+            job_ref=job_ref,
+            run_ref=run_ref,
+            attempt_ref=attempt_ref,
+            runner_ref=runner_ref,
+            report_ref=report_ref,
+        )
+    attribution_verified = bool(
+        report_results is not None
+        and receipt is not None
+        and receipt.get("verification_status") in JOB_RECEIPT_VERIFICATION_STATUSES
+    )
+    identity_complete = bool(run_ref and attempt_ref)
+    if job_results:
+        identity_complete = (
+            identity_complete and bool(runner_ref) and bool(attribution_verified)
+        )
+    return {
+        "job_ref": job_ref,
+        "run_ref": run_ref,
+        "attempt_ref": attempt_ref,
+        "runner_ref": runner_ref,
+        "report_ref": report_ref,
+        "report_digest": report_index.report_digest
+        if report_index is not None
+        else None,
+        "job_receipt": receipt,
+        "report_verified": report_results is not None,
+        "report_rejections": report_rejections,
+        "report_invocation_ref": report_invocation_ref,
+        "attribution_verified": attribution_verified,
+        "native_results": job_results,
+        "identity_complete": identity_complete,
+    }
+
+
 def _normalize_observations(observations):
     if isinstance(observations, dict) or not isinstance(observations, (list, tuple)):
         raise ReconciliationError("observation_invalid")
@@ -733,109 +663,24 @@ def _normalize_observations(observations):
     seen = set()
     occurrences = {}
     for item in observations:
-        if not isinstance(item, dict):
-            raise ReconciliationError("observation_invalid")
-        job_ref = _text(item.get("job_ref"), "observation_job_invalid")
-        run_ref = _optional_text(item.get("run_ref"), "observation_run_invalid")
-        attempt_ref = _optional_text(
-            item.get("attempt_ref"), "observation_attempt_invalid"
-        )
-        identity = (job_ref, run_ref, attempt_ref)
+        bound = bind_job_observation(item)
+        identity = _observation_key(bound)
         if identity in seen:
             raise ReconciliationError("observation_identity_duplicate")
         seen.add(identity)
-        runner_ref = _optional_text(
-            item.get("runner_ref"), "observation_runner_invalid"
-        )
-        report_ref = None
-        if item.get("report_ref") is not None:
-            report_ref = _report_ref(item["report_ref"], "observation_report_invalid")
-        report_results = None
-        report_rejections = {}
-        report_invocation_ref = None
-        if item.get("report") is not None:
-            if report_ref is None:
-                raise ReconciliationError("observation_report_ref_missing")
-            report_results, report_rejections = _execution_report(
-                item["report"], report_ref
-            )
-            if isinstance(item["report"].get("invocation_ref"), str):
-                report_invocation_ref = item["report"]["invocation_ref"]
-        provided = item.get("native_results")
-        if provided is not None and not isinstance(provided, (list, tuple)):
-            raise ReconciliationError("observation_results_invalid")
-        if provided is None:
-            job_results = list(report_results) if report_results is not None else []
-        else:
-            job_results = list(provided)
-        received_results = {}
-        for result in job_results:
-            try:
-                check_contract.validate_result(result)
-            except check_contract.CheckContractError as error:
-                raise ReconciliationError(
-                    "native_result_invalid", native_code=error.code
-                ) from None
-            if not _matches_job_runner(result, runner_ref, item.get("report")):
-                raise ReconciliationError("observation_runner_mismatch")
-            received_results[result["result_id"]] = _canonical(result)
-        if report_results is not None and provided is not None:
-            extracted_results = {
-                result["result_id"]: _canonical(result) for result in report_results
-            }
-            if received_results != extracted_results:
-                raise ReconciliationError("observation_report_results_mismatch")
-        result_ids = set(received_results)
-        for result_id in result_ids:
+        for result_id in {res["result_id"] for res in bound["native_results"]}:
             occurrences.setdefault(result_id, []).append(identity)
-        receipt = None
-        if item.get("job_receipt") is not None:
-            if report_ref is None:
-                raise ReconciliationError("observation_job_receipt_invalid")
-            receipt = _job_receipt(
-                item["job_receipt"],
-                job_ref=job_ref,
-                run_ref=run_ref,
-                attempt_ref=attempt_ref,
-                runner_ref=runner_ref,
-                report_ref=report_ref,
-            )
-        attribution_verified = bool(
-            report_results is not None
-            and receipt is not None
-            and receipt.get("verification_status") in JOB_RECEIPT_VERIFICATION_STATUSES
-        )
-        identity_complete = bool(run_ref and attempt_ref)
-        if job_results:
-            identity_complete = (
-                identity_complete and bool(runner_ref) and bool(attribution_verified)
-            )
-        normalized.append(
-            {
-                "job_ref": job_ref,
-                "run_ref": run_ref,
-                "attempt_ref": attempt_ref,
-                "runner_ref": runner_ref,
-                "report_ref": report_ref,
-                "job_receipt": receipt,
-                "report_verified": report_results is not None,
-                "report_rejections": report_rejections,
-                "report_invocation_ref": report_invocation_ref,
-                "attribution_verified": attribution_verified,
-                "native_results": job_results,
-                "identity_complete": identity_complete,
-            }
-        )
+        normalized.append(bound)
     duplicates = [
         {
             "result_id": result_id,
             "observations": [
                 {"job_ref": job_ref, "run_ref": run_ref, "attempt_ref": attempt_ref}
-                for job_ref, run_ref, attempt_ref in observations
+                for job_ref, run_ref, attempt_ref in obs_list
             ],
         }
-        for result_id, observations in sorted(occurrences.items())
-        if len(observations) > 1
+        for result_id, obs_list in sorted(occurrences.items())
+        if len(obs_list) > 1
     ]
     return normalized, duplicates
 
@@ -1148,7 +993,7 @@ def _attribution_problem(instance, observation, *, scope=None, invocation_ref=No
     return None
 
 
-def _candidate_results(
+def index_qualified_observations(
     entry,
     instances,
     observations_by_identity,
@@ -1158,12 +1003,21 @@ def _candidate_results(
     scope=None,
     invocation_ref=None,
 ):
+    """Qualify bound observations per full occurrence key before witness selection.
+
+    Implements IP08.R1 / X10: each observation occurrence is qualified by
+    ``(job_ref, run_ref, attempt_ref, report_sha256, result_id)`` before
+    deduplicating qualified candidates by ``result_id``, so a report-rejected
+    occurrence on one Job never swallows an independent valid occurrence of
+    the same Result on another eligible Job.
+    """
     candidates = []
     version_mismatch = []
     report_rejected = []
     problems = []
     observed_identities = set()
-    seen = set()
+    seen_occurrences = set()
+    seen_qualified_ids = set()
     for instance in instances:
         key = _instance_key(instance)
         observation = observations_by_identity.get(key)
@@ -1226,6 +1080,11 @@ def _candidate_results(
             )
             continue
         rejections = observation.get("report_rejections") or {}
+        obs_report_sha = (
+            observation["report_ref"].get("sha256")
+            if isinstance(observation.get("report_ref"), dict)
+            else None
+        )
         for result in observation["native_results"]:
             check = result["check"]
             if check["check_id"] != entry["check_id"]:
@@ -1233,13 +1092,24 @@ def _candidate_results(
             if check["definition_version"] != entry["definition_version"]:
                 version_mismatch.append((result, observation))
                 continue
-            if result["result_id"] in seen:
+            rid = result["result_id"]
+            occurrence_key = (
+                observation["job_ref"],
+                observation["run_ref"],
+                observation["attempt_ref"],
+                obs_report_sha,
+                rid,
+            )
+            if occurrence_key in seen_occurrences:
                 continue
-            seen.add(result["result_id"])
-            rejection_reason = rejections.get(result["result_id"])
+            seen_occurrences.add(occurrence_key)
+            rejection_reason = rejections.get(rid)
             if rejection_reason is not None:
                 report_rejected.append((result, observation, rejection_reason))
                 continue
+            if rid in seen_qualified_ids:
+                continue
+            seen_qualified_ids.add(rid)
             candidates.append((result, observation))
 
     for observation in observations_by_identity.values():
@@ -1265,6 +1135,9 @@ def _candidate_results(
     return candidates, version_mismatch, report_rejected, problems
 
 
+_candidate_results = index_qualified_observations
+
+
 def _object_mismatch(result, strict):
     check = result["check"]
     if check.get("rule_ref") != strict.get("rule_ref"):
@@ -1278,7 +1151,7 @@ def _object_mismatch(result, strict):
     return None
 
 
-def _evaluate_candidates(strict_expected, candidates, *, eligible_statuses=None):
+def evaluate_candidates(strict_expected, candidates, *, eligible_statuses=None):
     """Call #52 exactly once for the identity-qualified candidate group."""
     if not candidates:
         return None, "native_result_missing"
@@ -1293,6 +1166,9 @@ def _evaluate_candidates(strict_expected, candidates, *, eligible_statuses=None)
         )
     except check_contract.CheckContractError as error:
         return None, error.code
+
+
+_evaluate_candidates = evaluate_candidates
 
 
 def _native_status(results):
@@ -1413,6 +1289,7 @@ def _reconcile_entry(
                 unknown_fields=_unknown_fields("applicability_unknown"),
             )
             return output
+        assert terminal_binding is not None
         output["terminal_binding_ref"] = terminal_binding["binding_ref"]
     if binding is not None:
         output.update(
@@ -1498,20 +1375,34 @@ def _reconcile_entry(
             }
         )
 
-    candidates, version_mismatch, report_rejected, problems = _candidate_results(
-        entry,
-        eligible_instances,
-        observations_by_identity,
-        set(job_refs),
-        inactive_identities,
-        scope=scope,
-        invocation_ref=invocation_ref,
+    candidates, version_mismatch, report_rejected, problems = (
+        index_qualified_observations(
+            entry,
+            eligible_instances,
+            observations_by_identity,
+            set(job_refs),
+            inactive_identities,
+            scope=scope,
+            invocation_ref=invocation_ref,
+        )
     )
-    observed = [
-        *candidates,
-        *version_mismatch,
-        *((res, obs) for res, obs, _ in report_rejected),
-    ]
+    observed = []
+    observed_seen = set()
+    for res, obs in candidates:
+        rid = res["result_id"]
+        if rid not in observed_seen:
+            observed_seen.add(rid)
+            observed.append((res, obs))
+    for res, obs in version_mismatch:
+        rid = res["result_id"]
+        if rid not in observed_seen:
+            observed_seen.add(rid)
+            observed.append((res, obs))
+    for res, obs, _ in report_rejected:
+        rid = res["result_id"]
+        if rid not in observed_seen:
+            observed_seen.add(rid)
+            observed.append((res, obs))
     output["observed_result_ids"] = [result["result_id"] for result, _ in observed]
     output["observed_results"] = [
         _result_evidence(result, observation) for result, observation in observed
@@ -1705,15 +1596,15 @@ def _reconcile_entry(
         )
         return output
 
-    decision, error = _evaluate_candidates(
+    decision, error = evaluate_candidates(
         strict,
         [result for result, _ in eligible],
         eligible_statuses=eligible_statuses,
     )
-    if error is not None:
+    if error is not None or decision is None:
         output.update(
             binding_status="unknown",
-            reason=error,
+            reason=error or "native_satisfaction_missing",
             unknown_fields=["native_satisfaction"],
         )
         return output
@@ -1995,8 +1886,8 @@ def hook_exit_code(receipts):
     return 0
 
 
-def _result_id_list(value, code):
-    if not isinstance(value, list) or not value:
+def _result_id_list(value, code, *, allow_empty=False):
+    if not isinstance(value, list) or (not allow_empty and not value):
         raise ReconciliationError(code)
     seen = set()
     for item in value:
@@ -2004,6 +1895,34 @@ def _result_id_list(value, code):
             raise ReconciliationError(code)
         seen.add(item)
     return value
+
+
+def _is_rejected_occurrence(result_id, evidence_item, rejected_entries):
+    """Return True when ``result_id``'s observed/selected occurrence was rejected.
+
+    Occurrence-scoped rejections carry ``(job_ref, run_ref, attempt_ref)`` so a
+    valid sibling occurrence of the same Result on a different eligible Job is
+    not falsely treated as conflicting (X10). Untagged rejected records without
+    job/run/attempt attribution fail closed for all occurrences of ``result_id``.
+    """
+    occ = None
+    if isinstance(evidence_item, dict):
+        occ = (
+            evidence_item.get("job_ref"),
+            evidence_item.get("run_ref"),
+            evidence_item.get("attempt_ref"),
+        )
+    for item in rejected_entries:
+        if not isinstance(item, dict) or item.get("result_id") != result_id:
+            continue
+        rej_job = item.get("job_ref")
+        rej_run = item.get("run_ref")
+        rej_attempt = item.get("attempt_ref")
+        if rej_job is None or rej_run is None or rej_attempt is None:
+            return True
+        if occ is None or occ == (rej_job, rej_run, rej_attempt):
+            return True
+    return False
 
 
 def _validate_satisfied_requirements(
@@ -2014,11 +1933,12 @@ def _validate_satisfied_requirements(
     selected,
     observed_by_id,
     selected_by_id,
-    rejected_ids,
+    rejected_entries,
 ):
     """Verify matched native_satisfaction and requirements[] consistency."""
     if (
         satisfaction.get("kind") != check_contract.SATISFACTION_KIND
+        or type(satisfaction.get("schema_version")) is not int
         or satisfaction.get("schema_version") != check_contract.CONTRACT_VERSION
         or satisfaction.get("consumer_scope") != "supplied_expected_only"
     ):
@@ -2032,7 +1952,10 @@ def _validate_satisfied_requirements(
         satisfaction.get("result_ids"), "receipt_satisfaction_result_ids_invalid"
     )
     sat_result_ids_set = set(sat_result_ids)
-    if sat_result_ids_set & rejected_ids:
+    if any(
+        _is_rejected_occurrence(rid, observed_by_id.get(rid), rejected_entries)
+        for rid in sat_result_ids
+    ):
         raise ReconciliationError("receipt_satisfaction_rejected_conflict")
     if not sat_result_ids_set.issubset(observed_by_id) or not set(selected).issubset(
         sat_result_ids_set
@@ -2103,7 +2026,11 @@ def _validate_satisfied_requirements(
         sat_by = req_entry.get("satisfied_by")
         if not isinstance(sat_by, str) or not sat_by:
             raise ReconciliationError("receipt_requirement_witness_missing")
-        if sat_by in rejected_ids:
+        if _is_rejected_occurrence(
+            sat_by,
+            selected_by_id.get(sat_by) or observed_by_id.get(sat_by),
+            rejected_entries,
+        ):
             raise ReconciliationError("receipt_selected_rejected_conflict")
         if sat_by not in selected_set or sat_by not in selected_by_id:
             raise ReconciliationError("receipt_requirement_witness_unselected")
@@ -2122,7 +2049,10 @@ def _validate_satisfied_requirements(
             req_entry.get("observed"), "receipt_requirement_observed_invalid"
         )
         req_observed_set = set(req_observed)
-        if req_observed_set & rejected_ids:
+        if any(
+            _is_rejected_occurrence(rid, observed_by_id.get(rid), rejected_entries)
+            for rid in req_observed
+        ):
             raise ReconciliationError("receipt_requirement_rejected_conflict")
         if not req_observed_set.issubset(sat_result_ids_set):
             raise ReconciliationError("receipt_requirement_observed_mismatch")
@@ -2156,7 +2086,10 @@ def validate_receipt(receipt):
         raise ReconciliationError("receipt_invalid")
     if receipt.get("kind") != RECONCILIATION_KIND:
         raise ReconciliationError("receipt_kind_invalid")
-    if receipt.get("schema_version") != RECONCILIATION_VERSION:
+    if (
+        type(receipt.get("schema_version")) is not int
+        or receipt.get("schema_version") != RECONCILIATION_VERSION
+    ):
         raise ReconciliationError("receipt_schema_unsupported")
     _sha256_ref(receipt.get("expected_set_ref"), "receipt_expected_set_ref_invalid")
     _sha256_ref(receipt.get("scope_id"), "receipt_scope_id_invalid")
@@ -2187,11 +2120,19 @@ def validate_receipt(receipt):
         seen_expected_refs.add(expected_ref)
         if entry.get("binding_status") not in ENTRY_STATUSES:
             raise ReconciliationError("receipt_entry_status_invalid")
-        observed = entry.get("observed_result_ids")
-        selected = entry.get("selected_result_ids")
-        if not isinstance(observed, list) or not isinstance(selected, list):
-            raise ReconciliationError("receipt_result_ids_invalid")
-        if any(item not in observed for item in selected):
+        observed = _result_id_list(
+            entry.get("observed_result_ids"),
+            "receipt_result_ids_invalid",
+            allow_empty=True,
+        )
+        selected = _result_id_list(
+            entry.get("selected_result_ids"),
+            "receipt_result_ids_invalid",
+            allow_empty=True,
+        )
+        observed_set = set(observed)
+        selected_set = set(selected)
+        if any(item not in observed_set for item in selected):
             raise ReconciliationError("receipt_selected_not_observed")
         observed_results = entry.get("observed_results")
         selected_results = entry.get("selected_results")
@@ -2199,31 +2140,33 @@ def validate_receipt(receipt):
             selected_results, list
         ):
             raise ReconciliationError("receipt_result_evidence_invalid")
-        observed_evidence_ids = {
-            item.get("result_id") for item in observed_results if isinstance(item, dict)
-        }
-        selected_evidence_ids = {
-            item.get("result_id") for item in selected_results if isinstance(item, dict)
-        }
-        if observed_evidence_ids != set(observed):
+        if len(observed_results) != len(observed) or len(selected_results) != len(
+            selected
+        ):
             raise ReconciliationError("receipt_result_evidence_mismatch")
-        if selected_evidence_ids != set(selected):
-            raise ReconciliationError("receipt_result_evidence_mismatch")
-        observed_by_id = {
-            item["result_id"]: item
-            for item in observed_results
-            if isinstance(item, dict) and "result_id" in item
-        }
-        if len(observed_by_id) != len(observed_results):
+        observed_by_id = {}
+        for item in observed_results:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("result_id"), str)
+                or item["result_id"] in observed_by_id
+            ):
+                raise ReconciliationError("receipt_result_evidence_mismatch")
+            observed_by_id[item["result_id"]] = item
+        if set(observed_by_id) != observed_set:
             raise ReconciliationError("receipt_result_evidence_mismatch")
         selected_by_id = {}
         for item in selected_results:
             if (
                 not isinstance(item, dict)
-                or observed_by_id.get(item.get("result_id")) != item
+                or not isinstance(item.get("result_id"), str)
+                or item["result_id"] in selected_by_id
+                or observed_by_id.get(item["result_id"]) != item
             ):
                 raise ReconciliationError("receipt_result_evidence_mismatch")
             selected_by_id[item["result_id"]] = item
+        if set(selected_by_id) != selected_set:
+            raise ReconciliationError("receipt_result_evidence_mismatch")
         job_instances = entry.get("job_instances")
         if not isinstance(job_instances, list) or any(
             not isinstance(item, dict)
@@ -2278,12 +2221,11 @@ def validate_receipt(receipt):
                 raise ReconciliationError("receipt_satisfaction_invalid")
             if list(satisfaction.get("selected_result_ids") or ()) != selected:
                 raise ReconciliationError("receipt_witness_mismatch")
-            rejected_ids = {
-                item.get("result_id")
-                for item in entry["rejected_results"]
-                if isinstance(item, dict)
-            }
-            if set(selected) & rejected_ids:
+            rejected_entries = entry["rejected_results"]
+            if any(
+                _is_rejected_occurrence(rid, selected_by_id.get(rid), rejected_entries)
+                for rid in selected
+            ):
                 raise ReconciliationError("receipt_selected_rejected_conflict")
             inactive_attempts = {
                 (item.get("job_ref"), item.get("run_ref"), item.get("attempt_ref"))
@@ -2317,7 +2259,7 @@ def validate_receipt(receipt):
                 selected=selected,
                 observed_by_id=observed_by_id,
                 selected_by_id=selected_by_id,
-                rejected_ids=rejected_ids,
+                rejected_entries=rejected_entries,
             )
         elif isinstance(satisfaction, dict):
             if satisfaction.get("status") == "satisfied":

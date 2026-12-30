@@ -1027,3 +1027,112 @@ def test_d_g02_formal_event_context_completeness_and_release_target_contract():
     assert rel_verified["status"] == "verified"
     assert rel_verified["formal_event_context_bound"] is True
     assert rel_verified["admitted_for_t1a"] is True
+
+
+def test_ip08_r2_partition_authorized_materials_and_match_consumer_authorization():
+    raw_payload = payload()
+    scope = consumer_scope(check_ids=["eci/hygiene/tach", "eci/hygiene/vulture"])
+    grant = handoff._normalize_producer_authorization(producer_authorization())
+    authorized, remaining, blocking = handoff.match_consumer_authorization(
+        grant, scope, payload=raw_payload
+    )
+    assert authorized == ["eci/hygiene/tach"]
+    assert remaining == [
+        {
+            "check_id": "eci/hygiene/vulture",
+            "reason": "producer_authorization_check_not_granted",
+        }
+    ]
+    assert blocking == []
+
+    # Partial coverage NEVER releases T1-a raw materials, even if complete=True is requested.
+    partial_part = handoff.partition_authorized_materials(
+        raw_payload, authorized, scope, complete=True
+    )
+    assert partial_part["admitted_for_t1a"] is False
+    assert partial_part["consumer_coverage"] == "partial"
+    assert partial_part["materials"] is None
+    assert partial_part["unauthorized_check_ids"] == ["eci/hygiene/vulture"]
+
+    # Complete coverage releases deep-copied raw materials when complete=True only.
+    full_scope = consumer_scope(check_ids=["eci/hygiene/tach"])
+    unverified_part = handoff.partition_authorized_materials(
+        raw_payload, ["eci/hygiene/tach"], full_scope, complete=False
+    )
+    assert unverified_part["admitted_for_t1a"] is False
+    assert unverified_part["materials"] is None
+
+    complete_part = handoff.partition_authorized_materials(
+        raw_payload, ["eci/hygiene/tach"], full_scope, complete=True
+    )
+    assert complete_part["admitted_for_t1a"] is True
+    assert complete_part["consumer_coverage"] == "complete"
+    assert complete_part["materials"]["authorized_check_ids"] == ["eci/hygiene/tach"]
+    complete_part["materials"]["reports"].append({"mutated": True})
+    assert len(raw_payload["reports"]) == 1
+
+
+def test_ip08_r2_authority_exceptions_handoff_ref_echo_and_schema_version_type():
+    package = build_package()
+    original_package = copy.deepcopy(package)
+
+    def broken_exec(_pkg):
+        raise RuntimeError("exec verifier crashed")
+
+    exec_err = verify(package, execution_authority=broken_exec)
+    assert exec_err["status"] == "rejected"
+    assert "execution_authority_rejected" in exec_err["reasons"]
+    assert exec_err["materials"] is None
+    assert exec_err["admitted_for_t1a"] is False
+
+    def broken_auth(_ctx):
+        raise KeyError("missing key")
+
+    auth_err = verify(package, authorization_authority=broken_auth)
+    assert auth_err["status"] == "rejected"
+    assert "authorization_authority_rejected" in auth_err["reasons"]
+    assert auth_err["materials"] is None
+
+    wrong_ref_exec = verify(
+        package,
+        execution_authority=lambda pkg: {
+            "accepted": True,
+            "executed_at": pkg["produced_at"],
+            "handoff_ref": "sha256:" + "0" * 64,
+        },
+    )
+    assert wrong_ref_exec["status"] == "rejected"
+    assert "execution_authority_rejected" in wrong_ref_exec["reasons"]
+    assert wrong_ref_exec["materials"] is None
+
+    def mutating_exec(pkg):
+        pkg["issuer_ref"]["name"] = "tampered"
+        return {
+            "accepted": True,
+            "executed_at": pkg["produced_at"],
+            "handoff_ref": pkg["handoff_ref"],
+        }
+
+    def mutating_auth(ctx):
+        ctx["package"]["payload"]["reports"].clear()
+        return True
+
+    mutated_ok = verify(
+        package,
+        execution_authority=mutating_exec,
+        authorization_authority=mutating_auth,
+    )
+    assert mutated_ok["status"] == "verified"
+    assert mutated_ok["admitted_for_t1a"] is True
+    assert package == original_package
+
+    for bad_version in (True, 1.0):
+        bad_pkg = copy.deepcopy(package)
+        bad_pkg["schema_version"] = bad_version
+        bad_pkg["handoff_ref"] = handoff._digest(
+            {k: v for k, v in bad_pkg.items() if k != "handoff_ref"}
+        )
+        with pytest.raises(
+            handoff.LocalActionsHandoffError, match="handoff_schema_unsupported"
+        ):
+            handoff.validate_local_handoff_package(bad_pkg)
