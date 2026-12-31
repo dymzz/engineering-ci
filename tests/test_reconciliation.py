@@ -4529,3 +4529,63 @@ def test_r1_selected_observation_whole_group_qualification_and_enum_shapes():
             bad_enum[field] = {"bad": 1}
         with pytest.raises(reconciliation.ReconciliationError, match=expected_err):
             reconciliation.validate_receipt(bad_enum)
+
+
+def test_r1_unrouted_rejects_contradictory_jobs_and_instances_while_empty_roundtrips():
+    entry, projection, routing, resolution, obs, _res = matched_setup()
+
+    # Empty unrouted binding writes cleanly and round-trips through validate_receipt.
+    empty_unrouted = reconcile(
+        projection,
+        routing=[
+            {
+                "expected_check_ref": entry["expected_check_ref"],
+                "mapping_status": "unrouted",
+                "job_refs": [],
+                "job_instances": [],
+            }
+        ],
+        resolutions=[resolution],
+        observations=[],
+    )
+    assert empty_unrouted["entries"][0]["mapping_status"] == "unrouted"
+    assert empty_unrouted["entries"][0]["job_refs"] == []
+    assert empty_unrouted["entries"][0]["job_instances"] == []
+    reconciliation.validate_receipt(empty_unrouted)
+
+    # Contradictory unrouted binding with non-empty job_refs or job_instances is
+    # rejected explicitly at production input instead of emitting an unreadable receipt.
+    for contradictory in (
+        {
+            "expected_check_ref": entry["expected_check_ref"],
+            "mapping_status": "unrouted",
+            "job_refs": ["job-1"],
+            "job_instances": copy.deepcopy(routing["job_instances"]),
+        },
+        {
+            "expected_check_ref": entry["expected_check_ref"],
+            "mapping_status": "unrouted",
+            "job_refs": ["job-1"],
+            "job_instances": [],
+        },
+    ):
+        with pytest.raises(
+            reconciliation.ReconciliationError,
+            match="routing_unrouted_jobs_unexpected",
+        ):
+            reconcile(
+                projection,
+                routing=[contradictory],
+                resolutions=[resolution],
+                observations=[obs],
+            )
+
+    # Reader also rejects tampered unrouted entry carrying job_refs.
+    tampered = copy.deepcopy(empty_unrouted)
+    tampered["entries"][0]["job_refs"] = ["job-1"]
+    payload = {k: v for k, v in tampered.items() if k != "receipt_ref"}
+    tampered["receipt_ref"] = reconciliation._digest(payload)
+    with pytest.raises(
+        reconciliation.ReconciliationError, match="receipt_routing_invalid"
+    ):
+        reconciliation.validate_receipt(tampered)

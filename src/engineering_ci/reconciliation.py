@@ -295,7 +295,13 @@ def _job_receipt(value, *, job_ref, run_ref, attempt_ref, runner_ref, report_ref
     return value
 
 
-def _matches_job_runner(result, runner_ref, report):
+def matches_job_runner(result, runner_ref, report):
+    """Verify compatibility between a Native Result runner_ref and its Job runner_ref.
+
+    Shared by R1 observation binding and T1 evidence admission so both enforce
+    identical runner compatibility including the evidenced ``dagger_export``
+    delegated-execution exception.
+    """
     observed_runner = result.get("runner_ref")
     if runner_ref is None or observed_runner is None or observed_runner == runner_ref:
         return True
@@ -306,16 +312,33 @@ def _matches_job_runner(result, runner_ref, report):
         or report.get("execution_context") != "dagger_export"
     ):
         return False
-    evidence = result.get("evidence") or {}
-    handoff = report.get("source_handoff") or {}
+    evidence = result.get("evidence")
+    handoff = report.get("source_handoff")
+    exec_identity = report.get("execution_identity")
+    if (
+        not isinstance(evidence, dict)
+        or not isinstance(handoff, dict)
+        or not isinstance(exec_identity, dict)
+    ):
+        return False
+    host_result_ids = handoff.get("host_result_ids")
+    parent_exec_ref = handoff.get("parent_execution_ref")
+    if (
+        not isinstance(host_result_ids, (list, tuple))
+        or type(parent_exec_ref) is not str
+        or not parent_exec_ref
+    ):
+        return False
     return (
         result.get("result_origin") == "host"
         and evidence.get("execution_context") == "dagger_export"
         and evidence.get("parent_execution_context") == "dagger"
-        and result["result_id"] in (handoff.get("host_result_ids") or ())
-        and handoff.get("parent_execution_ref")
-        == (report.get("execution_identity") or {}).get("execution_ref")
+        and result["result_id"] in host_result_ids
+        and parent_exec_ref == exec_identity.get("execution_ref")
     )
+
+
+_matches_job_runner = matches_job_runner
 
 
 def _index_execution_report(value, report_ref, *, report_index_cache=None):
@@ -517,6 +540,8 @@ def _normalize_routing(routing, expected_refs):
         instances = item.get("job_instances", [])
         if not isinstance(instances, (list, tuple)):
             raise ReconciliationError("routing_job_instances_invalid")
+        if status == "unrouted" and (job_refs or instances):
+            raise ReconciliationError("routing_unrouted_jobs_unexpected")
         job_instances = []
         instance_keys = set()
         for value in instances:
@@ -2443,6 +2468,8 @@ def validate_receipt(receipt):
                 raise ReconciliationError("receipt_routing_invalid")
             job_ref_set.add(job_ref)
         if mapping_status == "routed" and not job_ref_set:
+            raise ReconciliationError("receipt_routing_invalid")
+        if mapping_status == "unrouted" and job_ref_set:
             raise ReconciliationError("receipt_routing_invalid")
         observed = _result_id_list(
             entry.get("observed_result_ids"),

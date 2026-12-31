@@ -1529,3 +1529,62 @@ def test_b3_first_failure_position_determines_dagger_exit_projection():
     }
     evidence_report.apply_report_projection(prereqs_7_then_23, projection="dagger")
     assert prereqs_7_then_23["exit_code"] == 7
+
+
+def test_b6_read_execution_report_rejects_malformed_section_and_status_shapes():
+    base = {
+        "kind": evidence_report.REPORT_KIND,
+        "schema_version": 1,
+        "status": "passed",
+        "exit_code": 0,
+        "tests": {"status": "not_executed"},
+        "checks": [_valid_check("docs", "passed", exit_code=0)],
+        "prerequisites": [{"name": "gen", "status": "passed", "exit_code": 0}],
+    }
+    valid_view = evidence_report.read_execution_report(
+        json.dumps(base), raw_exit_code="0\n"
+    )
+    assert valid_view.passed is True
+    assert valid_view.facts_contradict_passed is False
+
+    # Ordinary failure & nonzero exit controls still flag contradiction cleanly.
+    failed_doc = copy.deepcopy(base)
+    failed_doc["checks"][0]["status"] = "failed"
+    failed_view = evidence_report.read_execution_report(
+        json.dumps(failed_doc), raw_exit_code="0\n"
+    )
+    assert failed_view.passed is False
+    assert failed_view.facts_contradict_passed is True
+
+    nonzero_doc = copy.deepcopy(base)
+    nonzero_doc["checks"][0]["exit_code"] = 2
+    nonzero_view = evidence_report.read_execution_report(
+        json.dumps(nonzero_doc), raw_exit_code="0\n"
+    )
+    assert nonzero_view.passed is False
+    assert nonzero_view.facts_contradict_passed is True
+
+    # Malformed statuses (list/dict) and non-list checks/prerequisites/tests raise
+    # ReportValidationError("plan_result_invalid"), never TypeError.
+    malformed_cases = [
+        {
+            **copy.deepcopy(base),
+            "checks": [{**_valid_check("docs", "passed"), "status": ["passed"]}],
+        },
+        {**copy.deepcopy(base), "tests": {"status": {"bad": 1}}},
+        {
+            **copy.deepcopy(base),
+            "prerequisites": [{"name": "gen", "status": ["passed"]}],
+        },
+        {**copy.deepcopy(base), "checks": 123},
+        {**copy.deepcopy(base), "prerequisites": 123},
+        {**copy.deepcopy(base), "tests": 123},
+        {**copy.deepcopy(base), "artifact_closure": 123},
+    ]
+    for bad_doc in malformed_cases:
+        with pytest.raises(
+            evidence_report.ReportValidationError, match="plan_result_invalid"
+        ):
+            evidence_report.read_execution_report(
+                json.dumps(bad_doc), raw_exit_code="0\n"
+            )

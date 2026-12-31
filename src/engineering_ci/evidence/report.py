@@ -337,9 +337,14 @@ def unsatisfied_native(check: Mapping[str, Any]) -> bool:
     if check.get("status") == "passed":
         return True
     if check.get("status") == "not_applicable":
+        native_results = check.get("native_results")
+        if not isinstance(native_results, Sequence) or isinstance(
+            native_results, (str, bytes)
+        ):
+            return False
         return any(
             isinstance(result, Mapping) and result.get("status") == "failed"
-            for result in (check.get("native_results") or ())
+            for result in native_results
         )
     return False
 
@@ -355,7 +360,9 @@ def _nonzero_exit(item: Mapping[str, Any], keys: Sequence[str]) -> int | None:
 def _item_failed(item: Mapping[str, Any]) -> tuple[bool, int | None]:
     status = item.get("status")
     code = _nonzero_exit(item, ("gate_exit_code", "exit_code"))
-    failed = status in _FAILED_STATUSES or (status == "passed" and code is not None)
+    failed = (isinstance(status, str) and status in _FAILED_STATUSES) or (
+        status == "passed" and code is not None
+    )
     return failed, code
 
 
@@ -436,19 +443,29 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
     """Reduce one execution report into immutable facts without mutating child records."""
     raw_tests = report.get("tests")
     tests: Mapping[str, Any] = raw_tests if isinstance(raw_tests, Mapping) else {}
-    raw_checks = report.get("checks") or ()
-    checks = [item for item in raw_checks if isinstance(item, Mapping)]
-    raw_prereqs = report.get("prerequisites") or ()
-    prerequisites = [item for item in raw_prereqs if isinstance(item, Mapping)]
+    raw_checks = report.get("checks")
+    checks = (
+        [item for item in raw_checks if isinstance(item, Mapping)]
+        if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes))
+        else []
+    )
+    raw_prereqs = report.get("prerequisites")
+    prerequisites = (
+        [item for item in raw_prereqs if isinstance(item, Mapping)]
+        if isinstance(raw_prereqs, Sequence)
+        and not isinstance(raw_prereqs, (str, bytes))
+        else []
+    )
     has_targets = bool(report.get("targets"))
 
     tests_failed, tests_failure_exit = _item_failed(tests)
+    tests_status_val = tests.get("status")
     tests_host_failed = bool(
         has_targets
         and (
-            tests.get("status") in _FAILED_STATUSES
+            (isinstance(tests_status_val, str) and tests_status_val in _FAILED_STATUSES)
             or (
-                tests.get("status") == "passed"
+                tests_status_val == "passed"
                 and _nonzero_exit(tests, ("gate_exit_code", "exit_code")) is not None
             )
         )
@@ -577,9 +594,15 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
                 }
             )
 
+    raw_closure = report.get("artifact_closure")
     artifact_blocked = tuple(
         dict(entry)
-        for entry in (report.get("artifact_closure") or ())
+        for entry in (
+            raw_closure
+            if isinstance(raw_closure, Sequence)
+            and not isinstance(raw_closure, (str, bytes))
+            else ()
+        )
         if isinstance(entry, Mapping) and not entry.get("verified")
     )
 
@@ -917,9 +940,37 @@ def validate_report_exit_projection(
     report_exit: int | None = raw_report_exit if report_exit_valid else None
 
     status_raw = parsed.get("status")
+    if status_raw is not None and type(status_raw) is not str:
+        raise ReportValidationError("plan_result_invalid")
     status = status_raw if isinstance(status_raw, str) else "unknown"
     reason_raw = parsed.get("reason")
     reason = reason_raw if isinstance(reason_raw, str) else None
+
+    raw_tests = parsed.get("tests")
+    if raw_tests is not None:
+        if not isinstance(raw_tests, Mapping):
+            raise ReportValidationError("plan_result_invalid")
+        raw_tests_status = raw_tests.get("status")
+        if raw_tests_status is not None and type(raw_tests_status) is not str:
+            raise ReportValidationError("plan_result_invalid")
+    for section_key in ("checks", "prerequisites"):
+        raw_section = parsed.get(section_key)
+        if raw_section is None:
+            continue
+        if not isinstance(raw_section, list):
+            raise ReportValidationError("plan_result_invalid")
+        for item in raw_section:
+            if not isinstance(item, Mapping):
+                raise ReportValidationError("plan_result_invalid")
+            item_status = item.get("status")
+            if item_status is not None and type(item_status) is not str:
+                raise ReportValidationError("plan_result_invalid")
+            item_native = item.get("native_results")
+            if item_native is not None and not isinstance(item_native, list):
+                raise ReportValidationError("plan_result_invalid")
+    raw_closure = parsed.get("artifact_closure")
+    if raw_closure is not None and not isinstance(raw_closure, list):
+        raise ReportValidationError("plan_result_invalid")
 
     if observed_exit is not None:
         exit_consistent = report_exit_valid and report_exit == observed_exit

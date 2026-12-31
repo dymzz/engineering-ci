@@ -1583,6 +1583,7 @@ def _prereq_multi_receipt_fixture(
     *,
     prereq_source=STRONG_SOURCE,
     dep_source=STRONG_SOURCE,
+    prereq_runner_ref=RUNNER_REF,
     prereq_binding=None,
     dep_binding=None,
     dep_extra_inputs=(),
@@ -1602,7 +1603,7 @@ def _prereq_multi_receipt_fixture(
         native_exit_code=0,
         evidence={"stdout": "docs/guide.md"},
         rule_ref=check_contract.rule_ref("docs", 1, digest="a" * 64),
-        runner_ref=RUNNER_REF,
+        runner_ref=prereq_runner_ref,
         profile_ref=None,
         tool=check_contract.tool_ref("git/ls-files"),
     )
@@ -1809,31 +1810,40 @@ def test_t1a_new014_conflicting_attribution_or_reports_preserve_conflict_not_gue
 
     # 2. Genuine attribution conflicts (different issuer / runner / invocation /
     #    scope_id omission / duplicate (job_ref, run_ref, attempt_ref))
+    #    For the differing-runner pair, the Native Result omits runner_ref so
+    #    both Host and Dagger job receipts pass R2-runner-consistency and reach
+    #    multi-receipt attribution conflict adjudication.
     conflict_pairs = (
         (
             {"job_ref": "job-a", "issuer": JOB_ISSUER},
             {"job_ref": "job-b", "issuer": second_issuer},
+            RUNNER_REF,
         ),
         (
             {"job_ref": "job-a", "runner_ref": "execution:host"},
             {"job_ref": "job-b", "runner_ref": "execution:dagger"},
+            None,
         ),
         (
             {"job_ref": "job-a", "invocation_ref": "inv/1"},
             {"job_ref": "job-b", "invocation_ref": "inv/2"},
+            RUNNER_REF,
         ),
         (
             {"job_ref": "job-a", "invocation_ref": "inv/1"},
             {"job_ref": "job-b"},
+            RUNNER_REF,
         ),
         (
             {"job_ref": "job-same", "invocation_ref": "inv/1"},
             {"job_ref": "job-same", "invocation_ref": None},
+            RUNNER_REF,
         ),
     )
-    for spec_a, spec_b in conflict_pairs:
+    for spec_a, spec_b, p_runner in conflict_pairs:
         for ordered in ([spec_a, spec_b], [spec_b, spec_a]):
             res, entry_res, _, _ = _prereq_multi_receipt_fixture(
+                prereq_runner_ref=p_runner,
                 receipt_specs=ordered,
                 trusted_issuers=[second_issuer],
             )
@@ -3695,3 +3705,526 @@ def test_r2_input_shape_enum_types_and_referenced_vs_extra_bad_report_status():
                 job_receipts=[job_receipt],
                 policy=policy_for(),
             )
+
+
+def test_r2_prerequisite_attribution_and_rejected_observations_consistent_with_direct():
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    vulture_res = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="vulture-r4",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_VULTURE),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    prereq_input = [{"kind": "check_result", "result_id": vulture_res["result_id"]}]
+    tach_res = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="tach-r4",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(prereq_input),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    vulture_entry = make_entry("vulture", rule_ref=RULE_VULTURE, source=STRONG_SOURCE)
+    tach_entry = make_entry(
+        "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=prereq_input
+    )
+    proj_dual = make_projection([vulture_entry, tach_entry], source=STRONG_SOURCE)
+
+    dual_policy = policy_for()
+    dual_policy["approved_implementations"].append(
+        {
+            "check_id": vulture_def.check_id,
+            "definition_version": vulture_def.definition_version,
+            **copy.deepcopy(IMPLEMENTATION),
+        }
+    )
+
+    def make_vulture_res_obj(entry):
+        return {
+            **resolution_for(entry),
+            "rule_ref": copy.deepcopy(RULE_VULTURE),
+        }
+
+    def make_jr(rep_ref, proj, *, job_ref, invocation_ref="inv/curr", **overrides):
+        doc = {
+            **job_receipt_for(rep_ref),
+            "job_ref": job_ref,
+            "invocation_ref": invocation_ref,
+            "event_ref": copy.deepcopy(proj["event_ref"]),
+            "scope_id": proj["scope_id"],
+            "expected_set_ref": proj["expected_set_ref"],
+        }
+        for key, val in overrides.items():
+            if val is None:
+                doc.pop(key, None)
+            else:
+                doc[key] = val
+        return doc
+
+    def make_inst(job_ref, *, invocation_ref="inv/curr", **extra):
+        doc = {
+            "job_ref": job_ref,
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+            "runner_ref": RUNNER_REF,
+            "attempt_eligibility": "eligible",
+            "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+            "invocation_ref": invocation_ref,
+        }
+        doc.update(extra)
+        return doc
+
+    other_report_ref = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "sha256": "e" * 64,
+    }
+
+    # 1. Dual-entry Vulture -> Tach using unmodified R1-produced Receipts under bound invocation.
+    def run_sibling_case(
+        *,
+        vulture_report_inv=None,
+        vulture_jr_overrides=None,
+        vulture_inst_overrides=None,
+        reversed_order=False,
+    ):
+        v_report = report_for(vulture_res)
+        if vulture_report_inv is not None:
+            v_report["invocation_ref"] = vulture_report_inv
+        v_ref = report_ref_for(v_report)
+        t_report = report_for(tach_res)
+        t_ref = report_ref_for(t_report)
+        v_jr = make_jr(
+            v_ref, proj_dual, job_ref="job-vulture", **(vulture_jr_overrides or {})
+        )
+        t_jr = make_jr(t_ref, proj_dual, job_ref="job-tach")
+        v_inst = make_inst("job-vulture", **(vulture_inst_overrides or {}))
+        t_inst = make_inst("job-tach")
+        r_v = {
+            "expected_check_ref": vulture_entry["expected_check_ref"],
+            "mapping_status": "routed",
+            "job_refs": ["job-vulture"],
+            "job_instances": [v_inst],
+        }
+        r_t = {
+            "expected_check_ref": tach_entry["expected_check_ref"],
+            "mapping_status": "routed",
+            "job_refs": ["job-tach"],
+            "job_instances": [t_inst],
+        }
+        obs_v = {**observation_for(v_report, v_ref, v_jr), "job_ref": "job-vulture"}
+        obs_t = {**observation_for(t_report, t_ref, t_jr), "job_ref": "job-tach"}
+        res_v = make_vulture_res_obj(vulture_entry)
+        res_t = resolution_for(tach_entry)
+        routings = [r_t, r_v] if reversed_order else [r_v, r_t]
+        obs_list = [obs_t, obs_v] if reversed_order else [obs_v, obs_t]
+        reps = [t_report, v_report] if reversed_order else [v_report, t_report]
+        jrs = [t_jr, v_jr] if reversed_order else [v_jr, t_jr]
+        receipt = reconciliation.reconcile_expected_results(
+            proj_dual,
+            routing=routings,
+            resolutions=[res_v, res_t],
+            observations=obs_list,
+            invocation_ref="inv/curr",
+        )
+        reconciliation.validate_receipt(receipt)
+        adm = admit_evidence(
+            proj_dual,
+            receipt,
+            reports=reps,
+            job_receipts=jrs,
+            policy=dual_policy,
+            resolutions=[res_v, res_t],
+        )
+        by_name = {e["name"]: e for e in adm["entries"]}
+        return adm, by_name["vulture"], by_name["tach"]
+
+    for rev in (False, True):
+        adm_ok, v_ok, t_ok = run_sibling_case(reversed_order=rev)
+        assert adm_ok["status"] == "admitted"
+        assert v_ok["admitted"] is True
+        assert t_ok["admitted"] is True
+        assert adm_ok["remaining_work"] == []
+
+    failing_sibling_cases = (
+        ("other_report_inv", {"vulture_report_inv": "inv/other"}),
+        ("other_jr_inv", {"vulture_jr_overrides": {"invocation_ref": "inv/other"}}),
+        ("omit_invocation_ref", {"vulture_jr_overrides": {"invocation_ref": None}}),
+        ("omit_scope_id", {"vulture_jr_overrides": {"scope_id": None}}),
+        ("omit_event_ref", {"vulture_jr_overrides": {"event_ref": None}}),
+        ("omit_expected_set_ref", {"vulture_jr_overrides": {"expected_set_ref": None}}),
+        ("route_report", {"vulture_inst_overrides": {"report_ref": other_report_ref}}),
+        (
+            "route_runner",
+            {"vulture_inst_overrides": {"runner_ref": "execution:dagger"}},
+        ),
+    )
+    for _label, kwargs in failing_sibling_cases:
+        for rev in (False, True):
+            adm_bad, v_bad, t_bad = run_sibling_case(reversed_order=rev, **kwargs)
+            assert v_bad["admitted"] is False
+            assert t_bad["admitted"] is False
+            assert len(adm_bad["remaining_work"]) == 2
+
+    # 2. Occurrence-scoped positive control: independent valid sibling Job (job-v-good)
+    #    satisfies Tach even when job-v-bad is rejected in rejected_observations.
+    v_rep = report_for(vulture_res)
+    v_rep_ref = report_ref_for(v_rep)
+    t_rep = report_for(tach_res)
+    t_rep_ref = report_ref_for(t_rep)
+    jr_v_bad = make_jr(v_rep_ref, proj_dual, job_ref="job-v-bad")
+    jr_v_good = make_jr(v_rep_ref, proj_dual, job_ref="job-v-good")
+    jr_t = make_jr(t_rep_ref, proj_dual, job_ref="job-tach")
+    inst_v_bad = make_inst("job-v-bad", runner_ref="execution:dagger")
+    inst_v_good = make_inst("job-v-good")
+    inst_t = make_inst("job-tach")
+    obs_v_bad = {**observation_for(v_rep, v_rep_ref, jr_v_bad), "job_ref": "job-v-bad"}
+    obs_v_good = {
+        **observation_for(v_rep, v_rep_ref, jr_v_good),
+        "job_ref": "job-v-good",
+    }
+    obs_t = {**observation_for(t_rep, t_rep_ref, jr_t), "job_ref": "job-tach"}
+    for jobs_order, insts_order, obs_order in (
+        (
+            ["job-v-bad", "job-v-good"],
+            [inst_v_bad, inst_v_good],
+            [obs_v_bad, obs_v_good],
+        ),
+        (
+            ["job-v-good", "job-v-bad"],
+            [inst_v_good, inst_v_bad],
+            [obs_v_good, obs_v_bad],
+        ),
+    ):
+        rec_mixed = reconciliation.reconcile_expected_results(
+            proj_dual,
+            routing=[
+                {
+                    "expected_check_ref": vulture_entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": jobs_order,
+                    "job_instances": insts_order,
+                },
+                {
+                    "expected_check_ref": tach_entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": ["job-tach"],
+                    "job_instances": [inst_t],
+                },
+            ],
+            resolutions=[
+                make_vulture_res_obj(vulture_entry),
+                resolution_for(tach_entry),
+            ],
+            observations=[*obs_order, obs_t],
+            invocation_ref="inv/curr",
+        )
+        reconciliation.validate_receipt(rec_mixed)
+        adm_mixed = admit_evidence(
+            proj_dual,
+            rec_mixed,
+            reports=[v_rep, t_rep],
+            job_receipts=[jr_v_bad, jr_v_good, jr_t],
+            policy=dual_policy,
+            resolutions=[
+                make_vulture_res_obj(vulture_entry),
+                resolution_for(tach_entry),
+            ],
+        )
+        by_name = {e["name"]: e for e in adm_mixed["entries"]}
+        assert by_name["vulture"]["admitted"] is True
+        assert by_name["tach"]["admitted"] is True
+        assert adm_mixed["remaining_work"] == []
+
+    # 3. External prerequisite (only Tach in Expected, Vulture provided externally):
+    proj_dep_only = make_projection([tach_entry], source=STRONG_SOURCE)
+    jr_t_only = make_jr(t_rep_ref, proj_dep_only, job_ref="job-tach")
+    rec_dep_only = reconciliation.reconcile_expected_results(
+        proj_dep_only,
+        routing=[
+            {
+                "expected_check_ref": tach_entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-tach"],
+                "job_instances": [make_inst("job-tach")],
+            }
+        ],
+        resolutions=[resolution_for(tach_entry)],
+        observations=[
+            {**observation_for(t_rep, t_rep_ref, jr_t_only), "job_ref": "job-tach"}
+        ],
+        invocation_ref="inv/curr",
+    )
+    reconciliation.validate_receipt(rec_dep_only)
+
+    # Good external prereq under bound invocation -> admitted, remaining=0.
+    ext_v_good_jr = make_jr(v_rep_ref, proj_dep_only, job_ref="job-vulture")
+    adm_ext_ok = admit_evidence(
+        proj_dep_only,
+        rec_dep_only,
+        reports=[t_rep, v_rep],
+        job_receipts=[jr_t_only, ext_v_good_jr],
+        policy=dual_policy,
+        resolutions=[resolution_for(tach_entry)],
+    )
+    assert adm_ext_ok["status"] == "admitted"
+    assert adm_ext_ok["remaining_work"] == []
+
+    # External prereq with wrong Report invocation_ref -> rejected, remaining=1.
+    v_rep_other_inv = {**copy.deepcopy(v_rep), "invocation_ref": "inv/other"}
+    v_rep_other_ref = report_ref_for(v_rep_other_inv)
+    ext_v_other_inv_jr = make_jr(v_rep_other_ref, proj_dep_only, job_ref="job-vulture")
+    for reps, jrs in (
+        ([t_rep, v_rep_other_inv], [jr_t_only, ext_v_other_inv_jr]),
+        ([v_rep_other_inv, t_rep], [ext_v_other_inv_jr, jr_t_only]),
+    ):
+        adm_ext_inv = admit_evidence(
+            proj_dep_only,
+            rec_dep_only,
+            reports=reps,
+            job_receipts=jrs,
+            policy=dual_policy,
+            resolutions=[resolution_for(tach_entry)],
+        )
+        assert adm_ext_inv["entries"][0]["admitted"] is False
+        assert len(adm_ext_inv["remaining_work"]) == 1
+        assert (
+            "prerequisite_job_invocation_mismatch"
+            in adm_ext_inv["entries"][0]["reasons"]
+        )
+
+    # External prereq omitting invocation_ref under bound receipt -> not admitted.
+    ext_v_no_inv_jr = make_jr(
+        v_rep_ref, proj_dep_only, job_ref="job-vulture", invocation_ref=None
+    )
+    adm_ext_no_inv = admit_evidence(
+        proj_dep_only,
+        rec_dep_only,
+        reports=[t_rep, v_rep],
+        job_receipts=[jr_t_only, ext_v_no_inv_jr],
+        policy=dual_policy,
+        resolutions=[resolution_for(tach_entry)],
+    )
+    assert adm_ext_no_inv["entries"][0]["admitted"] is False
+    assert len(adm_ext_no_inv["remaining_work"]) == 1
+    assert (
+        "prerequisite_job_invocation_unproven"
+        in adm_ext_no_inv["entries"][0]["reasons"]
+    )
+
+    # External prereq with conflicting Job runner_ref (Host result + Dagger receipt) -> rejected.
+    ext_v_bad_runner_jr = make_jr(
+        v_rep_ref, proj_dep_only, job_ref="job-vulture", runner_ref="execution:dagger"
+    )
+    for reps, jrs in (
+        ([t_rep, v_rep], [jr_t_only, ext_v_bad_runner_jr]),
+        ([v_rep, t_rep], [ext_v_bad_runner_jr, jr_t_only]),
+    ):
+        adm_ext_runner = admit_evidence(
+            proj_dep_only,
+            rec_dep_only,
+            reports=reps,
+            job_receipts=jrs,
+            policy=dual_policy,
+            resolutions=[resolution_for(tach_entry)],
+        )
+        assert adm_ext_runner["entries"][0]["admitted"] is False
+        assert len(adm_ext_runner["remaining_work"]) == 1
+        assert (
+            "prerequisite_observation_runner_mismatch"
+            in adm_ext_runner["entries"][0]["reasons"]
+        )
+
+
+def test_r2_runner_consistency_across_primary_alternate_and_dagger_export():
+    projection, receipt, report, job_receipt = setup()
+
+    def rehash_rec(doc):
+        payload = {k: v for k, v in doc.items() if k != "receipt_ref"}
+        doc["receipt_ref"] = reconciliation._digest(payload)
+        return doc
+
+    # 1. Host result + Host receipt: allowed under Host policy, rejected under Dagger policy.
+    adm_host = admit_evidence(
+        projection,
+        receipt,
+        reports=[report],
+        job_receipts=[job_receipt],
+        policy=policy_for(allowed_runner_refs=["execution:host"]),
+    )
+    assert adm_host["status"] == "admitted"
+    assert adm_host["remaining_work"] == []
+
+    adm_outside = admit_evidence(
+        projection,
+        receipt,
+        reports=[report],
+        job_receipts=[job_receipt],
+        policy=policy_for(allowed_runner_refs=["execution:dagger"]),
+    )
+    assert adm_outside["status"] == "rejected"
+    assert adm_outside["entries"][0]["admitted"] is False
+    assert "runner_not_authorized" in adm_outside["entries"][0]["reasons"]
+    assert len(adm_outside["remaining_work"]) == 1
+
+    # 2. Conflicting runner: Host native result + Dagger routing/compact/JobReceipt ->
+    #    MUST be rejected as observation_runner_mismatch even when Dagger is allowed.
+    dagger_jr = {**copy.deepcopy(job_receipt), "runner_ref": "execution:dagger"}
+    dagger_jr_ref = reconciliation._digest(dagger_jr)
+    conflict_rec = copy.deepcopy(receipt)
+    conflict_rec["entries"][0]["job_instances"][0]["runner_ref"] = "execution:dagger"
+    for bucket in ("observed_results", "selected_results"):
+        conflict_rec["entries"][0][bucket][0]["runner_ref"] = "execution:dagger"
+        conflict_rec["entries"][0][bucket][0]["job_receipt_ref"] = dagger_jr_ref
+    reconciliation.validate_receipt(rehash_rec(conflict_rec))
+    adm_conflict = admit_evidence(
+        projection,
+        conflict_rec,
+        reports=[report],
+        job_receipts=[dagger_jr],
+        policy=policy_for(allowed_runner_refs=["execution:dagger"]),
+    )
+    assert adm_conflict["status"] == "rejected"
+    assert adm_conflict["entries"][0]["admitted"] is False
+    assert len(adm_conflict["remaining_work"]) == 1
+    assert "observation_runner_mismatch" in adm_conflict["entries"][0]["reasons"]
+
+    # 3. Alternate observation with conflicting runner vs valid Host observation:
+    #    valid candidate is selected order-independently; all conflicting rejects.
+    alt_rec = copy.deepcopy(receipt)
+    alt_rec["entries"][0]["job_refs"] = ["job-1", "job-2"]
+    alt_rec["entries"][0]["job_instances"].append(
+        {
+            **copy.deepcopy(alt_rec["entries"][0]["job_instances"][0]),
+            "job_ref": "job-2",
+            "runner_ref": "execution:dagger",
+        }
+    )
+    bad_alt_jr = {
+        **copy.deepcopy(job_receipt),
+        "job_ref": "job-2",
+        "runner_ref": "execution:dagger",
+    }
+    bad_alt_ev = {
+        **copy.deepcopy(alt_rec["entries"][0]["selected_results"][0]),
+        "job_ref": "job-2",
+        "runner_ref": "execution:dagger",
+        "job_receipt_ref": reconciliation._digest(bad_alt_jr),
+    }
+    alt_rec["entries"][0]["alternate_observations"] = [bad_alt_ev]
+    reconciliation.validate_receipt(rehash_rec(alt_rec))
+    adm_alt_ok = admit_evidence(
+        projection,
+        alt_rec,
+        reports=[report],
+        job_receipts=[job_receipt, bad_alt_jr],
+        policy=policy_for(allowed_runner_refs=["execution:host", "execution:dagger"]),
+    )
+    assert adm_alt_ok["status"] == "admitted"
+    assert adm_alt_ok["remaining_work"] == []
+
+    # 4. Evidenced dagger_export delegated-execution exception:
+    #    Host result with execution:dagger_export + full source_handoff proof is admitted
+    #    under execution:dagger JobReceipt; forged dagger_export without proof is rejected.
+    export_res = check_contract.native_result(
+        check_contract.definition_for("tach"),
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="export-1",
+        native_exit_code=0,
+        evidence={
+            "stdout": "",
+            "execution_context": "dagger_export",
+            "parent_execution_context": "dagger",
+        },
+        rule_ref=copy.deepcopy(RULE_TACH),
+        runner_ref="execution:dagger_export",
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    export_report = {
+        **report_for(export_res),
+        "execution_context": "dagger_export",
+        "execution_identity": {"execution_ref": "execution:dagger-parent-1"},
+        "source_handoff": {
+            "parent_execution_ref": "execution:dagger-parent-1",
+            "host_result_ids": [export_res["result_id"]],
+        },
+    }
+    export_report["checks"][0]["plan_authorized"] = True
+    export_report["checks"][0]["check_contract"] = {"status": "valid"}
+    export_report_ref = report_ref_for(export_report)
+    export_jr = {
+        **job_receipt_for(export_report_ref),
+        "runner_ref": "execution:dagger",
+    }
+    export_entry = make_entry()
+    export_proj = make_projection(export_entry)
+    export_routing = copy.deepcopy(routing_for(export_entry))
+    export_routing["job_instances"][0]["runner_ref"] = "execution:dagger"
+    export_obs = {
+        **observation_for(export_report, export_report_ref, export_jr),
+        "runner_ref": "execution:dagger",
+    }
+    export_rec = reconciliation.reconcile_expected_results(
+        export_proj,
+        routing=[export_routing],
+        resolutions=[resolution_for(export_entry)],
+        observations=[export_obs],
+    )
+    reconciliation.validate_receipt(export_rec)
+    adm_export_ok = admit_evidence(
+        export_proj,
+        export_rec,
+        reports=[export_report],
+        job_receipts=[export_jr],
+        policy=policy_for(allowed_runner_refs=["execution:dagger"]),
+        resolutions=[resolution_for(export_entry)],
+    )
+    assert adm_export_ok["status"] == "admitted"
+    assert adm_export_ok["remaining_work"] == []
+
+    # Forged dagger_export missing host_result_ids proof -> rejected.
+    forged_export_report = copy.deepcopy(export_report)
+    forged_export_report["source_handoff"]["host_result_ids"] = []
+    forged_export_ref = report_ref_for(forged_export_report)
+    forged_export_jr = {
+        **job_receipt_for(forged_export_ref),
+        "runner_ref": "execution:dagger",
+    }
+    forged_rec = copy.deepcopy(export_rec)
+    for bucket in ("observed_results", "selected_results"):
+        forged_rec["entries"][0][bucket][0]["report_ref"] = copy.deepcopy(
+            forged_export_ref
+        )
+        forged_rec["entries"][0][bucket][0]["job_receipt_ref"] = reconciliation._digest(
+            forged_export_jr
+        )
+    reconciliation.validate_receipt(rehash_rec(forged_rec))
+    adm_forged = admit_evidence(
+        export_proj,
+        forged_rec,
+        reports=[forged_export_report],
+        job_receipts=[forged_export_jr],
+        policy=policy_for(allowed_runner_refs=["execution:dagger"]),
+        resolutions=[resolution_for(export_entry)],
+    )
+    assert adm_forged["status"] == "rejected"
+    assert adm_forged["entries"][0]["admitted"] is False
+    assert "observation_runner_mismatch" in adm_forged["entries"][0]["reasons"]
+    assert len(adm_forged["remaining_work"]) == 1
