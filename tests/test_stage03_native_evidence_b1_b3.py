@@ -1580,6 +1580,11 @@ def test_b6_read_execution_report_rejects_malformed_section_and_status_shapes():
         {**copy.deepcopy(base), "prerequisites": 123},
         {**copy.deepcopy(base), "tests": 123},
         {**copy.deepcopy(base), "artifact_closure": 123},
+        {**copy.deepcopy(base), "artifact_closure": [{"verified": "false"}]},
+        {**copy.deepcopy(base), "artifact_closure": [{"verified": 1}]},
+        {**copy.deepcopy(base), "artifact_closure": [{}]},
+        {**copy.deepcopy(base), "artifact_closure": [None]},
+        {**copy.deepcopy(base), "artifact_closure": ["bad"]},
     ]
     for bad_doc in malformed_cases:
         with pytest.raises(
@@ -1588,3 +1593,24 @@ def test_b6_read_execution_report_rejects_malformed_section_and_status_shapes():
             evidence_report.read_execution_report(
                 json.dumps(bad_doc), raw_exit_code="0\n"
             )
+
+    # Direct reduce_report_facts also fails closed on non-bool verified and bad members.
+    for bad_closure in (
+        [{"verified": "false"}],
+        [{"verified": 1}],
+        [{}],
+        [None],
+        ["bad"],
+        123,
+    ):
+        facts = evidence_report.reduce_report_facts(
+            {**copy.deepcopy(base), "artifact_closure": bad_closure}
+        )
+        assert len(facts.artifact_blocked) == 1
+        assert facts.has_blocking_or_failure is True
+    for ok_closure in (None, [], [{"verified": True}]):
+        facts = evidence_report.reduce_report_facts(
+            {**copy.deepcopy(base), "artifact_closure": ok_closure}
+        )
+        assert facts.artifact_blocked == ()
+        assert facts.has_blocking_or_failure is False

@@ -4228,3 +4228,403 @@ def test_r2_runner_consistency_across_primary_alternate_and_dagger_export():
     assert adm_forged["entries"][0]["admitted"] is False
     assert "observation_runner_mismatch" in adm_forged["entries"][0]["reasons"]
     assert len(adm_forged["remaining_work"]) == 1
+
+
+def test_r2_prerequisite_eligibility_excludes_inactive_and_unqualified_attempts():
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+
+    def make_vulture(instance_tag):
+        return check_contract.native_result(
+            vulture_def,
+            source=copy.deepcopy(STRONG_SOURCE),
+            status="passed",
+            result_origin="host",
+            result_instance=instance_tag,
+            native_exit_code=0,
+            evidence={"stdout": instance_tag},
+            rule_ref=copy.deepcopy(RULE_VULTURE),
+            runner_ref=RUNNER_REF,
+            profile_ref=None,
+            tool=check_contract.tool_ref("vulture/dead-code"),
+        )
+
+    v_old = make_vulture("vulture-attempt-1")
+    v_cur = make_vulture("vulture-attempt-2")
+    assert v_old["result_id"] != v_cur["result_id"]
+    rep_v_old = report_for(v_old)
+    rep_v_cur = report_for(v_cur)
+    ref_v_old = report_ref_for(rep_v_old)
+    ref_v_cur = report_ref_for(rep_v_cur)
+
+    dual_policy = policy_for()
+    dual_policy["approved_implementations"].append(
+        {
+            "check_id": vulture_def.check_id,
+            "definition_version": vulture_def.definition_version,
+            **copy.deepcopy(IMPLEMENTATION),
+        }
+    )
+
+    def make_jr(rep_ref, proj, *, job_ref, attempt_ref):
+        return {
+            **job_receipt_for(rep_ref),
+            "job_ref": job_ref,
+            "attempt_ref": attempt_ref,
+            "invocation_ref": "inv/r5",
+            "event_ref": copy.deepcopy(proj["event_ref"]),
+            "scope_id": proj["scope_id"],
+            "expected_set_ref": proj["expected_set_ref"],
+        }
+
+    def make_inst(job_ref, *, attempt_ref, eligibility="eligible"):
+        return {
+            "job_ref": job_ref,
+            "run_ref": RUN_REF,
+            "attempt_ref": attempt_ref,
+            "runner_ref": RUNNER_REF,
+            "attempt_eligibility": eligibility,
+            "qualification_ref": (
+                None
+                if eligibility == "unknown"
+                else copy.deepcopy(ATTEMPT_QUALIFICATION_REF)
+            ),
+            "invocation_ref": "inv/r5",
+        }
+
+    def run_inactive_scenario(
+        *,
+        inactive_status="superseded",
+        tach_attempt="attempt/1",
+        consumes_old=True,
+        include_old_materials=True,
+        good_sibling=False,
+        reversed_order=False,
+    ):
+        consumed_id = v_old["result_id"] if consumes_old else v_cur["result_id"]
+        prereq_input = [{"kind": "check_result", "result_id": consumed_id}]
+        tach_res = check_contract.native_result(
+            tach_def,
+            source=copy.deepcopy(STRONG_SOURCE),
+            status="passed",
+            result_origin="host",
+            result_instance=f"tach-{tach_attempt}-{consumed_id[-8:]}",
+            native_exit_code=0,
+            evidence={"stdout": ""},
+            rule_ref=copy.deepcopy(RULE_TACH),
+            input_refs=copy.deepcopy(prereq_input),
+            runner_ref=RUNNER_REF,
+            profile_ref=None,
+            tool=check_contract.tool_ref("tach/check"),
+        )
+        rep_t = report_for(tach_res)
+        ref_t = report_ref_for(rep_t)
+        v_entry = make_entry("vulture", rule_ref=RULE_VULTURE, source=STRONG_SOURCE)
+        t_entry = make_entry(
+            "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=prereq_input
+        )
+        proj = make_projection([v_entry, t_entry], source=STRONG_SOURCE)
+
+        jr_v_old = make_jr(ref_v_old, proj, job_ref="job-v", attempt_ref="attempt/1")
+        jr_v_cur = make_jr(ref_v_cur, proj, job_ref="job-v", attempt_ref="attempt/2")
+        jr_t = make_jr(ref_t, proj, job_ref="job-t", attempt_ref=tach_attempt)
+        obs_v_old = {
+            **observation_for(rep_v_old, ref_v_old, jr_v_old),
+            "job_ref": "job-v",
+            "attempt_ref": "attempt/1",
+        }
+        obs_v_cur = {
+            **observation_for(rep_v_cur, ref_v_cur, jr_v_cur),
+            "job_ref": "job-v",
+            "attempt_ref": "attempt/2",
+        }
+        obs_t = {
+            **observation_for(rep_t, ref_t, jr_t),
+            "job_ref": "job-t",
+            "attempt_ref": tach_attempt,
+        }
+
+        v_jobs = ["job-v"]
+        v_insts = [
+            make_inst("job-v", attempt_ref="attempt/1", eligibility=inactive_status),
+            make_inst("job-v", attempt_ref="attempt/2", eligibility="eligible"),
+        ]
+        obs_list = [obs_v_old, obs_v_cur, obs_t]
+        raw_reports = [rep_v_cur, rep_t]
+        raw_jrs = [jr_v_cur, jr_t]
+        if include_old_materials:
+            raw_reports.append(rep_v_old)
+            raw_jrs.append(jr_v_old)
+
+        if good_sibling:
+            jr_v_alt = make_jr(
+                ref_v_old, proj, job_ref="job-v-alt", attempt_ref="attempt/1"
+            )
+            obs_v_alt = {
+                **observation_for(rep_v_old, ref_v_old, jr_v_alt),
+                "job_ref": "job-v-alt",
+                "attempt_ref": "attempt/1",
+            }
+            v_jobs = ["job-v", "job-v-alt"]
+            v_insts = [
+                make_inst(
+                    "job-v", attempt_ref="attempt/1", eligibility=inactive_status
+                ),
+                make_inst("job-v-alt", attempt_ref="attempt/1", eligibility="eligible"),
+            ]
+            obs_list = [obs_v_old, obs_v_alt, obs_t]
+            raw_reports = [rep_v_old, rep_t]
+            raw_jrs = [jr_v_old, jr_v_alt, jr_t]
+
+        if reversed_order:
+            v_jobs = list(reversed(v_jobs))
+            v_insts = list(reversed(v_insts))
+            obs_list = list(reversed(obs_list))
+            raw_reports = list(reversed(raw_reports))
+            raw_jrs = list(reversed(raw_jrs))
+
+        r_v = {
+            "expected_check_ref": v_entry["expected_check_ref"],
+            "mapping_status": "routed",
+            "job_refs": v_jobs,
+            "job_instances": v_insts,
+        }
+        r_t = {
+            "expected_check_ref": t_entry["expected_check_ref"],
+            "mapping_status": "routed",
+            "job_refs": ["job-t"],
+            "job_instances": [make_inst("job-t", attempt_ref=tach_attempt)],
+        }
+        routings = [r_t, r_v] if reversed_order else [r_v, r_t]
+        resolutions = [
+            {**resolution_for(v_entry), "rule_ref": copy.deepcopy(RULE_VULTURE)},
+            resolution_for(t_entry),
+        ]
+        rec = reconciliation.reconcile_expected_results(
+            proj,
+            routing=routings,
+            resolutions=resolutions,
+            observations=obs_list,
+            invocation_ref="inv/r5",
+        )
+        reconciliation.validate_receipt(rec)
+        adm = admit_evidence(
+            proj,
+            rec,
+            reports=raw_reports,
+            job_receipts=raw_jrs,
+            policy=dual_policy,
+            resolutions=resolutions,
+        )
+        by_name = {e["name"]: e for e in adm["entries"]}
+        return adm, by_name["vulture"], by_name["tach"], consumed_id
+
+    # 1. Consuming current eligible attempt/2 -> admitted, remaining=0.
+    for rev in (False, True):
+        adm, v_e, t_e, cid = run_inactive_scenario(
+            tach_attempt="attempt/2", consumes_old=False, reversed_order=rev
+        )
+        assert adm["status"] == "admitted"
+        assert v_e["admitted"] is True
+        assert t_e["admitted"] is True
+        assert adm["remaining_work"] == []
+        derived = [f for f in t_e["facts"] if f["result_id"] == cid]
+        assert [(f["job_ref"], f["attempt_ref"]) for f in derived] == [
+            ("job-v", "attempt/2")
+        ]
+
+    # 2. Cross-attempt consumption (tach attempt/1 consumes attempt/2) -> scope mismatch.
+    for rev in (False, True):
+        adm, _v, t_e, _cid = run_inactive_scenario(
+            tach_attempt="attempt/1", consumes_old=False, reversed_order=rev
+        )
+        assert adm["status"] == "partial"
+        assert t_e["admitted"] is False
+        assert "prerequisite_result_scope_mismatch" in t_e["reasons"]
+        assert len(adm["remaining_work"]) == 1
+
+    # 3. Consuming superseded or terminal attempt/1 -> MUST be rejected, remaining=1.
+    for status_kind in ("superseded", "terminal"):
+        for rev in (False, True):
+            adm, v_e, t_e, _cid = run_inactive_scenario(
+                inactive_status=status_kind,
+                tach_attempt="attempt/1",
+                consumes_old=True,
+                reversed_order=rev,
+            )
+            assert v_e["admitted"] is True
+            assert t_e["admitted"] is False
+            assert adm["status"] == "partial"
+            assert len(adm["remaining_work"]) == 1
+            assert "prerequisite_result_rejected" in t_e["reasons"]
+
+    # 4. Old materials absent -> prerequisite_result_missing.
+    for rev in (False, True):
+        adm, _v, t_e, _cid = run_inactive_scenario(
+            tach_attempt="attempt/1",
+            consumes_old=True,
+            include_old_materials=False,
+            reversed_order=rev,
+        )
+        assert t_e["admitted"] is False
+        assert "prerequisite_result_missing" in t_e["reasons"]
+        assert len(adm["remaining_work"]) == 1
+
+    # 5. Independent eligible sibling Job (job-v-alt) providing the SAME result_id:
+    #    admitted cleanly, and derived fact cites ONLY job-v-alt (NEVER inactive job-v).
+    for rev in (False, True):
+        adm, v_e, t_e, cid = run_inactive_scenario(
+            inactive_status="superseded",
+            tach_attempt="attempt/1",
+            consumes_old=True,
+            good_sibling=True,
+            reversed_order=rev,
+        )
+        assert adm["status"] == "admitted"
+        assert v_e["admitted"] is True
+        assert t_e["admitted"] is True
+        assert adm["remaining_work"] == []
+        derived = [f for f in t_e["facts"] if f["result_id"] == cid]
+        assert len(derived) == 1
+        assert derived[0]["job_ref"] == "job-v-alt"
+        assert derived[0].get("observed_job_refs") is None
+
+    # 6. Single-attempt sibling entries disqualified by R1 (only superseded, only unknown,
+    #    or multiple eligible attempts on same Job -> inactive_attempts empty):
+    #    BOTH Vulture and Tach stay unadmitted (remaining=2).
+    for v_inst_list in (
+        [make_inst("job-v", attempt_ref="attempt/1", eligibility="superseded")],
+        [make_inst("job-v", attempt_ref="attempt/1", eligibility="unknown")],
+        [
+            make_inst("job-v", attempt_ref="attempt/1", eligibility="eligible"),
+            make_inst("job-v", attempt_ref="attempt/2", eligibility="eligible"),
+        ],
+    ):
+        prereq_input = [{"kind": "check_result", "result_id": v_old["result_id"]}]
+        tach_res = check_contract.native_result(
+            tach_def,
+            source=copy.deepcopy(STRONG_SOURCE),
+            status="passed",
+            result_origin="host",
+            result_instance="tach-unqual-sibling",
+            native_exit_code=0,
+            evidence={"stdout": ""},
+            rule_ref=copy.deepcopy(RULE_TACH),
+            input_refs=copy.deepcopy(prereq_input),
+            runner_ref=RUNNER_REF,
+            profile_ref=None,
+            tool=check_contract.tool_ref("tach/check"),
+        )
+        rep_t = report_for(tach_res)
+        ref_t = report_ref_for(rep_t)
+        v_entry = make_entry("vulture", rule_ref=RULE_VULTURE, source=STRONG_SOURCE)
+        t_entry = make_entry(
+            "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=prereq_input
+        )
+        proj = make_projection([v_entry, t_entry], source=STRONG_SOURCE)
+        jr_v = make_jr(ref_v_old, proj, job_ref="job-v", attempt_ref="attempt/1")
+        jr_t = make_jr(ref_t, proj, job_ref="job-t", attempt_ref="attempt/1")
+        obs_v = {
+            **observation_for(rep_v_old, ref_v_old, jr_v),
+            "job_ref": "job-v",
+            "attempt_ref": "attempt/1",
+        }
+        obs_t = {
+            **observation_for(rep_t, ref_t, jr_t),
+            "job_ref": "job-t",
+            "attempt_ref": "attempt/1",
+        }
+        resolutions = [
+            {**resolution_for(v_entry), "rule_ref": copy.deepcopy(RULE_VULTURE)},
+            resolution_for(t_entry),
+        ]
+        rec = reconciliation.reconcile_expected_results(
+            proj,
+            routing=[
+                {
+                    "expected_check_ref": v_entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": ["job-v"],
+                    "job_instances": v_inst_list,
+                },
+                {
+                    "expected_check_ref": t_entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": ["job-t"],
+                    "job_instances": [make_inst("job-t", attempt_ref="attempt/1")],
+                },
+            ],
+            resolutions=resolutions,
+            observations=[obs_v, obs_t],
+            invocation_ref="inv/r5",
+        )
+        reconciliation.validate_receipt(rec)
+        adm = admit_evidence(
+            proj,
+            rec,
+            reports=[rep_v_old, rep_t],
+            job_receipts=[jr_v, jr_t],
+            policy=dual_policy,
+            resolutions=resolutions,
+        )
+        by_name = {e["name"]: e for e in adm["entries"]}
+        assert by_name["vulture"]["admitted"] is False
+        assert by_name["tach"]["admitted"] is False
+        assert len(adm["remaining_work"]) == 2
+        assert "prerequisite_result_rejected" in by_name["tach"]["reasons"]
+
+    # 7. Legitimate external prerequisite (not listed in Expected) still admits cleanly.
+    ext_input = [{"kind": "check_result", "result_id": v_old["result_id"]}]
+    ext_tach = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="tach-ext-ok",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(ext_input),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    rep_ext_t = report_for(ext_tach)
+    ref_ext_t = report_ref_for(rep_ext_t)
+    ext_t_entry = make_entry(
+        "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=ext_input
+    )
+    proj_ext = make_projection([ext_t_entry], source=STRONG_SOURCE)
+    jr_ext_t = make_jr(ref_ext_t, proj_ext, job_ref="job-t", attempt_ref="attempt/1")
+    jr_ext_v = make_jr(ref_v_old, proj_ext, job_ref="job-v", attempt_ref="attempt/1")
+    rec_ext = reconciliation.reconcile_expected_results(
+        proj_ext,
+        routing=[
+            {
+                "expected_check_ref": ext_t_entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-t"],
+                "job_instances": [make_inst("job-t", attempt_ref="attempt/1")],
+            }
+        ],
+        resolutions=[resolution_for(ext_t_entry)],
+        observations=[
+            {
+                **observation_for(rep_ext_t, ref_ext_t, jr_ext_t),
+                "job_ref": "job-t",
+                "attempt_ref": "attempt/1",
+            }
+        ],
+        invocation_ref="inv/r5",
+    )
+    reconciliation.validate_receipt(rec_ext)
+    adm_ext = admit_evidence(
+        proj_ext,
+        rec_ext,
+        reports=[rep_ext_t, rep_v_old],
+        job_receipts=[jr_ext_t, jr_ext_v],
+        policy=dual_policy,
+        resolutions=[resolution_for(ext_t_entry)],
+    )
+    assert adm_ext["status"] == "admitted"
+    assert adm_ext["remaining_work"] == []

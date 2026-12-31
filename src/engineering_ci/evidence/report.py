@@ -595,16 +595,20 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
             )
 
     raw_closure = report.get("artifact_closure")
-    artifact_blocked = tuple(
-        dict(entry)
-        for entry in (
-            raw_closure
-            if isinstance(raw_closure, Sequence)
-            and not isinstance(raw_closure, (str, bytes))
-            else ()
+    artifact_blocked_items: list[dict[str, Any]] = []
+    if isinstance(raw_closure, Sequence) and not isinstance(raw_closure, (str, bytes)):
+        for entry in raw_closure:
+            if not isinstance(entry, Mapping):
+                artifact_blocked_items.append(
+                    {"verified": False, "reason": "artifact_closure_member_invalid"}
+                )
+            elif entry.get("verified") is not True:
+                artifact_blocked_items.append(dict(entry))
+    elif raw_closure is not None:
+        artifact_blocked_items.append(
+            {"verified": False, "reason": "artifact_closure_invalid"}
         )
-        if isinstance(entry, Mapping) and not entry.get("verified")
-    )
+    artifact_blocked = tuple(artifact_blocked_items)
 
     host_unfinished = [
         dict(item) for item in checks if item.get("status") == "not_executed"
@@ -969,8 +973,15 @@ def validate_report_exit_projection(
             if item_native is not None and not isinstance(item_native, list):
                 raise ReportValidationError("plan_result_invalid")
     raw_closure = parsed.get("artifact_closure")
-    if raw_closure is not None and not isinstance(raw_closure, list):
-        raise ReportValidationError("plan_result_invalid")
+    if raw_closure is not None:
+        if not isinstance(raw_closure, list):
+            raise ReportValidationError("plan_result_invalid")
+        for closure_entry in raw_closure:
+            if (
+                not isinstance(closure_entry, Mapping)
+                or type(closure_entry.get("verified")) is not bool
+            ):
+                raise ReportValidationError("plan_result_invalid")
 
     if observed_exit is not None:
         exit_consistent = report_exit_valid and report_exit == observed_exit

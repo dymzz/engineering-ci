@@ -587,15 +587,17 @@ def _prerequisite_occurrence_rejected(
     rejected_occurrences,
     *,
     rejected_observation_records=(),
+    disqualified_attempt_records=(),
     current_expected_ref=None,
     matched_selected_occurrences=frozenset(),
 ):
-    """Return True when ``fact``'s specific occurrence is rejected in the Receipt.
+    """Return True when ``fact``'s specific occurrence is rejected or disqualified.
 
-    Implements X10/E25 occurrence-scoped rejection: a report/handoff/observation
-    rejection on another Job, or an unrelated Expected entry's rule/source/profile
-    mismatch, does not poison an independent authenticated occurrence of
-    ``prereq_id``.
+    Implements X10/E25 occurrence-scoped rejection and R1 attempt eligibility
+    enforcement: a report/handoff/observation rejection or inactive/unqualified
+    attempt (``superseded``, ``terminal``, ``unknown``, or disqualified group)
+    on one ``(job_ref, run_ref, attempt_ref)`` never poisons an independent
+    authenticated eligible occurrence of ``prereq_id``.
     """
     fact_run = fact.get("run_ref")
     fact_attempt = fact.get("attempt_ref")
@@ -606,6 +608,37 @@ def _prerequisite_occurrence_rejected(
         prereq_check.get("check_id"),
         prereq_check.get("definition_version"),
     )
+
+    if disqualified_attempt_records:
+        for rec in disqualified_attempt_records:
+            disq_triple = reconciliation._valid_occurrence_triple(rec)
+            if disq_triple is None:
+                continue
+            if isinstance(observed_jobs, list) and observed_jobs:
+                occ_matches = all(
+                    (job_ref, fact_run, fact_attempt) == disq_triple
+                    for job_ref in observed_jobs
+                )
+            else:
+                occ_matches = fact_occ == disq_triple
+            if not occ_matches:
+                continue
+            if (prereq_id, *fact_occ) in matched_selected_occurrences:
+                continue
+            rec_rids = rec.get("result_ids")
+            if rec_rids is not None and prereq_id in rec_rids:
+                return True
+            if (
+                current_expected_ref is not None
+                and rec.get("expected_check_ref") == current_expected_ref
+            ):
+                return True
+            rec_check_id = rec.get("check_id")
+            if (
+                rec_check_id is not None
+                and (rec_check_id, rec.get("definition_version")) == prereq_check_key
+            ):
+                return True
 
     if rejected_observation_records:
         for rec in rejected_observation_records:
@@ -709,6 +742,7 @@ def _authenticate_prerequisite(
     report_result_ids=None,
     rejected_occurrences=None,
     rejected_observation_records=(),
+    disqualified_attempt_records=(),
     current_expected_ref=None,
     matched_selected_occurrences=frozenset(),
 ):
@@ -817,6 +851,7 @@ def _authenticate_prerequisite(
             raw,
             rejected_occurrences,
             rejected_observation_records=rejected_observation_records,
+            disqualified_attempt_records=disqualified_attempt_records,
             current_expected_ref=current_expected_ref,
             matched_selected_occurrences=matched_selected_occurrences,
         ):
@@ -1426,6 +1461,7 @@ def _prerequisite_closure(
     rejected_result_ids=(),
     rejected_occurrences=None,
     rejected_observation_records=(),
+    disqualified_attempt_records=(),
     current_expected_ref=None,
     matched_selected_occurrences=frozenset(),
     inapplicable_result_ids=(),
@@ -1497,6 +1533,7 @@ def _prerequisite_closure(
                     report_result_ids=report_result_ids,
                     rejected_occurrences=rejected_occurrences,
                     rejected_observation_records=rejected_observation_records,
+                    disqualified_attempt_records=disqualified_attempt_records,
                     current_expected_ref=current_expected_ref,
                     matched_selected_occurrences=matched_selected_occurrences,
                 )
@@ -1519,6 +1556,7 @@ def _prerequisite_closure(
                 prereq_raw,
                 rejected_occurrences,
                 rejected_observation_records=rejected_observation_records,
+                disqualified_attempt_records=disqualified_attempt_records,
                 current_expected_ref=current_expected_ref,
                 matched_selected_occurrences=matched_selected_occurrences,
             ):
@@ -1849,6 +1887,7 @@ def _entry_admission_v2(
     rejected_result_ids=(),
     rejected_occurrences=None,
     rejected_observation_records=(),
+    disqualified_attempt_records=(),
     matched_selected_occurrences=frozenset(),
     inapplicable_result_ids=(),
     inapplicable_check_identities=(),
@@ -1989,6 +2028,7 @@ def _entry_admission_v2(
             rejected_result_ids=set(rejected_result_ids),
             rejected_occurrences=rejected_occurrences,
             rejected_observation_records=rejected_observation_records,
+            disqualified_attempt_records=disqualified_attempt_records,
             current_expected_ref=entry["expected_check_ref"],
             matched_selected_occurrences=matched_selected_occurrences,
             inapplicable_result_ids=set(inapplicable_result_ids),
@@ -2275,6 +2315,7 @@ def admit_evidence(
         raise AdmissionError("admission_receipt_entries_mismatch")
     rejected_occurrences = {}
     rejected_observation_records = []
+    disqualified_attempt_records = []
     matched_selected_occurrences = set()
     inapplicable_result_ids = set()
     inapplicable_check_identities = set()
@@ -2319,6 +2360,69 @@ def admit_evidence(
                         "run_ref": rej_obs.get("run_ref"),
                         "attempt_ref": rej_obs.get("attempt_ref"),
                         "valid_observed_attempts": entry_observed_eligible_attempts,
+                    }
+                )
+        raw_entry_instances = [
+            inst
+            for inst in (raw_entry.get("job_instances") or ())
+            if isinstance(inst, dict)
+        ]
+        qual_problem, _eligible_insts, _inactive_insts = (
+            reconciliation._evaluate_attempt_qualification(raw_entry_instances)
+        )
+        eligible_counts_by_job = {}
+        for inst in raw_entry_instances:
+            if inst.get("attempt_eligibility") == "eligible":
+                jref = inst.get("job_ref")
+                if isinstance(jref, str):
+                    eligible_counts_by_job[jref] = (
+                        eligible_counts_by_job.get(jref, 0) + 1
+                    )
+        for inst in raw_entry_instances:
+            elig = inst.get("attempt_eligibility")
+            inst_reason = None
+            if elig != "eligible":
+                inst_reason = f"attempt_{elig}"
+            elif (
+                qual_problem == "multiple_eligible_attempts"
+                and eligible_counts_by_job.get(inst.get("job_ref"), 0) > 1
+            ):
+                inst_reason = "multiple_eligible_attempts"
+            elif qual_problem == "effective_attempt_unqualified":
+                inst_reason = "effective_attempt_unqualified"
+            if inst_reason is not None:
+                disqualified_attempt_records.append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "reason": inst_reason,
+                        "job_ref": inst.get("job_ref"),
+                        "run_ref": inst.get("run_ref"),
+                        "attempt_ref": inst.get("attempt_ref"),
+                        "result_ids": None,
+                    }
+                )
+        for inactive in raw_entry.get("inactive_attempts") or ():
+            if isinstance(inactive, dict):
+                inactive_rids = inactive.get("result_ids")
+                rids_tuple = (
+                    tuple(rid for rid in inactive_rids if isinstance(rid, str) and rid)
+                    if isinstance(inactive_rids, list)
+                    else ()
+                )
+                disqualified_attempt_records.append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "reason": (
+                            f"attempt_{inactive.get('attempt_eligibility') or 'inactive'}"
+                        ),
+                        "job_ref": inactive.get("job_ref"),
+                        "run_ref": inactive.get("run_ref"),
+                        "attempt_ref": inactive.get("attempt_ref"),
+                        "result_ids": rids_tuple or None,
                     }
                 )
         if raw_entry.get("binding_status") == "matched":
@@ -2398,6 +2502,7 @@ def admit_evidence(
             report_result_ids=report_result_ids,
             rejected_occurrences=rejected_occurrences,
             rejected_observation_records=tuple(rejected_observation_records),
+            disqualified_attempt_records=tuple(disqualified_attempt_records),
             matched_selected_occurrences=frozenset(matched_selected_occurrences),
             inapplicable_result_ids=inapplicable_result_ids,
             inapplicable_check_identities=inapplicable_check_identities,
