@@ -413,6 +413,7 @@ def _authenticate_evidence(
     scope=None,
     routing_instance=None,
     invocation_ref=None,
+    enforce_routing_identity=False,
 ):
     """Authenticate one raw Result without applying any-Result satisfaction."""
     if not isinstance(evidence, dict):
@@ -476,13 +477,24 @@ def _authenticate_evidence(
     ):
         raise _EvidenceFailure("rejected", "observation_runner_mismatch")
     if scope is not None or routing_instance is not None or invocation_ref is not None:
-        attr_problem = reconciliation.job_attribution_problem(
-            routing_instance,
-            job_receipt=job_receipt,
-            report_invocation_ref=member_index.invocation_ref,
-            scope=scope,
-            invocation_ref=invocation_ref,
-        )
+        if enforce_routing_identity:
+            attr_problem = reconciliation.routing_instance_observation_problem(
+                routing_instance,
+                runner_ref=job_receipt.get("runner_ref"),
+                report_ref=report_ref,
+                job_receipt=job_receipt,
+                report_invocation_ref=member_index.invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
+        else:
+            attr_problem = reconciliation.job_attribution_problem(
+                routing_instance,
+                job_receipt=job_receipt,
+                report_invocation_ref=member_index.invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
         if attr_problem is not None:
             origin = "unverified" if attr_problem.endswith("_unproven") else "rejected"
             raise _EvidenceFailure(origin, attr_problem)
@@ -724,6 +736,73 @@ def _prerequisite_occurrence_rejected(
     return False
 
 
+def _prerequisite_routing_problem(
+    prereq_id,
+    fact,
+    prereq_raw,
+    declared_routing_by_attempt,
+    *,
+    job_receipt=None,
+    report_invocation_ref=None,
+    scope=None,
+    invocation_ref=None,
+    current_expected_ref=None,
+    matched_selected_occurrences=frozenset(),
+):
+    """Verify a prerequisite candidate against any applicable declared routing instance.
+
+    When an Expected entry declared ``(job_ref, run_ref, attempt_ref)`` in its
+    ``job_instances`` (even if ``observed=False`` at R1 time or if R1 returned
+    early due to ``multiple_eligible_attempts``), a candidate supplied at T1
+    must satisfy that routing instance's explicit ``runner_ref``,
+    ``report_ref``, and invocation/event/scope attribution constraints. True
+    external prerequisites not listed in any applicable entry's routing are
+    unaffected.
+    """
+    if not declared_routing_by_attempt:
+        return None
+    fact_occ = (fact.get("job_ref"), fact.get("run_ref"), fact.get("attempt_ref"))
+    records = declared_routing_by_attempt.get(fact_occ)
+    if not records:
+        return None
+    if (prereq_id, *fact_occ) in matched_selected_occurrences:
+        return None
+    prereq_check = (prereq_raw or {}).get("check") or {}
+    prereq_check_key = (
+        prereq_check.get("check_id"),
+        prereq_check.get("definition_version"),
+    )
+    prereq_rule = prereq_check.get("rule_ref")
+    for rec in records:
+        applies = (
+            current_expected_ref is not None
+            and rec.get("expected_check_ref") == current_expected_ref
+        )
+        if not applies:
+            rec_check_id = rec.get("check_id")
+            if (
+                rec_check_id is not None
+                and (rec_check_id, rec.get("definition_version")) == prereq_check_key
+            ):
+                rec_rule = rec.get("rule_ref")
+                if rec_rule is None or prereq_rule is None or rec_rule == prereq_rule:
+                    applies = True
+        if not applies:
+            continue
+        problem = reconciliation.routing_instance_observation_problem(
+            rec.get("instance"),
+            runner_ref=fact.get("runner_ref"),
+            report_ref=fact.get("report_ref"),
+            job_receipt=job_receipt,
+            report_invocation_ref=report_invocation_ref,
+            scope=scope,
+            invocation_ref=invocation_ref,
+        )
+        if problem is not None:
+            return problem
+    return None
+
+
 def _authenticate_prerequisite(
     prereq_id,
     *,
@@ -743,6 +822,7 @@ def _authenticate_prerequisite(
     rejected_occurrences=None,
     rejected_observation_records=(),
     disqualified_attempt_records=(),
+    declared_routing_by_attempt=None,
     current_expected_ref=None,
     matched_selected_occurrences=frozenset(),
 ):
@@ -830,6 +910,24 @@ def _authenticate_prerequisite(
             continue
         raw = fact.pop("_raw_result", None)
         fact["selected"] = False
+        prereq_index = _cached_report_index_for_fact(fact, report_indices)
+        routing_problem = _prerequisite_routing_problem(
+            prereq_id,
+            fact,
+            raw,
+            declared_routing_by_attempt,
+            job_receipt=receipt,
+            report_invocation_ref=(
+                prereq_index.invocation_ref if prereq_index is not None else None
+            ),
+            scope=scope,
+            invocation_ref=invocation_ref,
+            current_expected_ref=current_expected_ref,
+            matched_selected_occurrences=matched_selected_occurrences,
+        )
+        if routing_problem is not None:
+            failures.append((0, 0, report_key, receipt_key, routing_problem))
+            continue
         if _prerequisite_scope_mismatch(
             fact,
             raw,
@@ -1462,6 +1560,7 @@ def _prerequisite_closure(
     rejected_occurrences=None,
     rejected_observation_records=(),
     disqualified_attempt_records=(),
+    declared_routing_by_attempt=None,
     current_expected_ref=None,
     matched_selected_occurrences=frozenset(),
     inapplicable_result_ids=(),
@@ -1534,6 +1633,7 @@ def _prerequisite_closure(
                     rejected_occurrences=rejected_occurrences,
                     rejected_observation_records=rejected_observation_records,
                     disqualified_attempt_records=disqualified_attempt_records,
+                    declared_routing_by_attempt=declared_routing_by_attempt,
                     current_expected_ref=current_expected_ref,
                     matched_selected_occurrences=matched_selected_occurrences,
                 )
@@ -1562,6 +1662,27 @@ def _prerequisite_closure(
             ):
                 unverified.append("prerequisite_result_rejected")
                 continue
+            else:
+                existing_index = _cached_report_index_for_fact(fact, report_indices)
+                existing_routing_problem = _prerequisite_routing_problem(
+                    prereq_id,
+                    fact,
+                    prereq_raw,
+                    declared_routing_by_attempt,
+                    job_receipt=job_receipts.get(fact.get("job_receipt_ref")),
+                    report_invocation_ref=(
+                        existing_index.invocation_ref
+                        if existing_index is not None
+                        else None
+                    ),
+                    scope=scope,
+                    invocation_ref=invocation_ref,
+                    current_expected_ref=current_expected_ref,
+                    matched_selected_occurrences=matched_selected_occurrences,
+                )
+                if existing_routing_problem is not None:
+                    unverified.append(f"prerequisite_{existing_routing_problem}")
+                    continue
             if prereq_raw is not None:
                 prereq_check = prereq_raw.get("check") or {}
                 prereq_key = (
@@ -1769,6 +1890,7 @@ def _resolve_parallel_result_candidates(
                 scope=scope,
                 routing_instance=routing_instance,
                 invocation_ref=invocation_ref,
+                enforce_routing_identity=selected,
             )
             raw = fact.pop("_raw_result", None)
         except _EvidenceFailure as failure:
@@ -1888,6 +2010,7 @@ def _entry_admission_v2(
     rejected_occurrences=None,
     rejected_observation_records=(),
     disqualified_attempt_records=(),
+    declared_routing_by_attempt=None,
     matched_selected_occurrences=frozenset(),
     inapplicable_result_ids=(),
     inapplicable_check_identities=(),
@@ -1972,6 +2095,7 @@ def _entry_admission_v2(
                     scope=scope,
                     routing_instance=routing_instance,
                     invocation_ref=invocation_ref,
+                    enforce_routing_identity=is_selected,
                 )
                 raw_by_id[result_id] = fact.pop("_raw_result", None)
             except _EvidenceFailure as failure:
@@ -2029,6 +2153,7 @@ def _entry_admission_v2(
             rejected_occurrences=rejected_occurrences,
             rejected_observation_records=rejected_observation_records,
             disqualified_attempt_records=disqualified_attempt_records,
+            declared_routing_by_attempt=declared_routing_by_attempt,
             current_expected_ref=entry["expected_check_ref"],
             matched_selected_occurrences=matched_selected_occurrences,
             inapplicable_result_ids=set(inapplicable_result_ids),
@@ -2316,6 +2441,7 @@ def admit_evidence(
     rejected_occurrences = {}
     rejected_observation_records = []
     disqualified_attempt_records = []
+    declared_routing_by_attempt = {}
     matched_selected_occurrences = set()
     inapplicable_result_ids = set()
     inapplicable_check_identities = set()
@@ -2379,6 +2505,17 @@ def admit_evidence(
                         eligible_counts_by_job.get(jref, 0) + 1
                     )
         for inst in raw_entry_instances:
+            inst_triple = reconciliation._valid_occurrence_triple(inst)
+            if inst_triple is not None:
+                declared_routing_by_attempt.setdefault(inst_triple, []).append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "rule_ref": expected_entry.get("rule_ref"),
+                        "instance": inst,
+                    }
+                )
             elig = inst.get("attempt_eligibility")
             inst_reason = None
             if elig != "eligible":
@@ -2503,6 +2640,7 @@ def admit_evidence(
             rejected_occurrences=rejected_occurrences,
             rejected_observation_records=tuple(rejected_observation_records),
             disqualified_attempt_records=tuple(disqualified_attempt_records),
+            declared_routing_by_attempt=declared_routing_by_attempt,
             matched_selected_occurrences=frozenset(matched_selected_occurrences),
             inapplicable_result_ids=inapplicable_result_ids,
             inapplicable_check_identities=inapplicable_check_identities,

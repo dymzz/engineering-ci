@@ -1114,6 +1114,42 @@ def job_attribution_problem(
     return None
 
 
+def routing_instance_observation_problem(
+    instance,
+    *,
+    runner_ref=None,
+    report_ref=None,
+    job_receipt=None,
+    report_invocation_ref=None,
+    scope=None,
+    invocation_ref=None,
+):
+    """Verify one observation or raw evidence binding against a declared routing instance.
+
+    Shared by R1 observation qualification and T1 evidence/prerequisite admission
+    so both layers enforce identical explicit ``runner_ref``, ``report_ref``,
+    and invocation/event/scope/expected-set attribution constraints.
+    """
+    if isinstance(instance, dict):
+        if (
+            instance.get("runner_ref") is not None
+            and runner_ref != instance["runner_ref"]
+        ):
+            return "job_runner_mismatch"
+        if (
+            instance.get("report_ref") is not None
+            and report_ref != instance["report_ref"]
+        ):
+            return "job_report_mismatch"
+    return job_attribution_problem(
+        instance,
+        job_receipt=job_receipt,
+        report_invocation_ref=report_invocation_ref,
+        scope=scope,
+        invocation_ref=invocation_ref,
+    )
+
+
 def _attribution_problem(instance, observation, *, scope=None, invocation_ref=None):
     return job_attribution_problem(
         instance,

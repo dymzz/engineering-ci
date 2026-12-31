@@ -4628,3 +4628,284 @@ def test_r2_prerequisite_eligibility_excludes_inactive_and_unqualified_attempts(
     )
     assert adm_ext["status"] == "admitted"
     assert adm_ext["remaining_work"] == []
+
+
+def test_r2_prerequisite_t1_only_materials_enforce_declared_routing_constraints():
+    inv = "test/invocation-r6"
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    v_alt_res = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="prereq-r6-alt",
+        native_exit_code=0,
+        evidence={"stdout": "vulture alt"},
+        rule_ref=copy.deepcopy(RULE_VULTURE),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    v_cur_res = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="prereq-r6-cur",
+        native_exit_code=0,
+        evidence={"stdout": "vulture cur"},
+        rule_ref=copy.deepcopy(RULE_VULTURE),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    links = [{"kind": "check_result", "result_id": v_alt_res["result_id"]}]
+    v_entry = make_entry("vulture", rule_ref=RULE_VULTURE, source=STRONG_SOURCE)
+    t_entry = make_entry(
+        "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=links
+    )
+    tach_res = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="dep-r6",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(links),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    proj = make_projection([v_entry, t_entry], source=STRONG_SOURCE)
+    resolutions = [
+        {**resolution_for(v_entry), "rule_ref": copy.deepcopy(RULE_VULTURE)},
+        {**resolution_for(t_entry), "input_refs": copy.deepcopy(links)},
+    ]
+    dual_policy = policy_for()
+    dual_policy["approved_implementations"].append(
+        {
+            "check_id": vulture_def.check_id,
+            "definition_version": vulture_def.definition_version,
+            **copy.deepcopy(IMPLEMENTATION),
+        }
+    )
+
+    def run_case(
+        *,
+        timing,
+        constraint,
+        mixed_double=False,
+        extra_good_job=False,
+        reversed_order=False,
+    ):
+        obs = []
+        reps = []
+        seen_rep_digests = set()
+        jrs = []
+
+        def add_obs(job_ref, entry_doc, native_res, attempt, *, eligibility="eligible"):
+            rep = {**report_for(native_res), "invocation_ref": inv}
+            rep_ref = report_ref_for(rep)
+            jr = {
+                **job_receipt_for(rep_ref),
+                "job_ref": job_ref,
+                "attempt_ref": attempt,
+                "scope_id": proj["scope_id"],
+                "expected_set_ref": proj["expected_set_ref"],
+                "event_ref": copy.deepcopy(proj["event_ref"]),
+                "invocation_ref": inv,
+            }
+            inst = {
+                **copy.deepcopy(routing_for(entry_doc)["job_instances"][0]),
+                "job_ref": job_ref,
+                "attempt_ref": attempt,
+                "attempt_eligibility": eligibility,
+                "report_ref": copy.deepcopy(rep_ref),
+            }
+            obs.append(
+                {
+                    **observation_for(rep, rep_ref, jr),
+                    "job_ref": job_ref,
+                    "attempt_ref": attempt,
+                }
+            )
+            rep_digest = reconciliation._digest(rep)
+            if rep_digest not in seen_rep_digests:
+                seen_rep_digests.add(rep_digest)
+                reps.append(rep)
+            jrs.append(jr)
+            return inst
+
+        v_insts = [add_obs("job-v", v_entry, v_cur_res, "attempt/1")]
+        v_jobs = ["job-v"]
+        if mixed_double:
+            v_insts.append(add_obs("job-v", v_entry, v_cur_res, "attempt/2"))
+
+        if constraint != "solo":
+            v_jobs.append("job-v-alt")
+            alt_inst = add_obs("job-v-alt", v_entry, v_alt_res, "attempt/1")
+            if constraint == "runner":
+                alt_inst["runner_ref"] = "execution:dagger"
+            elif constraint == "report":
+                alt_inst["report_ref"] = copy.deepcopy(v_insts[0]["report_ref"])
+            elif constraint == "inv":
+                alt_inst["invocation_ref"] = "other-inv"
+            elif constraint == "scope":
+                alt_inst["scope_id"] = "sha256:" + "0" * 64
+            elif constraint == "event":
+                alt_inst["event_ref"] = {"kind": "pull_request", "name": "other"}
+            v_insts.append(alt_inst)
+            if timing != "observed":
+                obs.pop()
+            if timing == "missing":
+                jrs.pop()
+
+        if extra_good_job:
+            v_jobs.append("job-v-good")
+            good_inst = add_obs("job-v-good", v_entry, v_alt_res, "attempt/1")
+            v_insts.append(good_inst)
+            if timing != "observed":
+                obs.pop()
+
+        t_inst = add_obs("job-t", t_entry, tach_res, "attempt/1")
+        if reversed_order:
+            v_insts.reverse()
+            v_jobs.reverse()
+        routes = [
+            {
+                **routing_for(v_entry),
+                "job_refs": v_jobs,
+                "job_instances": v_insts,
+            },
+            {
+                **routing_for(t_entry),
+                "job_refs": ["job-t"],
+                "job_instances": [t_inst],
+            },
+        ]
+        if reversed_order:
+            obs.reverse()
+            routes.reverse()
+            reps.reverse()
+            jrs.reverse()
+
+        rec = reconciliation.reconcile_expected_results(
+            proj,
+            routing=routes,
+            resolutions=resolutions,
+            observations=obs,
+            invocation_ref=inv,
+        )
+        reconciliation.validate_receipt(rec)
+        before = copy.deepcopy(rec)
+
+        def strict_auth(ctx):
+            return authority_for()(ctx) and any(
+                ctx["job_receipt_ref"] == reconciliation._digest(j)
+                and ctx["report_ref"] == j["report_ref"]
+                and all(
+                    ctx[k] == j[k]
+                    for k in ("job_ref", "run_ref", "attempt_ref", "runner_ref")
+                )
+                for j in jrs
+            )
+
+        res = admit_evidence(
+            proj,
+            rec,
+            reports=reps,
+            job_receipts=jrs,
+            policy=dual_policy,
+            authority=strict_auth,
+            resolutions=resolutions,
+            resolution_authority=lambda ctx: (
+                ctx["resolution"] in resolutions and ctx["scope_id"] == proj["scope_id"]
+            ),
+        )
+        assert rec == before
+        by_name = {e["name"]: e for e in res["entries"]}
+        derived = [
+            f.get("job_ref")
+            for f in by_name["tach"]["facts"]
+            if f["result_id"] == v_alt_res["result_id"]
+        ]
+        return {
+            "status": res["status"],
+            "v": by_name["vulture"]["admitted"],
+            "t": by_name["tach"]["admitted"],
+            "reasons": by_name["tach"]["reasons"],
+            "derived": derived,
+            "remaining": len(res["remaining_work"]),
+        }
+
+    # 1. Single-attempt controls across observed (R1 sees alt), external (only T1 sees alt),
+    #    and missing (alt job receipt absent) in both forward and reversed input orders.
+    for timing in ("observed", "external", "missing"):
+        for constraint in ("solo", "alt", "runner", "report", "inv", "scope", "event"):
+            fwd = run_case(timing=timing, constraint=constraint, reversed_order=False)
+            rev = run_case(timing=timing, constraint=constraint, reversed_order=True)
+            assert fwd == rev, (timing, constraint, fwd, rev)
+            assert fwd["v"] is True
+            if timing in ("observed", "external") and constraint == "alt":
+                assert fwd["status"] == "admitted"
+                assert fwd["t"] is True
+                assert fwd["derived"] == ["job-v-alt"]
+                assert fwd["remaining"] == 0
+            else:
+                assert fwd["status"] == "partial"
+                assert fwd["t"] is False
+                assert fwd["derived"] == []
+                assert fwd["remaining"] == 1
+
+    # 2. Mixed-qualification group (multiple_eligible_attempts on job-v):
+    #    conflicting alt (runner/report/inv) MUST NOT admit Tach (remaining=2),
+    #    while routing-consistent independent alt admits Tach (remaining=1).
+    for constraint in ("solo", "alt", "runner", "report", "inv"):
+        for timing in ("observed", "external"):
+            fwd = run_case(
+                timing=timing,
+                constraint=constraint,
+                mixed_double=True,
+                reversed_order=False,
+            )
+            rev = run_case(
+                timing=timing,
+                constraint=constraint,
+                mixed_double=True,
+                reversed_order=True,
+            )
+            assert fwd == rev, (timing, constraint, fwd, rev)
+            assert fwd["v"] is False
+            if constraint == "alt":
+                assert fwd["t"] is True
+                assert fwd["derived"] == ["job-v-alt"]
+                assert fwd["remaining"] == 1
+            else:
+                assert fwd["t"] is False
+                assert fwd["derived"] == []
+                assert fwd["remaining"] == 2
+
+    # 3. Occurrence-scoped exclusion (no global result_id blacklist): when job-v-alt has
+    #    conflicting routing (observed=False) AND job-v-good provides the SAME result_id
+    #    with matching routing, Tach admits cleanly citing ONLY job-v-good.
+    for constraint in ("runner", "report", "inv"):
+        fwd = run_case(
+            timing="external",
+            constraint=constraint,
+            extra_good_job=True,
+            reversed_order=False,
+        )
+        rev = run_case(
+            timing="external",
+            constraint=constraint,
+            extra_good_job=True,
+            reversed_order=True,
+        )
+        assert fwd == rev
+        assert fwd["status"] == "admitted"
+        assert fwd["t"] is True
+        assert fwd["derived"] == ["job-v-good"]
+        assert fwd["remaining"] == 0
