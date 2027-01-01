@@ -1605,6 +1605,7 @@ def test_wrong_runner_or_report_identity_is_unknown():
     assert store["binding_status"] == "unknown"
     assert store["reason"] == "job_execution_identity_mismatch"
     assert store["rejected_observations"][0]["reason"] == "job_runner_mismatch"
+    assert store["rejected_observations"][0]["observed_runner_ref"] == other_runner
 
     other_report = report_ref_for(report_for([]))
     result = native(tool_access="tach/check")
@@ -1618,6 +1619,9 @@ def test_wrong_runner_or_report_identity_is_unknown():
     assert store["binding_status"] == "unknown"
     assert store["reason"] == "job_execution_identity_mismatch"
     assert store["rejected_observations"][0]["reason"] == "job_report_mismatch"
+    assert store["rejected_observations"][0]["observed_report_ref"] == report_ref_for(
+        report_for([result])
+    )
 
 
 def test_observation_without_run_attempt_identity_is_unknown():

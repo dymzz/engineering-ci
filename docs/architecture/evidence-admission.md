@@ -87,7 +87,12 @@ Admission 输入/输出形状，但没有可认证的生产 issuer、受控传�
   非覆盖路径则须经同源 `materialization_ref` 或核对 `source_ref["content_digest"]`
   的 `source_content_binding` 逐路径摘要证明字节一致，未证明即 fail-closed 拒绝**）/ `profile_ref` / Receipt
   作用域一致性，且拦截兄弟 Expected `rejected`、`not_applicable` 或
-  `resolution_status!=verified` 结果。多候选 Receipt 先全量认证并按当前消费作用域
+  `resolution_status!=verified` 结果。
+- R1 生产、独立读者和 T1 接纳共用 `routing_instance_observation_problem` 核对适用的
+  路由约束。T1 补取前置材料时也要执行这项检查。若 R1 已记录同一 Result 在该
+  Job、Run、Attempt 下的观察，候选的 `report_ref` 和 `job_receipt_ref` 都必须
+  与该观察一致。其他 Job 提供的同一 Result 和未声明路由的外部前置仍独立验权。
+- 多候选 Receipt 先全量认证并按当前消费作用域
   过滤后再选中；当同一不可变 Report/Issuer/Attempt/Runner/Attribution 仅由不同
   `job_ref` 按 `#66-C` 重复观察合同冗余交付时允许独立覆盖并保留
   `observed_job_receipt_refs`/`observed_job_refs` 来源追踪，若出现不同 Report、

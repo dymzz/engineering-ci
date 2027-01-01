@@ -1150,16 +1150,6 @@ def routing_instance_observation_problem(
     )
 
 
-def _attribution_problem(instance, observation, *, scope=None, invocation_ref=None):
-    return job_attribution_problem(
-        instance,
-        job_receipt=observation.get("job_receipt"),
-        report_invocation_ref=observation.get("report_invocation_ref"),
-        scope=scope,
-        invocation_ref=invocation_ref,
-    )
-
-
 def index_qualified_observations(
     entry,
     instances,
@@ -1190,58 +1180,34 @@ def index_qualified_observations(
         if observation is None:
             continue
         observed_identities.add(key)
-        if (
-            instance.get("runner_ref") is not None
-            and observation.get("runner_ref") != instance["runner_ref"]
-        ):
-            problems.append(
-                {
-                    "reason": "job_runner_mismatch",
-                    "job_ref": instance["job_ref"],
-                    "run_ref": instance["run_ref"],
-                    "attempt_ref": instance["attempt_ref"],
-                    "observed_runner_ref": observation.get("runner_ref"),
-                }
-            )
-            continue
-        if (
-            instance.get("report_ref") is not None
-            and observation.get("report_ref") != instance["report_ref"]
-        ):
-            problems.append(
-                {
-                    "reason": "job_report_mismatch",
-                    "job_ref": instance["job_ref"],
-                    "run_ref": instance["run_ref"],
-                    "attempt_ref": instance["attempt_ref"],
-                    "observed_report_ref": observation.get("report_ref"),
-                }
-            )
-            continue
-        if observation["native_results"] and not observation["identity_complete"]:
-            problems.append(
-                {
-                    "reason": (
-                        "job_attribution_unproven"
-                        if not observation["attribution_verified"]
-                        else "job_execution_identity_unproven"
-                    ),
-                    "job_ref": instance["job_ref"],
-                    "run_ref": instance["run_ref"],
-                    "attempt_ref": instance["attempt_ref"],
-                }
-            )
-            continue
-        attr_problem = _attribution_problem(
-            instance, observation, scope=scope, invocation_ref=invocation_ref
+        problem = routing_instance_observation_problem(
+            instance,
+            runner_ref=observation.get("runner_ref"),
+            report_ref=observation.get("report_ref"),
+            job_receipt=observation.get("job_receipt"),
+            report_invocation_ref=observation.get("report_invocation_ref"),
+            scope=scope,
+            invocation_ref=invocation_ref,
         )
-        if attr_problem is not None:
+        details = {}
+        if problem == "job_runner_mismatch":
+            details["observed_runner_ref"] = observation.get("runner_ref")
+        elif problem == "job_report_mismatch":
+            details["observed_report_ref"] = observation.get("report_ref")
+        elif observation["native_results"] and not observation["identity_complete"]:
+            problem = (
+                "job_attribution_unproven"
+                if not observation["attribution_verified"]
+                else "job_execution_identity_unproven"
+            )
+        if problem is not None:
             problems.append(
                 {
-                    "reason": attr_problem,
+                    "reason": problem,
                     "job_ref": instance["job_ref"],
                     "run_ref": instance["run_ref"],
                     "attempt_ref": instance["attempt_ref"],
+                    **details,
                 }
             )
             continue
@@ -2209,31 +2175,14 @@ def _validate_qualified_evidence_binding(
     if attempt_key in rejected_observation_attempts:
         raise ReconciliationError("receipt_selected_rejected_conflict")
     if (
-        inst.get("runner_ref") is not None
-        and item.get("runner_ref") != inst["runner_ref"]
-    ):
-        raise ReconciliationError("receipt_selected_routing_mismatch")
-    if (
-        inst.get("report_ref") is not None
-        and item.get("report_ref") != inst["report_ref"]
-    ):
-        raise ReconciliationError("receipt_selected_routing_mismatch")
-    if (
-        receipt_scope_id is not None
-        and inst.get("scope_id") is not None
-        and inst["scope_id"] != receipt_scope_id
-    ):
-        raise ReconciliationError("receipt_selected_routing_mismatch")
-    if (
-        receipt_event_ref is not None
-        and inst.get("event_ref") is not None
-        and inst["event_ref"] != receipt_event_ref
-    ):
-        raise ReconciliationError("receipt_selected_routing_mismatch")
-    if (
-        receipt_invocation_ref is not None
-        and inst.get("invocation_ref") is not None
-        and inst["invocation_ref"] != receipt_invocation_ref
+        routing_instance_observation_problem(
+            inst,
+            runner_ref=item["runner_ref"],
+            report_ref=item["report_ref"],
+            scope={"scope_id": receipt_scope_id, "event_ref": receipt_event_ref},
+            invocation_ref=receipt_invocation_ref,
+        )
+        is not None
     ):
         raise ReconciliationError("receipt_selected_routing_mismatch")
     if _is_rejected_occurrence(

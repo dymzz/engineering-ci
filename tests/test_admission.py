@@ -3795,12 +3795,13 @@ def test_r2_prerequisite_attribution_and_rejected_observations_consistent_with_d
     }
 
     # 1. Dual-entry Vulture -> Tach using unmodified R1-produced Receipts under bound invocation.
-    def run_sibling_case(
+    def sibling_materials(
         *,
         vulture_report_inv=None,
         vulture_jr_overrides=None,
         vulture_inst_overrides=None,
         reversed_order=False,
+        invocation_ref="inv/curr",
     ):
         v_report = report_for(vulture_res)
         if vulture_report_inv is not None:
@@ -3811,9 +3812,11 @@ def test_r2_prerequisite_attribution_and_rejected_observations_consistent_with_d
         v_jr = make_jr(
             v_ref, proj_dual, job_ref="job-vulture", **(vulture_jr_overrides or {})
         )
-        t_jr = make_jr(t_ref, proj_dual, job_ref="job-tach")
+        t_jr = make_jr(
+            t_ref, proj_dual, job_ref="job-tach", invocation_ref=invocation_ref
+        )
         v_inst = make_inst("job-vulture", **(vulture_inst_overrides or {}))
-        t_inst = make_inst("job-tach")
+        t_inst = make_inst("job-tach", invocation_ref=invocation_ref)
         r_v = {
             "expected_check_ref": vulture_entry["expected_check_ref"],
             "mapping_status": "routed",
@@ -3839,17 +3842,20 @@ def test_r2_prerequisite_attribution_and_rejected_observations_consistent_with_d
             routing=routings,
             resolutions=[res_v, res_t],
             observations=obs_list,
-            invocation_ref="inv/curr",
+            invocation_ref=invocation_ref,
         )
         reconciliation.validate_receipt(receipt)
-        adm = admit_evidence(
-            proj_dual,
-            receipt,
-            reports=reps,
-            job_receipts=jrs,
-            policy=dual_policy,
-            resolutions=[res_v, res_t],
-        )
+        return {
+            "projection": proj_dual,
+            "receipt": receipt,
+            "reports": reps,
+            "job_receipts": jrs,
+            "policy": dual_policy,
+            "resolutions": [res_v, res_t],
+        }
+
+    def run_sibling_case(**kwargs):
+        adm = admit_evidence(**sibling_materials(**kwargs))
         by_name = {e["name"]: e for e in adm["entries"]}
         return adm, by_name["vulture"], by_name["tach"]
 
@@ -3879,6 +3885,50 @@ def test_r2_prerequisite_attribution_and_rejected_observations_consistent_with_d
             assert v_bad["admitted"] is False
             assert t_bad["admitted"] is False
             assert len(adm_bad["remaining_work"]) == 2
+
+    # Keep R1's selection fixed while varying the raw material available at T1.
+    for change in ("report", "invocation", "implicit_report", "issuer"):
+        route = {"report_ref": report_ref_for(report_for(vulture_res))}
+        case = sibling_materials(
+            invocation_ref=None,
+            vulture_inst_overrides=route if change == "report" else {},
+        )
+        original, dependent = case["job_receipts"]
+        report, tach_report = case["reports"]
+        other = dict(original)
+        if change in ("report", "implicit_report"):
+            replacement = copy.deepcopy(report)
+            replacement["checks"][0]["name"] = "other-report"
+            other["report_ref"] = report_ref_for(replacement)
+            case["reports"] = [replacement, tach_report]
+        elif change == "invocation":
+            other["invocation_ref"] = "inv/other"
+        else:
+            other["issuer_ref"] = {**original["issuer_ref"], "name": "second"}
+            issuers = [JOB_ISSUER, other["issuer_ref"]]
+            case["policy"] = {**dual_policy, "trusted_issuers": issuers}
+            case["authority"] = lambda ctx, allowed=issuers: (
+                ctx["issuer_ref"] in allowed
+            )
+        case["job_receipts"] = [other, dependent]
+        refused = admit_evidence(**case)
+        assert len(refused["remaining_work"]) == 2
+        assert not any(item["admitted"] for item in refused["entries"])
+
+        if change in ("report", "implicit_report"):
+            case["reports"].append(report)
+        case["job_receipts"].append(original)
+        original_ref = reconciliation._digest(original)
+
+        def reject_original(ctx, ref=original_ref):
+            return ctx["job_receipt_ref"] != ref
+
+        for _ in range(2):
+            assert admit_evidence(**case)["status"] == "admitted"
+            denied = admit_evidence(**{**case, "authority": reject_original})
+            assert len(denied["remaining_work"]) == 2
+            case["reports"].reverse()
+            case["job_receipts"].reverse()
 
     # 2. Occurrence-scoped positive control: independent valid sibling Job (job-v-good)
     #    satisfies Tach even when job-v-bad is rejected in rejected_observations.

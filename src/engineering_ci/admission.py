@@ -615,6 +615,8 @@ def _prerequisite_occurrence_rejected(
     fact_attempt = fact.get("attempt_ref")
     observed_jobs = fact.get("observed_job_refs")
     fact_occ = (fact.get("job_ref"), fact_run, fact_attempt)
+    # A sibling's selection only resolves a rejection for those exact materials.
+    selected = _evidence_key(fact) in matched_selected_occurrences
     prereq_check = (prereq_raw or {}).get("check") or {}
     prereq_check_key = (
         prereq_check.get("check_id"),
@@ -635,7 +637,7 @@ def _prerequisite_occurrence_rejected(
                 occ_matches = fact_occ == disq_triple
             if not occ_matches:
                 continue
-            if (prereq_id, *fact_occ) in matched_selected_occurrences:
+            if selected:
                 continue
             rec_rids = rec.get("result_ids")
             if rec_rids is not None and prereq_id in rec_rids:
@@ -666,7 +668,7 @@ def _prerequisite_occurrence_rejected(
                 occ_matches = fact_occ == rej_triple
             if not occ_matches:
                 continue
-            if (prereq_id, *fact_occ) in matched_selected_occurrences:
+            if selected:
                 continue
             reason = rec.get("reason")
             if type(reason) is str and reason in {
@@ -720,7 +722,7 @@ def _prerequisite_occurrence_rejected(
             and rec.get("expected_check_ref") == current_expected_ref
         ):
             return True
-        if (prereq_id, *fact_occ) in matched_selected_occurrences:
+        if selected:
             continue
         rec_check_id = rec.get("check_id")
         if (
@@ -737,7 +739,6 @@ def _prerequisite_occurrence_rejected(
 
 
 def _prerequisite_routing_problem(
-    prereq_id,
     fact,
     prereq_raw,
     declared_routing_by_attempt,
@@ -747,7 +748,6 @@ def _prerequisite_routing_problem(
     scope=None,
     invocation_ref=None,
     current_expected_ref=None,
-    matched_selected_occurrences=frozenset(),
 ):
     """Verify a prerequisite candidate against any applicable declared routing instance.
 
@@ -764,8 +764,6 @@ def _prerequisite_routing_problem(
     fact_occ = (fact.get("job_ref"), fact.get("run_ref"), fact.get("attempt_ref"))
     records = declared_routing_by_attempt.get(fact_occ)
     if not records:
-        return None
-    if (prereq_id, *fact_occ) in matched_selected_occurrences:
         return None
     prereq_check = (prereq_raw or {}).get("check") or {}
     prereq_check_key = (
@@ -800,6 +798,14 @@ def _prerequisite_routing_problem(
         )
         if problem is not None:
             return problem
+        # Preserve the observed binding even if the route omitted report_ref.
+        # Other results on the same Job can have independent diagnostics.
+        bound = rec["observed_evidence"].get(fact["result_id"])
+        if bound is not None:
+            if fact.get("report_ref") != bound["report_ref"]:
+                return "job_report_mismatch"
+            if fact.get("job_receipt_ref") != bound["job_receipt_ref"]:
+                return "job_receipt_identity_mismatch"
     return None
 
 
@@ -912,7 +918,6 @@ def _authenticate_prerequisite(
         fact["selected"] = False
         prereq_index = _cached_report_index_for_fact(fact, report_indices)
         routing_problem = _prerequisite_routing_problem(
-            prereq_id,
             fact,
             raw,
             declared_routing_by_attempt,
@@ -923,7 +928,6 @@ def _authenticate_prerequisite(
             scope=scope,
             invocation_ref=invocation_ref,
             current_expected_ref=current_expected_ref,
-            matched_selected_occurrences=matched_selected_occurrences,
         )
         if routing_problem is not None:
             failures.append((0, 0, report_key, receipt_key, routing_problem))
@@ -1665,7 +1669,6 @@ def _prerequisite_closure(
             else:
                 existing_index = _cached_report_index_for_fact(fact, report_indices)
                 existing_routing_problem = _prerequisite_routing_problem(
-                    prereq_id,
                     fact,
                     prereq_raw,
                     declared_routing_by_attempt,
@@ -1678,7 +1681,6 @@ def _prerequisite_closure(
                     scope=scope,
                     invocation_ref=invocation_ref,
                     current_expected_ref=current_expected_ref,
-                    matched_selected_occurrences=matched_selected_occurrences,
                 )
                 if existing_routing_problem is not None:
                     unverified.append(f"prerequisite_{existing_routing_problem}")
@@ -1782,7 +1784,9 @@ def _resolve_entry_status(
     return "verified", None
 
 
-def _evidence_sort_key(item):
+def _evidence_key(item):
+    """Identify a result occurrence including its report and Job receipt."""
+
     def _str_field(value):
         return value if type(value) is str else ""
 
@@ -1791,6 +1795,7 @@ def _evidence_sort_key(item):
         _str_field(report_ref.get("sha256")) if isinstance(report_ref, dict) else ""
     )
     return (
+        _str_field(item.get("result_id")),
         _str_field(item.get("job_ref")),
         _str_field(item.get("run_ref")),
         _str_field(item.get("attempt_ref")),
@@ -1835,7 +1840,7 @@ def _collect_evidence_candidates_for_entry(entry):
         if not isinstance(item, dict) or type(item.get("result_id")) is not str:
             return
         rid = item["result_id"]
-        key = (rid, _evidence_sort_key(item))
+        key = _evidence_key(item)
         if key in seen_keys:
             return
         seen_keys.add(key)
@@ -1849,7 +1854,7 @@ def _collect_evidence_candidates_for_entry(entry):
         _add(item)
 
     for items in candidates_by_id.values():
-        items.sort(key=_evidence_sort_key)
+        items.sort(key=_evidence_key)
     return candidates_by_id
 
 
@@ -1981,7 +1986,7 @@ def _resolve_parallel_result_candidates(
     other_facts.sort(
         key=lambda item: (
             0 if item.get("origin_status") == "rejected" else 1,
-            _evidence_sort_key(item),
+            _evidence_key(item),
         )
     )
     primary = copy.deepcopy(other_facts[0])
@@ -2496,6 +2501,20 @@ def admit_evidence(
         qual_problem, _eligible_insts, _inactive_insts = (
             reconciliation._evaluate_attempt_qualification(raw_entry_instances)
         )
+        observed_by_attempt = {}
+        for evidence in (
+            *raw_entry["observed_results"],
+            *raw_entry.get("alternate_observations", ()),
+        ):
+            triple = reconciliation._valid_occurrence_triple(evidence)
+            if (
+                triple
+                and evidence.get("job_receipt_ref")
+                and evidence.get("report_ref")
+            ):
+                observed_by_attempt.setdefault(triple, {})[evidence["result_id"]] = (
+                    evidence
+                )
         eligible_counts_by_job = {}
         for inst in raw_entry_instances:
             if inst.get("attempt_eligibility") == "eligible":
@@ -2514,6 +2533,7 @@ def admit_evidence(
                         "definition_version": expected_entry.get("definition_version"),
                         "rule_ref": expected_entry.get("rule_ref"),
                         "instance": inst,
+                        "observed_evidence": observed_by_attempt.get(inst_triple, {}),
                     }
                 )
             elig = inst.get("attempt_eligibility")
@@ -2563,18 +2583,9 @@ def admit_evidence(
                     }
                 )
         if raw_entry.get("binding_status") == "matched":
-            for sel_item in raw_entry.get("selected_results") or ():
-                if isinstance(sel_item, dict) and isinstance(
-                    sel_item.get("result_id"), str
-                ):
-                    matched_selected_occurrences.add(
-                        (
-                            sel_item["result_id"],
-                            sel_item.get("job_ref"),
-                            sel_item.get("run_ref"),
-                            sel_item.get("attempt_ref"),
-                        )
-                    )
+            matched_selected_occurrences.update(
+                _evidence_key(item) for item in raw_entry["selected_results"]
+            )
         if raw_entry.get("binding_status") == "not_applicable":
             for rid in list(raw_entry.get("observed_result_ids") or ()) + list(
                 raw_entry.get("selected_result_ids") or ()
