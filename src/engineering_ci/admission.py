@@ -770,32 +770,34 @@ def _prerequisite_routing_problem(
         prereq_check.get("check_id"),
         prereq_check.get("definition_version"),
     )
-    prereq_rule = prereq_check.get("rule_ref")
     for rec in records:
-        applies = (
+        same_check = (
             current_expected_ref is not None
             and rec.get("expected_check_ref") == current_expected_ref
+        ) or (
+            rec.get("check_id") is not None
+            and (rec.get("check_id"), rec.get("definition_version")) == prereq_check_key
         )
-        if not applies:
-            rec_check_id = rec.get("check_id")
-            if (
-                rec_check_id is not None
-                and (rec_check_id, rec.get("definition_version")) == prereq_check_key
-            ):
-                rec_rule = rec.get("rule_ref")
-                if rec_rule is None or prereq_rule is None or rec_rule == prereq_rule:
-                    applies = True
-        if not applies:
-            continue
-        problem = reconciliation.routing_instance_observation_problem(
-            rec.get("instance"),
-            runner_ref=fact.get("runner_ref"),
-            report_ref=fact.get("report_ref"),
-            job_receipt=job_receipt,
-            report_invocation_ref=report_invocation_ref,
-            scope=scope,
-            invocation_ref=invocation_ref,
-        )
+        if same_check:
+            problem = reconciliation.routing_instance_observation_problem(
+                rec.get("instance"),
+                runner_ref=fact.get("runner_ref"),
+                report_ref=fact.get("report_ref"),
+                job_receipt=job_receipt,
+                report_invocation_ref=report_invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
+        else:
+            # Match _prerequisite_occurrence_rejected: job-level attribution
+            # (invocation/event/scope) applies across checks on the same Job.
+            problem = reconciliation.job_attribution_problem(
+                rec.get("instance"),
+                job_receipt=job_receipt,
+                report_invocation_ref=report_invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
         if problem is not None:
             return problem
         # Preserve the observed binding even if the route omitted report_ref.
@@ -2531,7 +2533,6 @@ def admit_evidence(
                         "expected_check_ref": exp_ref,
                         "check_id": expected_entry.get("check_id"),
                         "definition_version": expected_entry.get("definition_version"),
-                        "rule_ref": expected_entry.get("rule_ref"),
                         "instance": inst,
                         "observed_evidence": observed_by_attempt.get(inst_triple, {}),
                     }
@@ -2583,8 +2584,14 @@ def admit_evidence(
                     }
                 )
         if raw_entry.get("binding_status") == "matched":
+            selected_ids_for_entry = set(raw_entry.get("selected_result_ids") or ())
             matched_selected_occurrences.update(
                 _evidence_key(item) for item in raw_entry["selected_results"]
+            )
+            matched_selected_occurrences.update(
+                _evidence_key(item)
+                for item in (raw_entry.get("alternate_observations") or ())
+                if item.get("result_id") in selected_ids_for_entry
             )
         if raw_entry.get("binding_status") == "not_applicable":
             for rid in list(raw_entry.get("observed_result_ids") or ()) + list(

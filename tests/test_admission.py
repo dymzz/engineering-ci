@@ -4959,3 +4959,364 @@ def test_r2_prerequisite_t1_only_materials_enforce_declared_routing_constraints(
         assert fwd["t"] is True
         assert fwd["derived"] == ["job-v-good"]
         assert fwd["remaining"] == 0
+
+
+def test_r2_prerequisite_alternate_selected_and_cross_rule_routing_parity():
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    shellcheck_def = check_contract.definition_for("shellcheck")
+    other_rule = {
+        **copy.deepcopy(RULE_VULTURE),
+        "name": "vulture-strict",
+        "sha256": "8" * 64,
+    }
+    shellcheck_rule = {
+        **copy.deepcopy(RULE_VULTURE),
+        "name": "shellcheck-rule",
+        "sha256": "6" * 64,
+    }
+    policy = policy_for()
+    for defn in (vulture_def, shellcheck_def):
+        policy["approved_implementations"].append(
+            {
+                "check_id": defn.check_id,
+                "definition_version": defn.definition_version,
+                **copy.deepcopy(IMPLEMENTATION),
+            }
+        )
+
+    def make_jr(rep_ref, proj, *, job_ref, invocation_ref="inv/curr", **overrides):
+        doc = {
+            **job_receipt_for(rep_ref),
+            "job_ref": job_ref,
+            "invocation_ref": invocation_ref,
+            "event_ref": copy.deepcopy(proj["event_ref"]),
+            "scope_id": proj["scope_id"],
+            "expected_set_ref": proj["expected_set_ref"],
+        }
+        for key, val in overrides.items():
+            if val is None:
+                doc.pop(key, None)
+            else:
+                doc[key] = val
+        return doc
+
+    def make_inst(job_ref, *, invocation_ref="inv/curr", **extra):
+        doc = {
+            "job_ref": job_ref,
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+            "runner_ref": RUNNER_REF,
+            "attempt_eligibility": "eligible",
+            "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+        }
+        if invocation_ref is not None:
+            doc["invocation_ref"] = invocation_ref
+        doc.update(extra)
+        return doc
+
+    # 1. P3-1: matched alternate_observations failover keeps direct & prerequisite parity
+    #    under expected-specific sibling rule_mismatch, while still blocking tampered alternates.
+    v_res = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="v-alt-parity",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(RULE_VULTURE),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    links = [{"kind": "check_result", "result_id": v_res["result_id"]}]
+    t_res = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="t-alt-parity",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(links),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    v1_entry = make_entry("vulture", rule_ref=RULE_VULTURE, source=STRONG_SOURCE)
+    v2_entry = make_entry("vulture", rule_ref=other_rule, source=STRONG_SOURCE)
+    t_entry = make_entry(
+        "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=links
+    )
+    proj_alt = make_projection([v1_entry, v2_entry, t_entry], source=STRONG_SOURCE)
+    res_alt = [
+        {**resolution_for(v1_entry), "rule_ref": copy.deepcopy(RULE_VULTURE)},
+        {**resolution_for(v2_entry), "rule_ref": copy.deepcopy(other_rule)},
+        {**resolution_for(t_entry), "input_refs": copy.deepcopy(links)},
+    ]
+    rep_v = report_for(v_res)
+    ref_v = report_ref_for(rep_v)
+    rep_t = report_for(t_res)
+    ref_t = report_ref_for(rep_t)
+    jr_v1 = make_jr(ref_v, proj_alt, job_ref="job-v1", invocation_ref=None)
+    jr_v2 = make_jr(ref_v, proj_alt, job_ref="job-v2", invocation_ref=None)
+    jr_t = make_jr(ref_t, proj_alt, job_ref="job-t", invocation_ref=None)
+    inst_v1 = make_inst("job-v1", invocation_ref=None)
+    inst_v2 = make_inst("job-v2", invocation_ref=None)
+    inst_t = make_inst("job-t", invocation_ref=None)
+    rc_alt = reconciliation.reconcile_expected_results(
+        proj_alt,
+        routing=[
+            {
+                "expected_check_ref": v1_entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v1", "job-v2"],
+                "job_instances": [inst_v1, inst_v2],
+            },
+            {
+                "expected_check_ref": v2_entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v1", "job-v2"],
+                "job_instances": [inst_v1, inst_v2],
+            },
+            {
+                "expected_check_ref": t_entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-t"],
+                "job_instances": [inst_t],
+            },
+        ],
+        resolutions=res_alt,
+        observations=[
+            {**observation_for(rep_v, ref_v, jr_v1), "job_ref": "job-v1"},
+            {**observation_for(rep_v, ref_v, jr_v2), "job_ref": "job-v2"},
+            {**observation_for(rep_t, ref_t, jr_t), "job_ref": "job-t"},
+        ],
+        invocation_ref=None,
+    )
+    reconciliation.validate_receipt(rc_alt)
+    jr_v1_ref = reconciliation._digest(jr_v1)
+
+    for mode in ("both_valid", "deny_primary_allow_alt", "only_alt_supplied"):
+        jrs = [jr_v2, jr_t] if mode == "only_alt_supplied" else [jr_v1, jr_v2, jr_t]
+        reps = [rep_v, rep_t]
+        auth = (
+            (
+                lambda ctx, r=jr_v1_ref: (
+                    authority_for()(ctx) and ctx["job_receipt_ref"] != r
+                )
+            )
+            if mode == "deny_primary_allow_alt"
+            else authority_for()
+        )
+        results = []
+        for rev in (False, True):
+            adm = admit_evidence(
+                proj_alt,
+                rc_alt,
+                reports=list(reversed(reps)) if rev else reps,
+                job_receipts=list(reversed(jrs)) if rev else jrs,
+                policy=policy,
+                authority=auth,
+                resolutions=res_alt,
+            )
+            by_ref = {e["expected_check_ref"]: e for e in adm["entries"]}
+            results.append(
+                (
+                    by_ref[v1_entry["expected_check_ref"]]["admitted"],
+                    by_ref[v2_entry["expected_check_ref"]]["admitted"],
+                    by_ref[t_entry["expected_check_ref"]]["admitted"],
+                    by_ref[t_entry["expected_check_ref"]]["reasons"],
+                )
+            )
+        assert results[0] == results[1] == (True, False, True, [])
+
+    # Tampered alternate report on job-v2 MUST still be rejected even with omitted report_ref.
+    rep_v_forged = copy.deepcopy(rep_v)
+    rep_v_forged["checks"][0]["name"] = "forged-alt"
+    ref_v_forged = report_ref_for(rep_v_forged)
+    jr_v2_forged = make_jr(
+        ref_v_forged, proj_alt, job_ref="job-v2", invocation_ref=None
+    )
+    adm_forged = admit_evidence(
+        proj_alt,
+        rc_alt,
+        reports=[rep_v_forged, rep_t],
+        job_receipts=[jr_v2_forged, jr_t],
+        policy=policy,
+        authority=authority_for(),
+        resolutions=res_alt,
+    )
+    by_forged = {e["expected_check_ref"]: e for e in adm_forged["entries"]}
+    assert by_forged[v1_entry["expected_check_ref"]]["admitted"] is False
+    assert by_forged[t_entry["expected_check_ref"]]["admitted"] is False
+    assert (
+        "prerequisite_job_report_mismatch"
+        in by_forged[t_entry["expected_check_ref"]]["reasons"]
+    )
+
+    # 2. P3-2: R1-vs-T1 routing scoping parity for cross-rule & cross-check prerequisites
+    #    reusing an already-routed (job_ref, run_ref, attempt_ref).
+    v_other_res = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="v-cross-rule",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(other_rule),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    shellcheck_res = check_contract.native_result(
+        shellcheck_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="sc-cross-check",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(shellcheck_rule),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("shellcheck/check"),
+    )
+    for prereq_kind, prereq_res, expected_reason in (
+        ("cross_rule_report", v_other_res, "prerequisite_job_report_mismatch"),
+        ("cross_rule_inv", v_other_res, "prerequisite_job_invocation_mismatch"),
+        ("cross_check_inv", shellcheck_res, "prerequisite_job_invocation_mismatch"),
+    ):
+        p_links = [{"kind": "check_result", "result_id": prereq_res["result_id"]}]
+        t_dep_res = check_contract.native_result(
+            tach_def,
+            source=copy.deepcopy(STRONG_SOURCE),
+            status="passed",
+            result_origin="host",
+            result_instance=f"t-{prereq_kind}",
+            native_exit_code=0,
+            evidence={"stdout": ""},
+            rule_ref=copy.deepcopy(RULE_TACH),
+            input_refs=copy.deepcopy(p_links),
+            runner_ref=RUNNER_REF,
+            profile_ref=None,
+            tool=check_contract.tool_ref("tach/check"),
+        )
+        ve = make_entry("vulture", rule_ref=RULE_VULTURE, source=STRONG_SOURCE)
+        te = make_entry(
+            "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=p_links
+        )
+        proj_cr = make_projection([ve, te], source=STRONG_SOURCE)
+        res_cr = [
+            {**resolution_for(ve), "rule_ref": copy.deepcopy(RULE_VULTURE)},
+            {**resolution_for(te), "input_refs": copy.deepcopy(p_links)},
+        ]
+        rep_a = report_for(v_res)
+        ref_a = report_ref_for(rep_a)
+        rep_b = report_for(prereq_res)
+        ref_b = report_ref_for(rep_b)
+        rep_td = report_for(t_dep_res)
+        ref_td = report_ref_for(rep_td)
+        jr_a = make_jr(ref_a, proj_cr, job_ref="job-v", invocation_ref="inv/A")
+        jr_b = make_jr(
+            ref_b,
+            proj_cr,
+            job_ref="job-v",
+            invocation_ref="inv/A" if prereq_kind == "cross_rule_report" else "inv/B",
+        )
+        jr_td = make_jr(ref_td, proj_cr, job_ref="job-t", invocation_ref=None)
+        inst_v = make_inst(
+            "job-v",
+            invocation_ref="inv/A",
+            **({"report_ref": ref_a} if prereq_kind != "cross_rule_inv" else {}),
+        )
+        inst_td = make_inst("job-t", invocation_ref=None)
+
+        for timing in ("observed_b_at_r1", "observed_a_then_b", "unobserved_then_b"):
+            obs = [{**observation_for(rep_td, ref_td, jr_td), "job_ref": "job-t"}]
+            if timing == "observed_b_at_r1":
+                obs.insert(
+                    0, {**observation_for(rep_b, ref_b, jr_b), "job_ref": "job-v"}
+                )
+            elif timing == "observed_a_then_b":
+                obs.insert(
+                    0, {**observation_for(rep_a, ref_a, jr_a), "job_ref": "job-v"}
+                )
+            rc_cr = reconciliation.reconcile_expected_results(
+                proj_cr,
+                routing=[
+                    {
+                        "expected_check_ref": ve["expected_check_ref"],
+                        "mapping_status": "routed",
+                        "job_refs": ["job-v"],
+                        "job_instances": [inst_v],
+                    },
+                    {
+                        "expected_check_ref": te["expected_check_ref"],
+                        "mapping_status": "routed",
+                        "job_refs": ["job-t"],
+                        "job_instances": [inst_td],
+                    },
+                ],
+                resolutions=res_cr,
+                observations=obs,
+                invocation_ref=None,
+            )
+            reconciliation.validate_receipt(rc_cr)
+            for rev in (False, True):
+                adm_cr = admit_evidence(
+                    proj_cr,
+                    rc_cr,
+                    reports=[rep_td, rep_b] if rev else [rep_b, rep_td],
+                    job_receipts=[jr_td, jr_b] if rev else [jr_b, jr_td],
+                    policy=policy,
+                    authority=authority_for(),
+                    resolutions=res_cr,
+                )
+                by_n = {e["name"]: e for e in adm_cr["entries"]}
+                assert by_n["vulture"]["admitted"] is False
+                assert by_n["tach"]["admitted"] is False
+                assert len(adm_cr["remaining_work"]) == 2
+                if timing != "observed_b_at_r1":
+                    assert expected_reason in by_n["tach"]["reasons"]
+
+        # Positive control: independent unrouted job-v-ext still satisfies Tach cleanly.
+        jr_ext = make_jr(ref_b, proj_cr, job_ref="job-v-ext", invocation_ref="inv/B")
+        rc_ext = reconciliation.reconcile_expected_results(
+            proj_cr,
+            routing=[
+                {
+                    "expected_check_ref": ve["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": ["job-v"],
+                    "job_instances": [inst_v],
+                },
+                {
+                    "expected_check_ref": te["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": ["job-t"],
+                    "job_instances": [inst_td],
+                },
+            ],
+            resolutions=res_cr,
+            observations=[
+                {**observation_for(rep_a, ref_a, jr_a), "job_ref": "job-v"},
+                {**observation_for(rep_td, ref_td, jr_td), "job_ref": "job-t"},
+            ],
+            invocation_ref=None,
+        )
+        reconciliation.validate_receipt(rc_ext)
+        adm_ext = admit_evidence(
+            proj_cr,
+            rc_ext,
+            reports=[rep_a, rep_b, rep_td],
+            job_receipts=[jr_a, jr_ext, jr_td],
+            policy=policy,
+            authority=authority_for(),
+            resolutions=res_cr,
+        )
+        assert adm_ext["status"] == "admitted"
+        assert adm_ext["remaining_work"] == []
