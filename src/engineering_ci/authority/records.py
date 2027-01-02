@@ -12,7 +12,7 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -1080,4 +1080,418 @@ def _verify_universe_authority(
             "verification_ref": copy.deepcopy(decision.verification_ref),
         },
         None,
+    )
+
+
+ADJUDICATION_DISPOSITIONS = frozenset(
+    {"failure_superseded", "conflict_resolved", "unresolved"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AdjudicationResolution:
+    """Resolved outcome for failure/conflict adjudications at an explicit ``as_of``."""
+
+    status: Literal["resolved", "unresolved", "conflict"]
+    adjudication: dict[str, Any] | None = None
+    adjudications: tuple[dict[str, Any], ...] = ()
+    conflicting: tuple[dict[str, Any], ...] = ()
+    ignored: tuple[dict[str, Any], ...] = ()
+    reason: str | None = None
+
+
+def _adjudication_snapshot(entry: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in entry.items():
+        if isinstance(value, datetime):
+            out[key] = value.isoformat()
+        else:
+            out[key] = _snapshot_context_value(value)
+    return out
+
+
+_ADJUDICATION_ORIGIN_KEYS = frozenset(
+    {
+        "run_ref",
+        "attempt_ref",
+        "runner_ref",
+        "result_origin",
+        "job_receipt_ref",
+        "report_ref",
+    }
+)
+
+
+def _validate_origin_constraint(
+    constraint: Any, *, require_run_attempt: bool = False
+) -> tuple[bool, str | None]:
+    if not isinstance(constraint, Mapping) or not constraint:
+        return False, "adjudication_origin_invalid"
+    if set(constraint) - _ADJUDICATION_ORIGIN_KEYS:
+        return False, "adjudication_origin_invalid"
+    non_null = 0
+    for key, expected in constraint.items():
+        if expected is None:
+            continue
+        non_null += 1
+        if key == "report_ref":
+            if not isinstance(expected, Mapping) or not expected:
+                return False, "adjudication_origin_invalid"
+        elif not isinstance(expected, str) or not expected.strip():
+            return False, "adjudication_origin_invalid"
+    if non_null == 0:
+        return False, "adjudication_origin_invalid"
+    if require_run_attempt and (
+        not isinstance(constraint.get("run_ref"), str)
+        or not constraint["run_ref"].strip()
+        or not isinstance(constraint.get("attempt_ref"), str)
+        or not constraint["attempt_ref"].strip()
+    ):
+        return False, "adjudication_origin_unbound"
+    return True, None
+
+
+def _origin_matches_constraint(
+    constraint: Mapping[str, Any], failure_origin: Mapping[str, Any] | None
+) -> bool:
+    if not isinstance(failure_origin, Mapping):
+        return False
+    for key, expected in constraint.items():
+        if expected is None:
+            continue
+        if failure_origin.get(key) != expected:
+            return False
+    return True
+
+
+def _adjudication_revocation_signature(
+    raw: Mapping[str, Any], decided_at: datetime
+) -> tuple[Any, ...]:
+    return (
+        raw.get("scope_id"),
+        raw.get("expected_check_ref"),
+        raw.get("disposition"),
+        _canonical_digest(raw.get("authority_ref")),
+        _canonical_digest(raw.get("policy_ref")),
+        decided_at.isoformat(),
+    )
+
+
+def _revocation_matches_active(
+    revoked_entries: Sequence[tuple[tuple[Any, ...], datetime | None]],
+    sig: tuple[Any, ...],
+    valid_until: datetime | None,
+) -> bool:
+    for rev_sig, rev_valid_until in revoked_entries:
+        if rev_sig != sig:
+            continue
+        if rev_valid_until is None or rev_valid_until == valid_until:
+            return True
+    return False
+
+
+def _adjudication_validity_sort_key(
+    item: dict[str, Any], valid_until: datetime | None
+) -> tuple[int, float, str]:
+    # Prefer unbounded validity first, then longest remaining valid_until, then canonical digest.
+    if valid_until is None:
+        return (0, 0.0, _canonical_digest(_adjudication_snapshot(item)))
+    return (
+        1,
+        -valid_until.timestamp(),
+        _canonical_digest(_adjudication_snapshot(item)),
+    )
+
+
+def resolve_adjudication(
+    adjudications: Sequence[Mapping[str, Any]],
+    *,
+    result_id: str,
+    as_of: datetime | str,
+    scope_id: str | None = None,
+    expected_check_ref: str | None = None,
+    failure_origin: Mapping[str, Any] | None = None,
+    authority_verifier: Callable[[Mapping[str, Any]], Any] | None = None,
+    require_authority_verifier: bool = False,
+    require_scope_binding: bool = False,
+    require_evidence_refs: bool = False,
+    require_origin_binding: bool = False,
+) -> AdjudicationResolution:
+    """Resolve all applicable adjudications for one failure/conflict at ``as_of``.
+
+    Never returns on the first valid entry: every matching, effective,
+    authorized adjudication is evaluated. Conflicting active dispositions,
+    authorities, or policies produce ``status="conflict"`` rather than silently
+    unblocking with an arbitrary winner.
+    """
+    if not isinstance(result_id, str) or not result_id:
+        raise AuthorityError("adjudication_result_id_invalid")
+    evaluated_at = _parse_datetime(as_of, "adjudication_as_of_invalid")
+    if authority_verifier is not None and not callable(authority_verifier):
+        raise AuthorityError("adjudication_authority_invalid")
+    if require_authority_verifier and authority_verifier is None:
+        return AdjudicationResolution(
+            status="unresolved",
+            adjudication=None,
+            conflicting=(),
+            ignored=(),
+            reason="adjudication_authority_missing",
+        )
+
+    effective: list[tuple[dict[str, Any], tuple[Any, ...], datetime | None]] = []
+    ignored: list[dict[str, Any]] = []
+    revoked_entries: list[tuple[tuple[Any, ...], datetime | None]] = []
+
+    for raw in adjudications:
+        if not isinstance(raw, Mapping):
+            continue
+        if require_scope_binding:
+            if (
+                not isinstance(scope_id, str)
+                or not scope_id
+                or raw.get("scope_id") != scope_id
+                or not isinstance(expected_check_ref, str)
+                or not expected_check_ref
+                or raw.get("expected_check_ref") != expected_check_ref
+            ):
+                continue
+        else:
+            if scope_id is not None and raw.get("scope_id") != scope_id:
+                continue
+            if (
+                expected_check_ref is not None
+                and raw.get("expected_check_ref") != expected_check_ref
+            ):
+                continue
+        applies_to = raw.get("applies_to_result_ids")
+        if not isinstance(applies_to, (list, tuple)) or result_id not in applies_to:
+            continue
+
+        snap = _adjudication_snapshot(raw)
+        if require_evidence_refs:
+            try:
+                wire.parse_evidence_ref(
+                    raw.get("authority_ref"), wire.EvidenceReferenceKind.BOUNDED
+                )
+            except wire.WireError:
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": "adjudication_authority_ref_invalid",
+                    }
+                )
+                continue
+            try:
+                wire.parse_evidence_ref(
+                    raw.get("policy_ref"), wire.EvidenceReferenceKind.BOUNDED
+                )
+            except wire.WireError:
+                ignored.append(
+                    {"adjudication": snap, "reason": "adjudication_policy_ref_invalid"}
+                )
+                continue
+
+        has_origin_field = "applies_to_origin" in raw and (
+            raw.get("applies_to_origin") is not None
+        )
+        if require_origin_binding and not has_origin_field:
+            ignored.append(
+                {"adjudication": snap, "reason": "adjudication_origin_unbound"}
+            )
+            continue
+        if has_origin_field:
+            origin_constraint = raw.get("applies_to_origin")
+            origin_ok, origin_reason = _validate_origin_constraint(
+                origin_constraint, require_run_attempt=require_origin_binding
+            )
+            if not origin_ok:
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": origin_reason or "adjudication_origin_invalid",
+                    }
+                )
+                continue
+            assert isinstance(origin_constraint, Mapping)
+            if not _origin_matches_constraint(origin_constraint, failure_origin):
+                ignored.append(
+                    {"adjudication": snap, "reason": "adjudication_origin_mismatch"}
+                )
+                continue
+
+        disposition = raw.get("disposition")
+        if type(disposition) is not str or disposition not in ADJUDICATION_DISPOSITIONS:
+            ignored.append(
+                {"adjudication": snap, "reason": "adjudication_disposition_invalid"}
+            )
+            continue
+
+        try:
+            decided_at = _parse_datetime(
+                raw.get("decided_at"), "adjudication_decided_at_invalid"
+            )
+            valid_until = _parse_optional_datetime(
+                raw.get("valid_until"), "adjudication_valid_until_invalid"
+            )
+            revoked_at = _parse_optional_datetime(
+                raw.get("revoked_at"), "adjudication_revoked_at_invalid"
+            )
+        except AuthorityError as error:
+            ignored.append({"adjudication": snap, "reason": error.code})
+            continue
+
+        sig = _adjudication_revocation_signature(raw, decided_at)
+        if valid_until is not None and valid_until < decided_at:
+            ignored.append(
+                {"adjudication": snap, "reason": "adjudication_window_invalid"}
+            )
+            continue
+        if decided_at > evaluated_at:
+            ignored.append(
+                {"adjudication": snap, "reason": "adjudication_not_yet_effective"}
+            )
+            continue
+        if revoked_at is not None:
+            if revoked_at < decided_at:
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": "adjudication_revocation_window_invalid",
+                    }
+                )
+                continue
+            if revoked_at > evaluated_at:
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": "adjudication_revocation_not_yet_effective",
+                    }
+                )
+                continue
+        elif valid_until is not None and valid_until < evaluated_at:
+            ignored.append({"adjudication": snap, "reason": "adjudication_expired"})
+            continue
+
+        if authority_verifier is not None:
+            request = bind_authority_request(
+                "adjudication_authority",
+                subject_ref=result_id,
+                scope_ref=scope_id,
+                evaluated_at=evaluated_at.isoformat(),
+                context={
+                    "scope_id": scope_id,
+                    "expected_check_ref": expected_check_ref,
+                    "result_id": result_id,
+                    "as_of": evaluated_at.isoformat(),
+                    "failure_origin": (
+                        _snapshot_context_value(dict(failure_origin))
+                        if isinstance(failure_origin, Mapping)
+                        else None
+                    ),
+                    "adjudication": snap,
+                },
+            )
+            decision = validate_authority_decision(
+                authority_verifier,
+                request,
+                allow_bool=True,
+                invalid_authority_code="adjudication_authority_invalid",
+                rejected_reason="adjudication_authority_rejected",
+                error_reason="adjudication_authority_error",
+            )
+            if decision.status != "accepted":
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": decision.reason or "adjudication_authority_rejected",
+                    }
+                )
+                continue
+
+        if revoked_at is not None:
+            revoked_entries.append((sig, valid_until))
+            ignored.append({"adjudication": snap, "reason": "adjudication_revoked"})
+            continue
+
+        effective.append((dict(raw), sig, valid_until))
+
+    active_effective: list[tuple[dict[str, Any], datetime | None]] = []
+    for item, sig, valid_until in effective:
+        if _revocation_matches_active(revoked_entries, sig, valid_until):
+            ignored.append(
+                {
+                    "adjudication": _adjudication_snapshot(item),
+                    "reason": "adjudication_revoked",
+                }
+            )
+            continue
+        active_effective.append((item, valid_until))
+
+    if not active_effective:
+        return AdjudicationResolution(
+            status="unresolved",
+            adjudication=None,
+            adjudications=(),
+            conflicting=(),
+            ignored=tuple(ignored),
+            reason=(ignored[0]["reason"] if ignored else "no_applicable_adjudication"),
+        )
+
+    resolving = [
+        (item, valid_until)
+        for item, valid_until in active_effective
+        if item["disposition"] != "unresolved"
+    ]
+    if not resolving:
+        return AdjudicationResolution(
+            status="unresolved",
+            adjudication=None,
+            adjudications=(),
+            conflicting=(),
+            ignored=(
+                *ignored,
+                *(
+                    {
+                        "adjudication": _adjudication_snapshot(item),
+                        "reason": "adjudication_unresolved",
+                    }
+                    for item, _ in active_effective
+                ),
+            ),
+            reason="adjudication_unresolved",
+        )
+
+    distinct_decisions = {
+        (
+            item["disposition"],
+            _canonical_digest(item.get("authority_ref")),
+            _canonical_digest(item.get("policy_ref")),
+        )
+        for item, _ in active_effective
+    }
+    if len(distinct_decisions) > 1:
+        ordered_conflicts = sorted(
+            (_adjudication_snapshot(item) for item, _ in active_effective),
+            key=_canonical_digest,
+        )
+        return AdjudicationResolution(
+            status="conflict",
+            adjudication=None,
+            adjudications=(),
+            conflicting=tuple(ordered_conflicts),
+            ignored=tuple(ignored),
+            reason="adjudication_conflict",
+        )
+
+    ordered_resolving = sorted(
+        resolving,
+        key=lambda pair: _adjudication_validity_sort_key(pair[0], pair[1]),
+    )
+    return AdjudicationResolution(
+        status="resolved",
+        adjudication=dict(ordered_resolving[0][0]),
+        adjudications=tuple(dict(item) for item, _ in ordered_resolving),
+        conflicting=(),
+        ignored=tuple(ignored),
+        reason=None,
     )

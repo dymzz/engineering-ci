@@ -5320,3 +5320,285 @@ def test_r2_prerequisite_alternate_selected_and_cross_rule_routing_parity():
         )
         assert adm_ext["status"] == "admitted"
         assert adm_ext["remaining_work"] == []
+
+
+def test_r2_sibling_unused_route_preserves_exact_prerequisite_and_rejects_substitution():
+    """P3 R2-sibling-unused-route: unused sibling route on job-v must not reject Tach.
+
+    Vulture rule A matches on job-v, Vulture rule B matches on job-b and also
+    declares an unused candidate route on job-v with another report_ref,
+    runner_ref, or invocation_ref. Tach depends precisely on A:
+    - A, B, and Tach all admit cleanly in both input orders.
+    - Material substitution on job-v (breaking exact owner match) is rejected.
+    - Shared-attempt attribution conflict (another entry active/matched on job-v
+      with conflicting invocation) is rejected.
+    """
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_a = check_contract.rule_ref("vulture", 1, digest="a" * 64)
+    rule_b = check_contract.rule_ref("vulture", 1, digest="b" * 64)
+
+    res_a = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="v-rule-a",
+        native_exit_code=0,
+        evidence={"stdout": "a"},
+        rule_ref=copy.deepcopy(rule_a),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    res_b = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="v-rule-b",
+        native_exit_code=0,
+        evidence={"stdout": "b"},
+        rule_ref=copy.deepcopy(rule_b),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    prereq_links = [{"kind": "check_result", "result_id": res_a["result_id"]}]
+    res_t = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="tach-dep-a",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(prereq_links),
+        runner_ref=RUNNER_REF,
+        profile_ref=None,
+        tool=check_contract.tool_ref("tach/check"),
+    )
+
+    entry_a = make_entry("vulture", rule_ref=rule_a, source=STRONG_SOURCE)
+    entry_b = make_entry("vulture", rule_ref=rule_b, source=STRONG_SOURCE)
+    entry_t = make_entry(
+        "tach", rule_ref=RULE_TACH, source=STRONG_SOURCE, input_refs=prereq_links
+    )
+    proj = make_projection([entry_a, entry_b, entry_t], source=STRONG_SOURCE)
+    resolutions = [
+        {**resolution_for(entry_a), "rule_ref": copy.deepcopy(rule_a)},
+        {**resolution_for(entry_b), "rule_ref": copy.deepcopy(rule_b)},
+        {**resolution_for(entry_t), "input_refs": copy.deepcopy(prereq_links)},
+    ]
+    policy = policy_for()
+    policy["approved_implementations"].append(
+        {
+            "check_id": vulture_def.check_id,
+            "definition_version": vulture_def.definition_version,
+            **copy.deepcopy(IMPLEMENTATION),
+        }
+    )
+
+    rep_a = report_for(res_a)
+    ref_a = report_ref_for(rep_a)
+    rep_b = report_for(res_b)
+    ref_b = report_ref_for(rep_b)
+    rep_t = report_for(res_t)
+    ref_t = report_ref_for(rep_t)
+    other_rep_ref = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "sha256": "f" * 64,
+    }
+
+    def make_jr(rep_ref, job_ref, invocation_ref="inv/A"):
+        return {
+            **job_receipt_for(rep_ref),
+            "job_ref": job_ref,
+            "invocation_ref": invocation_ref,
+            "event_ref": copy.deepcopy(proj["event_ref"]),
+            "scope_id": proj["scope_id"],
+            "expected_set_ref": proj["expected_set_ref"],
+        }
+
+    def make_inst(job_ref, **extra):
+        doc = {
+            "job_ref": job_ref,
+            "run_ref": RUN_REF,
+            "attempt_ref": ATTEMPT_REF,
+            "runner_ref": RUNNER_REF,
+            "attempt_eligibility": "eligible",
+            "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+            "invocation_ref": "inv/A",
+        }
+        doc.update(extra)
+        return doc
+
+    jr_a = make_jr(ref_a, "job-v", "inv/A")
+    jr_b = make_jr(ref_b, "job-b", "inv/A")
+    jr_t = make_jr(ref_t, "job-t", "inv/A")
+
+    # 1. Unused sibling B route on job-v with different report_ref, runner_ref,
+    #    or invocation_ref must NOT reject Tach (in both entry/input orders).
+    for unused_override in (
+        {"report_ref": other_rep_ref},
+        {"runner_ref": "execution:dagger"},
+        {"invocation_ref": "inv/other"},
+    ):
+        for rev in (False, True):
+            route_a = {
+                "expected_check_ref": entry_a["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v"],
+                "job_instances": [make_inst("job-v", report_ref=ref_a)],
+            }
+            route_b = {
+                "expected_check_ref": entry_b["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v", "job-b"],
+                "job_instances": [
+                    make_inst("job-v", **unused_override),
+                    make_inst("job-b", report_ref=ref_b),
+                ],
+            }
+            route_t = {
+                "expected_check_ref": entry_t["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-t"],
+                "job_instances": [make_inst("job-t", report_ref=ref_t)],
+            }
+            obs_a = {**observation_for(rep_a, ref_a, jr_a), "job_ref": "job-v"}
+            obs_b = {**observation_for(rep_b, ref_b, jr_b), "job_ref": "job-b"}
+            obs_t = {**observation_for(rep_t, ref_t, jr_t), "job_ref": "job-t"}
+            routing = (
+                [route_t, route_b, route_a] if rev else [route_a, route_b, route_t]
+            )
+            observations = [obs_t, obs_b, obs_a] if rev else [obs_a, obs_b, obs_t]
+            reps = [rep_t, rep_b, rep_a] if rev else [rep_a, rep_b, rep_t]
+            jrs = [jr_t, jr_b, jr_a] if rev else [jr_a, jr_b, jr_t]
+            rc = reconciliation.reconcile_expected_results(
+                proj,
+                routing=routing,
+                resolutions=resolutions,
+                observations=observations,
+                invocation_ref=None,
+            )
+            reconciliation.validate_receipt(rc)
+            adm = admit_evidence(
+                proj,
+                rc,
+                reports=reps,
+                job_receipts=jrs,
+                policy=policy,
+                authority=authority_for(),
+                resolutions=resolutions,
+            )
+            by_ref = {e["expected_check_ref"]: e for e in adm["entries"]}
+            assert by_ref[entry_a["expected_check_ref"]]["admitted"] is True
+            assert by_ref[entry_b["expected_check_ref"]]["admitted"] is True
+            assert by_ref[entry_t["expected_check_ref"]]["admitted"] is True
+            assert adm["remaining_work"] == []
+
+    # 2. Material substitution on job-v (replacing rep_a with a different report
+    #    at T1) breaks exact owner match and MUST still be rejected.
+    rep_a_sub = copy.deepcopy(rep_a)
+    rep_a_sub["checks"][0]["name"] = "substituted-report"
+    ref_a_sub = report_ref_for(rep_a_sub)
+    jr_a_sub = make_jr(ref_a_sub, "job-v", "inv/A")
+    rc_sub = reconciliation.reconcile_expected_results(
+        proj,
+        routing=[
+            {
+                "expected_check_ref": entry_a["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v"],
+                "job_instances": [make_inst("job-v", report_ref=ref_a)],
+            },
+            {
+                "expected_check_ref": entry_b["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v", "job-b"],
+                "job_instances": [
+                    make_inst("job-v", report_ref=other_rep_ref),
+                    make_inst("job-b", report_ref=ref_b),
+                ],
+            },
+            {
+                "expected_check_ref": entry_t["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-t"],
+                "job_instances": [make_inst("job-t", report_ref=ref_t)],
+            },
+        ],
+        resolutions=resolutions,
+        observations=[
+            {**observation_for(rep_a, ref_a, jr_a), "job_ref": "job-v"},
+            {**observation_for(rep_b, ref_b, jr_b), "job_ref": "job-b"},
+            {**observation_for(rep_t, ref_t, jr_t), "job_ref": "job-t"},
+        ],
+        invocation_ref=None,
+    )
+    adm_sub = admit_evidence(
+        proj,
+        rc_sub,
+        reports=[rep_a_sub, rep_b, rep_t],
+        job_receipts=[jr_a_sub, jr_b, jr_t],
+        policy=policy,
+        authority=authority_for(),
+        resolutions=resolutions,
+    )
+    by_sub = {e["expected_check_ref"]: e for e in adm_sub["entries"]}
+    assert by_sub[entry_a["expected_check_ref"]]["admitted"] is False
+    assert by_sub[entry_t["expected_check_ref"]]["admitted"] is False
+    assert (
+        "prerequisite_job_report_mismatch"
+        in by_sub[entry_t["expected_check_ref"]]["reasons"]
+    )
+
+    # 3. Shared-attempt attribution conflict: sibling B is NOT matched elsewhere
+    #    (unmatched on job-v with conflicting invocation_ref) -> Tach MUST fail closed.
+    rc_shared_conflict = reconciliation.reconcile_expected_results(
+        proj,
+        routing=[
+            {
+                "expected_check_ref": entry_a["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v"],
+                "job_instances": [make_inst("job-v", report_ref=ref_a)],
+            },
+            {
+                "expected_check_ref": entry_b["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-v"],
+                "job_instances": [make_inst("job-v", invocation_ref="inv/conflict")],
+            },
+            {
+                "expected_check_ref": entry_t["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-t"],
+                "job_instances": [make_inst("job-t", report_ref=ref_t)],
+            },
+        ],
+        resolutions=resolutions,
+        observations=[
+            {**observation_for(rep_a, ref_a, jr_a), "job_ref": "job-v"},
+            {**observation_for(rep_t, ref_t, jr_t), "job_ref": "job-t"},
+        ],
+        invocation_ref=None,
+    )
+    adm_shared_conflict = admit_evidence(
+        proj,
+        rc_shared_conflict,
+        reports=[rep_a, rep_t],
+        job_receipts=[jr_a, jr_t],
+        policy=policy,
+        authority=authority_for(),
+        resolutions=resolutions,
+    )
+    by_sc = {e["expected_check_ref"]: e for e in adm_shared_conflict["entries"]}
+    assert by_sc[entry_t["expected_check_ref"]]["admitted"] is False
+    assert (
+        "prerequisite_job_invocation_mismatch"
+        in by_sc[entry_t["expected_check_ref"]]["reasons"]
+    )

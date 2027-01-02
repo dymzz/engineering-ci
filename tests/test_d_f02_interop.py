@@ -3164,3 +3164,2501 @@ def test_new014_p1_directory_overlay_member_proof_across_r1(tmp_path):
         )
         assert r1_b["status"] == "blocked"
         required_assessment.validate_assessment(r1_b)
+
+
+def _two_check_actions_world(
+    *,
+    tach_run2_status="passed",
+    vulture_run2_executed=False,
+    vulture_run2_status="passed",
+    tach_hist_source=None,
+):
+    """Build a realistic two-Actions-Run fixture (Run 1 historical + Run 2 current)."""
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_vulture = check_contract.rule_ref("vulture", 1, digest="e" * 64)
+    profile = make_profile(
+        declared_checks=["tach", "vulture"],
+        obligations=[
+            {"obligation_ref": "o/tach", "check_names": ["tach"]},
+            {"obligation_ref": "o/vulture", "check_names": ["vulture"]},
+        ],
+    )
+    e_tach = make_entry("tach", required_by=("o/tach",), rule_ref=RULE_TACH)
+    e_vult = make_entry("vulture", required_by=("o/vulture",), rule_ref=rule_vulture)
+    expected = make_projection(profile, [e_tach, e_vult])
+    universe = make_universe(
+        profile,
+        expected,
+        [
+            check_obligation("o/tach", [e_tach["expected_check_ref"]]),
+            check_obligation("o/vulture", [e_vult["expected_check_ref"]]),
+        ],
+    )
+    profile_sha = expected["effective_profile"]["profile_sha256"]
+    auth = {**_df02_current_authorization(), "profile_sha256": profile_sha}
+
+    # Run 1 (historical Actions Run) produced verified native results for both checks.
+    hist_tach_src = tach_hist_source or check_contract.source_ref(
+        "worktree",
+        declared_target_tree="3" * 40,
+        actual_execution_source="worktree",
+        content_digest="f" * 64,
+        verified_scope=["src/engineering_ci/x.py"],
+        scope_kind="check_input_closure",
+    )
+    r1_tach = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(hist_tach_src),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-tach",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(e_tach["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_vult = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vulture",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(rule_vulture),
+        input_refs=copy.deepcopy(e_vult["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    proof_t = pre_proof_for(e_tach, source=SOURCE)
+    proof_t["scope_id"] = expected["scope_id"]
+    proof_v = pre_proof_for(e_vult, source=SOURCE)
+    proof_v["scope_id"] = expected["scope_id"]
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    t2_adm = admission.admit_historical_reuse(
+        expected,
+        pre_execution_proofs=[proof_t, proof_v],
+        historical_candidates=[
+            historical_candidate(
+                e_tach,
+                r1_tach,
+                historical_scope_id="sha256:run-1",
+                implementation=IMPLEMENTATION,
+            ),
+            historical_candidate(
+                e_vult,
+                r1_vult,
+                historical_scope_id="sha256:run-1",
+                implementation=IMPLEMENTATION,
+            ),
+        ],
+        reuse_policy=reuse_pol,
+        current_authorization=auth,
+        historical_origin_authority=lambda _ctx: True,
+        pre_execution_authority=lambda _ctx: True,
+        authorization_authority=lambda _ctx: True,
+    )
+
+    # Run 2 (current Actions Run) executes tach (and optionally vulture).
+    r2_tach = native_result(e_tach, status=tach_run2_status)
+    r2_results = [r2_tach]
+    if vulture_run2_executed:
+        r2_vult = check_contract.native_result(
+            vulture_def,
+            source=copy.deepcopy(SOURCE),
+            status=vulture_run2_status,
+            result_origin="host",
+            result_instance="actions-run-2-vulture",
+            native_exit_code=0 if vulture_run2_status == "passed" else 1,
+            evidence={"stdout": "ok" if vulture_run2_status == "passed" else "fail"},
+            rule_ref=copy.deepcopy(rule_vulture),
+            input_refs=copy.deepcopy(e_vult["input_refs"]),
+            runner_ref=RUNNER_REF,
+            profile_ref=copy.deepcopy(PROFILE_REF),
+            tool=check_contract.tool_ref("vulture/dead-code"),
+        )
+        r2_results.append(r2_vult)
+    r2_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "actions-run-2",
+                "verification_implementation": copy.deepcopy(IMPLEMENTATION),
+                "native_results": r2_results,
+            }
+        ],
+    }
+    r2_rep_ref = report_ref_for(r2_report)
+    r2_jr = {
+        "kind": reconciliation.JOB_RECEIPT_KIND,
+        "schema_version": reconciliation.JOB_RECEIPT_SCHEMA_VERSION,
+        "job_ref": "job/actions-run-2",
+        "run_ref": "run/actions-2",
+        "attempt_ref": ATTEMPT_REF,
+        "runner_ref": RUNNER_REF,
+        "report_ref": copy.deepcopy(r2_rep_ref),
+        "issuer_ref": copy.deepcopy(JOB_ISSUER_REF),
+        "verification_status": "upstream_verified",
+    }
+    r2_obs = {
+        "job_ref": r2_jr["job_ref"],
+        "run_ref": r2_jr["run_ref"],
+        "attempt_ref": r2_jr["attempt_ref"],
+        "runner_ref": r2_jr["runner_ref"],
+        "report": r2_report,
+        "report_ref": copy.deepcopy(r2_rep_ref),
+        "native_results": r2_results,
+        "job_receipt": copy.deepcopy(r2_jr),
+    }
+    r2_routes = [
+        {
+            "expected_check_ref": e_tach["expected_check_ref"],
+            "job_refs": ["job/actions-run-2"],
+            "job_instances": [
+                {
+                    "job_ref": "job/actions-run-2",
+                    "run_ref": "run/actions-2",
+                    "attempt_ref": ATTEMPT_REF,
+                    "runner_ref": RUNNER_REF,
+                    "attempt_eligibility": "eligible",
+                    "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+                    "report_ref": copy.deepcopy(r2_rep_ref),
+                }
+            ],
+            "mapping_status": "routed",
+            "scheduler_ref": {"name": "controlled", "version": "1"},
+            "effective_config_ref": {"name": "fixture", "version": "1"},
+            "reason": None,
+        },
+        {
+            "expected_check_ref": e_vult["expected_check_ref"],
+            "job_refs": ["job/actions-run-2"] if vulture_run2_executed else [],
+            "job_instances": (
+                [
+                    {
+                        "job_ref": "job/actions-run-2",
+                        "run_ref": "run/actions-2",
+                        "attempt_ref": ATTEMPT_REF,
+                        "runner_ref": RUNNER_REF,
+                        "attempt_eligibility": "eligible",
+                        "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+                        "report_ref": copy.deepcopy(r2_rep_ref),
+                    }
+                ]
+                if vulture_run2_executed
+                else []
+            ),
+            "mapping_status": "routed" if vulture_run2_executed else "unrouted",
+            "scheduler_ref": {"name": "controlled", "version": "1"},
+            "effective_config_ref": {"name": "fixture", "version": "1"},
+            "reason": None if vulture_run2_executed else "skipped_by_t2_reuse",
+        },
+    ]
+    r2_resolutions = [
+        {
+            "expected_check_ref": e_tach["expected_check_ref"],
+            "rule_ref": copy.deepcopy(RULE_TACH),
+            "source_ref": copy.deepcopy(SOURCE),
+            "baseline_ref": None,
+            "rule_source_ref": copy.deepcopy(RULE_SOURCE_REF),
+            "source_receipt_ref": copy.deepcopy(SOURCE_RECEIPT_REF),
+        },
+    ]
+    if vulture_run2_executed:
+        r2_resolutions.append(
+            {
+                "expected_check_ref": e_vult["expected_check_ref"],
+                "rule_ref": copy.deepcopy(rule_vulture),
+                "source_ref": copy.deepcopy(SOURCE),
+                "baseline_ref": None,
+                "rule_source_ref": copy.deepcopy(RULE_SOURCE_REF),
+                "source_receipt_ref": copy.deepcopy(SOURCE_RECEIPT_REF),
+            }
+        )
+    r2_receipt = reconciliation.reconcile_expected_results(
+        expected,
+        routing=r2_routes,
+        resolutions=r2_resolutions,
+        observations=[r2_obs],
+    )
+    t1_policy = {
+        "trusted_issuers": [copy.deepcopy(JOB_ISSUER_REF)],
+        "approved_implementations": reuse_pol["approved_implementations"],
+    }
+    t1_adm = admission.admit_evidence(
+        expected,
+        r2_receipt,
+        reports=[r2_report],
+        job_receipts=[r2_jr],
+        policy=t1_policy,
+        authority=lambda ctx: (
+            ctx["issuer_ref"] == JOB_ISSUER_REF
+            and ctx["implementation"] == IMPLEMENTATION
+        ),
+        resolutions=r2_resolutions,
+        resolution_authority=lambda ctx: (
+            ctx["resolution"]["source_receipt_ref"] == SOURCE_RECEIPT_REF
+        ),
+    )
+    return {
+        "profile": profile,
+        "expected": expected,
+        "universe": universe,
+        "e_tach": e_tach,
+        "e_vult": e_vult,
+        "auth": auth,
+        "t1_adm": t1_adm,
+        "t2_adm": t2_adm,
+        "r2_receipt": r2_receipt,
+    }
+
+
+def _multi_source_authority(
+    sources, universe, *, revoked_source_refs=frozenset(), issuer_name="actions-issuer"
+):
+    allowed = {admission._digest(src) for src in sources}
+    expected_eval = required_assessment._projection_evaluation(universe)
+    issued_refs = {}
+
+    def verify(context):
+        src_ref = context.get("source_admission_ref")
+        if src_ref not in allowed or src_ref in revoked_source_refs:
+            return {"status": "rejected"}
+        if context.get("current_evaluation") != expected_eval:
+            return {"status": "rejected"}
+        issuer_ref = {"name": issuer_name, "version": "1", "sha256": "1" * 64}
+        ver_ref = {"name": f"verify-{src_ref[:16]}", "version": "1", "sha256": "2" * 64}
+        if "issued_gate_projection_ref" in context:
+            if (
+                context.get("issuer_ref") != issuer_ref
+                or context.get("verification_ref") != ver_ref
+            ):
+                return {"status": "rejected"}
+            return {
+                "status": "verified",
+                "issued_gate_projection_ref": context["issued_gate_projection_ref"],
+                "source_admission_ref": src_ref,
+                "current_authorization_ref": context["current_authorization_ref"],
+                "issuer_ref": issuer_ref,
+                "verification_ref": ver_ref,
+            }
+        issued_refs[src_ref] = ver_ref
+        decision = {
+            "status": "verified",
+            "source_admission_ref": src_ref,
+            "current_authorization_ref": context["current_authorization_ref"],
+            "issuer_ref": issuer_ref,
+            "verification_ref": ver_ref,
+        }
+        if "adjudications_ref" in context:
+            decision["adjudications_ref"] = context["adjudications_ref"]
+        return decision
+
+    return verify
+
+
+def test_r4_mixed_gate_v2_two_actions_runs_compose_and_verify():
+    """IP08.R4 two-Actions-Run E2E: Run 2 T1-a (tach) + Run 1 T2 (vulture) pass Mixed Gate v2."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    # Pre-dispatch T2 skipped vulture and required tach execution.
+    assert w["t2_adm"]["pre_dispatch_summary"]["skippable_check_refs"] == [
+        w["e_vult"]["expected_check_ref"]
+    ]
+    assert w["t2_adm"]["pre_dispatch_summary"]["execution_required_refs"] == [
+        w["e_tach"]["expected_check_ref"]
+    ]
+    assert w["t1_adm"]["status"] == "partial"
+
+    src_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        historical_admission=w["t2_adm"],
+        contract_sample=True,
+    )
+    proj = gate_inputs["admission"]
+    assert proj["schema_version"] == 2
+    assert len(proj["source_verifications"]) == 2
+    assert "source_verification" not in proj
+    assert gate_inputs["all_historical"] is False
+    assert gate_inputs["revalidated_against_final_context"] is True
+
+    # Independent R1 consumption of issued Mixed Gate v2 projection passes.
+    assessed = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=proj,
+        receipts=gate_inputs["receipts"],
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed["status"] == "passed"
+    assert assessed["inputs"]["admission_schema_version"] == 2
+    assert len(assessed["inputs"]["admission_source_verifications"]) == 2
+    assert assessed["inputs"]["receipt_refs"] == [w["r2_receipt"]["receipt_ref"]]
+    required_assessment.validate_assessment(assessed)
+
+    row_t = check_row(assessed, w["e_tach"])
+    row_v = check_row(assessed, w["e_vult"])
+    assert row_t["status"] == "satisfied"
+    assert row_t["admission"]["source_kind"] == "current_run"
+    assert row_t["structural"]["receipt_ref"] == w["r2_receipt"]["receipt_ref"]
+    assert row_v["status"] == "satisfied"
+    assert row_v["admission"]["source_kind"] == "historical_reuse"
+    assert row_v["structural"]["status"] == "not_supplied"
+
+    # Also verify raw sequence input directly into assess_required_obligations works identically.
+    assessed_direct = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=[w["t2_adm"], w["t1_adm"]],
+        receipts=[w["r2_receipt"]],
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed_direct["status"] == "passed"
+    assert assessed_direct["inputs"]["admission_ref"] == proj["admission_ref"]
+
+
+def test_r4_all_t2_without_fabricated_receipt_and_rejects_extraneous_receipt():
+    """IP08.R4: all-T2 run passes with zero Receipts and rejects any attached Receipt."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(tach_hist_source=SOURCE, vulture_run2_executed=False)
+    assert w["t2_adm"]["status"] == "admitted"
+    assert len(w["t2_adm"]["pre_dispatch_summary"]["skippable_check_refs"]) == 2
+
+    src_auth = _multi_source_authority([w["t2_adm"]], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        historical_admission=w["t2_adm"],
+        contract_sample=True,
+    )
+    assert gate_inputs["all_historical"] is True
+    assert gate_inputs["receipts"] == []
+    assert gate_inputs["receipt"] is None
+    assert gate_inputs["admission"]["all_observations_reconciled"] is None
+
+    assessed = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=(),
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed["status"] == "passed"
+    assert assessed["inputs"]["receipt_refs"] == []
+    assert assessed["inputs"]["receipt_ref"] is None
+    required_assessment.validate_assessment(assessed)
+
+    # Supplying a current Receipt on an all-T2 run is rejected in both compose & R1.
+    with pytest.raises(dispatch.DispatchError, match="admission_receipt_mismatch"):
+        dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at=EVALUATED_AT,
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            historical_admission=w["t2_adm"],
+            current_receipt=w["r2_receipt"],
+        )
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError, match="admission_receipt_mismatch"
+    ):
+        required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at=EVALUATED_AT,
+            admission=gate_inputs["admission"],
+            receipts=[w["r2_receipt"]],
+            admission_source_authority=src_auth,
+            admission_current_authorization=_df02_current_authorization(),
+            admission_contract_sample=True,
+        )
+
+
+def test_r4_adversarial_local_t1b_current_fail_masking_conflicts_and_revocation():
+    """IP08.R4 adversarial: T1-b rejected, T2 cannot mask T1-a FAIL, conflict/revocation/drift blocked."""
+    from engineering_ci.cli import dispatch
+
+    # 1. Local -> Actions T1-b handoff is rejected across R4 producer, R1, and dispatch.
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    local_pkg = local_actions_handoff.build_local_handoff_package(
+        payload={
+            "reports": [{"id": "rep-local-1"}],
+            "job_receipts": [{"id": "jr-local-1"}],
+            "result_ids": ["sha256:" + "1" * 64],
+            "source_digests": ["1" * 64],
+        },
+        issuer_ref=JOB_ISSUER_REF,
+        execution_boundary={
+            "kind": "controlled_local_environment",
+            "controlled": True,
+            "self_reported": False,
+            "collector_ref": JOB_ISSUER_REF,
+        },
+        producer_authorization={
+            "authority_ref": JOB_ISSUER_REF,
+            "producer_ref": JOB_ISSUER_REF,
+            "scope": {
+                "action": "publish",
+                "target_ref": "refs/heads/main",
+                "phase": "pre_publish",
+                "check_ids": ["eci/tach"],
+            },
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2027-01-01T00:00:00Z",
+        },
+        produced_at=EVALUATED_AT,
+    )
+    src_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    with pytest.raises(
+        dispatch.DispatchError, match="gate_inputs_local_handoff_not_permitted"
+    ):
+        dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at=EVALUATED_AT,
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            current_admission=local_pkg,
+        )
+    with pytest.raises(
+        admission.AdmissionError, match="admission_projection_kind_invalid"
+    ):
+        admission.project_mixed_gate_admission(
+            [w["t1_adm"], local_pkg],
+            expected=w["expected"],
+            evaluation=required_assessment._projection_evaluation(w["universe"]),
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            receipts=[w["r2_receipt"]],
+        )
+
+    # 2. Current T1-a FAIL on vulture MUST NOT be masked by historical T2 PASS!
+    w_fail = _two_check_actions_world(
+        vulture_run2_executed=True, vulture_run2_status="failed"
+    )
+    auth_fail = _multi_source_authority(
+        [w_fail["t1_adm"], w_fail["t2_adm"]], w_fail["universe"]
+    )
+    proj_fail = admission.project_mixed_gate_admission(
+        [w_fail["t1_adm"], w_fail["t2_adm"]],
+        expected=w_fail["expected"],
+        evaluation=required_assessment._projection_evaluation(w_fail["universe"]),
+        current_authorization=_df02_current_authorization(),
+        source_authority=auth_fail,
+        receipts=[w_fail["r2_receipt"]],
+        contract_sample=True,
+    )
+    key_v = f"{w_fail['expected']['scope_id']}/{w_fail['e_vult']['expected_check_ref']}"
+    assert (
+        proj_fail["accepted_coverage_by_instance"][key_v]["admission_status"]
+        != "admitted"
+    )
+    assert key_v in proj_fail["authenticated_failures_by_instance"]
+    assessed_fail = required_assessment.assess_required_obligations(
+        universe=w_fail["universe"],
+        expected=w_fail["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=proj_fail,
+        receipts=[w_fail["r2_receipt"]],
+        admission_source_authority=auth_fail,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed_fail["status"] == "blocked"
+    assert check_row(assessed_fail, w_fail["e_vult"])["status"] == "unmet"
+
+    # 3. Duplicate identical sources deduplicate cleanly; same-source contradiction raises.
+    proj_dedup = admission.project_mixed_gate_admission(
+        [w["t1_adm"], w["t1_adm"], w["t2_adm"], w["t2_adm"]],
+        expected=w["expected"],
+        evaluation=required_assessment._projection_evaluation(w["universe"]),
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        receipts=[w["r2_receipt"], w["r2_receipt"]],
+        contract_sample=True,
+    )
+    assert len(proj_dedup["source_verifications"]) == 2
+    t1_altered = copy.deepcopy(w["t1_adm"])
+    t1_altered["limitations"] = [*t1_altered["limitations"], "tampered"]
+    with pytest.raises(admission.AdmissionError, match="admission_source_conflict"):
+        admission.project_mixed_gate_admission(
+            [w["t1_adm"], t1_altered],
+            expected=w["expected"],
+            evaluation=required_assessment._projection_evaluation(w["universe"]),
+            current_authorization=w["auth"],
+            source_authority=src_auth,
+            receipts=[w["r2_receipt"]],
+        )
+
+    # 4. Per-source authority revocation blocks verify_mixed_gate_projection even if source #1 passes.
+    t2_ref = admission._digest(w["t2_adm"])
+    revoked_auth = _multi_source_authority(
+        [w["t1_adm"], w["t2_adm"]], w["universe"], revoked_source_refs={t2_ref}
+    )
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="admission_source_authority_unverified",
+    ):
+        required_assessment.verify_mixed_gate_projection(
+            proj_dedup,
+            scope=w["expected"],
+            universe=w["universe"],
+            current_authorization=_df02_current_authorization(),
+            source_authority=revoked_auth,
+            receipts=[w["r2_receipt"]],
+        )
+
+    # 5. Unverified v2 projection without source_verifications is rejected (zero bypass).
+    forged_v2 = copy.deepcopy(proj_dedup)
+    forged_v2.pop("source_verifications")
+    forged_v2["admission_ref"] = admission._digest(
+        {k: v for k, v in forged_v2.items() if k != "admission_ref"}
+    )
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="admission_source_authority_missing",
+    ):
+        required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at=EVALUATED_AT,
+            admission=forged_v2,
+            receipts=[w["r2_receipt"]],
+            admission_contract_sample=True,
+        )
+
+    # 6. compose_current_gate_inputs re-validates final authority window (expired/revoked blocked)
+    #    and refuses unproven empty obligations domain.
+    expired_universe = copy.deepcopy(w["universe"])
+    expired_universe["authority"]["valid_until"] = "2026-11-16T00:30:00Z"
+    expired_universe["universe_ref"] = required_assessment._digest(
+        {k: v for k, v in expired_universe.items() if k != "universe_ref"}
+    )
+    with pytest.raises(dispatch.DispatchError, match="profile_expired"):
+        dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=expired_universe,
+            evaluated_at=EVALUATED_AT,
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            current_admission=w["t1_adm"],
+            current_receipt=w["r2_receipt"],
+            historical_admission=w["t2_adm"],
+        )
+
+    empty_profile = make_profile(declared_checks=[], obligations=[])
+    empty_expected = make_projection(empty_profile, [])
+    empty_universe_closed = make_universe(empty_profile, empty_expected, [])
+    empty_inputs = dispatch.compose_current_gate_inputs(
+        expected=empty_expected,
+        universe=empty_universe_closed,
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=lambda _ctx: {"status": "rejected"},
+    )
+    assert empty_inputs["admission"] is None
+    assert empty_inputs["due_check_refs"] == []
+    assert empty_inputs["receipts"] == []
+
+    incomplete_empty = copy.deepcopy(empty_universe_closed)
+    incomplete_empty["universe_status"] = "incomplete"
+    incomplete_empty["universe_ref"] = required_assessment._digest(
+        {k: v for k, v in incomplete_empty.items() if k != "universe_ref"}
+    )
+    with pytest.raises(
+        dispatch.DispatchError, match="empty_obligations_domain_unproven"
+    ):
+        dispatch.compose_current_gate_inputs(
+            expected=empty_expected,
+            universe=incomplete_empty,
+            evaluated_at=EVALUATED_AT,
+            current_authorization=_df02_current_authorization(),
+            source_authority=lambda _ctx: {"status": "rejected"},
+        )
+
+    # 7. Substituted structurally valid Receipt for the same scope is rejected.
+    alt_receipt = copy.deepcopy(w["r2_receipt"])
+    alt_receipt["limitations"] = [*alt_receipt.get("limitations", []), "other-doc"]
+    alt_receipt["receipt_ref"] = reconciliation._digest(
+        {k: v for k, v in alt_receipt.items() if k != "receipt_ref"}
+    )
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError, match="admission_receipt_mismatch"
+    ):
+        required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at=EVALUATED_AT,
+            admission=proj_dedup,
+            receipts=[alt_receipt],
+            admission_source_authority=src_auth,
+            admission_current_authorization=_df02_current_authorization(),
+            admission_contract_sample=True,
+        )
+
+
+def test_r4_mixed_gate_v2_refuses_stitching_two_non_admitted_half_witnesses():
+    """IP08.R4: two non-admitted sources each holding half a multi-result check NEVER stitch."""
+    source_full, universe, expected, entry, receipt, _rid = _real_t1_source(
+        multiple=True
+    )
+    # Build two non-admitted partial sources (each missing one half of the 2-result docs check).
+    half_t1 = copy.deepcopy(source_full)
+    half_t1["status"] = "unknown"
+    half_t1["entries"][0]["admitted"] = False
+    half_t1["entries"][0]["status"] = "unverified"
+    half_t1["entries"][0]["obligation_status"] = "unknown"
+    half_t1["entries"][0]["result_ids"] = half_t1["entries"][0]["result_ids"][:1]
+    half_t1["entries"][0]["reasons"] = ["second_witness_missing"]
+    key = f"{expected['scope_id']}/{entry['expected_check_ref']}"
+    half_t1["accepted_coverage_by_instance"][key]["admission_status"] = "unverified"
+    half_t1["accepted_coverage_by_instance"][key]["admitted"] = False
+    half_t1["accepted_coverage_by_instance"][key]["result_ids"] = half_t1["entries"][0][
+        "result_ids"
+    ]
+    half_t1["remaining_work"] = [
+        {
+            "scope_id": expected["scope_id"],
+            "expected_check_ref": entry["expected_check_ref"],
+            "reason": "second_witness_missing",
+        }
+    ]
+
+    profile_sha = expected["effective_profile"]["profile_sha256"]
+    half_t2 = {
+        "kind": admission.HISTORICAL_REUSE_KIND,
+        "schema_version": 1,
+        "scope_id": expected["scope_id"],
+        "expected_set_ref": expected["expected_set_ref"],
+        "receipt_ref": None,
+        "current_authorization": {
+            **_df02_current_authorization(),
+            "profile_sha256": profile_sha,
+        },
+        "evidence_admission": "evaluated",
+        "required_gate": "not_evaluated",
+        "entries": [
+            {
+                "scope_id": expected["scope_id"],
+                "expected_check_ref": entry["expected_check_ref"],
+                "check_name": entry["name"],
+                "check_id": entry["check_id"],
+                "status": "unverified",
+                "admitted": False,
+                "origin_status": "verified",
+                "obligation_status": "unknown",
+                "result_origins": [],
+                "equivalence_basis": None,
+                "result_ids": [],
+                "reasons": ["first_witness_missing"],
+            }
+        ],
+        "accepted_coverage_by_instance": {
+            key: {
+                "admission_status": "unverified",
+                "admitted": False,
+                "result_ids": [],
+            }
+        },
+        "remaining_work": [
+            {
+                "scope_id": expected["scope_id"],
+                "expected_check_ref": entry["expected_check_ref"],
+                "reason": "first_witness_missing",
+            }
+        ],
+    }
+
+    src_auth = _multi_source_authority([half_t1, half_t2], universe)
+    proj = admission.project_mixed_gate_admission(
+        [half_t1, half_t2],
+        expected=expected,
+        evaluation=required_assessment._projection_evaluation(universe),
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        receipts=[receipt],
+        contract_sample=True,
+    )
+    assert proj["accepted_coverage_by_instance"][key]["admission_status"] != "admitted"
+    assert len(proj["remaining_work"]) == 1
+    assessed = required_assessment.assess_required_obligations(
+        universe=universe,
+        expected=expected,
+        evaluated_at=EVALUATED_AT,
+        admission=proj,
+        receipts=[receipt],
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed["status"] == "blocked"
+    assert check_row(assessed, entry)["status"] == "unverified"
+
+
+def test_r4_mixed_gate_v2_multi_receipt_binding_conflict_and_pre_dispatch_drift():
+    """IP08.R4: distinct T1-a receipts bind per-instance; conflicting T1-a blocks; drift re-verified."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    # Build a second independent T1-a run/receipt that ran ONLY vulture (leaving tach unrouted).
+    vulture_def = check_contract.definition_for("vulture")
+    rule_vulture = w["e_vult"]["rule_ref"]
+    r3_vult = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-3-vulture",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(rule_vulture),
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    r3_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "actions-run-3",
+                "verification_implementation": copy.deepcopy(IMPLEMENTATION),
+                "native_results": [r3_vult],
+            }
+        ],
+    }
+    r3_rep_ref = report_ref_for(r3_report)
+    r3_jr = {
+        "kind": reconciliation.JOB_RECEIPT_KIND,
+        "schema_version": reconciliation.JOB_RECEIPT_SCHEMA_VERSION,
+        "job_ref": "job/actions-run-3",
+        "run_ref": "run/actions-3",
+        "attempt_ref": ATTEMPT_REF,
+        "runner_ref": RUNNER_REF,
+        "report_ref": copy.deepcopy(r3_rep_ref),
+        "issuer_ref": copy.deepcopy(JOB_ISSUER_REF),
+        "verification_status": "upstream_verified",
+    }
+    r3_obs = {
+        "job_ref": r3_jr["job_ref"],
+        "run_ref": r3_jr["run_ref"],
+        "attempt_ref": r3_jr["attempt_ref"],
+        "runner_ref": r3_jr["runner_ref"],
+        "report": r3_report,
+        "report_ref": copy.deepcopy(r3_rep_ref),
+        "native_results": [r3_vult],
+        "job_receipt": copy.deepcopy(r3_jr),
+    }
+    r3_routes = [
+        {
+            "expected_check_ref": w["e_tach"]["expected_check_ref"],
+            "job_refs": [],
+            "job_instances": [],
+            "mapping_status": "unrouted",
+            "scheduler_ref": {"name": "controlled", "version": "1"},
+            "effective_config_ref": {"name": "fixture", "version": "1"},
+            "reason": "run_in_other_job",
+        },
+        {
+            "expected_check_ref": w["e_vult"]["expected_check_ref"],
+            "job_refs": ["job/actions-run-3"],
+            "job_instances": [
+                {
+                    "job_ref": "job/actions-run-3",
+                    "run_ref": "run/actions-3",
+                    "attempt_ref": ATTEMPT_REF,
+                    "runner_ref": RUNNER_REF,
+                    "attempt_eligibility": "eligible",
+                    "qualification_ref": copy.deepcopy(ATTEMPT_QUALIFICATION_REF),
+                    "report_ref": copy.deepcopy(r3_rep_ref),
+                }
+            ],
+            "mapping_status": "routed",
+            "scheduler_ref": {"name": "controlled", "version": "1"},
+            "effective_config_ref": {"name": "fixture", "version": "1"},
+            "reason": None,
+        },
+    ]
+    r3_resolutions = [
+        {
+            "expected_check_ref": w["e_vult"]["expected_check_ref"],
+            "rule_ref": copy.deepcopy(rule_vulture),
+            "source_ref": copy.deepcopy(SOURCE),
+            "baseline_ref": None,
+            "rule_source_ref": copy.deepcopy(RULE_SOURCE_REF),
+            "source_receipt_ref": copy.deepcopy(SOURCE_RECEIPT_REF),
+        },
+    ]
+    r3_receipt = reconciliation.reconcile_expected_results(
+        w["expected"],
+        routing=r3_routes,
+        resolutions=r3_resolutions,
+        observations=[r3_obs],
+    )
+    tach_def = check_contract.definition_for("tach")
+    t1_vult_adm = admission.admit_evidence(
+        w["expected"],
+        r3_receipt,
+        reports=[r3_report],
+        job_receipts=[r3_jr],
+        policy={
+            "trusted_issuers": [copy.deepcopy(JOB_ISSUER_REF)],
+            "approved_implementations": [
+                {
+                    "check_id": tach_def.check_id,
+                    "definition_version": tach_def.definition_version,
+                    **IMPLEMENTATION,
+                },
+                {
+                    "check_id": vulture_def.check_id,
+                    "definition_version": vulture_def.definition_version,
+                    **IMPLEMENTATION,
+                },
+            ],
+        },
+        authority=lambda ctx: (
+            ctx["issuer_ref"] == JOB_ISSUER_REF
+            and ctx["implementation"] == IMPLEMENTATION
+        ),
+        resolutions=r3_resolutions,
+        resolution_authority=lambda ctx: (
+            ctx["resolution"]["source_receipt_ref"] == SOURCE_RECEIPT_REF
+        ),
+    )
+
+    # 1. Dual T1-a sources + dual Receipts pass R1 and record both receipt_refs.
+    dual_auth = _multi_source_authority([w["t1_adm"], t1_vult_adm], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=dual_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        additional_admissions=[t1_vult_adm],
+        additional_receipts=[r3_receipt],
+        contract_sample=True,
+        pre_dispatch_authorization={
+            **_df02_current_authorization(),
+            "target_ref": "refs/heads/old-branch",
+        },
+        pre_dispatch_evaluation={"stale": True},
+    )
+    assert gate_inputs["authorization_changed_since_pre_dispatch"] is True
+    assert gate_inputs["evaluation_changed_since_pre_dispatch"] is True
+    assessed_dual = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=gate_inputs["receipts"],
+        admission_source_authority=dual_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed_dual["status"] == "passed"
+    assert assessed_dual["inputs"]["receipt_ref"] is None
+    assert set(assessed_dual["inputs"]["receipt_refs"]) == {
+        w["r2_receipt"]["receipt_ref"],
+        r3_receipt["receipt_ref"],
+    }
+    required_assessment.validate_assessment(assessed_dual)
+
+    # 2. Omitting r3_receipt MUST block vulture with receipt_missing_for_current_run
+    #    (r2_receipt cannot substitute for vulture's exact source_receipt_ref).
+    assessed_missing_r3 = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=[w["r2_receipt"]],
+        admission_source_authority=dual_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed_missing_r3["status"] == "blocked"
+    assert check_row(assessed_missing_r3, w["e_tach"])["status"] == "satisfied"
+    v_row = check_row(assessed_missing_r3, w["e_vult"])
+    assert v_row["status"] == "unverified"
+    assert "receipt_missing_for_current_run" in v_row["reasons"]
+
+    # 3. Two distinct T1-a sources claiming different admitted receipts for the SAME check
+    #    produce mixed_gate_current_source_conflict + conflict failure and block R1.
+    w_both = _two_check_actions_world(vulture_run2_executed=True)
+    conflict_auth = _multi_source_authority(
+        [w_both["t1_adm"], t1_vult_adm], w_both["universe"]
+    )
+    proj_conflict = admission.project_mixed_gate_admission(
+        [w_both["t1_adm"], t1_vult_adm],
+        expected=w_both["expected"],
+        evaluation=required_assessment._projection_evaluation(w_both["universe"]),
+        current_authorization=_df02_current_authorization(),
+        source_authority=conflict_auth,
+        receipts=[w_both["r2_receipt"], r3_receipt],
+        contract_sample=True,
+    )
+    key_v = f"{w_both['expected']['scope_id']}/{w_both['e_vult']['expected_check_ref']}"
+    assert (
+        proj_conflict["accepted_coverage_by_instance"][key_v]["admission_status"]
+        == "rejected"
+    )
+    assert (
+        proj_conflict["accepted_coverage_by_instance"][key_v]["reason"]
+        == "mixed_gate_current_source_conflict"
+    )
+    assert any(
+        item["failure_kind"] == "conflict"
+        for item in proj_conflict["authenticated_failures_by_instance"][key_v]
+    )
+    assessed_conflict = required_assessment.assess_required_obligations(
+        universe=w_both["universe"],
+        expected=w_both["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=proj_conflict,
+        receipts=[w_both["r2_receipt"], r3_receipt],
+        admission_source_authority=conflict_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed_conflict["status"] == "blocked"
+    assert check_row(assessed_conflict, w_both["e_vult"])["status"] == "unmet"
+
+
+def test_f02_r4_pre_dispatch_adjudication_revalidated_at_final_assessed_at():
+    """F02: pre-dispatch adjudication validity is exported, bound in T2 digest, and re-evaluated at final assessed_at."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(tach_hist_source=SOURCE, vulture_run2_executed=False)
+    tach_def = check_contract.definition_for("tach")
+    vulture_def = check_contract.definition_for("vulture")
+    rule_vulture = copy.deepcopy(w["e_vult"]["rule_ref"])
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    r1_tach_pass = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-pass",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_tach_fail = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="failed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-fail",
+        native_exit_code=1,
+        evidence={"stderr": "transient"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_vult_pass = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vult-pass",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=rule_vulture,
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    proof_t = pre_proof_for(w["e_tach"], source=SOURCE)
+    proof_t["scope_id"] = w["expected"]["scope_id"]
+    proof_v = pre_proof_for(w["e_vult"], source=SOURCE)
+    proof_v["scope_id"] = w["expected"]["scope_id"]
+
+    candidates = [
+        historical_candidate(
+            w["e_tach"],
+            r1_tach_pass,
+            historical_scope_id="sha256:run-1",
+            implementation=IMPLEMENTATION,
+        ),
+        historical_candidate(
+            w["e_tach"],
+            r1_tach_fail,
+            historical_scope_id="sha256:run-1-fail",
+            implementation=IMPLEMENTATION,
+        ),
+        historical_candidate(
+            w["e_vult"],
+            r1_vult_pass,
+            historical_scope_id="sha256:run-1",
+            implementation=IMPLEMENTATION,
+        ),
+    ]
+
+    def make_adj(*, valid_until, revoked_at=None):
+        return {
+            "scope_id": w["expected"]["scope_id"],
+            "expected_check_ref": w["e_tach"]["expected_check_ref"],
+            "disposition": "failure_superseded",
+            "authority_ref": {"name": "qa-auth", "version": "1", "sha256": "a" * 64},
+            "policy_ref": {"name": "reuse-pol", "version": "1", "sha256": "b" * 64},
+            "decided_at": "2026-11-16T00:11:00Z",
+            "valid_until": valid_until,
+            "revoked_at": revoked_at,
+            "applies_to_result_ids": [r1_tach_fail["result_id"]],
+            "applies_to_origin": {"run_ref": "run/099", "attempt_ref": "attempt/1"},
+            "reason": "superseded_at_predispatch",
+        }
+
+    # Pre-dispatch at 00:12 with adjudication expiring at 00:30 vs next day.
+    adj_0030 = make_adj(valid_until="2026-11-16T00:30:00Z")
+    adj_next_day = make_adj(valid_until="2026-11-17T00:30:00Z")
+    t2_expiring = admission.admit_historical_reuse(
+        w["expected"],
+        pre_execution_proofs=[proof_t, proof_v],
+        historical_candidates=candidates,
+        reuse_policy=reuse_pol,
+        current_authorization=w["auth"],
+        historical_origin_authority=lambda _ctx: True,
+        pre_execution_authority=lambda _ctx: True,
+        authorization_authority=lambda _ctx: True,
+        adjudications=[adj_0030],
+        as_of="2026-11-16T00:12:00Z",
+        adjudication_authority=lambda _ctx: True,
+    )
+    t2_next_day = admission.admit_historical_reuse(
+        w["expected"],
+        pre_execution_proofs=[proof_t, proof_v],
+        historical_candidates=candidates,
+        reuse_policy=reuse_pol,
+        current_authorization=w["auth"],
+        historical_origin_authority=lambda _ctx: True,
+        pre_execution_authority=lambda _ctx: True,
+        authorization_authority=lambda _ctx: True,
+        adjudications=[adj_next_day],
+        as_of="2026-11-16T00:12:00Z",
+        adjudication_authority=lambda _ctx: True,
+    )
+    assert t2_expiring["status"] == "admitted"
+    assert len(t2_expiring["pre_dispatch_summary"]["skippable_check_refs"]) == 2
+    assert admission._digest(t2_expiring) != admission._digest(t2_next_day)
+
+    def run_final(t2_source, *, extra_adjudications=()):
+        observed_times = []
+        base_auth = _multi_source_authority([t2_source], w["universe"])
+
+        def tracking_auth(context):
+            observed_times.append(context.get("assessed_at"))
+            return base_auth(context)
+
+        gate_inputs = dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            current_authorization=_df02_current_authorization(),
+            source_authority=tracking_auth,
+            historical_admission=t2_source,
+            adjudications=extra_adjudications,
+            contract_sample=True,
+        )
+        assessed = required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            admission=gate_inputs["admission"],
+            receipts=gate_inputs["receipts"],
+            admission_source_authority=tracking_auth,
+            admission_current_authorization=_df02_current_authorization(),
+            admission_contract_sample=True,
+        )
+        required_assessment.validate_assessment(assessed)
+        assert observed_times == [
+            "2026-11-16T01:00:00+00:00",
+            "2026-11-16T01:00:00+00:00",
+        ]
+        return assessed
+
+    # Control 1 (Expired): valid at 00:12, expired at 00:30, final assessment at 01:00 -> BLOCKED.
+    expired_assessed = run_final(t2_expiring)
+    assert expired_assessed["status"] == "blocked"
+    tach_exp = check_row(expired_assessed, w["e_tach"])
+    assert tach_exp["status"] == "unmet"
+    assert "authenticated_native_failure" in tach_exp["reasons"]
+
+    # Control 2 (Revoked): valid_until next day, revoked at 00:40 -> BLOCKED at 01:00.
+    revoked_adj = make_adj(
+        valid_until="2026-11-17T00:30:00Z", revoked_at="2026-11-16T00:40:00Z"
+    )
+    revoked_assessed = run_final(t2_next_day, extra_adjudications=[revoked_adj])
+    assert revoked_assessed["status"] == "blocked"
+    tach_rev = check_row(revoked_assessed, w["e_tach"])
+    assert tach_rev["status"] == "unmet"
+    assert "authenticated_native_failure" in tach_rev["reasons"]
+
+    # Control 3 (Still valid): valid_until next day, unrevoked -> PASSED at 01:00.
+    valid_assessed = run_final(t2_next_day)
+    assert valid_assessed["status"] == "passed"
+    assert check_row(valid_assessed, w["e_tach"])["status"] == "satisfied"
+    assert check_row(valid_assessed, w["e_vult"])["status"] == "satisfied"
+
+
+def test_f03_r3_real_evaluate_edge_directory_closure_binding(tmp_path):
+    """F03: real execution.evaluate_edge directory closure drives prerequisite_action producer reruns."""
+    from engineering_ci import execution
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    tach_def = check_contract.definition_for("tach")
+    vulture_def = check_contract.definition_for("vulture")
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    proof_t = pre_proof_for(w["e_tach"], source=SOURCE)
+    proof_t["scope_id"] = w["expected"]["scope_id"]
+    proof_v = pre_proof_for(w["e_vult"], source=SOURCE)
+    proof_v["scope_id"] = w["expected"]["scope_id"]
+
+    r1_vult = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vult-dir",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(w["e_vult"]["rule_ref"]),
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    cand_v = historical_candidate(
+        w["e_vult"],
+        r1_vult,
+        historical_scope_id="sha256:run-1",
+        implementation=IMPLEMENTATION,
+    )
+
+    art_ok = tmp_path / "art-ok"
+    (art_ok / "docs").mkdir(parents=True)
+    (art_ok / "docs" / "generated.md").write_text("# v1\n", encoding="utf-8")
+    expected_dir_sha = execution.artifact_directory_id(art_ok / "docs")
+
+    edge = {
+        "producer_ref": {"kind": "prerequisite_action", "name": "gen-docs"},
+        "consumer_ref": {"kind": "check", "name": "tach"},
+        "dependency_kind": "data",
+        "requires_pass": True,
+        "execution_phase": "pre_execution",
+        "resolution": "resolved",
+        "output_ref": {
+            "kind": "directory",
+            "path": "docs",
+            "sha256": expected_dir_sha,
+        },
+    }
+    ok_valid, reason_valid, closure_valid = execution.evaluate_edge(
+        edge, {"status": "passed"}, artifact_root=art_ok
+    )
+    assert ok_valid is True and reason_valid is None
+
+    art_drifted = tmp_path / "art-drifted"
+    (art_drifted / "docs").mkdir(parents=True)
+    (art_drifted / "docs" / "generated.md").write_text("# drifted\n", encoding="utf-8")
+    ok_drift, reason_drift, closure_drift = execution.evaluate_edge(
+        edge, {"status": "passed"}, artifact_root=art_drifted
+    )
+    assert ok_drift is False and reason_drift == "data_artifact_digest_mismatch"
+
+    art_missing = tmp_path / "art-missing"
+    art_missing.mkdir(parents=True)
+    ok_miss, reason_miss, closure_miss = execution.evaluate_edge(
+        edge, {"status": "passed"}, artifact_root=art_missing
+    )
+    assert ok_miss is False and reason_miss == "data_artifact_missing"
+
+    def run_reuse(artifacts):
+        return admission.admit_historical_reuse(
+            w["expected"],
+            pre_execution_proofs=[proof_t, proof_v],
+            historical_candidates=[cand_v],
+            reuse_policy=reuse_pol,
+            current_authorization=w["auth"],
+            historical_origin_authority=lambda _ctx: True,
+            pre_execution_authority=lambda _ctx: True,
+            authorization_authority=lambda _ctx: True,
+            dependency_edges={"schema_version": 2, "edges": [edge]},
+            available_prerequisite_artifacts=artifacts,
+        )["pre_dispatch_summary"]
+
+    # 1. Valid verified closure -> producer rerun NOT needed.
+    assert run_reuse([closure_valid])["producer_rerun_refs"] == []
+    # 2. Drifted directory closure -> gen-docs MUST rerun.
+    assert (
+        "prerequisite_action:gen-docs"
+        in run_reuse([closure_drift])["producer_rerun_refs"]
+    )
+    # 3. Missing directory closure -> gen-docs MUST rerun.
+    assert (
+        "prerequisite_action:gen-docs"
+        in run_reuse([closure_miss])["producer_rerun_refs"]
+    )
+    # 4. Tampered closure claiming verified=True with copied output_ref.sha256 but drifted top-level sha256 -> MUST rerun.
+    tampered_closure = {**closure_drift, "verified": True}
+    assert (
+        "prerequisite_action:gen-docs"
+        in run_reuse([tampered_closure])["producer_rerun_refs"]
+    )
+
+
+def test_f05_compose_current_gate_inputs_rejects_mismatched_ruleset_branch():
+    """F05: compose_current_gate_inputs fails closed if ruleset_observation targets another branch."""
+    from engineering_ci import required_assessment_protection as rap
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    src_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    unrelated_obs = rap.parse_ruleset_observation(
+        branch="unrelated",
+        branch_rules=[],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    with pytest.raises(
+        dispatch.DispatchError, match="ruleset_observation_target_mismatch"
+    ):
+        dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at=EVALUATED_AT,
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            current_admission=w["t1_adm"],
+            current_receipt=w["r2_receipt"],
+            historical_admission=w["t2_adm"],
+            ruleset_observation=unrelated_obs,
+            contract_sample=True,
+        )
+
+    main_obs = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    ok_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        historical_admission=w["t2_adm"],
+        ruleset_observation=main_obs,
+        contract_sample=True,
+    )
+    assert ok_inputs["ruleset_observation"]["branch"] == "main"
+
+
+def test_f06_validate_assessment_rejects_mixed_v2_source_and_receipt_tampering():
+    """F06: saved passed Mixed Gate v2 Assessment rejects all 4 source/receipt stripping mutations."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    src_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        historical_admission=w["t2_adm"],
+        contract_sample=True,
+    )
+    assessed = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=gate_inputs["receipts"],
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed["status"] == "passed"
+    required_assessment.validate_assessment(assessed)
+
+    def rehash(doc):
+        doc["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in doc.items() if k != "assessment_ref"}
+        )
+        return doc
+
+    # Mutation 1: delete all admission_source_verifications while keeping admission_schema_version=2.
+    m1 = copy.deepcopy(assessed)
+    del m1["inputs"]["admission_source_verifications"]
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m1))
+
+    # Mutation 2: delete only the T2 proof from admission_source_verifications.
+    m2 = copy.deepcopy(assessed)
+    m2["inputs"]["admission_source_verifications"] = [
+        p
+        for p in m2["inputs"]["admission_source_verifications"]
+        if p["source_kind"] != admission.HISTORICAL_REUSE_KIND
+    ]
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m2))
+
+    # Mutation 3: empty receipt_refs and null receipt_ref on a passed assessment with a current_run row.
+    m3 = copy.deepcopy(assessed)
+    m3["inputs"]["receipt_refs"] = []
+    m3["inputs"]["receipt_ref"] = None
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m3))
+
+    # Mutation 4: swap the current_run row's structural.receipt_ref.
+    m4 = copy.deepcopy(assessed)
+    for row in m4["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "current_run":
+            row["structural"]["receipt_ref"] = "sha256:" + "9" * 64
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m4))
+
+    # Mutation 5: strip ALL v2 input fields while leaving row source_admission_ref.
+    m5 = copy.deepcopy(assessed)
+    for key in (
+        "admission_schema_version",
+        "admission_source_verifications",
+        "receipt_refs",
+        "admission_observations_reconciled",
+    ):
+        m5["inputs"].pop(key, None)
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m5))
+
+    # Positive control: legitimate all-T2 Mixed Gate v2 Assessment (zero receipts) still passes readback.
+    w_all_t2 = _two_check_actions_world(tach_hist_source=SOURCE)
+    t2_auth = _multi_source_authority([w_all_t2["t2_adm"]], w_all_t2["universe"])
+    all_t2_inputs = dispatch.compose_current_gate_inputs(
+        expected=w_all_t2["expected"],
+        universe=w_all_t2["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=t2_auth,
+        historical_admission=w_all_t2["t2_adm"],
+        contract_sample=True,
+    )
+    all_t2_assessed = required_assessment.assess_required_obligations(
+        universe=w_all_t2["universe"],
+        expected=w_all_t2["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=all_t2_inputs["admission"],
+        receipts=[],
+        admission_source_authority=t2_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert all_t2_assessed["status"] == "passed"
+    assert all_t2_assessed["inputs"]["receipt_refs"] == []
+    assert all_t2_assessed["inputs"]["receipt_ref"] is None
+    required_assessment.validate_assessment(all_t2_assessed)
+
+
+def test_f08_strict_integer_schema_version_in_projection_and_assessment():
+    """F08: bool/float schema_version on sources or saved v2 Assessments are rejected."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    evaluation = required_assessment._projection_evaluation(w["universe"])
+
+    for bad_ver in (True, 1.0):
+        bad_t1 = {**copy.deepcopy(w["t1_adm"]), "schema_version": bad_ver}
+        bad_t2 = {**copy.deepcopy(w["t2_adm"]), "schema_version": bad_ver}
+        src_auth = _multi_source_authority([bad_t1, bad_t2], w["universe"])
+        with pytest.raises(
+            admission.AdmissionError, match="admission_projection_kind_invalid"
+        ):
+            admission.project_mixed_gate_admission(
+                [bad_t1, bad_t2],
+                expected=w["expected"],
+                evaluation=evaluation,
+                current_authorization=_df02_current_authorization(),
+                source_authority=src_auth,
+                receipts=[w["r2_receipt"]],
+                contract_sample=True,
+            )
+        with pytest.raises(
+            admission.AdmissionError, match="admission_projection_kind_invalid"
+        ):
+            admission.project_t1_t2_gate_admission(
+                bad_t1,
+                expected=w["expected"],
+                evaluation=evaluation,
+                current_authorization=_df02_current_authorization(),
+                source_authority=src_auth,
+                receipt=w["r2_receipt"],
+                contract_sample=True,
+            )
+
+    # Saved v2 Assessment with float admission_schema_version=2.0 or bool is rejected.
+    good_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=good_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        historical_admission=w["t2_adm"],
+        contract_sample=True,
+    )
+    assessed = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=gate_inputs["receipts"],
+        admission_source_authority=good_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    for bad_adm_ver in (2.0, True):
+        tampered = copy.deepcopy(assessed)
+        tampered["inputs"]["admission_schema_version"] = bad_adm_ver
+        tampered["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in tampered.items() if k != "assessment_ref"}
+        )
+        with pytest.raises(
+            required_assessment.RequiredAssessmentError,
+            match="assessment_admission_source_invalid",
+        ):
+            required_assessment.validate_assessment(tampered)
+
+
+def _f01_f10_two_check_fail_world():
+    """Build two-check Actions world where tach has equivalent historical PASS + FAIL."""
+    w = _two_check_actions_world(tach_hist_source=SOURCE, vulture_run2_executed=False)
+    tach_def = check_contract.definition_for("tach")
+    vulture_def = check_contract.definition_for("vulture")
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    r1_tach_pass = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-pass-r2",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_tach_fail = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="failed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-fail-r2",
+        native_exit_code=1,
+        evidence={"stderr": "transient"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_vult_pass = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vult-pass-r2",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(w["e_vult"]["rule_ref"]),
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    proof_t = pre_proof_for(w["e_tach"], source=SOURCE)
+    proof_t["scope_id"] = w["expected"]["scope_id"]
+    proof_v = pre_proof_for(w["e_vult"], source=SOURCE)
+    proof_v["scope_id"] = w["expected"]["scope_id"]
+    candidates = [
+        historical_candidate(
+            w["e_tach"],
+            r1_tach_pass,
+            historical_scope_id="sha256:run-1",
+            implementation=IMPLEMENTATION,
+        ),
+        historical_candidate(
+            w["e_tach"],
+            r1_tach_fail,
+            historical_scope_id="sha256:run-1-fail",
+            implementation=IMPLEMENTATION,
+        ),
+        historical_candidate(
+            w["e_vult"],
+            r1_vult_pass,
+            historical_scope_id="sha256:run-1",
+            implementation=IMPLEMENTATION,
+        ),
+    ]
+    return w, reuse_pol, [proof_t, proof_v], candidates, r1_tach_fail["result_id"]
+
+
+def test_f01_round2_unverified_revocation_cannot_clear_conflict_across_gate():
+    """F01 Round 2: unverified revocation cannot clear conflict; authorized revocation clears in both orders."""
+    from engineering_ci.cli import dispatch
+
+    w, reuse_pol, proofs, candidates, fail_rid = _f01_f10_two_check_fail_world()
+    superseded = {
+        "scope_id": w["expected"]["scope_id"],
+        "expected_check_ref": w["e_tach"]["expected_check_ref"],
+        "disposition": "failure_superseded",
+        "authority_ref": {"name": "qa-auth", "version": "1", "sha256": "a" * 64},
+        "policy_ref": {"name": "reuse-pol", "version": "1", "sha256": "b" * 64},
+        "decided_at": "2026-11-16T00:11:00Z",
+        "valid_until": "2026-11-17T00:30:00Z",
+        "revoked_at": None,
+        "applies_to_result_ids": [fail_rid],
+        "applies_to_origin": {"run_ref": "run/099", "attempt_ref": "attempt/1"},
+    }
+    unresolved = {
+        **superseded,
+        "disposition": "unresolved",
+        "authority_ref": {"name": "sec-review", "version": "1", "sha256": "c" * 64},
+    }
+    revoked_unresolved = {**unresolved, "revoked_at": "2026-11-16T00:11:30Z"}
+
+    def eval_all(adj_list, *, allowed_digests):
+        seen_count = 0
+
+        def verifier(ctx):
+            nonlocal seen_count
+            seen_count += 1
+            return admission._digest(ctx["adjudication"]) in allowed_digests
+
+        t2 = admission.admit_historical_reuse(
+            w["expected"],
+            pre_execution_proofs=proofs,
+            historical_candidates=candidates,
+            reuse_policy=reuse_pol,
+            current_authorization=w["auth"],
+            historical_origin_authority=lambda _ctx: True,
+            pre_execution_authority=lambda _ctx: True,
+            authorization_authority=lambda _ctx: True,
+            adjudications=adj_list,
+            as_of="2026-11-16T00:12:00Z",
+            adjudication_authority=verifier,
+        )
+        src_auth = _multi_source_authority([t2], w["universe"])
+        gi = dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            historical_admission=t2,
+            contract_sample=True,
+        )
+        assessed = required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            admission=gi["admission"],
+            receipts=gi["receipts"],
+            admission_source_authority=src_auth,
+            admission_current_authorization=_df02_current_authorization(),
+            admission_contract_sample=True,
+        )
+        required_assessment.validate_assessment(assessed)
+        return seen_count, t2["summary"]["skippable"], assessed["status"]
+
+    active_allow = {admission._digest(superseded), admission._digest(unresolved)}
+    # 1. Baseline conflict (2 decisions) -> verifier sees 2, skippable=1, blocked.
+    assert eval_all([superseded, unresolved], allowed_digests=active_allow) == (
+        2,
+        1,
+        "blocked",
+    )
+    # 2. Adding unauthorized revoked copy -> verifier sees ALL 3, rejects it, skippable=1, blocked (both orders).
+    for triple in (
+        [superseded, unresolved, revoked_unresolved],
+        [revoked_unresolved, unresolved, superseded],
+    ):
+        assert eval_all(triple, allowed_digests=active_allow) == (3, 1, "blocked")
+    # 3. Genuine authorized revocation -> verifier sees 3, accepts revocation, skippable=2, passed (both orders).
+    all_allow = active_allow | {admission._digest(revoked_unresolved)}
+    for triple in (
+        [superseded, unresolved, revoked_unresolved],
+        [revoked_unresolved, unresolved, superseded],
+    ):
+        assert eval_all(triple, allowed_digests=all_allow) == (3, 2, "passed")
+
+
+def test_f10_r4_equivalent_adjudications_different_expiry_order_independent():
+    """F10: two equivalent adjudications with different valid_until pass at 01:00 in both orders."""
+    from engineering_ci.cli import dispatch
+
+    w, reuse_pol, proofs, candidates, fail_rid = _f01_f10_two_check_fail_world()
+    short_adj = {
+        "scope_id": w["expected"]["scope_id"],
+        "expected_check_ref": w["e_tach"]["expected_check_ref"],
+        "disposition": "failure_superseded",
+        "authority_ref": {"name": "qa-auth", "version": "1", "sha256": "a" * 64},
+        "policy_ref": {"name": "reuse-pol", "version": "1", "sha256": "b" * 64},
+        "decided_at": "2026-11-16T00:11:00Z",
+        "valid_until": "2026-11-16T00:30:00Z",
+        "revoked_at": None,
+        "applies_to_result_ids": [fail_rid],
+        "applies_to_origin": {"run_ref": "run/099", "attempt_ref": "attempt/1"},
+    }
+    long_adj = {**short_adj, "valid_until": "2026-11-17T00:30:00Z"}
+
+    digests = []
+    for pair in ([short_adj, long_adj], [long_adj, short_adj]):
+        t2 = admission.admit_historical_reuse(
+            w["expected"],
+            pre_execution_proofs=proofs,
+            historical_candidates=candidates,
+            reuse_policy=reuse_pol,
+            current_authorization=w["auth"],
+            historical_origin_authority=lambda _ctx: True,
+            pre_execution_authority=lambda _ctx: True,
+            authorization_authority=lambda _ctx: True,
+            adjudications=pair,
+            as_of="2026-11-16T00:12:00Z",
+            adjudication_authority=lambda _ctx: True,
+        )
+        assert len(t2["applied_adjudications"]) == 2
+        digests.append(admission._digest(t2))
+        src_auth = _multi_source_authority([t2], w["universe"])
+        gi = dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            historical_admission=t2,
+            contract_sample=True,
+        )
+        assessed = required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            admission=gi["admission"],
+            receipts=gi["receipts"],
+            admission_source_authority=src_auth,
+            admission_current_authorization=_df02_current_authorization(),
+            admission_contract_sample=True,
+        )
+        required_assessment.validate_assessment(assessed)
+        assert assessed["status"] == "passed"
+    assert digests[0] == digests[1]
+
+
+def test_f03_round2_missing_top_sha_or_error_reason_or_empty_materialization_blocked(
+    tmp_path,
+):
+    """F03 Round 2: deleting top-level sha256, keeping failure reason, or bare output_ref never skips producer."""
+    from engineering_ci import execution
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    tach_def = check_contract.definition_for("tach")
+    vulture_def = check_contract.definition_for("vulture")
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    proof_t = pre_proof_for(w["e_tach"], source=SOURCE)
+    proof_t["scope_id"] = w["expected"]["scope_id"]
+    proof_v = pre_proof_for(w["e_vult"], source=SOURCE)
+    proof_v["scope_id"] = w["expected"]["scope_id"]
+    r1_vult = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vult-dir-r2",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(w["e_vult"]["rule_ref"]),
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    cand_v = historical_candidate(
+        w["e_vult"],
+        r1_vult,
+        historical_scope_id="sha256:run-1",
+        implementation=IMPLEMENTATION,
+    )
+
+    art_ok = tmp_path / "art-ok"
+    (art_ok / "docs").mkdir(parents=True)
+    (art_ok / "docs" / "generated.md").write_text("# v1\n", encoding="utf-8")
+    expected_dir_sha = execution.artifact_directory_id(art_ok / "docs")
+    edge = {
+        "producer_ref": {"kind": "prerequisite_action", "name": "gen-docs"},
+        "consumer_ref": {"kind": "check", "name": "tach"},
+        "dependency_kind": "data",
+        "requires_pass": True,
+        "execution_phase": "pre_execution",
+        "resolution": "resolved",
+        "output_ref": {
+            "kind": "directory",
+            "path": "docs",
+            "sha256": expected_dir_sha,
+        },
+    }
+    ok_valid, _, closure_valid = execution.evaluate_edge(
+        edge, {"status": "passed"}, artifact_root=art_ok
+    )
+    assert ok_valid is True
+
+    art_drifted = tmp_path / "art-drifted"
+    (art_drifted / "docs").mkdir(parents=True)
+    (art_drifted / "docs" / "generated.md").write_text("# drifted\n", encoding="utf-8")
+    _, _, closure_drift = execution.evaluate_edge(
+        edge, {"status": "passed"}, artifact_root=art_drifted
+    )
+
+    art_missing = tmp_path / "art-missing"
+    art_missing.mkdir(parents=True)
+    _, _, closure_miss = execution.evaluate_edge(
+        edge, {"status": "passed"}, artifact_root=art_missing
+    )
+
+    def run_reuse(artifacts):
+        return admission.admit_historical_reuse(
+            w["expected"],
+            pre_execution_proofs=[proof_t, proof_v],
+            historical_candidates=[cand_v],
+            reuse_policy=reuse_pol,
+            current_authorization=w["auth"],
+            historical_origin_authority=lambda _ctx: True,
+            pre_execution_authority=lambda _ctx: True,
+            authorization_authority=lambda _ctx: True,
+            dependency_edges={"schema_version": 2, "edges": [edge]},
+            available_prerequisite_artifacts=artifacts,
+        )["pre_dispatch_summary"]["producer_rerun_refs"]
+
+    # Positive control: genuine evaluate_edge closure skips producer rerun.
+    assert run_reuse([closure_valid]) == []
+
+    # Forged / contradictory closures MUST keep prerequisite_action:gen-docs in producer_rerun_refs.
+    drift_no_sha = {k: v for k, v in closure_drift.items() if k != "sha256"}
+    drift_no_sha["verified"] = True
+    miss_no_sha = {k: v for k, v in closure_miss.items() if k != "sha256"}
+    miss_no_sha["verified"] = True
+    drift_no_sha_no_reason = {**drift_no_sha, "reason": None}
+    bare_declared_only = {
+        "output_ref": copy.deepcopy(edge["output_ref"]),
+        "verified": True,
+    }
+    valid_with_error_reason = {
+        **closure_valid,
+        "reason": "data_artifact_digest_mismatch",
+    }
+    valid_no_objects = {**closure_valid, "materialized_objects": []}
+    valid_no_top_sha = {k: v for k, v in closure_valid.items() if k != "sha256"}
+
+    for forged in (
+        drift_no_sha,
+        miss_no_sha,
+        drift_no_sha_no_reason,
+        bare_declared_only,
+        valid_with_error_reason,
+        valid_no_objects,
+        valid_no_top_sha,
+    ):
+        assert "prerequisite_action:gen-docs" in run_reuse([forged])
+
+
+def test_f06_round2_validate_assessment_rejects_stripped_mixed_auth_witness_and_native_fail():
+    """F06 Round 2: validate_assessment rejects all 4 adjacent mixed-assessment tampering mutations."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    src_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        historical_admission=w["t2_adm"],
+        contract_sample=True,
+    )
+    assessed = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=gate_inputs["receipts"],
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed["status"] == "passed"
+    required_assessment.validate_assessment(assessed)
+
+    def rehash(doc):
+        doc["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in doc.items() if k != "assessment_ref"}
+        )
+        return doc
+
+    # 1a. Delete v2 input group AND delete row source_admission_ref/source_receipt_ref.
+    m1a = copy.deepcopy(assessed)
+    for key in (
+        "admission_schema_version",
+        "admission_source_verifications",
+        "receipt_refs",
+        "admission_observations_reconciled",
+    ):
+        m1a["inputs"].pop(key, None)
+    for row in m1a["check_instances"]:
+        if isinstance(row.get("admission"), dict):
+            row["admission"].pop("source_admission_ref", None)
+            row["admission"].pop("source_receipt_ref", None)
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m1a))
+
+    # 1b. Also strip source_disposition/witness_origins/nonselected_origins on mixed rows -> STILL rejected.
+    m1b = copy.deepcopy(m1a)
+    for row in m1b["check_instances"]:
+        if isinstance(row.get("admission"), dict):
+            row["admission"].pop("source_disposition", None)
+            row["admission"].pop("witness_origins", None)
+            row["admission"].pop("nonselected_origins", None)
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m1b))
+
+    # 2. Diverge current_authorization_ref on ONLY ONE source proof.
+    m2 = copy.deepcopy(assessed)
+    m2["inputs"]["admission_source_verifications"][0]["current_authorization_ref"] = (
+        "sha256:" + "f" * 64
+    )
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m2))
+
+    # 3. Replace historical row's witness IDs and evidence_refs while keeping original witness_origins.
+    m3 = copy.deepcopy(assessed)
+    for row in m3["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "historical_reuse":
+            forged_id = "sha256:" + "e" * 64
+            row["admission"]["witness_result_id"] = forged_id
+            row["admission"]["witness_result_ids"] = [forged_id]
+            row["evidence_refs"] = [forged_id]
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m3))
+
+    # 4. Change satisfied current_run row's structural.native_status to failed.
+    m4 = copy.deepcopy(assessed)
+    for row in m4["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "current_run":
+            row["structural"]["native_status"] = "failed"
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m4))
+
+    # Positive control: legitimate v1 single-source T1-a Assessment passes readback.
+    w_v1 = _two_check_actions_world(vulture_run2_executed=True)
+    v1_auth = _multi_source_authority([w_v1["t1_adm"]], w_v1["universe"])
+    v1_assessed = required_assessment.assess_required_obligations(
+        universe=w_v1["universe"],
+        expected=w_v1["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=w_v1["t1_adm"],
+        receipt=w_v1["r2_receipt"],
+        admission_source_authority=v1_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert v1_assessed["status"] == "passed"
+    assert "admission_source_verification" in v1_assessed["inputs"]
+    required_assessment.validate_assessment(v1_assessed)
+
+
+def test_f11_r3_grouped_candidate_pass_cannot_mask_equivalent_fail():
+    """F11: grouped PASS+FAIL in one candidate blocks without adjudication and resolves cleanly with adjudication."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(tach_hist_source=SOURCE, vulture_run2_executed=False)
+    tach_def = check_contract.definition_for("tach")
+    vulture_def = check_contract.definition_for("vulture")
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    r1_tach_pass = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-grouped-pass",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_tach_fail = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="failed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-grouped-fail",
+        native_exit_code=1,
+        evidence={"stderr": "fail"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_tach_unauth = check_contract.native_result(
+        tach_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-tach-unauth",
+        native_exit_code=0,
+        evidence={"stdout": "rogue"},
+        rule_ref=copy.deepcopy(RULE_TACH),
+        input_refs=copy.deepcopy(w["e_tach"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("tach/check"),
+    )
+    r1_vult_pass = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vult-grouped",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(w["e_vult"]["rule_ref"]),
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    proof_t = pre_proof_for(w["e_tach"], source=SOURCE)
+    proof_t["scope_id"] = w["expected"]["scope_id"]
+    proof_v = pre_proof_for(w["e_vult"], source=SOURCE)
+    proof_v["scope_id"] = w["expected"]["scope_id"]
+
+    def make_cand(entry, results, *, scope_id="sha256:run-1"):
+        return historical_candidate(
+            entry,
+            results,
+            historical_scope_id=scope_id,
+            implementation=IMPLEMENTATION,
+        )
+
+    def origin_for(entry, res):
+        return make_cand(entry, [res])["result_origins"][0]
+
+    allowed_pairs = {
+        (
+            admission._digest(r1_tach_pass),
+            admission._digest(origin_for(w["e_tach"], r1_tach_pass)),
+        ),
+        (
+            admission._digest(r1_tach_fail),
+            admission._digest(origin_for(w["e_tach"], r1_tach_fail)),
+        ),
+        (
+            admission._digest(r1_vult_pass),
+            admission._digest(origin_for(w["e_vult"], r1_vult_pass)),
+        ),
+    }
+
+    def paired_origin_authority(ctx):
+        orig_by_id = {o["result_id"]: o for o in ctx["result_origins"]}
+        if len(orig_by_id) != len(ctx["results"]):
+            return False
+        return all(
+            (admission._digest(res), admission._digest(orig_by_id[res["result_id"]]))
+            in allowed_pairs
+            for res in ctx["results"]
+        )
+
+    cand_vult = make_cand(w["e_vult"], [r1_vult_pass])
+    key_t = f"{w['expected']['scope_id']}/{w['e_tach']['expected_check_ref']}"
+
+    def eval_scenario(tach_cands, *, adjudications=(), as_of=None, adj_auth=None):
+        t2 = admission.admit_historical_reuse(
+            w["expected"],
+            pre_execution_proofs=[proof_t, proof_v],
+            historical_candidates=[cand_vult, *tach_cands],
+            reuse_policy=reuse_pol,
+            current_authorization=w["auth"],
+            historical_origin_authority=paired_origin_authority,
+            pre_execution_authority=lambda _ctx: True,
+            authorization_authority=lambda _ctx: True,
+            adjudications=adjudications,
+            as_of=as_of,
+            adjudication_authority=adj_auth,
+        )
+        src_auth = _multi_source_authority([t2], w["universe"])
+        gi = dispatch.compose_current_gate_inputs(
+            expected=w["expected"],
+            universe=w["universe"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            current_authorization=_df02_current_authorization(),
+            source_authority=src_auth,
+            historical_admission=t2,
+            contract_sample=True,
+        )
+        assessed = required_assessment.assess_required_obligations(
+            universe=w["universe"],
+            expected=w["expected"],
+            evaluated_at="2026-11-16T01:00:00Z",
+            admission=gi["admission"],
+            receipts=gi["receipts"],
+            admission_source_authority=src_auth,
+            admission_current_authorization=_df02_current_authorization(),
+            admission_contract_sample=True,
+        )
+        required_assessment.validate_assessment(assessed)
+        fail_count = len(t2["authenticated_failures_by_instance"].get(key_t, ()))
+        return fail_count, t2["summary"]["skippable"], assessed["status"]
+
+    # 1. PASS only -> 0 failures, 2 skippable, passed.
+    assert eval_scenario([make_cand(w["e_tach"], [r1_tach_pass])]) == (0, 2, "passed")
+
+    # 2. FAIL only -> 1 failure, 1 skippable, blocked.
+    assert eval_scenario([make_cand(w["e_tach"], [r1_tach_fail])]) == (1, 1, "blocked")
+
+    # 3. Split PASS & FAIL in both orders -> 1 failure, 1 skippable, blocked.
+    c_pass = make_cand(w["e_tach"], [r1_tach_pass])
+    c_fail = make_cand(w["e_tach"], [r1_tach_fail])
+    for split_pair in ([c_pass, c_fail], [c_fail, c_pass]):
+        assert eval_scenario(split_pair) == (1, 1, "blocked")
+
+    # 4. Grouped PASS & FAIL in ONE candidate in both orders -> 1 failure, 1 skippable, blocked!
+    for grouped_results in (
+        [r1_tach_pass, r1_tach_fail],
+        [r1_tach_fail, r1_tach_pass],
+    ):
+        assert eval_scenario([make_cand(w["e_tach"], grouped_results)]) == (
+            1,
+            1,
+            "blocked",
+        )
+
+    # 5. Grouped candidate containing an unauthorized member -> 0 failures, 1 skippable, blocked.
+    assert eval_scenario([make_cand(w["e_tach"], [r1_tach_pass, r1_tach_unauth])]) == (
+        0,
+        1,
+        "blocked",
+    )
+
+    # 6. Positive control: valid verified adjudication clears grouped PASS+FAIL in both orders;
+    #    expired adjudication blocks at final 01:00.
+    valid_adj = {
+        "scope_id": w["expected"]["scope_id"],
+        "expected_check_ref": w["e_tach"]["expected_check_ref"],
+        "disposition": "failure_superseded",
+        "authority_ref": {"name": "qa-auth", "version": "1", "sha256": "a" * 64},
+        "policy_ref": {"name": "reuse-pol", "version": "1", "sha256": "b" * 64},
+        "decided_at": "2026-11-16T00:11:00Z",
+        "valid_until": "2026-11-17T00:30:00Z",
+        "revoked_at": None,
+        "applies_to_result_ids": [r1_tach_fail["result_id"]],
+        "applies_to_origin": {"run_ref": "run/099", "attempt_ref": "attempt/1"},
+    }
+    expired_adj = {**valid_adj, "valid_until": "2026-11-16T00:30:00Z"}
+    for grouped_results in (
+        [r1_tach_pass, r1_tach_fail],
+        [r1_tach_fail, r1_tach_pass],
+    ):
+        assert eval_scenario(
+            [make_cand(w["e_tach"], grouped_results)],
+            adjudications=[valid_adj],
+            as_of="2026-11-16T00:12:00Z",
+            adj_auth=lambda _ctx: True,
+        ) == (1, 2, "passed")
+        assert eval_scenario(
+            [make_cand(w["e_tach"], grouped_results)],
+            adjudications=[expired_adj],
+            as_of="2026-11-16T00:12:00Z",
+            adj_auth=lambda _ctx: True,
+        ) == (1, 2, "blocked")
+
+
+def test_f03_round3_omitted_expected_sha_enforces_digest_format_and_confined_paths(
+    tmp_path,
+):
+    """F03 Round 3: omitted expected sha256 still rejects bad digest formats and path traversal; preserves empty dir & file."""
+    from engineering_ci import execution
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    tach_def = check_contract.definition_for("tach")
+    vulture_def = check_contract.definition_for("vulture")
+    reuse_pol = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    proof_t = pre_proof_for(w["e_tach"], source=SOURCE)
+    proof_t["scope_id"] = w["expected"]["scope_id"]
+    proof_v = pre_proof_for(w["e_vult"], source=SOURCE)
+    proof_v["scope_id"] = w["expected"]["scope_id"]
+    r1_vult = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="actions-run-1-vult-f03r3",
+        native_exit_code=0,
+        evidence={"stdout": "ok"},
+        rule_ref=copy.deepcopy(w["e_vult"]["rule_ref"]),
+        input_refs=copy.deepcopy(w["e_vult"]["input_refs"]),
+        runner_ref=RUNNER_REF,
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    cand_v = historical_candidate(
+        w["e_vult"],
+        r1_vult,
+        historical_scope_id="sha256:run-1",
+        implementation=IMPLEMENTATION,
+    )
+
+    art_dir = tmp_path / "art-dir"
+    (art_dir / "docs").mkdir(parents=True)
+    (art_dir / "docs" / "generated.md").write_text("# generated\n", encoding="utf-8")
+    dir_edge = {
+        "producer_ref": {"kind": "prerequisite_action", "name": "gen-docs"},
+        "consumer_ref": {"kind": "check", "name": "tach"},
+        "dependency_kind": "data",
+        "requires_pass": True,
+        "execution_phase": "pre_execution",
+        "resolution": "resolved",
+        "output_ref": {"kind": "directory", "path": "docs"},
+    }
+    ok_dir, _, closure_dir = execution.evaluate_edge(
+        dir_edge, {"status": "passed"}, artifact_root=art_dir
+    )
+    assert ok_dir is True
+
+    def run_for(edge, artifacts):
+        return admission.admit_historical_reuse(
+            w["expected"],
+            pre_execution_proofs=[proof_t, proof_v],
+            historical_candidates=[cand_v],
+            reuse_policy=reuse_pol,
+            current_authorization=w["auth"],
+            historical_origin_authority=lambda _ctx: True,
+            pre_execution_authority=lambda _ctx: True,
+            authorization_authority=lambda _ctx: True,
+            dependency_edges={"schema_version": 2, "edges": [edge]},
+            available_prerequisite_artifacts=artifacts,
+        )["pre_dispatch_summary"]["producer_rerun_refs"]
+
+    # 1. Genuine measured closure without pre-declared sha256 allows reuse.
+    assert run_for(dir_edge, [closure_dir]) == []
+
+    # 2. Deleting top-level sha256 -> reruns gen-docs.
+    no_sha = {k: v for k, v in closure_dir.items() if k != "sha256"}
+    assert "prerequisite_action:gen-docs" in run_for(dir_edge, [no_sha])
+
+    # 3. Invalid top-level sha256 ("x") -> reruns gen-docs.
+    bad_top_sha = {**copy.deepcopy(closure_dir), "sha256": "x"}
+    assert "prerequisite_action:gen-docs" in run_for(dir_edge, [bad_top_sha])
+
+    # 4. Invalid member digest ("not-a-digest") -> reruns gen-docs.
+    bad_member_sha = copy.deepcopy(closure_dir)
+    bad_member_sha["materialized_file_digests"]["docs/generated.md"] = "not-a-digest"
+    assert "prerequisite_action:gen-docs" in run_for(dir_edge, [bad_member_sha])
+
+    # 5. Traversal path ("docs/../outside.txt") -> reruns gen-docs.
+    traversal = copy.deepcopy(closure_dir)
+    real_digest = traversal["materialized_file_digests"]["docs/generated.md"]
+    traversal["materialized_files"] = ["docs/../outside.txt"]
+    traversal["materialized_file_digests"] = {"docs/../outside.txt": real_digest}
+    assert "prerequisite_action:gen-docs" in run_for(dir_edge, [traversal])
+
+    # 6. Positive control: real empty directory closure allows reuse.
+    art_empty = tmp_path / "art-empty"
+    (art_empty / "docs").mkdir(parents=True)
+    ok_empty, _, closure_empty = execution.evaluate_edge(
+        dir_edge, {"status": "passed"}, artifact_root=art_empty
+    )
+    assert ok_empty is True and closure_empty["materialized_files"] == []
+    assert run_for(dir_edge, [closure_empty]) == []
+
+    # 7. Positive control: real file output without expected sha256 allows reuse.
+    file_edge = {
+        **dir_edge,
+        "output_ref": {"kind": "file", "path": "docs/generated.md"},
+    }
+    ok_file, _, closure_file = execution.evaluate_edge(
+        file_edge, {"status": "passed"}, artifact_root=art_dir
+    )
+    assert ok_file is True
+    assert run_for(file_edge, [closure_file]) == []
+
+
+def test_f06_round3_validate_assessment_rejects_failed_witness_bad_job_receipt_and_missing_witness_origins():
+    """F06 Round 3: validate_assessment rejects failed witness_origins, malformed job_receipt_ref, and deleted witness_origins."""
+    from engineering_ci.cli import dispatch
+
+    w = _two_check_actions_world(vulture_run2_executed=False)
+    src_auth = _multi_source_authority([w["t1_adm"], w["t2_adm"]], w["universe"])
+    gate_inputs = dispatch.compose_current_gate_inputs(
+        expected=w["expected"],
+        universe=w["universe"],
+        evaluated_at=EVALUATED_AT,
+        current_authorization=_df02_current_authorization(),
+        source_authority=src_auth,
+        current_admission=w["t1_adm"],
+        current_receipt=w["r2_receipt"],
+        historical_admission=w["t2_adm"],
+        contract_sample=True,
+    )
+    assessed = required_assessment.assess_required_obligations(
+        universe=w["universe"],
+        expected=w["expected"],
+        evaluated_at=EVALUATED_AT,
+        admission=gate_inputs["admission"],
+        receipts=gate_inputs["receipts"],
+        admission_source_authority=src_auth,
+        admission_current_authorization=_df02_current_authorization(),
+        admission_contract_sample=True,
+    )
+    assert assessed["status"] == "passed"
+    required_assessment.validate_assessment(assessed)
+
+    def rehash(doc):
+        doc["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in doc.items() if k != "assessment_ref"}
+        )
+        return doc
+
+    # 1. Keep structural passed, flip current_run witness_origins native_status/native_exit_code to failed/1.
+    m1 = copy.deepcopy(assessed)
+    for row in m1["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "current_run":
+            wid = row["admission"]["witness_result_id"]
+            row["admission"]["witness_origins"][wid]["native_status"] = "failed"
+            row["admission"]["witness_origins"][wid]["native_exit_code"] = 1
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m1))
+
+    # 1b. Only native_exit_code=1 on current_run witness_origins is also rejected.
+    m1b = copy.deepcopy(assessed)
+    for row in m1b["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "current_run":
+            wid = row["admission"]["witness_result_id"]
+            row["admission"]["witness_origins"][wid]["native_exit_code"] = 1
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m1b))
+
+    # 2. Mutate witness job_receipt_ref to an empty list.
+    m2 = copy.deepcopy(assessed)
+    for row in m2["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "current_run":
+            wid = row["admission"]["witness_result_id"]
+            row["admission"]["witness_origins"][wid]["job_receipt_ref"] = []
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m2))
+
+    # 3. Delete historical row witness_origins while swapping witness_result_id/witness_result_ids/evidence_refs.
+    m3 = copy.deepcopy(assessed)
+    for row in m3["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "historical_reuse":
+            forged = "sha256:" + "8" * 64
+            del row["admission"]["witness_origins"]
+            row["admission"]["witness_result_id"] = forged
+            row["admission"]["witness_result_ids"] = [forged]
+            row["evidence_refs"] = [forged]
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m3))
+
+    # 4. Historical witness_origins carrying native_status=failed or native_exit_code=1 is rejected,
+    #    while historical witness_origins omitting native_status/native_exit_code passes.
+    m4 = copy.deepcopy(assessed)
+    for row in m4["check_instances"]:
+        if (row.get("admission") or {}).get("source_kind") == "historical_reuse":
+            wid = row["admission"]["witness_result_id"]
+            assert "native_exit_code" not in row["admission"]["witness_origins"][wid]
+            row["admission"]["witness_origins"][wid]["native_status"] = "failed"
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_admission_source_invalid",
+    ):
+        required_assessment.validate_assessment(rehash(m4))

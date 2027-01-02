@@ -735,3 +735,1120 @@ def test_new017_shared_historical_scope_and_expected_ref_selection_is_order_inva
         first["accepted_coverage_by_instance"]
         == second["accepted_coverage_by_instance"]
     )
+
+
+def test_r3_equivalence_dimensions_never_infer_unexamined_as_equal():
+    """IP08.R3: unexamined dimensions never collapse to True in project_equivalence_basis."""
+    from engineering_ci import admission_equivalence
+
+    _projection, proof, _candidate, _entry, _hist, result = setup_equivalent()
+    assert "execution" not in dir(admission)
+
+    # Early exit when pre_proof is unverified leaves source/rule/profile unexamined.
+    bad_proof = {**proof, "status": "unverified"}
+    comp = admission_equivalence.compare_pre_execution_to_historical_result(
+        bad_proof, result
+    )
+    assert comp["equivalent"] is False
+    assert comp["trusted"] is False
+    assert comp["dimensions"]["pre_execution_proof"] == "different"
+    assert comp["dimensions"]["source_content"] == "unexamined"
+    assert comp["dimensions"]["rule"] == "unexamined"
+    assert comp["dimensions"]["profile"] == "unexamined"
+
+    basis = admission_equivalence.project_equivalence_basis(
+        bad_proof, [comp], origin_authenticated=True
+    )
+    assert basis["verified"] is False
+    assert basis["raw_native_source_digest_equal"] is False
+    assert basis["raw_native_rule_and_profile_equal"] is False
+    assert basis["dimensions"]["source_content"] == "unexamined"
+
+    # Multi-mismatch captures every differing dimension without dropping later checks.
+    other_rule = check_contract.rule_ref("tach", 1, digest="f" * 64)
+    multi_bad = native(status="passed", source=OTHER_SOURCE, rule=other_rule)
+    comp_multi = admission_equivalence.compare_pre_execution_to_historical_result(
+        proof, multi_bad
+    )
+    assert comp_multi["equivalent"] is False
+    assert "source_content_mismatch" in comp_multi["mismatch_reasons"]
+    assert "rule_mismatch" in comp_multi["mismatch_reasons"]
+    assert comp_multi["dimensions"]["source_content"] == "different"
+    assert comp_multi["dimensions"]["rule"] == "different"
+    basis_multi = admission_equivalence.project_equivalence_basis(
+        proof, [comp_multi], origin_authenticated=True
+    )
+    assert basis_multi["raw_native_source_digest_equal"] is False
+    assert basis_multi["raw_native_rule_and_profile_equal"] is False
+
+
+def test_r3_verified_historical_fail_blocks_pass_until_non_conflicting_adjudication():
+    """IP08.R3: verified input-equivalent historical FAIL blocks passing sibling unless adjudicated."""
+    projection, proof, cand_pass, current_entry, historical_entry, _res_pass = (
+        setup_equivalent(historical_status="passed")
+    )
+    res_fail = native(status="failed", source=STRONG_SOURCE)
+    cand_fail = historical_candidate(
+        historical_entry, res_fail, historical_scope_id="sha256:historical-scope-fail"
+    )
+    key = f"{projection['scope_id']}/{current_entry['expected_check_ref']}"
+
+    # 1. Both input orders: verified historical FAIL blocks equivalent PASS without adjudication.
+    for pair in ([cand_pass, cand_fail], [cand_fail, cand_pass]):
+        blocked = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof],
+            historical_candidates=pair,
+            reuse_policy=reuse_policy(),
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+        )
+        assert blocked["status"] == "unknown"
+        assert blocked["accepted_coverage_by_instance"][key]["admitted"] is False
+        assert (
+            "verified_native_fail_not_reusable_as_coverage"
+            in blocked["accepted_coverage_by_instance"][key]["reasons"]
+        )
+        assert (
+            "historical_failure_conflict_unresolved"
+            in blocked["accepted_coverage_by_instance"][key]["reasons"]
+        )
+        assert len(blocked["authenticated_failures_by_instance"][key]) == 1
+        assert len(blocked["candidate_evaluations_by_instance"][key]) == 2
+
+    def make_adj(
+        *,
+        disposition="failure_superseded",
+        authority_name="org-qa",
+        valid_until="2026-06-01T00:00:00Z",
+        revoked_at=None,
+    ):
+        return {
+            "scope_id": projection["scope_id"],
+            "expected_check_ref": current_entry["expected_check_ref"],
+            "disposition": disposition,
+            "authority_ref": {
+                "name": authority_name,
+                "version": "1",
+                "sha256": "a" * 64,
+            },
+            "policy_ref": {"name": "reuse-policy", "version": "1", "sha256": "b" * 64},
+            "decided_at": "2026-01-01T00:00:00Z",
+            "valid_until": valid_until,
+            "revoked_at": revoked_at,
+            "applies_to_result_ids": [res_fail["result_id"]],
+            "applies_to_origin": {"run_ref": "run/099", "attempt_ref": "attempt/1"},
+            "reason": "flaky_infra_superseded",
+        }
+
+    # 2. Missing as_of fails closed even with an otherwise valid adjudication.
+    no_time = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof],
+        historical_candidates=[cand_pass, cand_fail],
+        reuse_policy=reuse_policy(),
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        adjudications=[make_adj()],
+        as_of=None,
+    )
+    assert no_time["accepted_coverage_by_instance"][key]["admitted"] is False
+
+    # 3. Authorized, active, non-conflicting adjudication at as_of admits the passing witness.
+    admitted = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof],
+        historical_candidates=[cand_pass, cand_fail],
+        reuse_policy=reuse_policy(),
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        adjudications=[make_adj()],
+        as_of="2026-02-01T00:00:00Z",
+        adjudication_authority=accept_all,
+    )
+    assert admitted["status"] == "admitted"
+    assert admitted["accepted_coverage_by_instance"][key]["admitted"] is True
+    assert admitted["remaining_work"] == []
+
+    # 4. Conflicting active adjudications block reuse (historical_adjudication_conflict).
+    conflicted = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof],
+        historical_candidates=[cand_pass, cand_fail],
+        reuse_policy=reuse_policy(),
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        adjudications=[
+            make_adj(disposition="failure_superseded", authority_name="org-qa"),
+            make_adj(disposition="conflict_resolved", authority_name="org-sec"),
+        ],
+        as_of="2026-02-01T00:00:00Z",
+        adjudication_authority=accept_all,
+    )
+    assert conflicted["accepted_coverage_by_instance"][key]["admitted"] is False
+    assert (
+        "historical_adjudication_conflict"
+        in conflicted["accepted_coverage_by_instance"][key]["reasons"]
+    )
+
+    # 5. Revoked or authority-rejected adjudication stays blocked.
+    for bad_adj, auth_fn in (
+        (make_adj(revoked_at="2026-01-15T00:00:00Z"), accept_all),
+        (make_adj(valid_until="2026-01-15T00:00:00Z"), accept_all),
+        (make_adj(), reject_all),
+    ):
+        denied = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof],
+            historical_candidates=[cand_pass, cand_fail],
+            reuse_policy=reuse_policy(),
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            adjudications=[bad_adj],
+            as_of="2026-02-01T00:00:00Z",
+            adjudication_authority=auth_fn,
+        )
+        assert denied["accepted_coverage_by_instance"][key]["admitted"] is False
+
+
+def test_r3_pre_dispatch_consumes_ruleset_observation_and_data_producer_closure():
+    """IP08.R3 + #189 early read-only interfaces + DATA prerequisite producer rerun."""
+    from engineering_ci import required_assessment_protection as rap
+
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_vulture = check_contract.rule_ref("vulture", 1, digest="1" * 64)
+
+    entry_v = make_entry(
+        name="vulture",
+        check_id=vulture_def.check_id,
+        definition_version=vulture_def.definition_version,
+        rule_ref=copy.deepcopy(rule_vulture),
+    )
+    entry_t = make_entry()
+    projection = make_projection([entry_v, entry_t])
+
+    res_v = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="hist-v-1",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(rule_vulture),
+        runner_ref="execution:host",
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    res_t_old = native(status="passed", source=OTHER_SOURCE)
+    res_t_eq = native(status="passed", source=STRONG_SOURCE)
+
+    proof_v = pre_proof_for(entry_v, source=STRONG_SOURCE)
+    proof_v["scope_id"] = projection["scope_id"]
+    proof_t = pre_proof_for(entry_t, source=STRONG_SOURCE)
+    proof_t["scope_id"] = projection["scope_id"]
+
+    cand_v = historical_candidate(entry_v, res_v)
+    cand_t_changed = historical_candidate(entry_t, res_t_old)
+    cand_t_eq = historical_candidate(entry_t, res_t_eq)
+
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    data_edges = [
+        {
+            "kind": "data",
+            "producer_ref": {"kind": "check", "name": "vulture"},
+            "consumer_ref": {"kind": "check", "name": "tach"},
+            "artifact_id": "vulture-index.json",
+        }
+    ]
+
+    # 1. Tach changed (must execute) and vulture's DATA artifact is MISSING ->
+    #    vulture MUST NOT be skipped (pulled into producer_rerun_refs).
+    missing_data = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=data_edges,
+        available_prerequisite_artifacts=[],
+    )
+    pre_miss = missing_data["pre_dispatch_summary"]
+    assert entry_v["expected_check_ref"] in pre_miss["producer_rerun_refs"]
+    assert entry_v["expected_check_ref"] in pre_miss["execution_required_refs"]
+    assert entry_t["expected_check_ref"] in pre_miss["execution_required_refs"]
+    assert pre_miss["skippable_check_refs"] == []
+
+    # 2. Same scenario with vulture's DATA artifact verified available ->
+    #    vulture stays skippable and ONLY tach must execute!
+    ready_data = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=data_edges,
+        available_prerequisite_artifacts=["vulture-index.json"],
+    )
+    pre_ready = ready_data["pre_dispatch_summary"]
+    assert pre_ready["producer_rerun_refs"] == []
+    assert pre_ready["skippable_check_refs"] == [entry_v["expected_check_ref"]]
+    assert pre_ready["execution_required_refs"] == [entry_t["expected_check_ref"]]
+
+    # 3. Both equivalent + complete ruleset_observation requiring native context "tach" ->
+    #    tach stays in native_context_rerun_refs (cannot skip), vulture stays skippable.
+    ruleset_obs = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [{"context": "tach", "integration_id": 1}]
+                },
+            }
+        ],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    native_ctx = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_eq],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        ruleset_observation=ruleset_obs,
+        dependency_edges=data_edges,
+        available_prerequisite_artifacts=["vulture-index.json"],
+    )
+    pre_ctx = native_ctx["pre_dispatch_summary"]
+    assert pre_ctx["ruleset_observation_status"] == "complete"
+    assert pre_ctx["native_context_rerun_refs"] == [entry_t["expected_check_ref"]]
+    assert pre_ctx["skippable_check_refs"] == [entry_v["expected_check_ref"]]
+    assert pre_ctx["execution_required_refs"] == [entry_t["expected_check_ref"]]
+
+    # 4. Malformed / incomplete ruleset_observation fails closed -> ZERO checks skippable.
+    malformed_obs = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=["malformed-entry"],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    incomplete_ctx = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_eq],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        ruleset_observation=malformed_obs,
+    )
+    assert (
+        incomplete_ctx["pre_dispatch_summary"]["ruleset_observation_status"]
+        == "incomplete"
+    )
+    assert incomplete_ctx["pre_dispatch_summary"]["skippable_check_refs"] == []
+    assert len(incomplete_ctx["pre_dispatch_summary"]["execution_required_refs"]) == 2
+
+
+def test_f01_r3_minimal_or_unverified_adjudication_cannot_clear_historical_fail():
+    """F01: R3 requires verified authority, evidence refs, scope, and origin binding on adjudications."""
+    projection, proof, cand_pass, current_entry, historical_entry, _res_pass = (
+        setup_equivalent(historical_status="passed")
+    )
+    res_fail = native(status="failed", source=STRONG_SOURCE)
+    cand_fail = historical_candidate(
+        historical_entry, res_fail, historical_scope_id="sha256:historical-scope-fail"
+    )
+    key = f"{projection['scope_id']}/{current_entry['expected_check_ref']}"
+
+    # Reviewer counterexample: minimal adjudication omitting authority/policy/origin and verifier.
+    minimal_adj = {
+        "scope_id": projection["scope_id"],
+        "expected_check_ref": current_entry["expected_check_ref"],
+        "applies_to_result_ids": [res_fail["result_id"]],
+        "decided_at": "2026-01-01T00:00:00Z",
+        "disposition": "failure_superseded",
+    }
+    for pair in ([cand_pass, cand_fail], [cand_fail, cand_pass]):
+        blocked_min = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof],
+            historical_candidates=pair,
+            reuse_policy=reuse_policy(),
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            adjudications=[minimal_adj],
+            as_of="2026-02-01T00:00:00Z",
+            adjudication_authority=None,
+        )
+        assert blocked_min["summary"]["remaining"] == 1
+        assert blocked_min["summary"]["skippable"] == 0
+        assert blocked_min["accepted_coverage_by_instance"][key]["admitted"] is False
+
+    full_adj = {
+        "scope_id": projection["scope_id"],
+        "expected_check_ref": current_entry["expected_check_ref"],
+        "disposition": "failure_superseded",
+        "authority_ref": {"name": "org-qa", "version": "1", "sha256": "a" * 64},
+        "policy_ref": {"name": "reuse-policy", "version": "1", "sha256": "b" * 64},
+        "decided_at": "2026-01-01T00:00:00Z",
+        "valid_until": "2026-06-01T00:00:00Z",
+        "revoked_at": None,
+        "applies_to_result_ids": [res_fail["result_id"]],
+        "applies_to_origin": {"run_ref": "run/099", "attempt_ref": "attempt/1"},
+        "reason": "flaky_infra_superseded",
+    }
+
+    # Each individual missing/wrong-type proof keeps the failure blocking.
+    invalid_variants = [
+        (full_adj, None),
+        ({**full_adj, "authority_ref": None}, accept_all),
+        ({**full_adj, "policy_ref": None}, accept_all),
+        ({k: v for k, v in full_adj.items() if k != "applies_to_origin"}, accept_all),
+        ({**full_adj, "applies_to_origin": "run/099"}, accept_all),
+        ({**full_adj, "applies_to_origin": {}}, accept_all),
+        (
+            {
+                **full_adj,
+                "applies_to_origin": {
+                    "run_ref": "run/OTHER",
+                    "attempt_ref": "attempt/1",
+                },
+            },
+            accept_all,
+        ),
+    ]
+    for bad_adj, verifier in invalid_variants:
+        blocked = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof],
+            historical_candidates=[cand_pass, cand_fail],
+            reuse_policy=reuse_policy(),
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            adjudications=[bad_adj],
+            as_of="2026-02-01T00:00:00Z",
+            adjudication_authority=verifier,
+        )
+        assert blocked["summary"]["remaining"] == 1
+        assert blocked["summary"]["skippable"] == 0
+
+    # Positive control: full verified adjudication clears pre-dispatch skip while preserving failure & adjudication.
+    passed = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof],
+        historical_candidates=[cand_pass, cand_fail],
+        reuse_policy=reuse_policy(),
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        adjudications=[full_adj],
+        as_of="2026-02-01T00:00:00Z",
+        adjudication_authority=accept_all,
+    )
+    assert passed["summary"]["remaining"] == 0
+    assert passed["summary"]["skippable"] == 1
+    assert len(passed["superseded_failures_by_instance"][key]) == 1
+    assert len(passed["authenticated_failures_by_instance"][key]) == 1
+    assert len(passed["applied_adjudications"]) == 1
+
+
+def test_f03_r3_native_data_edges_transitive_closure_and_strict_artifact_binding():
+    """F03: native dependency_contract edges, transitive DATA chain, strict sha256/verified binding, policy_only control."""
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_vulture = check_contract.rule_ref("vulture", 1, digest="1" * 64)
+
+    entry_v = make_entry(
+        name="vulture",
+        check_id=vulture_def.check_id,
+        definition_version=vulture_def.definition_version,
+        rule_ref=copy.deepcopy(rule_vulture),
+    )
+    entry_t = make_entry()
+    projection = make_projection([entry_v, entry_t])
+
+    res_v = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="hist-v-f03",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(rule_vulture),
+        runner_ref="execution:host",
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    res_t_changed = native(
+        status="passed",
+        source=check_contract.source_ref(
+            "worktree",
+            declared_target_tree="2" * 40,
+            actual_execution_source="worktree",
+            content_digest="e" * 64,
+            verified_scope=["src/engineering_ci/other.py"],
+            scope_kind="check_input_closure",
+        ),
+    )
+    proof_v = pre_proof_for(entry_v, source=STRONG_SOURCE)
+    proof_v["scope_id"] = projection["scope_id"]
+    proof_t = pre_proof_for(entry_t, source=STRONG_SOURCE)
+    proof_t["scope_id"] = projection["scope_id"]
+    cand_v = historical_candidate(entry_v, res_v, historical_scope_id="sha256:hist-v")
+    cand_t_changed = historical_candidate(
+        entry_t, res_t_changed, historical_scope_id="sha256:hist-t"
+    )
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+
+    # 1. Synthetic edge specifying sha256: matching artifact_id with wrong sha256 + verified=False MUST NOT skip.
+    expected_sha = "sha256:" + "a" * 64
+    wrong_sha = "sha256:" + "b" * 64
+    synth_edge = [
+        {
+            "kind": "data",
+            "producer_ref": {"kind": "check", "name": "vulture"},
+            "consumer_ref": {"kind": "check", "name": "tach"},
+            "artifact_id": "vulture-index.json",
+            "sha256": expected_sha,
+        }
+    ]
+    bad_art = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=synth_edge,
+        available_prerequisite_artifacts=[
+            {
+                "artifact_id": "vulture-index.json",
+                "sha256": wrong_sha,
+                "verified": False,
+            }
+        ],
+    )
+    assert (
+        entry_v["expected_check_ref"]
+        in bad_art["pre_dispatch_summary"]["producer_rerun_refs"]
+    )
+    assert bad_art["pre_dispatch_summary"]["skippable_check_refs"] == []
+
+    good_art = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=synth_edge,
+        available_prerequisite_artifacts=[
+            {
+                "artifact_id": "vulture-index.json",
+                "sha256": expected_sha,
+                "verified": True,
+            }
+        ],
+    )
+    assert good_art["pre_dispatch_summary"]["producer_rerun_refs"] == []
+    assert good_art["pre_dispatch_summary"]["skippable_check_refs"] == [
+        entry_v["expected_check_ref"]
+    ]
+
+    # 2. Native dependency_contract (schema_version=2): transitive prerequisite_action:gen-docs -> vulture -> tach,
+    #    plus policy_only edge (prerequisite_action:policy-gate -> tach) that must NOT trigger producer rerun.
+    gen_sha = "c" * 64
+    vult_sha = "d" * 64
+    native_contract = {
+        "schema_version": 2,
+        "edges": [
+            {
+                "producer_ref": {"kind": "prerequisite_action", "name": "gen-docs"},
+                "consumer_ref": {"kind": "check", "name": "vulture"},
+                "dependency_kind": "data",
+                "requires_pass": True,
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "output_ref": {"kind": "directory", "path": "docs", "sha256": gen_sha},
+            },
+            {
+                "producer_ref": {"kind": "check", "name": "vulture"},
+                "consumer_ref": {"kind": "check", "name": "tach"},
+                "dependency_kind": "data",
+                "requires_pass": True,
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "output_ref": {
+                    "kind": "file",
+                    "path": "artifacts/vulture.json",
+                    "sha256": vult_sha,
+                },
+            },
+            {
+                "producer_ref": {"kind": "prerequisite_action", "name": "policy-gate"},
+                "consumer_ref": {"kind": "check", "name": "tach"},
+                "dependency_kind": "policy_only",
+                "requires_pass": True,
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "output_ref": None,
+            },
+        ],
+    }
+    transitive_missing = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=native_contract,
+        available_prerequisite_artifacts=[],
+    )
+    reruns = transitive_missing["pre_dispatch_summary"]["producer_rerun_refs"]
+    assert entry_v["expected_check_ref"] in reruns
+    assert "prerequisite_action:gen-docs" in reruns
+    assert "prerequisite_action:policy-gate" not in reruns
+    assert transitive_missing["pre_dispatch_summary"]["skippable_check_refs"] == []
+
+    # Bare declaration without measured sha256/materialization MUST NOT satisfy the native edge.
+    bare_decl = {
+        "producer_ref": {"kind": "check", "name": "vulture"},
+        "consumer_ref": {"kind": "check", "name": "tach"},
+        "output_ref": {
+            "kind": "file",
+            "path": "artifacts/vulture.json",
+            "sha256": vult_sha,
+        },
+        "verified": True,
+    }
+    bare_res = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=native_contract,
+        available_prerequisite_artifacts=[bare_decl],
+    )
+    assert (
+        entry_v["expected_check_ref"]
+        in bare_res["pre_dispatch_summary"]["producer_rerun_refs"]
+    )
+
+    # Providing verified proof with measured sha256 & materialization for vulture->tach alone
+    # stops transitive pull of both vulture and gen-docs!
+    vult_proof_ready = {
+        "producer_ref": {"kind": "check", "name": "vulture"},
+        "consumer_ref": {"kind": "check", "name": "tach"},
+        "output_ref": {
+            "kind": "file",
+            "path": "artifacts/vulture.json",
+            "sha256": vult_sha,
+        },
+        "verified": True,
+        "reason": None,
+        "sha256": vult_sha,
+        "materialized_files": ["artifacts/vulture.json"],
+        "materialized_file_digests": {"artifacts/vulture.json": vult_sha},
+        "materialized_objects": [{"kind": "file", "path": "artifacts/vulture.json"}],
+    }
+    transitive_satisfied = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=native_contract,
+        available_prerequisite_artifacts=[vult_proof_ready],
+    )
+    assert transitive_satisfied["pre_dispatch_summary"]["producer_rerun_refs"] == []
+    assert transitive_satisfied["pre_dispatch_summary"]["skippable_check_refs"] == [
+        entry_v["expected_check_ref"]
+    ]
+
+
+def test_f04_f05_r3_truncated_ruleset_and_branch_target_mismatch_fail_closed():
+    """F04/F05: truncated required_status_checks and unrelated-branch observations never permit skipping."""
+    from engineering_ci import required_assessment_protection as rap
+
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_vulture = check_contract.rule_ref("vulture", 1, digest="1" * 64)
+    entry_v = make_entry(
+        name="vulture",
+        check_id=vulture_def.check_id,
+        definition_version=vulture_def.definition_version,
+        rule_ref=copy.deepcopy(rule_vulture),
+    )
+    entry_t = make_entry()
+    projection = make_projection([entry_v, entry_t])
+    res_v = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="hist-v-f04",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(rule_vulture),
+        runner_ref="execution:host",
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    res_t = native(status="passed", source=STRONG_SOURCE)
+    proof_v = pre_proof_for(entry_v, source=STRONG_SOURCE)
+    proof_v["scope_id"] = projection["scope_id"]
+    proof_t = pre_proof_for(entry_t, source=STRONG_SOURCE)
+    proof_t["scope_id"] = projection["scope_id"]
+    cand_v = historical_candidate(entry_v, res_v, historical_scope_id="sha256:hist-v")
+    cand_t = historical_candidate(entry_t, res_t, historical_scope_id="sha256:hist-t")
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+
+    # F04: all three truncated required_status_checks rules yield incomplete -> zero skippable checks.
+    for truncated_rule in (
+        {"type": "required_status_checks"},
+        {"type": "required_status_checks", "parameters": {}},
+        {
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": None},
+        },
+    ):
+        obs = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=[truncated_rule],
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        res = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_v, proof_t],
+            historical_candidates=[cand_v, cand_t],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            ruleset_observation=obs,
+        )
+        assert res["pre_dispatch_summary"]["ruleset_observation_status"] == "incomplete"
+        assert res["pre_dispatch_summary"]["skippable_check_refs"] == []
+
+    # F05: empty complete observation for unrelated branch MUST NOT clear refs/heads/main checks.
+    unrelated_obs = rap.parse_ruleset_observation(
+        branch="unrelated",
+        branch_rules=[],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    mismatch_res = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        ruleset_observation=unrelated_obs,
+    )
+    pre_mm = mismatch_res["pre_dispatch_summary"]
+    assert pre_mm["ruleset_observation_status"] == "target_branch_mismatch"
+    assert pre_mm["ruleset_target_branch_matched"] is False
+    assert pre_mm["observed_branch"] == "unrelated"
+    assert pre_mm["skippable_check_refs"] == []
+    assert all(
+        "ruleset_observation_target_mismatch" in pre_mm["reasons_by_ref"][ref]
+        for ref in (entry_v["expected_check_ref"], entry_t["expected_check_ref"])
+    )
+
+    # Positive control: matching branch="main" with legal explicit empty required_status_checks skips both.
+    main_empty_obs = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": []},
+            }
+        ],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    ok_res = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        ruleset_observation=main_empty_obs,
+    )
+    assert ok_res["pre_dispatch_summary"]["ruleset_observation_status"] == "complete"
+    assert ok_res["pre_dispatch_summary"]["ruleset_target_branch_matched"] is True
+    assert len(ok_res["pre_dispatch_summary"]["skippable_check_refs"]) == 2
+
+
+def test_f04_round2_outer_missing_or_invalid_rule_type_fails_closed_in_r3():
+    """F04 Round 2: branch_rules=None, missing/null/non-string rule type fail closed in R3."""
+    from engineering_ci import required_assessment_protection as rap
+
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_vulture = check_contract.rule_ref("vulture", 1, digest="1" * 64)
+    entry_v = make_entry(
+        name="vulture",
+        check_id=vulture_def.check_id,
+        definition_version=vulture_def.definition_version,
+        rule_ref=copy.deepcopy(rule_vulture),
+    )
+    entry_t = make_entry()
+    projection = make_projection([entry_v, entry_t])
+    res_v = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="hist-v-f04r2",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(rule_vulture),
+        runner_ref="execution:host",
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    res_t = native(status="passed", source=STRONG_SOURCE)
+    proof_v = pre_proof_for(entry_v, source=STRONG_SOURCE)
+    proof_v["scope_id"] = projection["scope_id"]
+    proof_t = pre_proof_for(entry_t, source=STRONG_SOURCE)
+    proof_t["scope_id"] = projection["scope_id"]
+    cand_v = historical_candidate(entry_v, res_v, historical_scope_id="sha256:hist-v")
+    cand_t = historical_candidate(entry_t, res_t, historical_scope_id="sha256:hist-t")
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    valid_tach_params = {
+        "required_status_checks": [{"context": "tach", "integration_id": 15368}]
+    }
+
+    malformed_inputs = [
+        None,
+        [{}],
+        [{"parameters": valid_tach_params}],
+        [{"type": None, "parameters": valid_tach_params}],
+        [{"type": 123, "parameters": valid_tach_params}],
+        [
+            {"type": "required_status_checks", "parameters": valid_tach_params},
+            {"type": 123},
+        ],
+    ]
+    for bad_rules in malformed_inputs:
+        obs = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=bad_rules,
+            branch_rules_visibility="readable",
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert obs["completeness"]["authoritative_complete"] is False
+        res = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_v, proof_t],
+            historical_candidates=[cand_v, cand_t],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            ruleset_observation=obs,
+        )
+        assert res["pre_dispatch_summary"]["ruleset_observation_status"] == "incomplete"
+        assert res["pre_dispatch_summary"]["skippable_check_refs"] == []
+
+    # Positive controls: explicit empty list and legitimate other rule type allow skipping both.
+    for valid_rules in (
+        [],
+        [
+            {
+                "type": "pull_request",
+                "parameters": {"required_approving_review_count": 1},
+            }
+        ],
+    ):
+        obs = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=valid_rules,
+            branch_rules_visibility="readable",
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert obs["completeness"]["authoritative_complete"] is True
+        res = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_v, proof_t],
+            historical_candidates=[cand_v, cand_t],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            ruleset_observation=obs,
+        )
+        assert res["pre_dispatch_summary"]["ruleset_observation_status"] == "complete"
+        assert len(res["pre_dispatch_summary"]["skippable_check_refs"]) == 2
+
+
+def test_f09_r3_same_name_distinct_rule_instances_preserve_producer_in_both_orders():
+    """F09: two checks with same name and different rules never drop DATA producer due to Expected order."""
+    tach_def = check_contract.definition_for("tach")
+    rule_a = check_contract.rule_ref("tach", 1, digest="a" * 64)
+    rule_b = check_contract.rule_ref("tach", 1, digest="b" * 64)
+
+    entry_a = make_entry(name="tach", rule_ref=copy.deepcopy(rule_a))
+    entry_b = make_entry(name="tach", rule_ref=copy.deepcopy(rule_b))
+    assert entry_a["expected_check_ref"] != entry_b["expected_check_ref"]
+
+    # Only instance A has equivalent historical coverage; instance B must execute.
+    res_a = native(status="passed", source=STRONG_SOURCE, rule=copy.deepcopy(rule_a))
+    cand_a = historical_candidate(entry_a, res_a, historical_scope_id="sha256:hist-a")
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            }
+        ]
+    }
+    name_edge = {
+        "schema_version": 2,
+        "edges": [
+            {
+                "producer_ref": {"kind": "prerequisite_action", "name": "gen-docs"},
+                "consumer_ref": {"kind": "check", "name": "tach"},
+                "dependency_kind": "data",
+                "requires_pass": True,
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "output_ref": {
+                    "kind": "directory",
+                    "path": "docs",
+                    "sha256": "c" * 64,
+                },
+            }
+        ],
+    }
+
+    for ordered_entries in ([entry_a, entry_b], [entry_b, entry_a]):
+        projection = make_projection(ordered_entries)
+        proof_a = pre_proof_for(entry_a, source=STRONG_SOURCE)
+        proof_a["scope_id"] = projection["scope_id"]
+        proof_b = pre_proof_for(entry_b, source=STRONG_SOURCE)
+        proof_b["scope_id"] = projection["scope_id"]
+
+        # 1. Name-bound DATA edge preserves gen-docs in BOTH [A, B] and [B, A] orders.
+        by_name = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_a, proof_b],
+            historical_candidates=[cand_a],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            dependency_edges=name_edge,
+            available_prerequisite_artifacts=[],
+        )
+        pre_name = by_name["pre_dispatch_summary"]
+        assert pre_name["skippable_check_refs"] == [entry_a["expected_check_ref"]]
+        assert pre_name["execution_required_refs"] == [entry_b["expected_check_ref"]]
+        assert "prerequisite_action:gen-docs" in pre_name["producer_rerun_refs"]
+
+        # 2. Explicit instance-bound edge targeting B requires gen-docs in BOTH orders.
+        edge_b = copy.deepcopy(name_edge)
+        edge_b["edges"][0]["consumer_ref"] = {
+            "kind": "check",
+            "name": "tach",
+            "expected_check_ref": entry_b["expected_check_ref"],
+        }
+        by_b = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_a, proof_b],
+            historical_candidates=[cand_a],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            dependency_edges=edge_b,
+            available_prerequisite_artifacts=[],
+        )
+        assert (
+            "prerequisite_action:gen-docs"
+            in (by_b["pre_dispatch_summary"]["producer_rerun_refs"])
+        )
+
+        # 3. Explicit instance-bound edge targeting A (skippable) does NOT pull gen-docs.
+        edge_a = copy.deepcopy(name_edge)
+        edge_a["edges"][0]["consumer_ref"] = {
+            "kind": "check",
+            "name": "tach",
+            "expected_check_ref": entry_a["expected_check_ref"],
+        }
+        by_a = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_a, proof_b],
+            historical_candidates=[cand_a],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            dependency_edges=edge_a,
+            available_prerequisite_artifacts=[],
+        )
+        assert by_a["pre_dispatch_summary"]["producer_rerun_refs"] == []
+
+
+def test_f11_grouped_candidate_with_mixed_equivalence_still_surfaces_verified_fail():
+    """F11: a grouped candidate mixing PASS+FAIL or non-equivalent+FAIL still surfaces verified equivalent FAIL."""
+    projection, proof, cand_pass, current_entry, historical_entry, res_pass = (
+        setup_equivalent(historical_status="passed")
+    )
+    res_fail = native(status="failed", source=STRONG_SOURCE)
+    res_other = native(status="passed", source=OTHER_SOURCE)
+    key = f"{projection['scope_id']}/{current_entry['expected_check_ref']}"
+
+    # 1. Grouped PASS + FAIL in one candidate blocks in both result orders.
+    for grouped_results in ([res_pass, res_fail], [res_fail, res_pass]):
+        grouped_cand = historical_candidate(
+            historical_entry,
+            grouped_results,
+            historical_scope_id="sha256:historical-grouped",
+        )
+        blocked = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof],
+            historical_candidates=[grouped_cand],
+            reuse_policy=reuse_policy(),
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+        )
+        assert blocked["accepted_coverage_by_instance"][key]["admitted"] is False
+        assert len(blocked["authenticated_failures_by_instance"][key]) == 1
+        assert blocked["summary"]["skippable"] == 0
+
+    # 2. Mixed-equivalence candidate (non-equivalent PASS + equivalent FAIL) alongside clean PASS sibling
+    #    still surfaces the verified equivalent FAIL and blocks admission.
+    mixed_cand = historical_candidate(
+        historical_entry,
+        [res_other, res_fail],
+        historical_scope_id="sha256:historical-mixed-eq",
+    )
+    mixed_blocked = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof],
+        historical_candidates=[cand_pass, mixed_cand],
+        reuse_policy=reuse_policy(),
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+    )
+    assert mixed_blocked["accepted_coverage_by_instance"][key]["admitted"] is False
+    assert len(mixed_blocked["authenticated_failures_by_instance"][key]) == 1
+    assert mixed_blocked["summary"]["skippable"] == 0

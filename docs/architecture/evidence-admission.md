@@ -89,7 +89,10 @@ Admission 输入/输出形状，但没有可认证的生产 issuer、受控传�
   作用域一致性，且拦截兄弟 Expected `rejected`、`not_applicable` 或
   `resolution_status!=verified` 结果。
 - R1 生产、独立读者和 T1 接纳共用 `routing_instance_observation_problem` 核对适用的
-  路由约束。T1 补取前置材料时也要执行这项检查。若 R1 已记录同一 Result 在该
+  路由约束。T1 补取前置材料时也要执行这项检查。若某已选前置精确归属于另一
+  `matched` 条目的 `(job_ref, run_ref, attempt_ref)` 选中原件，则已在其他 Job 匹配
+  的兄弟条目在该 Attempt 上未使用的候选路由不再误拒该前置，但材料替换以及同
+  Attempt 共同归属冲突仍 fail-closed 拒绝。若 R1 已记录同一 Result 在该
   Job、Run、Attempt 下的观察，候选的 `report_ref` 和 `job_receipt_ref` 都必须
   与该观察一致。其他 Job 提供的同一 Result 和未声明路由的外部前置仍独立验权。
 - 多候选 Receipt 先全量认证并按当前消费作用域
@@ -118,8 +121,11 @@ Policy 是 caller 提供的显式 allowlist；`authority` 是单独输入的 pro
   `required_gate=not_evaluated`；Admission 不重写它。
 - Admission 只输出当前 Expected 实例的可复核覆盖/未满足，供 #61 后续消费。
 - 不创建第二套 Receipt、Result、Expected、Gate、Scanner 或证据账本。
-- 本地→Actions 受控交接见 [本地 → Actions 交接](local-actions-handoff.md)
-  （`verify_local_handoff()`）；verified materials 可供后续 T1-a 评估，本模块不调用
-  Admission。
+- Mixed Gate v2 覆盖投影由 `admission.project_coverage()` 与
+  `admission.project_mixed_gate_admission()`（`schema_version=2`，仅限 Actions 本次
+  T1-a 与 Actions 历史 T2，拒绝本地 T1-b 交接包）提供，为每个独立来源分别经
+  `source_authority` 认证并保留逐实例 `source_admission_ref` 与
+  `source_receipt_ref`；单来源 v1 `project_t1_t2_gate_admission()` 保持原字节兼容。
 - 跨 Run / PR→main 执行前复用见 [历史复用接纳](historical-reuse.md)
-  （`admit_historical_reuse()`）；T1-a 的同次接纳不升级为 T2 输入等价。
+  （`admit_historical_reuse()`）；T1-a 的同次接纳不升级为 T2 输入等价。Local → Actions
+  T1-b 交接已停止生产接线（见 [本地 → Actions 交接](local-actions-handoff.md)）。

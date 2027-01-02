@@ -1,10 +1,11 @@
-# 本地 → Actions 交接（T1-b 合同切片）
+# 本地 → Actions 交接（T1-b 合同切片 · 已停用生产接线）
 
-Status: **contract and negative-path first slice; not T1-b production acceptance.**
-本模块实现 [#63](https://github.com/dymzz/engineering-ci/issues/63) T1-b 的本地
-Hook/CLI 原生证据 → Actions/ECI 受控交接输入/输出形状。它要求独立的 issuer、
-执行边界与生产者授权证明，但夹具 verifier **不是**生产信任根，因此本切片不能
-宣称真实获授权本地→Actions 端到端交接已完成。
+Status: **unwired contract utility only; Local → Actions (T1-b) production handoff stopped per [#187](https://github.com/dymzz/engineering-ci/issues/187) (2027-01-02).**
+本地 Hook、CLI 与 Verify 与 GitHub Actions 独立执行：本地结果仅在本地使用，
+Actions 自行执行适用检查或按 T2 复用 Actions 自身历史证据，不再接收本地报告或
+回执抵扣 CI 义务。本模块保留的构造与校验函数不接入 R3/R4 生产流程，其测试仅
+覆盖既有接口行为；原 T1-b 本地上传、专用接收端、撤销演练与本地 PASS 免跑
+Actions 的端到端验收已取消。
 
 ## 职责
 

@@ -35,9 +35,24 @@ Result、不判定 #61 Required/Release，也不完成 T1-b 本地→Actions 交
 
 - **OriginAccepted**：`historical_origin_authority(context) is True`。候选上的自报
   PASS/admitted 字段已移除；没有 verifier 或 verifier 拒绝 → Remaining Work。
-- **InputEquivalent**：对每个历史 Result 调用既有
-  `execution.compare_pre_execution_to_historical_result()`；任一不等价则拒绝。
-  比较器保持 `trusted=false`；等价本身不等于 T2 trust。
+- **InputEquivalent**：对每个历史 Result 调用独立模块
+  `admission_equivalence.compare_pre_execution_to_historical_result()`（不导入
+  Host `execution` 调度器）并由
+  `admission_equivalence.project_equivalence_basis()` 按显式逐维状态
+  （`equal`/`different`/`unexamined`/`not_required`）汇总，绝不因缺错配原因而
+  将未检查维度推为相等。比较器保持 `trusted=false`；等价本身不等于 T2 trust。
+- **Conflict & Adjudication**：`admission.resolve_historical_coverage()` 保留所有
+  `candidate_evaluations`，将已认证且输入等价的历史 Native FAIL 保留在
+  `authenticated_failures_by_instance` 中，并阻止其他 PASS 候选静默覆盖该失败；
+  仅当通过 `authority.records.resolve_adjudication()` 在显式 `as_of` 时点核验到
+  无冲突、未过期、未撤销且来源匹配的受权裁决时才可解除阻断。
+- **Pre-Dispatch Consumption (#189 只读前置与 DATA 闭包)**：`admit_historical_reuse()`
+  可选消费 `required_assessment.build_obligation_associations()` 与
+  `required_assessment_protection.parse_ruleset_observation()` 的只读事实，并在
+  `pre_dispatch_summary` 中输出 `execution_required_refs`、`skippable_check_refs`、
+  `native_context_rerun_refs` 与 `producer_rerun_refs`；规则集观测不完整/畸形、
+  原生 Required Context 需当前执行，或待执行消费者依赖缺失的 DATA 前置制品时，
+  均不得静默跳过对应检查或必要生产者。
 - **ResultEligible**：用不可变当前 Expected + 已鉴权 P0 闭包，经共用
   `reconciliation.derive_strict_expected()` 派生临时严格 Expected（与 #66-C
   Resolution 同一核心；#66-C 仍强制其 evidence refs，T2 不伪造 Receipt），再交给
@@ -75,9 +90,9 @@ Result、不判定 #61 Required/Release，也不完成 T1-b 本地→Actions 交
 
 - 三个 authority verifier 是集成边界；JSON 自报或仅 allowlist 不能产生生产覆盖。
 - 单元/夹具中的 verifier、实现摘要和 policy **不是**生产信任根。
-- 真实 T2 验收仍需要：可认证历史证据获取、真实 PR→main 免重跑路径，以及与
-  #61 的逐实例交接。T1-b 本地→Actions 见
-  [本地 → Actions 交接](local-actions-handoff.md)，仍是独立交付。
+- 真实 T2 验收限于 Actions 自身跨 Run 历史复用与 Mixed Gate v2 组合；
+  Local → Actions（T1-b）生产交接已按 [#187](https://github.com/dymzz/engineering-ci/issues/187)
+  停止，不作为 T2 或 R4 前置。
 
 ## 与相邻组件的关系
 

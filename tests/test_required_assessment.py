@@ -3906,3 +3906,292 @@ def test_df02_t2_historical_result_binding_and_no_current_receipt():
             admission_current_authorization=_df02_current_authorization(),
             admission_source_authority=lambda _facts: True,
         )
+
+
+def test_build_obligation_associations_and_bidirectional_assessment_validation():
+    """#189 early read-only build_obligation_associations + bidirectional validate_assessment."""
+    profile = make_profile(
+        declared_checks=["tach", "vulture"],
+        obligations=[
+            {"obligation_ref": "o/tach", "check_names": ["tach"]},
+            {"obligation_ref": "o/vulture", "check_names": ["vulture"]},
+        ],
+    )
+    e_tach = make_entry("tach", required_by=("o/tach",))
+    e_vult = make_entry(
+        "vulture",
+        required_by=("o/vulture",),
+        rule_ref=check_contract.rule_ref("vulture", 1, digest="c" * 64),
+    )
+    expected = make_projection(profile, [e_tach, e_vult])
+    ob_t = check_obligation("o/tach", [e_tach["expected_check_ref"]])
+    ob_v = check_obligation("o/vulture", [e_vult["expected_check_ref"]])
+    universe = make_universe(profile, expected, [ob_t, ob_v])
+
+    assoc = required_assessment.build_obligation_associations(
+        universe, expected, evaluated_at=EVALUATED_AT
+    )
+    assert assoc["scope_id"] == expected["scope_id"]
+    assert assoc["expected_set_ref"] == expected["expected_set_ref"]
+    assert assoc["cross_check_reasons"] == []
+    assert set(assoc["due_check_refs"]) == {
+        e_tach["expected_check_ref"],
+        e_vult["expected_check_ref"],
+    }
+    assert set(assoc["due_check_names"]) == {"tach", "vulture"}
+    for inst_ref, check_refs in assoc["obligation_to_checks"].items():
+        for cref in check_refs:
+            assert inst_ref in assoc["check_to_obligations"][cref]
+
+    # Bidirectional check in validate_assessment rejects asymmetric relation tampering.
+    adm = make_admission(
+        expected,
+        coverage_entries=[
+            (
+                e_tach,
+                historical_coverage(expected, e_tach, result_id="sha256:" + "1" * 64),
+            ),
+            (
+                e_vult,
+                historical_coverage(
+                    expected,
+                    e_vult,
+                    result_id="sha256:" + "2" * 64,
+                    rule_ref=e_vult["rule_ref"],
+                ),
+            ),
+        ],
+    )
+    assessed = assess(universe, expected, admission=adm)
+    assert assessed["status"] == "passed"
+    required_assessment.validate_assessment(assessed)
+
+    tampered = copy.deepcopy(assessed)
+    tampered["check_instances"][0]["obligation_instance_refs"] = []
+    tampered["assessment_ref"] = required_assessment._digest(
+        {k: v for k, v in tampered.items() if k != "assessment_ref"}
+    )
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(tampered)
+
+
+def test_cross_check_universe_rejects_source_digest_impersonating_candidate_digest():
+    """Typed subject-domain check: source_digest value cannot satisfy candidate_digest."""
+    profile = make_profile(
+        obligations=[{"obligation_ref": "o/sbom", "kind": "non_check"}],
+        declared_checks=[],
+    )
+    projection = make_projection(profile, [], non_check=[non_check_expected()])
+    shared_digest = "sha256:" + "d" * 64
+    obligation = non_check_obligation("o/sbom", candidate_digest=shared_digest)
+    universe = make_universe(
+        profile,
+        projection,
+        [obligation],
+        candidate={"commit": "2" * 40, "source_digest": shared_digest},
+    )
+    assessment = assess(universe, projection, admission=make_admission(projection))
+    assert assessment["status"] == "blocked"
+    assert (
+        "obligation_candidate_out_of_scope"
+        in assessment["verification"]["obligations_universe"]["reasons"]
+    )
+
+
+def test_adjudication_conflict_blocks_required_assessment():
+    """Conflicting active adjudications cannot resolve an authenticated failure in R1."""
+    profile = make_profile()
+    entry = make_entry("tach")
+    expected = make_projection(profile, [entry])
+    universe = make_universe(
+        profile, expected, [check_obligation("o/tach", [entry["expected_check_ref"]])]
+    )
+    fail_id = "sha256:" + "9" * 64
+    rec, pass_id = make_receipt(expected, entry)
+    adm = make_admission(
+        expected,
+        coverage_entries=[(entry, coverage(expected, entry, result_id=pass_id))],
+        failures={
+            instance_key(expected, entry): [
+                {
+                    "result_id": fail_id,
+                    "failure_kind": "native_failure",
+                    "native_status": "failed",
+                    "origin_trace": {
+                        "run_ref": RUN_REF,
+                        "attempt_ref": "attempt/0",
+                        "runner_ref": RUNNER_REF,
+                        "result_origin": "host",
+                    },
+                    "applicable_to": {
+                        "target_ref": "refs/heads/main",
+                        "phase": "pre_publish",
+                        "action": "publish",
+                        "candidate_digest": None,
+                        "rule_ref": RULE_TACH,
+                        "profile_sha256": expected["effective_profile"][
+                            "profile_sha256"
+                        ],
+                    },
+                    "reason": "authenticated_native_failure",
+                }
+            ]
+        },
+        adjudications=[
+            {
+                "scope_id": expected["scope_id"],
+                "expected_check_ref": entry["expected_check_ref"],
+                "disposition": "failure_superseded",
+                "authority_ref": {"name": "qa-a", "version": "1", "sha256": "a" * 64},
+                "policy_ref": {"name": "pol-a", "version": "1", "sha256": "b" * 64},
+                "decided_at": "2026-11-16T00:30:00Z",
+                "valid_until": "2026-11-16T02:00:00Z",
+                "revoked_at": None,
+                "applies_to_result_ids": [fail_id],
+                "reason": "supersede",
+            },
+            {
+                "scope_id": expected["scope_id"],
+                "expected_check_ref": entry["expected_check_ref"],
+                "disposition": "conflict_resolved",
+                "authority_ref": {"name": "sec-b", "version": "1", "sha256": "c" * 64},
+                "policy_ref": {"name": "pol-b", "version": "1", "sha256": "d" * 64},
+                "decided_at": "2026-11-16T00:30:00Z",
+                "valid_until": "2026-11-16T02:00:00Z",
+                "revoked_at": None,
+                "applies_to_result_ids": [fail_id],
+                "reason": "other",
+            },
+        ],
+    )
+    assessed = assess(universe, expected, admission=adm, receipt=rec)
+    assert assessed["status"] == "blocked"
+    row = check_row(assessed, entry)
+    assert row["status"] == "unverified"
+    assert "adjudication_conflict" in row["reasons"]
+    assert "authenticated_conflict_unresolved" in row["reasons"]
+
+
+def test_f07_validate_assessment_enforces_bidirectional_relation_set_equality():
+    """F07: validate_assessment checks exact set equality across obligation->check and check->obligation."""
+    vult_rule = check_contract.rule_ref("vulture", 1, digest="d" * 64)
+    profile = make_profile(
+        declared_checks=["tach", "vulture"],
+        obligations=[
+            {"obligation_ref": "o/tach", "check_names": ["tach"]},
+            {"obligation_ref": "o/vulture", "check_names": ["vulture"]},
+        ],
+    )
+    e_tach = make_entry("tach", required_by=("o/tach",), rule_ref=RULE_TACH)
+    e_vult = make_entry("vulture", required_by=("o/vulture",), rule_ref=vult_rule)
+    expected = make_projection(profile, [e_tach, e_vult])
+    universe = make_universe(
+        profile,
+        expected,
+        [
+            check_obligation("o/tach", [e_tach["expected_check_ref"]]),
+            check_obligation("o/vulture", [e_vult["expected_check_ref"]]),
+        ],
+    )
+    adm = make_admission(
+        expected,
+        coverage_entries=[
+            (
+                e_tach,
+                historical_coverage(expected, e_tach, result_id="sha256:" + "1" * 64),
+            ),
+            (
+                e_vult,
+                historical_coverage(
+                    expected,
+                    e_vult,
+                    result_id="sha256:" + "2" * 64,
+                    rule_ref=vult_rule,
+                ),
+            ),
+        ],
+    )
+    assessed = assess(universe, expected, admission=adm)
+    assert assessed["status"] == "passed"
+    required_assessment.validate_assessment(assessed)
+
+    def rehash(doc):
+        doc["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in doc.items() if k != "assessment_ref"}
+        )
+        return doc
+
+    # 1. Deleting obligation-side check_instances is rejected.
+    t1 = copy.deepcopy(assessed)
+    t1["obligations"][0]["check_instances"] = []
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(rehash(t1))
+
+    # 2. Deleting check-side obligation_instance_refs is rejected.
+    t2 = copy.deepcopy(assessed)
+    t2["check_instances"][0]["obligation_instance_refs"] = []
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(rehash(t2))
+
+    # 3. Adding an extra reverse obligation_instance_ref on a check row is rejected.
+    t3 = copy.deepcopy(assessed)
+    other_ob_ref = t3["obligations"][1]["instance_ref"]
+    t3["check_instances"][0]["obligation_instance_refs"].append(other_ob_ref)
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(rehash(t3))
+
+
+def test_f08_validate_assessment_rejects_non_int_schema_versions():
+    """F08: bool and float schema_version values are rejected across assessment and universe."""
+    profile = make_profile()
+    entry = make_entry("tach")
+    expected = make_projection(profile, [entry])
+    universe = make_universe(
+        profile, expected, [check_obligation("o/tach", [entry["expected_check_ref"]])]
+    )
+    adm = make_admission(
+        expected,
+        coverage_entries=[
+            (
+                entry,
+                historical_coverage(expected, entry, result_id="sha256:" + "1" * 64),
+            )
+        ],
+    )
+    assessed = assess(universe, expected, admission=adm)
+    required_assessment.validate_assessment(assessed)
+
+    for bad_ver in (True, 1.0):
+        tampered = copy.deepcopy(assessed)
+        tampered["schema_version"] = bad_ver
+        tampered["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in tampered.items() if k != "assessment_ref"}
+        )
+        with pytest.raises(
+            required_assessment.RequiredAssessmentError,
+            match="assessment_schema_unsupported",
+        ):
+            required_assessment.validate_assessment(tampered)
+
+        bad_uni = copy.deepcopy(universe)
+        bad_uni["schema_version"] = bad_ver
+        bad_uni["universe_ref"] = required_assessment._digest(
+            {k: v for k, v in bad_uni.items() if k != "universe_ref"}
+        )
+        with pytest.raises(
+            required_assessment.RequiredAssessmentError,
+            match="universe_schema_unsupported",
+        ):
+            required_assessment._validate_universe(bad_uni)

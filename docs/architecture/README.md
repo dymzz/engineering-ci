@@ -14,10 +14,10 @@ This directory defines component responsibilities, interface contracts, executio
 - [Change impact selection](selection.md) — Git objects, Tach closure, Selection Plan, and native unittest execution handoff.
 - [Expected Checks](expected-checks.md) — Scheduler-independent Plan Expected projection, completeness state, and #66-C boundary.
 - [Expected → Result reconciliation](reconciliation.md) — #66-C independent Binding/Reconciliation Receipt, Job routing, and native Result reconciliation.
-- [Evidence admission](evidence-admission.md) — #63 T1-a per-instance origin/native facts and Accepted Coverage contract slice.
-- [Local → Actions handoff](local-actions-handoff.md) — #63 T1-b controlled handoff of native evidence from local Hook/CLI execution.
-- [Historical reuse admission](historical-reuse.md) — #63 T2 pre-execution semantic-equivalence reuse across Runs and PR→main.
-- [Required Assessment](required-assessment.md) — #61 R1 complete stage-specific Required decision, four independent fact classes, #63 admission, and non-Check evidence consumption.
+- [Evidence admission](evidence-admission.md) — #63 T1-a per-instance origin/native facts, Accepted Coverage, and Mixed Gate v2 projection (`project_coverage`, `project_mixed_gate_admission`).
+- [Local → Actions handoff](local-actions-handoff.md) — #63 T1-b unwired contract utility (Local → Actions production handoff stopped per #187; local and Actions execute independently).
+- [Historical reuse admission](historical-reuse.md) — #63 T2 Actions-only pre-execution equivalence (`admission_equivalence`), historical coverage resolution, adjudication conflict handling, and pre-dispatch DATA/ruleset consumption.
+- [Required Assessment](required-assessment.md) — #61 R1 complete stage-specific Required decision, four independent fact classes, Mixed Gate v2 verification (`verify_mixed_gate_projection`, `build_obligation_associations`), and non-Check evidence consumption.
 - [Required Assessment Check](required-assessment-check.md) — #61 R2 Assessment → stable GitHub Check Run publication contract.
 - [Required Assessment Publish](required-assessment-publish.md) — #61 G2 trusted Actions/Workflow `publish_authority` contract.
 - [Required Assessment Protection](required-assessment-protection.md) — #61 G3/R3 read-only Ruleset/Branch Protection observation contract.
