@@ -867,22 +867,33 @@ def compose_current_gate_inputs(
         receipts_list.append(dict(item))
 
     parsed_ruleset: dict[str, Any] | None = None
+    target_ref = authorization["target_ref"]
+    expected_branch = (
+        target_ref.removeprefix("refs/heads/")
+        if target_ref.startswith("refs/heads/")
+        else None
+    )
     if ruleset_observation is not None:
         if (
             not isinstance(ruleset_observation, Mapping)
             or ruleset_observation.get("kind") != "github-ruleset-observation"
         ):
             raise DispatchError("ruleset_observation_invalid")
+        observed_branch = ruleset_observation.get("branch")
+        if (
+            expected_branch is None
+            or not expected_branch.strip()
+            or not isinstance(observed_branch, str)
+            or not observed_branch.strip()
+            or observed_branch != expected_branch
+        ):
+            raise DispatchError("ruleset_observation_target_mismatch")
         parsed_ruleset = dict(ruleset_observation)
     elif raw_branch_rules is not None or raw_classic_protection is not None:
-        target_ref = authorization["target_ref"]
-        branch_name = (
-            target_ref.removeprefix("refs/heads/")
-            if target_ref.startswith("refs/heads/")
-            else target_ref
-        )
+        if expected_branch is None or not expected_branch.strip():
+            raise DispatchError("ruleset_observation_target_mismatch")
         parsed_ruleset = required_assessment_protection.parse_ruleset_observation(
-            branch=branch_name,
+            branch=expected_branch,
             branch_rules=raw_branch_rules if raw_branch_rules is not None else [],
             branch_rules_visibility=(
                 "readable" if raw_branch_rules is not None else "absent"
@@ -924,6 +935,7 @@ def compose_current_gate_inputs(
                 source_authority=source_authority,
                 receipts=receipts_list,
                 adjudications=list(adjudications),
+                assessed_at=assessed_at.isoformat(),
                 contract_sample=contract_sample,
                 ref_scope_id=ref_scope_id,
             )

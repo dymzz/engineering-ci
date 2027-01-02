@@ -43,6 +43,7 @@ import re
 
 from . import admission_equivalence, check_contract, reconciliation, source_inventory
 from .authority import records as authority_records
+from .dependency import contract as dependency_contract
 from .evidence import report as evidence_report
 from .identity import wire
 
@@ -3489,6 +3490,7 @@ def resolve_historical_coverage(
             "candidate_evaluations": [],
             "authenticated_failures": [],
             "superseded_failures": [],
+            "applied_adjudications": [],
             "adjudication_resolutions": [],
         }
 
@@ -3530,6 +3532,8 @@ def resolve_historical_coverage(
 
     unresolved_failures = []
     superseded_failures = []
+    applied_adjudications = []
+    seen_applied_adj_digests = set()
     adjudication_resolutions = []
     equivalent_fail_candidates = []
     adjudication_conflict = False
@@ -3573,24 +3577,44 @@ def resolve_historical_coverage(
                             expected_check_ref=expected_ref,
                             failure_origin=failure_rec["origin_trace"],
                             authority_verifier=adjudication_authority,
+                            require_authority_verifier=True,
+                            require_scope_binding=True,
+                            require_evidence_refs=True,
+                            require_origin_binding=True,
                         )
                     except authority_records.AuthorityError as error:
                         raise AdmissionError(error.code) from None
+                    applied_adj = resolution.adjudication
                     adjudication_resolutions.append(
                         {
                             "result_id": failed_rid,
                             "status": resolution.status,
                             "reason": resolution.reason,
                             "disposition": (
-                                resolution.adjudication.get("disposition")
-                                if resolution.adjudication is not None
+                                applied_adj.get("disposition")
+                                if applied_adj is not None
+                                else None
+                            ),
+                            "valid_until": (
+                                applied_adj.get("valid_until")
+                                if applied_adj is not None
+                                else None
+                            ),
+                            "revoked_at": (
+                                applied_adj.get("revoked_at")
+                                if applied_adj is not None
                                 else None
                             ),
                             "conflicting_count": len(resolution.conflicting),
                         }
                     )
-                    if resolution.status == "resolved":
+                    if resolution.status == "resolved" and applied_adj is not None:
                         superseded_failures.append(failure_rec)
+                        adj_copy = copy.deepcopy(applied_adj)
+                        adj_digest = _digest(adj_copy)
+                        if adj_digest not in seen_applied_adj_digests:
+                            seen_applied_adj_digests.add(adj_digest)
+                            applied_adjudications.append(adj_copy)
                     elif resolution.status == "conflict":
                         adjudication_conflict = True
                         conflict_rec = dict(failure_rec)
@@ -3642,6 +3666,7 @@ def resolve_historical_coverage(
             "candidate_evaluations": candidate_evaluations,
             "authenticated_failures": unresolved_failures,
             "superseded_failures": superseded_failures,
+            "applied_adjudications": applied_adjudications,
             "adjudication_resolutions": adjudication_resolutions,
         }
 
@@ -3672,6 +3697,7 @@ def resolve_historical_coverage(
             "candidate_evaluations": candidate_evaluations,
             "authenticated_failures": [],
             "superseded_failures": superseded_failures,
+            "applied_adjudications": applied_adjudications,
             "adjudication_resolutions": adjudication_resolutions,
         }
 
@@ -3709,6 +3735,7 @@ def resolve_historical_coverage(
         "candidate_evaluations": candidate_evaluations,
         "authenticated_failures": [],
         "superseded_failures": superseded_failures,
+        "applied_adjudications": applied_adjudications,
         "adjudication_resolutions": adjudication_resolutions,
     }
 
@@ -3747,10 +3774,21 @@ def _validate_obligation_associations_for_reuse(
     }
 
 
-def _validate_ruleset_observation_for_reuse(observation):
+def _expected_branch_for_target_ref(target_ref):
+    if isinstance(target_ref, str) and target_ref.startswith("refs/heads/"):
+        branch = target_ref.removeprefix("refs/heads/")
+        if branch:
+            return branch
+    return None
+
+
+def _validate_ruleset_observation_for_reuse(observation, *, target_ref):
     if not isinstance(observation, dict) or (
         observation.get("kind") != "github-ruleset-observation"
     ):
+        raise AdmissionError("ruleset_observation_invalid")
+    observed_branch = observation.get("branch")
+    if not isinstance(observed_branch, str) or not observed_branch.strip():
         raise AdmissionError("ruleset_observation_invalid")
     completeness = observation.get("completeness")
     visibility = observation.get("visibility")
@@ -3766,14 +3804,26 @@ def _validate_ruleset_observation_for_reuse(observation):
         or not isinstance(unparsed_paths, (list, tuple))
     ):
         raise AdmissionError("ruleset_observation_invalid")
-    complete = (
+    expected_branch = _expected_branch_for_target_ref(target_ref)
+    branch_matches = expected_branch is not None and observed_branch == expected_branch
+    authoritative_complete = (
         completeness.get("authoritative_complete") is True
         and not invalid_items
         and not unparsed_paths
     )
+    complete = branch_matches and authoritative_complete
+    if not branch_matches:
+        status = "target_branch_mismatch"
+    elif not authoritative_complete:
+        status = "incomplete"
+    else:
+        status = "complete"
     return {
         "complete": complete,
-        "status": "complete" if complete else "incomplete",
+        "branch_matches": branch_matches,
+        "observed_branch": observed_branch,
+        "expected_branch": expected_branch,
+        "status": status,
         "completeness": copy.deepcopy(completeness),
         "visibility": copy.deepcopy(visibility),
         "native_required_contexts": tuple(native_contexts),
@@ -3782,18 +3832,148 @@ def _validate_ruleset_observation_for_reuse(observation):
     }
 
 
-def _extract_edge_check_ref(endpoint, ref_by_name, valid_refs):
+def _extract_edge_node_id(endpoint, ref_by_name, valid_refs):
+    """Map a native or synthetic dependency endpoint to a canonical node ID.
+
+    Returns ``(node_id, is_check_ref)`` where ``node_id`` is an
+    ``expected_check_ref`` for checks in the current Expected scope, or a
+    canonical typed node string (e.g. ``prerequisite_action:<name>``) for
+    native non-check producers/consumers.
+    """
     if isinstance(endpoint, str):
         if endpoint in valid_refs:
-            return endpoint
-        return ref_by_name.get(endpoint)
+            return endpoint, True
+        if endpoint in ref_by_name:
+            return ref_by_name[endpoint], True
+        if endpoint.startswith("prerequisite_action:") and len(endpoint) > len(
+            "prerequisite_action:"
+        ):
+            return endpoint, False
+        return None, False
     if isinstance(endpoint, dict):
         if endpoint.get("expected_check_ref") in valid_refs:
-            return endpoint["expected_check_ref"]
+            return endpoint["expected_check_ref"], True
+        kind = endpoint.get("kind")
         name = endpoint.get("name")
+        if kind == "prerequisite_action":
+            if isinstance(name, str) and name.strip():
+                return f"prerequisite_action:{name}", False
+            return None, False
+        if kind == "tests":
+            return "tests", False
+        if kind == "execution_report":
+            return None, False
         if isinstance(name, str) and name in ref_by_name:
-            return ref_by_name[name]
-    return None
+            return ref_by_name[name], True
+        if isinstance(kind, str) and kind and isinstance(name, str) and name:
+            return f"{kind}:{name}", False
+    return None, False
+
+
+def _artifact_record_verified(item):
+    """Fail closed if an artifact proof explicitly marks unverified or failed."""
+    if not isinstance(item, dict):
+        return True
+    if "verified" in item and item["verified"] is not True:
+        return False
+    status = item.get("status")
+    return status is None or status in {"verified", "passed", "ready", "ok"}
+
+
+def _artifact_matches_data_edge(edge_spec, available_items):
+    """Return True only when an available artifact genuinely proves the DATA edge."""
+    if edge_spec.get("resolution") == "unresolved":
+        return False
+    if not available_items:
+        return False
+    output_ref = edge_spec.get("output_ref")
+    expected_producer_ref = edge_spec.get("producer_ref")
+    expected_consumer_ref = edge_spec.get("consumer_ref")
+    expected_sha = edge_spec.get("sha256")
+    expected_artifact_id = edge_spec.get("artifact_id")
+    expected_artifact_ref = edge_spec.get("artifact_ref")
+
+    for item in available_items:
+        if isinstance(item, str):
+            # Bare string tokens are only allowed for legacy synthetic edges
+            # that declare solely an artifact_id (never output_ref or sha256).
+            if (
+                output_ref is None
+                and expected_sha is None
+                and expected_artifact_ref is None
+                and expected_artifact_id is not None
+                and item == expected_artifact_id
+            ):
+                return True
+            continue
+        if not isinstance(item, dict) or not _artifact_record_verified(item):
+            continue
+        if (
+            isinstance(expected_producer_ref, dict)
+            and isinstance(item.get("producer_ref"), dict)
+            and item["producer_ref"] != expected_producer_ref
+        ):
+            continue
+        if (
+            isinstance(expected_consumer_ref, dict)
+            and isinstance(item.get("consumer_ref"), dict)
+            and item["consumer_ref"] != expected_consumer_ref
+        ):
+            continue
+        if isinstance(output_ref, dict):
+            # Native output_ref requires explicit verified=True materialization proof.
+            if item.get("verified") is not True:
+                continue
+            raw_item_out = item.get("output_ref")
+            item_out = raw_item_out if isinstance(raw_item_out, dict) else item
+            req_kind = output_ref.get("kind")
+            req_path = output_ref.get("path")
+            req_sha = output_ref.get("sha256")
+            if req_kind is not None and item_out.get("kind") != req_kind:
+                continue
+            if req_path is not None and item_out.get("path") != req_path:
+                continue
+            # Prefer actual materialized top-level sha256 (from evaluate_edge);
+            # never let a copied output_ref.sha256 mask a drifted or missing actual sha256.
+            if "sha256" in item:
+                actual_sha = item["sha256"]
+                if (
+                    item_out is not item
+                    and item_out.get("sha256") is not None
+                    and actual_sha != item_out.get("sha256")
+                ):
+                    continue
+            else:
+                actual_sha = item_out.get("sha256")
+            if req_sha is not None:
+                if actual_sha != req_sha:
+                    continue
+            elif not isinstance(actual_sha, str) or not actual_sha:
+                continue
+            return True
+
+        # Synthetic / P0 generated_input edge: ALL declared fields must match.
+        matched = True
+        if expected_artifact_id is not None and (
+            item.get("artifact_id") != expected_artifact_id
+        ):
+            matched = False
+        if expected_artifact_ref is not None and (
+            item.get("artifact_ref") != expected_artifact_ref
+        ):
+            matched = False
+        if expected_sha is not None and item.get("sha256") != expected_sha:
+            matched = False
+        if edge_spec.get("path") is not None and item.get("path") != edge_spec["path"]:
+            matched = False
+        if matched and (
+            expected_artifact_id is not None
+            or expected_artifact_ref is not None
+            or expected_sha is not None
+            or edge_spec.get("path") is not None
+        ):
+            return True
+    return False
 
 
 def _compute_pre_dispatch_summary(
@@ -3824,11 +4004,11 @@ def _compute_pre_dispatch_summary(
     native_context_rerun_refs = []
     producer_rerun_refs = []
 
-    def require_exec(ref, reason):
-        must_execute.add(ref)
-        reasons_by_ref.setdefault(ref, [])
-        if reason not in reasons_by_ref[ref]:
-            reasons_by_ref[ref].append(reason)
+    def require_exec(node_id, reason):
+        must_execute.add(node_id)
+        reasons_by_ref.setdefault(node_id, [])
+        if reason not in reasons_by_ref[node_id]:
+            reasons_by_ref[node_id].append(reason)
 
     for ref in applicable_refs:
         entry = entry_by_ref[ref]
@@ -3852,10 +4032,17 @@ def _compute_pre_dispatch_summary(
 
     native_contexts = ()
     ruleset_status = "not_supplied"
+    observed_branch = None
+    ruleset_branch_matched = None
     if ruleset_info is not None:
         ruleset_status = ruleset_info["status"]
         native_contexts = ruleset_info["native_required_contexts"]
-        if not ruleset_info["complete"]:
+        observed_branch = ruleset_info["observed_branch"]
+        ruleset_branch_matched = ruleset_info["branch_matches"]
+        if not ruleset_info["branch_matches"]:
+            for ref in applicable_refs:
+                require_exec(ref, "ruleset_observation_target_mismatch")
+        elif not ruleset_info["complete"]:
             for ref in applicable_refs:
                 require_exec(ref, "ruleset_observation_incomplete")
         else:
@@ -3872,59 +4059,103 @@ def _compute_pre_dispatch_summary(
                         native_context_rerun_refs.append(ref)
                     require_exec(ref, "native_required_context_execution_required")
 
-    # Build available artifact lookup set (string keys or canonical JSON for refs).
-    available_keys = set()
+    available_items = []
     if available_prerequisite_artifacts is not None:
         if not isinstance(
             available_prerequisite_artifacts, (list, tuple, set, frozenset)
         ):
             raise AdmissionError("available_prerequisite_artifacts_invalid")
         for item in available_prerequisite_artifacts:
-            if isinstance(item, str) and item:
-                available_keys.add(item)
-            elif isinstance(item, dict):
-                available_keys.add(
-                    json.dumps(item, sort_keys=True, separators=(",", ":"))
-                )
-                for key_field in ("artifact_id", "artifact_ref", "sha256", "path"):
-                    val = item.get(key_field)
-                    if isinstance(val, str) and val:
-                        available_keys.add(val)
+            if isinstance(item, (str, dict)):
+                available_items.append(item)
+            else:
+                raise AdmissionError("available_prerequisite_artifacts_invalid")
 
-    # Collect DATA dependency edges: (producer_ref, consumer_ref, required_artifact_tokens)
-    data_edges = []
+    # Normalize dependency_edges (Plan dict, dependency_contract dict, or list/tuple of edges).
+    raw_edges = ()
     if dependency_edges:
-        if not isinstance(dependency_edges, (list, tuple)):
-            raise AdmissionError("dependency_edges_invalid")
-        for edge in dependency_edges:
-            if not isinstance(edge, dict):
+        if isinstance(dependency_edges, dict):
+            contract_dict = dependency_edges.get(
+                "dependency_contract", dependency_edges
+            )
+            if (
+                not isinstance(contract_dict, dict)
+                or "edges" not in contract_dict
+                or not isinstance(contract_dict["edges"], (list, tuple))
+            ):
                 raise AdmissionError("dependency_edges_invalid")
-            edge_kind = str(edge.get("kind") or edge.get("semantic") or "").lower()
-            if edge_kind not in {"data", "data_dependency"}:
-                continue
-            producer_ref = _extract_edge_check_ref(
-                edge.get("producer_ref", edge.get("producer")),
-                ref_by_name,
-                valid_refs,
-            )
-            consumer_ref = _extract_edge_check_ref(
-                edge.get("consumer_ref", edge.get("consumer")),
-                ref_by_name,
-                valid_refs,
-            )
-            if producer_ref is None or consumer_ref is None:
-                continue
-            tokens = []
-            for key_field in ("artifact_id", "artifact_ref", "sha256"):
-                val = edge.get(key_field)
-                if isinstance(val, str) and val:
-                    tokens.append(val)
-            if not tokens:
-                tokens.append(producer_ref)
-                prod_name = expected_by_ref[producer_ref].get("name")
-                if isinstance(prod_name, str) and prod_name:
-                    tokens.append(prod_name)
-            data_edges.append((producer_ref, consumer_ref, tuple(tokens)))
+            if contract_dict.get("schema_version") == 2:
+                dependency_contract.index_pre_execution_edges(
+                    contract_dict, error_type=AdmissionError
+                )
+            raw_edges = contract_dict["edges"]
+        elif isinstance(dependency_edges, (list, tuple)):
+            raw_edges = dependency_edges
+        else:
+            raise AdmissionError("dependency_edges_invalid")
+
+    data_edges = []
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            raise AdmissionError("dependency_edges_invalid")
+        raw_kind = (
+            edge.get("dependency_kind") or edge.get("kind") or edge.get("semantic")
+        )
+        edge_kind = str(raw_kind or "").lower()
+        if edge_kind == "policy_only":
+            continue
+        if edge_kind not in {"data", "data_dependency"}:
+            continue
+        phase = edge.get("execution_phase")
+        if phase is not None and phase != "pre_execution":
+            continue
+        raw_producer = edge.get("producer_ref", edge.get("producer"))
+        raw_consumer = edge.get("consumer_ref", edge.get("consumer"))
+        consumer_id, _ = _extract_edge_node_id(raw_consumer, ref_by_name, valid_refs)
+        if consumer_id is None:
+            continue
+        producer_id, _ = _extract_edge_node_id(raw_producer, ref_by_name, valid_refs)
+        if producer_id is None:
+            # Fail closed: unresolvable DATA producer for a known consumer cannot be skipped.
+            producer_id = f"unresolved_producer:{_digest(raw_producer)}"
+            resolution = "unresolved"
+        else:
+            resolution = edge.get("resolution")
+        raw_output = edge.get("output_ref")
+        if raw_output is not None and not isinstance(raw_output, dict):
+            raise AdmissionError("dependency_edges_invalid")
+        if (
+            isinstance(raw_producer, dict)
+            and isinstance(raw_consumer, dict)
+            and edge.get("dependency_kind") in dependency_contract.DEPENDENCY_KINDS
+        ):
+            try:
+                dependency_contract.node_key(raw_producer)
+                dependency_contract.node_key(raw_consumer)
+            except ValueError as error:
+                raise AdmissionError("dependency_edges_invalid") from error
+        data_edges.append(
+            {
+                "producer_id": producer_id,
+                "consumer_id": consumer_id,
+                "producer_ref": (
+                    copy.deepcopy(raw_producer)
+                    if isinstance(raw_producer, dict)
+                    else None
+                ),
+                "consumer_ref": (
+                    copy.deepcopy(raw_consumer)
+                    if isinstance(raw_consumer, dict)
+                    else None
+                ),
+                "output_ref": copy.deepcopy(raw_output),
+                "artifact_id": edge.get("artifact_id"),
+                "artifact_ref": edge.get("artifact_ref"),
+                "sha256": edge.get("sha256"),
+                "path": edge.get("path"),
+                "resolution": resolution,
+            }
+        )
 
     for consumer_ref, proof in proofs_by_ref.items():
         if consumer_ref not in valid_refs or not isinstance(proof, dict):
@@ -3938,49 +4169,92 @@ def _compute_pre_dispatch_summary(
                 and str(prereq.get("dependency_kind") or "").lower() != "data"
             ):
                 continue
-            producer_ref = _extract_edge_check_ref(
-                prereq.get("producer_expected_check_ref")
+            raw_prod = (
+                prereq.get("producer_ref")
+                or prereq.get("producer_expected_check_ref")
                 or prereq.get("expected_check_ref")
                 or prereq.get("producer_check_name")
-                or prereq.get("check_name"),
-                ref_by_name,
-                valid_refs,
+                or prereq.get("check_name")
             )
-            if producer_ref is None:
+            producer_id, _ = _extract_edge_node_id(raw_prod, ref_by_name, valid_refs)
+            if producer_id is None:
                 continue
-            tokens = []
-            for gen_ref in gen_refs:
-                if isinstance(gen_ref, dict):
-                    tokens.append(
-                        json.dumps(gen_ref, sort_keys=True, separators=(",", ":"))
-                    )
-                    for key_field in ("artifact_id", "artifact_ref", "sha256", "path"):
-                        val = gen_ref.get(key_field)
-                        if isinstance(val, str) and val:
-                            tokens.append(val)
-                elif isinstance(gen_ref, str) and gen_ref:
-                    tokens.append(gen_ref)
-            if not tokens:
-                tokens.append(producer_ref)
-            data_edges.append((producer_ref, consumer_ref, tuple(tokens)))
+            if gen_refs:
+                for gen_ref in gen_refs:
+                    if isinstance(gen_ref, dict):
+                        data_edges.append(
+                            {
+                                "producer_id": producer_id,
+                                "consumer_id": consumer_ref,
+                                "producer_ref": (
+                                    copy.deepcopy(raw_prod)
+                                    if isinstance(raw_prod, dict)
+                                    else None
+                                ),
+                                "output_ref": None,
+                                "artifact_id": gen_ref.get("artifact_id"),
+                                "artifact_ref": gen_ref.get("artifact_ref"),
+                                "sha256": gen_ref.get("sha256"),
+                                "path": gen_ref.get("path"),
+                                "resolution": "resolved",
+                            }
+                        )
+                    elif isinstance(gen_ref, str) and gen_ref:
+                        data_edges.append(
+                            {
+                                "producer_id": producer_id,
+                                "consumer_id": consumer_ref,
+                                "producer_ref": None,
+                                "output_ref": None,
+                                "artifact_id": gen_ref,
+                                "artifact_ref": None,
+                                "sha256": None,
+                                "path": None,
+                                "resolution": "resolved",
+                            }
+                        )
+            else:
+                data_edges.append(
+                    {
+                        "producer_id": producer_id,
+                        "consumer_id": consumer_ref,
+                        "producer_ref": (
+                            copy.deepcopy(raw_prod)
+                            if isinstance(raw_prod, dict)
+                            else None
+                        ),
+                        "output_ref": None,
+                        "artifact_id": producer_id,
+                        "artifact_ref": None,
+                        "sha256": None,
+                        "path": None,
+                        "resolution": "resolved",
+                    }
+                )
 
-    # Fixed-point transitive DATA producer closure for checks that must execute.
+    # Fixed-point transitive DATA producer closure across checks and prerequisite actions.
     changed = True
     while changed:
         changed = False
-        for producer_ref, consumer_ref, artifact_tokens in data_edges:
-            if consumer_ref not in must_execute:
+        for edge_spec in data_edges:
+            consumer_id = edge_spec["consumer_id"]
+            producer_id = edge_spec["producer_id"]
+            if consumer_id not in must_execute:
                 continue
-            artifact_ready = any(token in available_keys for token in artifact_tokens)
-            if artifact_ready:
+            if _artifact_matches_data_edge(edge_spec, available_items):
                 continue
-            if producer_ref not in producer_rerun_refs:
-                producer_rerun_refs.append(producer_ref)
-            if producer_ref not in must_execute:
-                require_exec(producer_ref, "prerequisite_data_artifact_missing")
+            reason = (
+                "prerequisite_data_producer_unresolved"
+                if edge_spec.get("resolution") == "unresolved"
+                else "prerequisite_data_artifact_missing"
+            )
+            if producer_id not in producer_rerun_refs:
+                producer_rerun_refs.append(producer_id)
+            if producer_id not in must_execute:
+                require_exec(producer_id, reason)
                 changed = True
             else:
-                require_exec(producer_ref, "prerequisite_data_artifact_missing")
+                require_exec(producer_id, reason)
 
     execution_required_refs = [ref for ref in applicable_refs if ref in must_execute]
     skippable_check_refs = [ref for ref in applicable_refs if ref not in must_execute]
@@ -3993,6 +4267,8 @@ def _compute_pre_dispatch_summary(
         "due_check_refs": due_refs,
         "native_required_contexts": list(native_contexts),
         "ruleset_observation_status": ruleset_status,
+        "observed_branch": observed_branch,
+        "ruleset_target_branch_matched": ruleset_branch_matched,
         "producer_rerun_refs": producer_rerun_refs,
         "native_context_rerun_refs": native_context_rerun_refs,
         "execution_required_refs": execution_required_refs,
@@ -4071,15 +4347,29 @@ def admit_historical_reuse(
         else None
     )
     ruleset_info = (
-        _validate_ruleset_observation_for_reuse(ruleset_observation)
+        _validate_ruleset_observation_for_reuse(
+            ruleset_observation, target_ref=authorization["target_ref"]
+        )
         if ruleset_observation is not None
         else None
     )
+
+    adjudicated_at_iso = None
+    if as_of is not None:
+        try:
+            adjudicated_at_iso = authority_records._parse_datetime(
+                as_of, "adjudication_as_of_invalid"
+            ).isoformat()
+        except authority_records.AuthorityError as error:
+            raise AdmissionError(error.code) from None
 
     entries = []
     expected_by_ref = {}
     proofs_by_ref = {}
     authenticated_failures_by_instance = {}
+    superseded_failures_by_instance = {}
+    applied_adjudications = []
+    seen_applied_adj = set()
     candidate_evaluations_by_instance = {}
     for expected_entry in scope.get("checks") or ():
         expected_ref = expected_entry.get("expected_check_ref")
@@ -4196,8 +4486,19 @@ def admit_historical_reuse(
         )
         entries.append(resolved["entry"])
         candidate_evaluations_by_instance[key] = resolved["candidate_evaluations"]
-        if resolved["authenticated_failures"]:
-            authenticated_failures_by_instance[key] = resolved["authenticated_failures"]
+        all_instance_failures = [
+            *resolved["authenticated_failures"],
+            *resolved["superseded_failures"],
+        ]
+        if all_instance_failures:
+            authenticated_failures_by_instance[key] = all_instance_failures
+        if resolved["superseded_failures"]:
+            superseded_failures_by_instance[key] = resolved["superseded_failures"]
+        for adj in resolved["applied_adjudications"]:
+            adj_digest = _digest(adj)
+            if adj_digest not in seen_applied_adj:
+                seen_applied_adj.add(adj_digest)
+                applied_adjudications.append(adj)
 
     applicable = [
         entry for entry in entries if entry["obligation_status"] != "not_applicable"
@@ -4264,6 +4565,9 @@ def admit_historical_reuse(
         "entries": entries,
         "accepted_coverage_by_instance": accepted,
         "authenticated_failures_by_instance": authenticated_failures_by_instance,
+        "superseded_failures_by_instance": superseded_failures_by_instance,
+        "applied_adjudications": sorted(applied_adjudications, key=_digest),
+        "adjudicated_at": adjudicated_at_iso,
         "candidate_evaluations_by_instance": candidate_evaluations_by_instance,
         "remaining_work": remaining_work,
         "pre_dispatch_summary": pre_dispatch_summary,
@@ -4369,8 +4673,44 @@ def bind_projection_authorization(current_authorization, evaluation):
     return authorization, ref
 
 
+def _is_exact_version(value, expected):
+    return type(value) is int and value == expected
+
+
+def _merge_adjudications(caller_adjudications, sources):
+    if not isinstance(caller_adjudications, (list, tuple)) or any(
+        not isinstance(item, dict) for item in caller_adjudications
+    ):
+        raise AdmissionError("admission_projection_adjudications_invalid")
+    merged = []
+    seen = set()
+
+    def add_item(item):
+        copied = copy.deepcopy(item)
+        digest = _digest(copied)
+        if digest not in seen:
+            seen.add(digest)
+            merged.append(copied)
+
+    for item in caller_adjudications:
+        add_item(item)
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        applied = source.get("applied_adjudications")
+        if applied is None:
+            continue
+        if not isinstance(applied, list) or any(
+            not isinstance(item, dict) for item in applied
+        ):
+            raise AdmissionError("admission_projection_adjudications_invalid")
+        for item in applied:
+            add_item(item)
+    return merged
+
+
 def _gate_source_verification(
-    source, authorization, evaluation, verify, *, adjudications=None
+    source, authorization, evaluation, verify, *, adjudications=None, assessed_at=None
 ):
     if not callable(verify):
         raise AdmissionError("admission_source_authority_missing")
@@ -4389,6 +4729,8 @@ def _gate_source_verification(
         "scope_id": source["scope_id"],
         "expected_set_ref": source["expected_set_ref"],
     }
+    if assessed_at is not None:
+        context["assessed_at"] = assessed_at
     if adjudications_list:
         context["adjudications"] = copy.deepcopy(adjudications_list)
         context["adjudications_ref"] = adjudications_ref
@@ -4447,9 +4789,8 @@ def project_coverage(
     if not isinstance(source, dict):
         raise AdmissionError(code)
     kind = source.get("kind")
-    if (
-        kind not in {ADMISSION_KIND, HISTORICAL_REUSE_KIND}
-        or source.get("schema_version") != 1
+    if kind not in {ADMISSION_KIND, HISTORICAL_REUSE_KIND} or not _is_exact_version(
+        source.get("schema_version"), 1
     ):
         raise AdmissionError("admission_projection_kind_invalid")
     if source.get("evidence_admission") != "evaluated" or (
@@ -4862,6 +5203,7 @@ def project_t1_t2_gate_admission(
     source_authority,
     receipt=None,
     adjudications=(),
+    assessed_at=None,
     contract_sample=False,
     ref_scope_id=None,
 ):
@@ -4870,14 +5212,10 @@ def project_t1_t2_gate_admission(
     if not isinstance(source, dict):
         raise AdmissionError(code)
     kind = source.get("kind")
-    if (
-        kind
-        not in {
-            ADMISSION_KIND,
-            HISTORICAL_REUSE_KIND,
-        }
-        or source.get("schema_version") != 1
-    ):
+    if kind not in {
+        ADMISSION_KIND,
+        HISTORICAL_REUSE_KIND,
+    } or not _is_exact_version(source.get("schema_version"), 1):
         raise AdmissionError("admission_projection_kind_invalid")
     if source.get("evidence_admission") != "evaluated" or (
         source.get("required_gate") != "not_evaluated"
@@ -4930,11 +5268,7 @@ def project_t1_t2_gate_admission(
             ):
                 raise AdmissionError("admission_receipt_scope_mismatch")
 
-    if not isinstance(adjudications, (list, tuple)) or any(
-        not isinstance(item, dict) for item in adjudications
-    ):
-        raise AdmissionError("admission_projection_adjudications_invalid")
-    normalized_adjudications = copy.deepcopy(list(adjudications))
+    normalized_adjudications = _merge_adjudications(adjudications, (source,))
 
     verification = _gate_source_verification(
         source,
@@ -4942,6 +5276,7 @@ def project_t1_t2_gate_admission(
         evaluation,
         source_authority,
         adjudications=normalized_adjudications,
+        assessed_at=assessed_at,
     )
     projected = project_coverage(
         source,
@@ -5020,6 +5355,7 @@ def project_mixed_gate_admission(
     source_authority,
     receipts=(),
     adjudications=(),
+    assessed_at=None,
     contract_sample=False,
     ref_scope_id=None,
 ):
@@ -5065,7 +5401,6 @@ def project_mixed_gate_admission(
         not isinstance(item, dict) for item in adjudications
     ):
         raise AdmissionError("admission_projection_adjudications_invalid")
-    normalized_adjudications = copy.deepcopy(list(adjudications))
 
     raw_receipts = () if receipts is None else receipts
     if not isinstance(raw_receipts, (list, tuple)):
@@ -5105,9 +5440,8 @@ def project_mixed_gate_admission(
         if not isinstance(source, dict):
             raise AdmissionError(code)
         kind = source.get("kind")
-        if (
-            kind not in {ADMISSION_KIND, HISTORICAL_REUSE_KIND}
-            or source.get("schema_version") != 1
+        if kind not in {ADMISSION_KIND, HISTORICAL_REUSE_KIND} or not _is_exact_version(
+            source.get("schema_version"), 1
         ):
             raise AdmissionError("admission_projection_kind_invalid")
         if source.get("evidence_admission") != "evaluated" or (
@@ -5164,6 +5498,9 @@ def project_mixed_gate_admission(
             raise AdmissionError("admission_receipt_mismatch")
 
     distinct_sources.sort(key=lambda item: (item[1]["kind"], item[0]))
+    normalized_adjudications = _merge_adjudications(
+        adjudications, [source for _ref, source in distinct_sources]
+    )
 
     source_verifications = []
     projected_sources = []
@@ -5183,6 +5520,7 @@ def project_mixed_gate_admission(
             evaluation,
             source_authority,
             adjudications=normalized_adjudications,
+            assessed_at=assessed_at,
         )
         projected = project_coverage(
             source,

@@ -603,3 +603,79 @@ def test_parse_ruleset_observation_preserves_malformed_and_multi_conflict_facts(
     assert len(facts["unpinned"]) == 1
     assert len(facts["conflicts"]) == 2
     assert parsed_conflict["source_app_status"] == "unpinned"
+
+
+def test_f04_truncated_status_check_rules_fail_closed_and_preserve_positive_hits():
+    """F04: missing/null parameters or required_status_checks never look like an authoritative empty set."""
+    truncated_rules = [
+        {"type": "required_status_checks"},
+        {"type": "required_status_checks", "parameters": None},
+        {"type": "required_status_checks", "parameters": {}},
+        {
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": None},
+        },
+    ]
+    for rule in truncated_rules:
+        parsed = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=[rule],
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert parsed["completeness"]["authoritative_complete"] is False
+        assert parsed["completeness"]["branch_rules_complete"] is False
+        assert parsed["enforcement_status"] == "not_verified"
+        assert parsed["invalid_items"]
+        assert parsed["unparsed_paths"]
+
+    # Truncated sibling rule preserves positive hit from valid sibling while failing completeness.
+    mixed = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [
+                        {"context": "tach", "integration_id": 15368}
+                    ]
+                },
+            },
+            {"type": "required_status_checks", "parameters": {}},
+        ],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    assert mixed["native_required_contexts"] == ["tach"]
+    assert mixed["completeness"]["authoritative_complete"] is False
+    assert (
+        "branch_rules[1].parameters.required_status_checks" in (mixed["unparsed_paths"])
+    )
+
+    # Classic branch protection with empty required_status_checks dict fails closed.
+    bp_truncated = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[],
+        branch_protection={"required_status_checks": {}},
+        branch_protection_visibility="readable",
+    )
+    assert bp_truncated["completeness"]["authoritative_complete"] is False
+    assert bp_truncated["enforcement_status"] == "not_verified"
+    assert "branch_protection.required_status_checks" in bp_truncated["unparsed_paths"]
+
+    # Positive control: explicit empty required_status_checks list IS complete and absent.
+    legal_empty = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": []},
+            }
+        ],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    assert legal_empty["completeness"]["authoritative_complete"] is True
+    assert legal_empty["enforcement_status"] == "absent"
+    assert legal_empty["invalid_items"] == []
+    assert legal_empty["unparsed_paths"] == []

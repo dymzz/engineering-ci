@@ -159,6 +159,10 @@ def _flag(value, code):
     return value
 
 
+def _is_exact_version(value, expected):
+    return type(value) is int and value == expected
+
+
 def _internal_ref(value, code):
     if not isinstance(value, str) or not _SHA256_REF_RE.fullmatch(value):
         raise RequiredAssessmentError(code)
@@ -636,7 +640,7 @@ def _validate_universe(universe):
         raise RequiredAssessmentError("universe_invalid")
     if universe.get("kind") != UNIVERSE_KIND:
         raise RequiredAssessmentError("universe_kind_invalid")
-    if universe.get("schema_version") != UNIVERSE_VERSION:
+    if not _is_exact_version(universe.get("schema_version"), UNIVERSE_VERSION):
         raise RequiredAssessmentError("universe_schema_unsupported")
     normalized = {
         "profile": _normalize_profile(universe),
@@ -1211,11 +1215,24 @@ def _failure_entry(value):
         raise RequiredAssessmentError(code)
     issued_at = value.get("issued_at")
     _optional_datetime(issued_at, code)
+    raw_origin = value.get("origin_trace")
+    origin_trace = _origin_trace(raw_origin, code, required=False)
+    if origin_trace is not None and isinstance(raw_origin, dict):
+        if raw_origin.get("job_receipt_ref") is not None:
+            origin_trace["job_receipt_ref"] = _internal_ref(
+                raw_origin["job_receipt_ref"], code
+            )
+        if raw_origin.get("report_ref") is not None:
+            try:
+                reconciliation._report_ref(raw_origin["report_ref"], code)
+            except reconciliation.ReconciliationError:
+                raise RequiredAssessmentError(code) from None
+            origin_trace["report_ref"] = copy.deepcopy(raw_origin["report_ref"])
     return {
         "result_id": _internal_ref(value.get("result_id"), code),
         "failure_kind": failure_kind,
         "native_status": _optional_text(value.get("native_status"), code),
-        "origin_trace": _origin_trace(value.get("origin_trace"), code, required=False),
+        "origin_trace": origin_trace,
         "applicable_to": _applicable_to(value.get("applicable_to"), code),
         "issued_at": _optional_text(issued_at, code),
         "reason": _optional_text(value.get("reason"), code),
@@ -1245,7 +1262,16 @@ def _adjudication_entry(value, *, scope_id, expected_refs):
         raise RequiredAssessmentError(code)
     if disposition != "unresolved" and not normalized_applies:
         raise RequiredAssessmentError(code)
-    return {
+    raw_origin = value.get("applies_to_origin")
+    applies_to_origin = None
+    if raw_origin is not None:
+        origin_ok, _ = authority_records._validate_origin_constraint(
+            raw_origin, require_run_attempt=False
+        )
+        if not origin_ok:
+            raise RequiredAssessmentError(code)
+        applies_to_origin = copy.deepcopy(dict(raw_origin))
+    record = {
         "scope_id": entry_scope,
         "expected_check_ref": entry_ref,
         "disposition": disposition,
@@ -1257,6 +1283,9 @@ def _adjudication_entry(value, *, scope_id, expected_refs):
         "applies_to_result_ids": normalized_applies,
         "reason": _optional_text(value.get("reason"), code),
     }
+    if applies_to_origin is not None:
+        record["applies_to_origin"] = applies_to_origin
+    return record
 
 
 def _projection_evaluation(universe):
@@ -1284,6 +1313,9 @@ def _verify_single_source_proof(
     authorization_ref,
     evaluation,
     source_authority,
+    assessed_at=None,
+    adjudications=None,
+    expected_adjudications_ref=None,
 ):
     if not isinstance(proof, dict) or proof.get("status") != "verified":
         raise RequiredAssessmentError("admission_source_authority_missing")
@@ -1301,6 +1333,11 @@ def _verify_single_source_proof(
         raise RequiredAssessmentError("admission_scope_mismatch")
     if proof.get("current_authorization_ref") != authorization_ref:
         raise RequiredAssessmentError("admission_authorization_mismatch")
+    if expected_adjudications_ref is not None:
+        if proof.get("adjudications_ref") != expected_adjudications_ref:
+            raise RequiredAssessmentError("admission_source_authority_unverified")
+    elif proof.get("adjudications_ref") is not None:
+        raise RequiredAssessmentError("admission_source_authority_unverified")
     source_admission_ref = _internal_ref(
         proof.get("source_admission_ref"), "admission_source_authority_unverified"
     )
@@ -1327,6 +1364,11 @@ def _verify_single_source_proof(
         "scope_id": scope["scope_id"],
         "expected_set_ref": scope["expected_set_ref"],
     }
+    if assessed_at is not None:
+        context["assessed_at"] = assessed_at
+    if expected_adjudications_ref is not None:
+        context["adjudications"] = copy.deepcopy(adjudications or [])
+        context["adjudications_ref"] = expected_adjudications_ref
     try:
         decision = source_authority(context)
     except (KeyError, TypeError, ValueError, RuntimeError):
@@ -1352,6 +1394,7 @@ def verify_mixed_gate_projection(
     current_authorization,
     source_authority,
     receipts=(),
+    assessed_at=None,
 ):
     """Independently verify a v1 or Mixed Gate v2 issued Gate Projection (IP08.R4).
 
@@ -1385,6 +1428,22 @@ def verify_mixed_gate_projection(
         raise RequiredAssessmentError("admission_scope_mismatch")
     if not callable(source_authority):
         raise RequiredAssessmentError("admission_source_authority_missing")
+
+    assessed_at_iso = None
+    if assessed_at is not None:
+        assessed_at_iso = (
+            assessed_at.isoformat()
+            if hasattr(assessed_at, "isoformat")
+            else _datetime(assessed_at, "assessment_evaluated_at_invalid").isoformat()
+        )
+    raw_adjudications = admission.get("adjudications", [])
+    if not isinstance(raw_adjudications, list) or any(
+        not isinstance(item, dict) for item in raw_adjudications
+    ):
+        raise RequiredAssessmentError("admission_adjudication_invalid")
+    expected_adjudications_ref = (
+        _digest(raw_adjudications) if raw_adjudications else None
+    )
 
     evaluation = _projection_evaluation(universe)
     try:
@@ -1426,6 +1485,9 @@ def verify_mixed_gate_projection(
             authorization_ref=authorization_ref,
             evaluation=evaluation,
             source_authority=source_authority,
+            assessed_at=assessed_at_iso,
+            adjudications=raw_adjudications,
+            expected_adjudications_ref=expected_adjudications_ref,
         )
         if src_ref in proofs_by_source_ref:
             raise RequiredAssessmentError("admission_source_duplicate")
@@ -1900,7 +1962,9 @@ def _validate_non_check_evidence(document):
         raise RequiredAssessmentError("non_check_evidence_invalid")
     if document.get("kind") != NON_CHECK_EVIDENCE_KIND:
         raise RequiredAssessmentError("non_check_evidence_kind_invalid")
-    if document.get("schema_version") != NON_CHECK_EVIDENCE_VERSION:
+    if not _is_exact_version(
+        document.get("schema_version"), NON_CHECK_EVIDENCE_VERSION
+    ):
         raise RequiredAssessmentError("non_check_evidence_schema_unsupported")
     entries = document.get("entries")
     if not isinstance(entries, list):
@@ -2830,6 +2894,9 @@ def _instance_row(
             "receipt_binding_status": coverage["receipt_binding_status"],
             "reason": coverage["reason"],
         }
+        if coverage.get("source_admission_ref") is not None:
+            admission_view["source_admission_ref"] = coverage["source_admission_ref"]
+            admission_view["source_receipt_ref"] = coverage["source_receipt_ref"]
         for field in ("source_disposition", "witness_origins", "nonselected_origins"):
             if field in coverage:
                 admission_view[field] = coverage[field]
@@ -3035,7 +3102,16 @@ def _check_obligation_row(
             expected_checks_by_ref=expected_checks_by_ref,
         )
     if status != "required":
-        return _obligation_row(obligation, status=status, reasons=reasons)
+        return _obligation_row(
+            obligation,
+            status=status,
+            reasons=reasons,
+            check_instance_refs=[
+                ref
+                for ref in obligation["expected_check_refs"]
+                if ref in check_rows_by_ref
+            ],
+        )
     rows = [
         check_rows_by_ref[ref]
         for ref in obligation["expected_check_refs"]
@@ -3346,6 +3422,7 @@ def assess_required_obligations(
                 source_authority=admission_source_authority,
                 receipts=raw_receipt_inputs,
                 adjudications=admission_adjudications,
+                assessed_at=assessed_at.isoformat(),
                 contract_sample=admission_contract_sample,
                 ref_scope_id=ref_scope_id,
             )
@@ -3369,6 +3446,7 @@ def assess_required_obligations(
                 source_authority=admission_source_authority,
                 receipt=single_receipt,
                 adjudications=admission_adjudications,
+                assessed_at=assessed_at.isoformat(),
                 contract_sample=admission_contract_sample,
                 ref_scope_id=ref_scope_id,
             )
@@ -3384,6 +3462,7 @@ def assess_required_obligations(
             universe=normalized_universe,
             current_authorization=admission_current_authorization,
             source_authority=admission_source_authority,
+            assessed_at=assessed_at.isoformat(),
         )
     admission_facts = (
         _validate_admission(
@@ -3630,7 +3709,7 @@ def validate_assessment(assessment):
         raise RequiredAssessmentError("assessment_invalid")
     if assessment.get("kind") != ASSESSMENT_KIND:
         raise RequiredAssessmentError("assessment_kind_invalid")
-    if assessment.get("schema_version") != ASSESSMENT_VERSION:
+    if not _is_exact_version(assessment.get("schema_version"), ASSESSMENT_VERSION):
         raise RequiredAssessmentError("assessment_schema_unsupported")
     stored_ref = _internal_ref(
         assessment.get("assessment_ref"), "assessment_ref_invalid"
@@ -3663,12 +3742,45 @@ def validate_assessment(assessment):
     for key in ("admission_ref", "receipt_ref"):
         if inputs.get(key) is not None:
             _internal_ref(inputs[key], "assessment_inputs_invalid")
-    if (
-        "admission_source_verification" in inputs
-        and "admission_source_verifications" in inputs
+
+    has_v1_proof = "admission_source_verification" in inputs
+    has_v2_proofs = "admission_source_verifications" in inputs
+    has_adm_ver = "admission_schema_version" in inputs
+    has_receipt_refs = "receipt_refs" in inputs
+    if has_adm_ver:
+        raw_adm_ver = inputs["admission_schema_version"]
+        if (
+            type(raw_adm_ver) is not int
+            or raw_adm_ver not in SUPPORTED_ADMISSION_VERSIONS
+        ):
+            raise RequiredAssessmentError("assessment_admission_source_invalid")
+    if has_v1_proof and (has_v2_proofs or has_adm_ver or has_receipt_refs):
+        raise RequiredAssessmentError("assessment_admission_source_invalid")
+    v2_grouped_present = (
+        has_v2_proofs
+        or has_receipt_refs
+        or (
+            has_adm_ver
+            and _is_exact_version(
+                inputs["admission_schema_version"], MIXED_ADMISSION_VERSION
+            )
+        )
+    )
+    if v2_grouped_present and not (
+        has_v2_proofs
+        and has_adm_ver
+        and _is_exact_version(
+            inputs["admission_schema_version"], MIXED_ADMISSION_VERSION
+        )
+        and has_receipt_refs
+        and "admission_observations_reconciled" in inputs
     ):
         raise RequiredAssessmentError("assessment_admission_source_invalid")
-    if "admission_source_verification" in inputs:
+    if has_v1_proof and "admission_observations_reconciled" not in inputs:
+        raise RequiredAssessmentError("assessment_admission_source_invalid")
+
+    v1_proof = None
+    if has_v1_proof:
         code = "assessment_admission_source_invalid"
         proof = inputs["admission_source_verification"]
         if (
@@ -3689,6 +3801,7 @@ def validate_assessment(assessment):
         _internal_ref(proof.get("current_authorization_ref"), code)
         _evidence_ref(proof.get("issuer_ref"), code)
         _evidence_ref(proof.get("verification_ref"), code)
+        _optional_internal_ref(proof.get("adjudications_ref"), code)
         reconciled = inputs.get("admission_observations_reconciled")
         source_receipt = proof.get("source_receipt_ref")
         if proof["source_kind"] == evidence_admission.ADMISSION_KIND:
@@ -3701,16 +3814,22 @@ def validate_assessment(assessment):
                 raise RequiredAssessmentError(code)
         elif source_receipt is not None or reconciled is not None:
             raise RequiredAssessmentError(code)
-    if "admission_source_verifications" in inputs:
+        v1_proof = proof
+
+    v2_proofs_by_source_ref = None
+    v2_t1_receipt_refs = set()
+    v2_receipt_refs_set = set()
+    if has_v2_proofs:
         code = "assessment_admission_source_invalid"
-        if inputs.get("admission_schema_version") != MIXED_ADMISSION_VERSION:
+        if not _is_exact_version(
+            inputs.get("admission_schema_version"), MIXED_ADMISSION_VERSION
+        ):
             raise RequiredAssessmentError(code)
         proofs = inputs["admission_source_verifications"]
         if not isinstance(proofs, list) or not proofs:
             raise RequiredAssessmentError(code)
         _internal_ref(inputs.get("admission_ref"), code)
-        seen_sources = set()
-        t1_receipt_refs = set()
+        v2_proofs_by_source_ref = {}
         for proof in proofs:
             if (
                 not isinstance(proof, dict)
@@ -3727,18 +3846,19 @@ def validate_assessment(assessment):
             ):
                 raise RequiredAssessmentError(code)
             src_ref = _internal_ref(proof.get("source_admission_ref"), code)
-            if src_ref in seen_sources:
+            if src_ref in v2_proofs_by_source_ref:
                 raise RequiredAssessmentError(code)
-            seen_sources.add(src_ref)
+            v2_proofs_by_source_ref[src_ref] = proof
             _internal_ref(proof.get("current_authorization_ref"), code)
             _evidence_ref(proof.get("issuer_ref"), code)
             _evidence_ref(proof.get("verification_ref"), code)
+            _optional_internal_ref(proof.get("adjudications_ref"), code)
             src_receipt = proof.get("source_receipt_ref")
             if proof["source_kind"] == evidence_admission.ADMISSION_KIND:
                 _internal_ref(src_receipt, code)
-                if src_receipt in t1_receipt_refs:
+                if src_receipt in v2_t1_receipt_refs:
                     raise RequiredAssessmentError(code)
-                t1_receipt_refs.add(src_receipt)
+                v2_t1_receipt_refs.add(src_receipt)
             elif src_receipt is not None:
                 raise RequiredAssessmentError(code)
         raw_receipt_refs = inputs.get("receipt_refs")
@@ -3747,10 +3867,11 @@ def validate_assessment(assessment):
         receipt_refs = [_internal_ref(item, code) for item in raw_receipt_refs]
         if len(receipt_refs) != len(set(receipt_refs)):
             raise RequiredAssessmentError(code)
-        if not set(receipt_refs).issubset(t1_receipt_refs):
+        v2_receipt_refs_set = set(receipt_refs)
+        if not v2_receipt_refs_set.issubset(v2_t1_receipt_refs):
             raise RequiredAssessmentError(code)
         reconciled = inputs.get("admission_observations_reconciled")
-        if not t1_receipt_refs:
+        if not v2_t1_receipt_refs:
             if (
                 receipt_refs
                 or inputs.get("receipt_ref") is not None
@@ -3863,6 +3984,7 @@ def validate_assessment(assessment):
     if not isinstance(obligations, list) or not isinstance(check_instances, list):
         raise RequiredAssessmentError("assessment_invalid")
     seen_instances = set()
+    obligations_by_ref = {}
     for row in obligations:
         if not isinstance(row, dict):
             raise RequiredAssessmentError("assessment_invalid")
@@ -3874,6 +3996,7 @@ def validate_assessment(assessment):
         if obligation_instance_ref(row) != instance_ref:
             raise RequiredAssessmentError("assessment_instance_ref_mismatch")
         seen_instances.add(instance_ref)
+        obligations_by_ref[instance_ref] = row
         row_status = row.get("status")
         applicability = row.get("applicability")
         if row_status not in INSTANCE_STATUSES or applicability not in APPLICABILITIES:
@@ -3899,7 +4022,7 @@ def validate_assessment(assessment):
         ):
             raise RequiredAssessmentError("assessment_not_yet_due_unproven")
     check_refs = set()
-    check_to_obligations_map = {}
+    check_to_ob_pairs = set()
     for row in check_instances:
         if not isinstance(row, dict):
             raise RequiredAssessmentError("assessment_invalid")
@@ -3925,13 +4048,142 @@ def validate_assessment(assessment):
                 raise RequiredAssessmentError(
                     "assessment_check_instance_obligation_unknown"
                 )
-        check_to_obligations_map[ref] = set(obligation_refs)
+            if obligations_by_ref[instance_ref]["kind"] != "check":
+                raise RequiredAssessmentError("assessment_obligation_relation_mismatch")
+            check_to_ob_pairs.add((instance_ref, ref))
+
+        row_adm = row.get("admission")
+        structural = row.get("structural")
+        if row_adm is not None and not isinstance(row_adm, dict):
+            raise RequiredAssessmentError("assessment_check_instance_invalid")
+        if structural is not None and not isinstance(structural, dict):
+            raise RequiredAssessmentError("assessment_check_instance_invalid")
+        if (
+            v2_proofs_by_source_ref is None
+            and isinstance(row_adm, dict)
+            and row_adm.get("source_admission_ref") is not None
+        ):
+            raise RequiredAssessmentError("assessment_admission_source_invalid")
+        if v2_proofs_by_source_ref is not None:
+            src_code = "assessment_admission_source_invalid"
+            struct_rref = (
+                structural.get("receipt_ref") if isinstance(structural, dict) else None
+            )
+            if struct_rref is not None:
+                _internal_ref(struct_rref, src_code)
+                if (
+                    struct_rref not in v2_receipt_refs_set
+                    or struct_rref not in v2_t1_receipt_refs
+                ):
+                    raise RequiredAssessmentError(src_code)
+            if (
+                isinstance(row_adm, dict)
+                and row_adm.get("source_admission_ref") is not None
+            ):
+                row_src_ref = _internal_ref(row_adm["source_admission_ref"], src_code)
+                if row_src_ref not in v2_proofs_by_source_ref:
+                    raise RequiredAssessmentError(src_code)
+                linked_proof = v2_proofs_by_source_ref[row_src_ref]
+                row_src_receipt = row_adm.get("source_receipt_ref")
+                if linked_proof["source_kind"] == evidence_admission.ADMISSION_KIND:
+                    if row_src_receipt != linked_proof.get("source_receipt_ref"):
+                        raise RequiredAssessmentError(src_code)
+                elif row_src_receipt is not None:
+                    raise RequiredAssessmentError(src_code)
+            if row["status"] == "satisfied":
+                if not isinstance(row_adm, dict) or row_adm.get("status") != "admitted":
+                    raise RequiredAssessmentError(src_code)
+                witnesses = row_adm.get("witness_result_ids")
+                if not isinstance(witnesses, list) or not witnesses:
+                    raise RequiredAssessmentError(src_code)
+                witnesses = [_internal_ref(item, src_code) for item in witnesses]
+                if len(witnesses) != len(set(witnesses)) or (
+                    row_adm.get("witness_result_id") not in witnesses
+                ):
+                    raise RequiredAssessmentError(src_code)
+                if row.get("evidence_refs") != witnesses:
+                    raise RequiredAssessmentError(src_code)
+                row_src_ref = _internal_ref(
+                    row_adm.get("source_admission_ref"), src_code
+                )
+                if row_src_ref not in v2_proofs_by_source_ref:
+                    raise RequiredAssessmentError(src_code)
+                linked_proof = v2_proofs_by_source_ref[row_src_ref]
+                row_source_kind = row_adm.get("source_kind")
+                row_src_receipt = row_adm.get("source_receipt_ref")
+                if row_source_kind == "current_run":
+                    if (
+                        linked_proof["source_kind"] != evidence_admission.ADMISSION_KIND
+                        or row_src_receipt != linked_proof.get("source_receipt_ref")
+                        or row_src_receipt not in v2_receipt_refs_set
+                        or not isinstance(structural, dict)
+                        or structural.get("status") != "recorded"
+                        or structural.get("receipt_ref") != row_src_receipt
+                        or structural.get("binding_status") != "matched"
+                    ):
+                        raise RequiredAssessmentError(src_code)
+                    selected_ids = structural.get("selected_result_ids")
+                    if not isinstance(selected_ids, list) or not set(
+                        witnesses
+                    ).issubset(set(selected_ids)):
+                        raise RequiredAssessmentError(src_code)
+                    if "witness_origins" in row_adm and set(witnesses) != set(
+                        selected_ids
+                    ):
+                        raise RequiredAssessmentError(src_code)
+                elif row_source_kind == "historical_reuse":
+                    if (
+                        linked_proof["source_kind"]
+                        != evidence_admission.HISTORICAL_REUSE_KIND
+                        or row_src_receipt is not None
+                        or not isinstance(structural, dict)
+                        or structural.get("status") != "not_supplied"
+                        or structural.get("receipt_ref") is not None
+                    ):
+                        raise RequiredAssessmentError(src_code)
+                else:
+                    raise RequiredAssessmentError(src_code)
+        elif v1_proof is not None and row["status"] == "satisfied":
+            src_code = "assessment_admission_source_invalid"
+            if not isinstance(row_adm, dict) or row_adm.get("status") != "admitted":
+                raise RequiredAssessmentError(src_code)
+            witnesses = row_adm.get("witness_result_ids")
+            if not isinstance(witnesses, list) or not witnesses:
+                raise RequiredAssessmentError(src_code)
+            witnesses = [_internal_ref(item, src_code) for item in witnesses]
+            if v1_proof["source_kind"] == evidence_admission.ADMISSION_KIND:
+                expected_rref = v1_proof["source_receipt_ref"]
+                if (
+                    row_adm.get("source_kind") != "current_run"
+                    or inputs.get("receipt_ref") != expected_rref
+                    or not isinstance(structural, dict)
+                    or structural.get("status") != "recorded"
+                    or structural.get("receipt_ref") != expected_rref
+                    or structural.get("binding_status") != "matched"
+                ):
+                    raise RequiredAssessmentError(src_code)
+                selected_ids = structural.get("selected_result_ids")
+                if not isinstance(selected_ids, list) or not set(witnesses).issubset(
+                    set(selected_ids)
+                ):
+                    raise RequiredAssessmentError(src_code)
+            elif (
+                row_adm.get("source_kind") != "historical_reuse"
+                or not isinstance(structural, dict)
+                or structural.get("status") != "not_supplied"
+                or structural.get("receipt_ref") is not None
+            ):
+                raise RequiredAssessmentError(src_code)
+
+    ob_to_check_pairs = set()
     for row in obligations:
-        if row["kind"] != "check":
-            continue
         check_ref_values = row.get("check_instances")
         if not isinstance(check_ref_values, list):
             raise RequiredAssessmentError("assessment_obligation_invalid")
+        if row["kind"] != "check":
+            if check_ref_values:
+                raise RequiredAssessmentError("assessment_obligation_relation_mismatch")
+            continue
         if len(check_ref_values) != len(set(check_ref_values)):
             raise RequiredAssessmentError("assessment_obligation_invalid")
         ob_inst_ref = row["instance_ref"]
@@ -3940,8 +4192,9 @@ def validate_assessment(assessment):
                 raise RequiredAssessmentError(
                     "assessment_obligation_check_instance_unknown"
                 )
-            if ob_inst_ref not in check_to_obligations_map[check_ref]:
-                raise RequiredAssessmentError("assessment_obligation_relation_mismatch")
+            ob_to_check_pairs.add((ob_inst_ref, check_ref))
+    if ob_to_check_pairs != check_to_ob_pairs:
+        raise RequiredAssessmentError("assessment_obligation_relation_mismatch")
     summary = assessment.get("summary")
     if not isinstance(summary, dict):
         raise RequiredAssessmentError("assessment_summary_invalid")

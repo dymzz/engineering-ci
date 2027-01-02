@@ -4073,3 +4073,125 @@ def test_adjudication_conflict_blocks_required_assessment():
     assert row["status"] == "unverified"
     assert "adjudication_conflict" in row["reasons"]
     assert "authenticated_conflict_unresolved" in row["reasons"]
+
+
+def test_f07_validate_assessment_enforces_bidirectional_relation_set_equality():
+    """F07: validate_assessment checks exact set equality across obligation->check and check->obligation."""
+    vult_rule = check_contract.rule_ref("vulture", 1, digest="d" * 64)
+    profile = make_profile(
+        declared_checks=["tach", "vulture"],
+        obligations=[
+            {"obligation_ref": "o/tach", "check_names": ["tach"]},
+            {"obligation_ref": "o/vulture", "check_names": ["vulture"]},
+        ],
+    )
+    e_tach = make_entry("tach", required_by=("o/tach",), rule_ref=RULE_TACH)
+    e_vult = make_entry("vulture", required_by=("o/vulture",), rule_ref=vult_rule)
+    expected = make_projection(profile, [e_tach, e_vult])
+    universe = make_universe(
+        profile,
+        expected,
+        [
+            check_obligation("o/tach", [e_tach["expected_check_ref"]]),
+            check_obligation("o/vulture", [e_vult["expected_check_ref"]]),
+        ],
+    )
+    adm = make_admission(
+        expected,
+        coverage_entries=[
+            (
+                e_tach,
+                historical_coverage(expected, e_tach, result_id="sha256:" + "1" * 64),
+            ),
+            (
+                e_vult,
+                historical_coverage(
+                    expected,
+                    e_vult,
+                    result_id="sha256:" + "2" * 64,
+                    rule_ref=vult_rule,
+                ),
+            ),
+        ],
+    )
+    assessed = assess(universe, expected, admission=adm)
+    assert assessed["status"] == "passed"
+    required_assessment.validate_assessment(assessed)
+
+    def rehash(doc):
+        doc["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in doc.items() if k != "assessment_ref"}
+        )
+        return doc
+
+    # 1. Deleting obligation-side check_instances is rejected.
+    t1 = copy.deepcopy(assessed)
+    t1["obligations"][0]["check_instances"] = []
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(rehash(t1))
+
+    # 2. Deleting check-side obligation_instance_refs is rejected.
+    t2 = copy.deepcopy(assessed)
+    t2["check_instances"][0]["obligation_instance_refs"] = []
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(rehash(t2))
+
+    # 3. Adding an extra reverse obligation_instance_ref on a check row is rejected.
+    t3 = copy.deepcopy(assessed)
+    other_ob_ref = t3["obligations"][1]["instance_ref"]
+    t3["check_instances"][0]["obligation_instance_refs"].append(other_ob_ref)
+    with pytest.raises(
+        required_assessment.RequiredAssessmentError,
+        match="assessment_obligation_relation_mismatch",
+    ):
+        required_assessment.validate_assessment(rehash(t3))
+
+
+def test_f08_validate_assessment_rejects_non_int_schema_versions():
+    """F08: bool and float schema_version values are rejected across assessment and universe."""
+    profile = make_profile()
+    entry = make_entry("tach")
+    expected = make_projection(profile, [entry])
+    universe = make_universe(
+        profile, expected, [check_obligation("o/tach", [entry["expected_check_ref"]])]
+    )
+    adm = make_admission(
+        expected,
+        coverage_entries=[
+            (
+                entry,
+                historical_coverage(expected, entry, result_id="sha256:" + "1" * 64),
+            )
+        ],
+    )
+    assessed = assess(universe, expected, admission=adm)
+    required_assessment.validate_assessment(assessed)
+
+    for bad_ver in (True, 1.0):
+        tampered = copy.deepcopy(assessed)
+        tampered["schema_version"] = bad_ver
+        tampered["assessment_ref"] = required_assessment._digest(
+            {k: v for k, v in tampered.items() if k != "assessment_ref"}
+        )
+        with pytest.raises(
+            required_assessment.RequiredAssessmentError,
+            match="assessment_schema_unsupported",
+        ):
+            required_assessment.validate_assessment(tampered)
+
+        bad_uni = copy.deepcopy(universe)
+        bad_uni["schema_version"] = bad_ver
+        bad_uni["universe_ref"] = required_assessment._digest(
+            {k: v for k, v in bad_uni.items() if k != "universe_ref"}
+        )
+        with pytest.raises(
+            required_assessment.RequiredAssessmentError,
+            match="universe_schema_unsupported",
+        ):
+            required_assessment._validate_universe(bad_uni)

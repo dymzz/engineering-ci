@@ -16,7 +16,7 @@ depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.admission"
-depends_on = ["engineering_ci.admission_equivalence", "engineering_ci.check_contract", "engineering_ci.evidence.report", "engineering_ci.reconciliation", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
+depends_on = ["engineering_ci.admission_equivalence", "engineering_ci.check_contract", "engineering_ci.dependency.contract", "engineering_ci.evidence.report", "engineering_ci.reconciliation", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.admission_equivalence"

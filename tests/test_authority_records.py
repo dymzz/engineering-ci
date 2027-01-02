@@ -642,3 +642,77 @@ def test_resolve_adjudication_evaluates_all_candidates_and_surfaces_conflicts():
     )
     assert rejected.status == "unresolved"
     assert rejected.reason == "adjudication_authority_rejected"
+
+
+def test_resolve_adjudication_strict_requirements_and_revocation_override():
+    """F01/F02: strict R3 verifier/evidence/origin/scope bindings and revocation propagation."""
+    rid = "sha256:" + "5" * 64
+    scope_id = "sha256:" + "1" * 64
+    check_ref = "sha256:" + "2" * 64
+    origin = {"run_ref": "run/099", "attempt_ref": "attempt/1"}
+
+    def full_adj(**overrides):
+        base = {
+            "scope_id": scope_id,
+            "expected_check_ref": check_ref,
+            "disposition": "failure_superseded",
+            "authority_ref": {"name": "qa-auth", "version": "1", "sha256": "a" * 64},
+            "policy_ref": {"name": "reuse-pol", "version": "1", "sha256": "b" * 64},
+            "decided_at": "2026-01-01T00:00:00Z",
+            "valid_until": "2026-02-01T00:00:00Z",
+            "revoked_at": None,
+            "applies_to_result_ids": [rid],
+            "applies_to_origin": dict(origin),
+        }
+        base.update(overrides)
+        return base
+
+    strict_kwargs = {
+        "result_id": rid,
+        "as_of": "2026-01-05T00:00:00Z",
+        "scope_id": scope_id,
+        "expected_check_ref": check_ref,
+        "failure_origin": origin,
+        "require_authority_verifier": True,
+        "require_scope_binding": True,
+        "require_evidence_refs": True,
+        "require_origin_binding": True,
+    }
+
+    # Missing authority_verifier fails closed.
+    no_verifier = authority_records.resolve_adjudication(
+        [full_adj()], authority_verifier=None, **strict_kwargs
+    )
+    assert no_verifier.status == "unresolved"
+    assert no_verifier.reason == "adjudication_authority_missing"
+
+    # Missing/invalid evidence refs or origin constraints fail closed.
+    for bad in (
+        full_adj(authority_ref=None),
+        full_adj(policy_ref={"name": "missing-sha"}),
+        full_adj(applies_to_origin=None),
+        full_adj(applies_to_origin="run/099"),
+        full_adj(applies_to_origin={}),
+        full_adj(applies_to_origin={"run_ref": "run/099"}),
+        full_adj(applies_to_origin={**origin, "unknown_key": "x"}),
+    ):
+        res = authority_records.resolve_adjudication(
+            [bad], authority_verifier=lambda _ctx: True, **strict_kwargs
+        )
+        assert res.status == "unresolved"
+
+    # Positive control resolves cleanly.
+    ok = authority_records.resolve_adjudication(
+        [full_adj()], authority_verifier=lambda _ctx: True, **strict_kwargs
+    )
+    assert ok.status == "resolved"
+
+    # Revocation update invalidates an unrevoked snapshot of the same adjudication in both orders.
+    active_snap = full_adj()
+    revoked_update = full_adj(revoked_at="2026-01-04T00:00:00Z")
+    for pair in ([active_snap, revoked_update], [revoked_update, active_snap]):
+        rev = authority_records.resolve_adjudication(
+            pair, authority_verifier=lambda _ctx: True, **strict_kwargs
+        )
+        assert rev.status == "unresolved"
+        assert rev.reason == "adjudication_revoked"

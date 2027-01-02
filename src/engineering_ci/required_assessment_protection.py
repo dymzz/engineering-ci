@@ -181,12 +181,31 @@ def _checks_from_status_check_rule(
         return []
     if rule.get("type") != "required_status_checks":
         return []
-    raw_parameters = rule.get("parameters")
-    if raw_parameters is None:
+    if "parameters" not in rule or rule.get("parameters") is None:
+        _record_invalid(
+            inv,
+            unp,
+            f"{path}.parameters",
+            "missing_parameters",
+            rule.get("parameters"),
+        )
         return []
+    raw_parameters = rule["parameters"]
     if not isinstance(raw_parameters, dict):
         _record_invalid(
             inv, unp, f"{path}.parameters", "expected_object", raw_parameters
+        )
+        return []
+    if (
+        "required_status_checks" not in raw_parameters
+        or raw_parameters.get("required_status_checks") is None
+    ):
+        _record_invalid(
+            inv,
+            unp,
+            f"{path}.parameters.required_status_checks",
+            "missing_required_status_checks",
+            raw_parameters.get("required_status_checks"),
         )
         return []
     checks = []
@@ -266,6 +285,19 @@ def _checks_from_branch_protection(
     if not isinstance(status_checks, dict):
         _record_invalid(
             inv, unp, f"{path}.required_status_checks", "expected_object", status_checks
+        )
+        return checks
+    has_checks = "checks" in status_checks and status_checks.get("checks") is not None
+    has_contexts = (
+        "contexts" in status_checks and status_checks.get("contexts") is not None
+    )
+    if not has_checks and not has_contexts:
+        _record_invalid(
+            inv,
+            unp,
+            f"{path}.required_status_checks",
+            "missing_required_status_checks",
+            status_checks,
         )
         return checks
     strict = status_checks.get("strict")
