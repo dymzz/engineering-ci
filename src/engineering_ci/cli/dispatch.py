@@ -23,7 +23,15 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .. import ci_applicability, ci_check_inputs, git_source, selection
+from .. import (
+    admission,
+    ci_applicability,
+    ci_check_inputs,
+    git_source,
+    required_assessment,
+    required_assessment_protection,
+    selection,
+)
 from .._io import ReadContract, commit_bytes, observe_bytes
 from ..identity import wire as identity_wire
 from ..identity.wire_types.ci_plan_bundle_manifest_v1_schema import (
@@ -202,7 +210,8 @@ def _extract_applicability_facts(
     for item in raw_checks:
         if not isinstance(item, Mapping):
             raise DispatchError("plan_bundle_applicability_invalid")
-        spec = catalog.get(item.get("name"))
+        item_name = item.get("name")
+        spec = catalog.get(item_name) if isinstance(item_name, str) else None
         if spec is None or item.get("status") not in {"applicable", "not_applicable"}:
             raise DispatchError("plan_bundle_applicability_invalid")
         if "job" in item and item.get("job") != spec.job:
@@ -727,3 +736,222 @@ def ci_applicability_main(argv: list[str] | None = None) -> int:
         ),
     )
     return 0
+
+
+GATE_INPUTS_KIND: Literal["engineering-ci-gate-inputs"] = "engineering-ci-gate-inputs"
+GATE_INPUTS_VERSION: Literal[2] = 2
+_LOCAL_HANDOFF_KIND = "engineering-ci-local-actions-handoff"
+
+
+def compose_current_gate_inputs(
+    *,
+    expected: Mapping[str, Any],
+    universe: Mapping[str, Any],
+    evaluated_at: Any,
+    current_authorization: Mapping[str, Any],
+    source_authority: Callable[..., Any],
+    current_admission: Mapping[str, Any] | None = None,
+    current_receipt: Mapping[str, Any] | None = None,
+    historical_admission: Mapping[str, Any] | None = None,
+    additional_admissions: Sequence[Mapping[str, Any]] = (),
+    additional_receipts: Sequence[Mapping[str, Any]] = (),
+    adjudications: Sequence[Mapping[str, Any]] = (),
+    ruleset_observation: Mapping[str, Any] | None = None,
+    raw_branch_rules: Any = None,
+    raw_classic_protection: Any = None,
+    contract_sample: bool = False,
+    ref_scope_id: str | None = None,
+    pre_dispatch_authorization: Mapping[str, Any] | None = None,
+    pre_dispatch_evaluation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compose final Actions current (T1-a) and historical (T2) Gate inputs (IP08.R4).
+
+    Enforces the Actions-only boundary and final-time revalidation:
+
+    - Rejects Local → Actions T1-b handoff inputs.
+    - Re-validates final ``universe``, ``expected``, Profile authority window at
+      ``evaluated_at``, and ``current_authorization`` rather than trusting
+      pre-dispatch verdicts.
+    - Never fabricates a current Receipt on legitimate all-T2 runs, and requires
+      an independently closed/complete domain when zero obligations are due.
+    - Projects all supplied Actions T1-a / T2 sources into a Mixed Gate v2
+      Projection without running checks or re-admitting T2 evidence.
+    """
+    try:
+        assessed_at = required_assessment._datetime(
+            evaluated_at, "assessment_evaluated_at_invalid"
+        )
+        scope = required_assessment._select_expected_scope(expected, ref_scope_id)
+        checks = required_assessment._verify_expected_scope(scope)
+        normalized_universe = required_assessment._validate_universe(universe)
+    except required_assessment.RequiredAssessmentError as error:
+        raise DispatchError(error.code) from error
+
+    authority_verified, authority_reasons = required_assessment._authority_fact(
+        normalized_universe, assessed_at
+    )
+    if not authority_verified:
+        raise DispatchError(
+            authority_reasons[0]
+            if authority_reasons
+            else "profile_authority_unverified"
+        )
+
+    try:
+        check_waivers = required_assessment._authorized_check_waivers(scope)
+        associations = required_assessment.build_obligation_associations(
+            normalized_universe,
+            expected,
+            evaluated_at=assessed_at,
+            ref_scope_id=ref_scope_id,
+            check_waivers=check_waivers,
+            _normalized=(
+                normalized_universe,
+                scope,
+                checks,
+                assessed_at,
+                check_waivers,
+            ),
+        )
+    except required_assessment.RequiredAssessmentError as error:
+        raise DispatchError(error.code) from error
+
+    if associations["cross_check_reasons"]:
+        raise DispatchError(associations["cross_check_reasons"][0])
+
+    evaluation = required_assessment._projection_evaluation(normalized_universe)
+    try:
+        authorization, authorization_ref = admission.bind_projection_authorization(
+            dict(current_authorization), evaluation
+        )
+    except admission.AdmissionError as error:
+        raise DispatchError(error.code) from error
+
+    auth_changed = False
+    if pre_dispatch_authorization is not None:
+        if not isinstance(pre_dispatch_authorization, Mapping):
+            raise DispatchError("gate_inputs_pre_dispatch_context_invalid")
+        auth_changed = any(
+            pre_dispatch_authorization.get(key) != authorization.get(key)
+            for key in ("target_ref", "phase", "action", "candidate_digest")
+        )
+    eval_changed = False
+    if pre_dispatch_evaluation is not None:
+        if not isinstance(pre_dispatch_evaluation, Mapping):
+            raise DispatchError("gate_inputs_pre_dispatch_context_invalid")
+        eval_changed = _sha256_ref(
+            _canonical_json_bytes(dict(pre_dispatch_evaluation))
+        ) != _sha256_ref(_canonical_json_bytes(evaluation))
+
+    if not isinstance(additional_admissions, (list, tuple)):
+        raise DispatchError("gate_inputs_sources_invalid")
+    if not isinstance(additional_receipts, (list, tuple)):
+        raise DispatchError("gate_inputs_receipts_invalid")
+
+    sources: list[dict[str, Any]] = []
+    for item in (current_admission, historical_admission, *additional_admissions):
+        if item is None:
+            continue
+        if not isinstance(item, Mapping):
+            raise DispatchError("gate_inputs_sources_invalid")
+        if item.get("kind") == _LOCAL_HANDOFF_KIND:
+            raise DispatchError("gate_inputs_local_handoff_not_permitted")
+        sources.append(dict(item))
+
+    receipts_list: list[dict[str, Any]] = []
+    for item in (current_receipt, *additional_receipts):
+        if item is None:
+            continue
+        if not isinstance(item, Mapping):
+            raise DispatchError("gate_inputs_receipts_invalid")
+        receipts_list.append(dict(item))
+
+    parsed_ruleset: dict[str, Any] | None = None
+    if ruleset_observation is not None:
+        if (
+            not isinstance(ruleset_observation, Mapping)
+            or ruleset_observation.get("kind") != "github-ruleset-observation"
+        ):
+            raise DispatchError("ruleset_observation_invalid")
+        parsed_ruleset = dict(ruleset_observation)
+    elif raw_branch_rules is not None or raw_classic_protection is not None:
+        target_ref = authorization["target_ref"]
+        branch_name = (
+            target_ref.removeprefix("refs/heads/")
+            if target_ref.startswith("refs/heads/")
+            else target_ref
+        )
+        parsed_ruleset = required_assessment_protection.parse_ruleset_observation(
+            branch=branch_name,
+            branch_rules=raw_branch_rules if raw_branch_rules is not None else [],
+            branch_rules_visibility=(
+                "readable" if raw_branch_rules is not None else "absent"
+            ),
+            branch_protection=raw_classic_protection,
+            branch_protection_visibility=(
+                "readable" if raw_classic_protection is not None else "absent"
+            ),
+        )
+
+    due_check_refs = list(associations["due_check_refs"])
+    due_non_check_refs = list(associations["due_non_check_refs"])
+    domain_closed_complete = (
+        normalized_universe["universe_status"] == "complete"
+        and normalized_universe["governance_domain"]["closure_status"] == "closed"
+        and scope.get("status") == "complete"
+    )
+    if not due_check_refs and not due_non_check_refs and not domain_closed_complete:
+        raise DispatchError("empty_obligations_domain_unproven")
+
+    mixed_projection: dict[str, Any] | None = None
+    if not sources:
+        if due_check_refs or not domain_closed_complete:
+            raise DispatchError("gate_inputs_sources_missing")
+        if receipts_list:
+            raise DispatchError("admission_receipt_mismatch")
+    else:
+        has_t1_source = any(
+            src.get("kind") == admission.ADMISSION_KIND for src in sources
+        )
+        if not has_t1_source and receipts_list:
+            raise DispatchError("admission_receipt_mismatch")
+        try:
+            mixed_projection = admission.project_mixed_gate_admission(
+                sources,
+                expected=dict(expected),
+                evaluation=evaluation,
+                current_authorization=dict(current_authorization),
+                source_authority=source_authority,
+                receipts=receipts_list,
+                adjudications=list(adjudications),
+                contract_sample=contract_sample,
+                ref_scope_id=ref_scope_id,
+            )
+        except admission.AdmissionError as error:
+            raise DispatchError(error.code) from error
+
+    all_historical = bool(sources) and all(
+        src.get("kind") == admission.HISTORICAL_REUSE_KIND for src in sources
+    )
+    return {
+        "kind": GATE_INPUTS_KIND,
+        "schema_version": GATE_INPUTS_VERSION,
+        "scope_id": associations["scope_id"],
+        "expected_set_ref": associations["expected_set_ref"],
+        "universe_ref": associations["universe_ref"],
+        "evaluated_at": assessed_at.isoformat(),
+        "current_authorization": authorization,
+        "current_authorization_ref": authorization_ref,
+        "evaluation": evaluation,
+        "obligation_associations": associations,
+        "ruleset_observation": parsed_ruleset,
+        "admission": mixed_projection,
+        "receipts": list(receipts_list),
+        "receipt": receipts_list[0] if len(receipts_list) == 1 else None,
+        "all_historical": all_historical,
+        "due_check_refs": due_check_refs,
+        "due_non_check_refs": due_non_check_refs,
+        "revalidated_against_final_context": True,
+        "authorization_changed_since_pre_dispatch": auth_changed,
+        "evaluation_changed_since_pre_dispatch": eval_changed,
+    }

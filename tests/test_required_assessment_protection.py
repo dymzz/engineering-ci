@@ -494,3 +494,112 @@ def test_inspect_never_mutates_protection():
     github = FakeGitHub(empty_protection_routes())
     rap.inspect_server_protection("dymzz/engineering-ci", github=github)
     assert all(method == "GET" for method, _path in github.calls)
+
+
+def test_parse_ruleset_observation_preserves_malformed_and_multi_conflict_facts():
+    # 1. Valid rules + classic protection expose independent native_required_contexts.
+    parsed_ok = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {
+                "type": "required_status_checks",
+                "ruleset_id": 10,
+                "ruleset_source": "dymzz/engineering-ci",
+                "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [
+                        {"context": CHECK_NAME, "integration_id": 77},
+                        {"context": "tach", "integration_id": 15368},
+                    ],
+                },
+            }
+        ],
+        branch_protection={
+            "required_status_checks": {
+                "strict": True,
+                "checks": [
+                    {"context": "python-ci / checks", "app_id": 15368},
+                ],
+            }
+        },
+        branch_protection_visibility="readable",
+        check_name=CHECK_NAME,
+        expected_source_app_id=77,
+    )
+    assert parsed_ok["kind"] == "github-ruleset-observation"
+    assert parsed_ok["completeness"]["authoritative_complete"] is True
+    assert parsed_ok["visibility"]["branch_rules"] == "readable"
+    assert parsed_ok["visibility"]["branch_protection"] == "readable"
+    assert parsed_ok["invalid_items"] == []
+    assert parsed_ok["unparsed_paths"] == []
+    assert parsed_ok["native_required_contexts"] == ["python-ci / checks", "tach"]
+    assert parsed_ok["source_app_status"] == "matched"
+    assert len(parsed_ok["source_app_facts"]["matched"]) == 1
+    assert parsed_ok["source_app_facts"]["conflicts"] == []
+
+    # 2. Malformed payloads MUST record invalid_items/unparsed_paths and NEVER
+    #    collapse into an authoritative "absent" status.
+    parsed_malformed = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            "not-a-rule-dict",
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [
+                        {"context": ""},
+                        {"context": "tach", "integration_id": "bad-id"},
+                    ]
+                },
+            },
+        ],
+        branch_protection={"required_status_checks": "unexpected-string"},
+        branch_protection_visibility="readable",
+        check_name=CHECK_NAME,
+        expected_source_app_id=77,
+    )
+    assert parsed_malformed["completeness"]["authoritative_complete"] is False
+    assert len(parsed_malformed["invalid_items"]) >= 3
+    assert parsed_malformed["unparsed_paths"]
+
+    github_malformed = FakeGitHub(
+        {
+            "rules/branches/main?per_page=100&page=1": (200, ["bad-rule-entry"]),
+            "rulesets?per_page=100&page=1": (200, []),
+            "branches/main/protection": (404, None),
+        }
+    )
+    obs_malformed = rap.inspect_server_protection(
+        "dymzz/engineering-ci", github=github_malformed, expected_source_app_id=77
+    )
+    assert obs_malformed["enforcement"]["status"] == "not_verified"
+    assert "branch_rules_payload_malformed" in obs_malformed["enforcement"]["reasons"]
+
+    # 3. Multiple source-app occurrences (one matched, one mismatch, one unpinned)
+    #    keep ALL conflict facts in source_app_facts rather than first-match winning.
+    parsed_conflict = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {
+                "type": "required_status_checks",
+                "ruleset_id": 1,
+                "parameters": {
+                    "required_status_checks": [
+                        {"context": CHECK_NAME, "integration_id": 77},
+                        {"context": CHECK_NAME, "integration_id": 999},
+                        {"context": CHECK_NAME},
+                    ]
+                },
+            }
+        ],
+        branch_protection=None,
+        branch_protection_visibility="absent",
+        check_name=CHECK_NAME,
+        expected_source_app_id=77,
+    )
+    facts = parsed_conflict["source_app_facts"]
+    assert len(facts["matched"]) == 1
+    assert len(facts["mismatched"]) == 1
+    assert len(facts["unpinned"]) == 1
+    assert len(facts["conflicts"]) == 2
+    assert parsed_conflict["source_app_status"] == "unpinned"

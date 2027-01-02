@@ -502,3 +502,143 @@ def test_origin_trace_and_phase_universe_authority_delegation():
     )
     assert phase_result is None
     assert phase_reason == "expected_phase_unverified"
+
+
+def test_resolve_adjudication_evaluates_all_candidates_and_surfaces_conflicts():
+    rid = "sha256:" + _DIGEST
+    scope_id = "sha256:" + _DIGEST_B
+    check_ref = "sha256:" + ("3" * 64)
+    policy_a = {"name": "policy-a", "version": "1", "sha256": _DIGEST}
+    policy_b = {"name": "policy-b", "version": "1", "sha256": _DIGEST_B}
+    auth_a = {"name": "auth-a", "version": "1", "sha256": _DIGEST}
+    auth_b = {"name": "auth-b", "version": "1", "sha256": _DIGEST_B}
+
+    def adj(
+        *,
+        disposition="failure_superseded",
+        authority_ref=auth_a,
+        policy_ref=policy_a,
+        decided_at="2026-01-02T00:00:00Z",
+        valid_until="2026-01-10T00:00:00Z",
+        revoked_at=None,
+        applies_to_origin=None,
+    ):
+        item = {
+            "scope_id": scope_id,
+            "expected_check_ref": check_ref,
+            "disposition": disposition,
+            "authority_ref": authority_ref,
+            "policy_ref": policy_ref,
+            "decided_at": decided_at,
+            "valid_until": valid_until,
+            "revoked_at": revoked_at,
+            "applies_to_result_ids": [rid],
+            "reason": "adjudicated",
+        }
+        if applies_to_origin is not None:
+            item["applies_to_origin"] = applies_to_origin
+        return item
+
+    # Single active authorized adjudication resolves cleanly.
+    resolved = authority_records.resolve_adjudication(
+        [adj()],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+    )
+    assert resolved.status == "resolved"
+    assert resolved.adjudication is not None
+    assert resolved.adjudication["disposition"] == "failure_superseded"
+
+    # Identical duplicates do not create spurious conflict.
+    dup = authority_records.resolve_adjudication(
+        [adj(), adj()],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+    )
+    assert dup.status == "resolved"
+
+    # Conflicting active dispositions/authorities/policies never take first match.
+    for pair in (
+        [adj(disposition="failure_superseded"), adj(disposition="conflict_resolved")],
+        [adj(disposition="failure_superseded"), adj(disposition="unresolved")],
+        [adj(authority_ref=auth_a), adj(authority_ref=auth_b)],
+        [adj(policy_ref=policy_a), adj(policy_ref=policy_b)],
+    ):
+        conflict = authority_records.resolve_adjudication(
+            pair,
+            result_id=rid,
+            as_of="2026-01-05T00:00:00Z",
+            scope_id=scope_id,
+            expected_check_ref=check_ref,
+        )
+        assert conflict.status == "conflict"
+        assert conflict.adjudication is None
+        assert len(conflict.conflicting) == 2
+        assert conflict.reason == "adjudication_conflict"
+
+    # Temporal, revocation, origin, and authority verifier failures stay unresolved.
+    expired = authority_records.resolve_adjudication(
+        [adj(valid_until="2026-01-04T00:00:00Z")],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+    )
+    assert expired.status == "unresolved"
+    assert expired.reason == "adjudication_expired"
+
+    future = authority_records.resolve_adjudication(
+        [adj(decided_at="2026-01-06T00:00:00Z")],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+    )
+    assert future.status == "unresolved"
+    assert future.reason == "adjudication_not_yet_effective"
+
+    revoked = authority_records.resolve_adjudication(
+        [adj(revoked_at="2026-01-03T00:00:00Z")],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+    )
+    assert revoked.status == "unresolved"
+    assert revoked.reason == "adjudication_revoked"
+
+    origin_mismatch = authority_records.resolve_adjudication(
+        [adj(applies_to_origin={"run_ref": "run/100"})],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+        failure_origin={"run_ref": "run/099"},
+    )
+    assert origin_mismatch.status == "unresolved"
+    assert origin_mismatch.reason == "adjudication_origin_mismatch"
+
+    origin_match = authority_records.resolve_adjudication(
+        [adj(applies_to_origin={"run_ref": "run/099"})],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+        failure_origin={"run_ref": "run/099", "attempt_ref": "attempt/1"},
+    )
+    assert origin_match.status == "resolved"
+
+    rejected = authority_records.resolve_adjudication(
+        [adj()],
+        result_id=rid,
+        as_of="2026-01-05T00:00:00Z",
+        scope_id=scope_id,
+        expected_check_ref=check_ref,
+        authority_verifier=lambda _ctx: False,
+    )
+    assert rejected.status == "unresolved"
+    assert rejected.reason == "adjudication_authority_rejected"

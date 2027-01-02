@@ -16,14 +16,27 @@ or rebuild the structural Binding/Reconciliation receipt (#66-C).
 
 ## D-F02 — #63 T1-a/T2 admission to #61 R1 Gate Projection
 
-#63 owns Gate Projection issuance in
-`admission.project_t1_t2_gate_admission()`. It projects the original T1-a or
-T2 admission decision after an integration-supplied verifier authenticates the
-original admission and the current evaluation. The verifier receives the
-Expected scope and the current universe, action, target, phase, refs and
-candidate. It returns a verified decision with the matching source admission
-and current authorization refs, the issuer ref and a verification evidence
-ref. The integration resolves those refs against its authority records.
+#63 owns Gate Projection issuance in `admission.project_t1_t2_gate_admission()`
+(v1 single-source compatibility) and `admission.project_mixed_gate_admission()`
+(Mixed Gate v2, `schema_version=2`, Actions current T1-a + Actions historical
+T2 only; Local → Actions T1-b handoff envelopes are rejected). For v2, each
+distinct source is authenticated independently via `source_authority` into
+`source_verifications[]` without collapsing sources into a scalar `source_kind`
+or `receipt_ref`, never stitches two non-admitted half-witnesses, never lets a
+historical T2 PASS mask a current T1-a failure or rejection, and never
+fabricates a current Receipt on legitimate all-T2 runs.
+`required_assessment.verify_mixed_gate_projection()` independently verifies
+v1 and v2 issued projections (without rehashing v1 bytes) and validates per-
+source Receipt bindings against a Receipt multimap (`receipts=()`).
+`cli.dispatch.compose_current_gate_inputs()` re-validates final `universe`,
+`expected`, `evaluated_at`, and `current_authorization` via
+`required_assessment.build_obligation_associations()` (single-pass applicability
+and bidirectional Check ↔ Obligation projection) plus optional
+`required_assessment_protection.parse_ruleset_observation()`, then projects the
+Actions T1-a/T2 source set into Mixed Gate v2 inputs ready for R1.
+Failure/conflict adjudications are resolved via
+`authority.records.resolve_adjudication()`, preserving conflicting active
+adjudications as unresolved conflicts rather than taking the first match.
 
 R1 consumes the projection and checks the admitted T1-a witness set against
 the complete selected set in the original #66-C Receipt. The legacy
@@ -112,11 +125,12 @@ versioned judgement:
 - `engineering-ci-expected-checks` **Schema v2** — the #66-B Check projection.
   The assessment consumes one single-Ref scope; a multi-Ref container needs an
   explicit `ref_scope_id` child, exactly like #66-C.
-- `engineering-ci-evidence-admission` v1 — the #63 trusted admission
-  projection for the same exact scope. This is the consumer contract R1
-  requires; the base per-instance shape is the frozen L2 sample in
-  extended with the authenticated failure/conflict and adjudication facts
-  required by #61 G1.
+- `engineering-ci-evidence-admission` v1 / v2 — the #63 trusted admission
+  projection for the same exact scope (v1 single-source `source_verification`
+  or Mixed Gate v2 `source_verifications[]` combining Actions T1-a and Actions
+  T2 with per-coverage `source_admission_ref` and `source_receipt_ref`). This
+  is the consumer contract R1 requires; the base per-instance shape is extended
+  with authenticated failure/conflict and adjudication facts required by #61 G1.
 - `engineering-ci-expected-result-reconciliation` v1 — the #66-C structural
   receipt. R1 validates it with `reconciliation.validate_receipt()` and only
   cites it; it never upgrades `matched` into trusted success.

@@ -16,7 +16,11 @@ depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.admission"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.evidence.report", "engineering_ci.reconciliation", "engineering_ci.execution", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
+depends_on = ["engineering_ci.admission_equivalence", "engineering_ci.check_contract", "engineering_ci.evidence.report", "engineering_ci.reconciliation", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
+
+[[modules]]
+path = "engineering_ci.admission_equivalence"
+depends_on = ["engineering_ci.check_contract"]
 
 [[modules]]
 path = "engineering_ci.authority"
@@ -52,7 +56,7 @@ depends_on = ["engineering_ci.cli"]
 
 [[modules]]
 path = "engineering_ci.cli.dispatch"
-depends_on = ["engineering_ci._io", "engineering_ci.ci_applicability", "engineering_ci.git_source", "engineering_ci.identity.wire", "engineering_ci.identity.wire_types", "engineering_ci.planning.verification", "engineering_ci.selection", "engineering_ci.ci_check_inputs"]
+depends_on = ["engineering_ci._io", "engineering_ci.admission", "engineering_ci.ci_applicability", "engineering_ci.git_source", "engineering_ci.identity.wire", "engineering_ci.identity.wire_types", "engineering_ci.planning.verification", "engineering_ci.required_assessment", "engineering_ci.required_assessment_protection", "engineering_ci.selection", "engineering_ci.ci_check_inputs"]
 
 [[modules]]
 path = "engineering_ci.configuration"
@@ -116,7 +120,7 @@ depends_on = ["engineering_ci.check_contract", "engineering_ci.dependency.contra
 
 [[modules]]
 path = "engineering_ci.execution"
-depends_on = ["engineering_ci.native_producer", "engineering_ci.workflow_analysis", "engineering_ci.plan_contract", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci._io", "engineering_ci._paths", "engineering_ci.git_source", "engineering_ci.sources", "engineering_ci.selection", "engineering_ci.security_policy", "engineering_ci.hygiene", "engineering_ci.pytest_tool", "engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.evidence.process", "engineering_ci.evidence.report", "engineering_ci.planning.scope", "engineering_ci.planning.view", "engineering_ci.source_inventory", "engineering_ci.tool_assets"]
+depends_on = ["engineering_ci.admission_equivalence", "engineering_ci.native_producer", "engineering_ci.workflow_analysis", "engineering_ci.plan_contract", "engineering_ci.check_contract", "engineering_ci.expected_checks", "engineering_ci._io", "engineering_ci._paths", "engineering_ci.git_source", "engineering_ci.sources", "engineering_ci.selection", "engineering_ci.security_policy", "engineering_ci.hygiene", "engineering_ci.pytest_tool", "engineering_ci.configuration.binding", "engineering_ci.configuration.selection", "engineering_ci.dependency.contract", "engineering_ci.evidence.process", "engineering_ci.evidence.report", "engineering_ci.planning.scope", "engineering_ci.planning.view", "engineering_ci.source_inventory", "engineering_ci.tool_assets"]
 
 [[modules]]
 path = "engineering_ci.expected_checks"

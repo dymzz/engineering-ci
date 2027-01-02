@@ -59,6 +59,24 @@ inspect_server_protection(repository, branch=main, check_name=..., expected_sour
 - Keep Native Required Contexts independent. This observation uses GET only
   and leaves `enforcement.probe=not_performed`.
 
+## Read-only observation parser (`parse_ruleset_observation`)
+
+`required_assessment_protection.parse_ruleset_observation()` parses raw GitHub
+effective branch rules, classic Branch Protection, and optional supplemental
+Rulesets into one structured `github-ruleset-observation` fact object consumed
+by both `inspect_server_protection()` and T2 pre-dispatch reuse
+(`admission.admit_historical_reuse()`):
+
+- Preserves positive matches alongside `invalid_items` and `unparsed_paths` so
+  malformed or partial payloads never collapse into an authoritative `absent`
+  verdict (`completeness` becomes `malformed` / `incomplete`).
+- Retains every source-app comparison fact in `source_app_facts` (never
+  discarding a conflict after matching a first entry).
+- Emits `native_required_contexts` and `native_context_entries` alongside
+  `visibility` and `completeness` so T2 pre-dispatch reuse refuses to skip a
+  check required as an independent GitHub native status context or when server
+  protection visibility is incomplete.
+
 ## Directed acceptance
 
 `tests/test_required_assessment_protection.py` covers branch-applicable hits,
