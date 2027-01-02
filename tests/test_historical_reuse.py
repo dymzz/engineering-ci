@@ -1316,8 +1316,8 @@ def test_f03_r3_native_data_edges_transitive_closure_and_strict_artifact_binding
 
     # 2. Native dependency_contract (schema_version=2): transitive prerequisite_action:gen-docs -> vulture -> tach,
     #    plus policy_only edge (prerequisite_action:policy-gate -> tach) that must NOT trigger producer rerun.
-    gen_sha = "sha256:" + "c" * 64
-    vult_sha = "sha256:" + "d" * 64
+    gen_sha = "c" * 64
+    vult_sha = "d" * 64
     native_contract = {
         "schema_version": 2,
         "edges": [
@@ -1800,3 +1800,55 @@ def test_f09_r3_same_name_distinct_rule_instances_preserve_producer_in_both_orde
             available_prerequisite_artifacts=[],
         )
         assert by_a["pre_dispatch_summary"]["producer_rerun_refs"] == []
+
+
+def test_f11_grouped_candidate_with_mixed_equivalence_still_surfaces_verified_fail():
+    """F11: a grouped candidate mixing PASS+FAIL or non-equivalent+FAIL still surfaces verified equivalent FAIL."""
+    projection, proof, cand_pass, current_entry, historical_entry, res_pass = (
+        setup_equivalent(historical_status="passed")
+    )
+    res_fail = native(status="failed", source=STRONG_SOURCE)
+    res_other = native(status="passed", source=OTHER_SOURCE)
+    key = f"{projection['scope_id']}/{current_entry['expected_check_ref']}"
+
+    # 1. Grouped PASS + FAIL in one candidate blocks in both result orders.
+    for grouped_results in ([res_pass, res_fail], [res_fail, res_pass]):
+        grouped_cand = historical_candidate(
+            historical_entry,
+            grouped_results,
+            historical_scope_id="sha256:historical-grouped",
+        )
+        blocked = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof],
+            historical_candidates=[grouped_cand],
+            reuse_policy=reuse_policy(),
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+        )
+        assert blocked["accepted_coverage_by_instance"][key]["admitted"] is False
+        assert len(blocked["authenticated_failures_by_instance"][key]) == 1
+        assert blocked["summary"]["skippable"] == 0
+
+    # 2. Mixed-equivalence candidate (non-equivalent PASS + equivalent FAIL) alongside clean PASS sibling
+    #    still surfaces the verified equivalent FAIL and blocks admission.
+    mixed_cand = historical_candidate(
+        historical_entry,
+        [res_other, res_fail],
+        historical_scope_id="sha256:historical-mixed-eq",
+    )
+    mixed_blocked = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof],
+        historical_candidates=[cand_pass, mixed_cand],
+        reuse_policy=reuse_policy(),
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+    )
+    assert mixed_blocked["accepted_coverage_by_instance"][key]["admitted"] is False
+    assert len(mixed_blocked["authenticated_failures_by_instance"][key]) == 1
+    assert mixed_blocked["summary"]["skippable"] == 0

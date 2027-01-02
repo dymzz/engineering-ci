@@ -3721,6 +3721,50 @@ def assess_required_obligations(
     )
 
 
+def _validate_saved_origin_record(
+    origin,
+    code,
+    *,
+    require_receipt_fields=False,
+    require_passed=False,
+    allow_missing_native_status=False,
+):
+    """Validate one witness/nonselected origin record on a saved Assessment."""
+    parsed = _origin_trace(origin, code)
+    report_ref = origin.get("report_ref")
+    if report_ref is not None:
+        try:
+            reconciliation._report_ref(report_ref, code)
+        except reconciliation.ReconciliationError:
+            raise RequiredAssessmentError(code) from None
+    elif require_receipt_fields:
+        raise RequiredAssessmentError(code)
+
+    job_receipt_ref = origin.get("job_receipt_ref")
+    if job_receipt_ref is not None:
+        _internal_ref(job_receipt_ref, code)
+    elif require_receipt_fields:
+        raise RequiredAssessmentError(code)
+
+    native_status = origin.get("native_status")
+    if native_status is not None:
+        _text(native_status, code)
+    if require_passed:
+        if native_status is None:
+            if not allow_missing_native_status:
+                raise RequiredAssessmentError(code)
+        elif native_status != "passed":
+            raise RequiredAssessmentError(code)
+
+    native_exit_code = origin.get("native_exit_code")
+    if native_exit_code is not None:
+        if type(native_exit_code) is not int:
+            raise RequiredAssessmentError(code)
+        if require_passed and native_exit_code != 0:
+            raise RequiredAssessmentError(code)
+    return parsed
+
+
 def validate_assessment(assessment):
     """Validate an Assessment, recompute its ref and enforce gate consistency."""
     if not isinstance(assessment, dict):
@@ -4125,9 +4169,23 @@ def validate_assessment(assessment):
                 witness_origins = row_adm["witness_origins"]
                 if not isinstance(witness_origins, dict):
                     raise RequiredAssessmentError(src_code)
+                row_source_kind = row_adm.get("source_kind")
+                require_passed_witness = row["status"] == "satisfied"
+                require_receipt_fields = (
+                    v2_proofs_by_source_ref is not None
+                    and require_passed_witness
+                    and row_source_kind == "current_run"
+                )
+                allow_missing_status = row_source_kind == "historical_reuse"
                 for wid, origin in witness_origins.items():
                     _internal_ref(wid, src_code)
-                    _origin_trace(origin, src_code)
+                    _validate_saved_origin_record(
+                        origin,
+                        src_code,
+                        require_receipt_fields=require_receipt_fields,
+                        require_passed=require_passed_witness,
+                        allow_missing_native_status=allow_missing_status,
+                    )
                 if set(witness_origins.keys()) != set(row_witnesses):
                     raise RequiredAssessmentError(src_code)
                 if primary_witness is not None:
@@ -4143,7 +4201,7 @@ def validate_assessment(assessment):
                     raise RequiredAssessmentError(src_code)
                 for wid, origin in nonselected_origins.items():
                     _internal_ref(wid, src_code)
-                    _origin_trace(origin, src_code)
+                    _validate_saved_origin_record(origin, src_code)
                 if set(nonselected_origins.keys()).intersection(row_witnesses):
                     raise RequiredAssessmentError(src_code)
             if "source_disposition" in row_adm:
@@ -4153,7 +4211,7 @@ def validate_assessment(assessment):
                 if row["status"] == "satisfied" and (
                     disposition.get("status") != "admitted"
                     or disposition.get("obligation_status") != "satisfied"
-                    or disposition.get("native_outcome") == "failed"
+                    or disposition.get("native_outcome") not in {None, "passed"}
                 ):
                     raise RequiredAssessmentError(src_code)
 
@@ -4191,6 +4249,12 @@ def validate_assessment(assessment):
             if row["status"] == "satisfied":
                 if not isinstance(row_adm, dict) or row_adm.get("status") != "admitted":
                     raise RequiredAssessmentError(src_code)
+                if (
+                    "witness_origins" not in row_adm
+                    or "nonselected_origins" not in row_adm
+                    or "source_disposition" not in row_adm
+                ):
+                    raise RequiredAssessmentError(src_code)
                 witnesses = row_adm["witness_result_ids"]
                 if not witnesses or row_adm.get("witness_result_id") not in witnesses:
                     raise RequiredAssessmentError(src_code)
@@ -4207,6 +4271,9 @@ def validate_assessment(assessment):
                         linked_proof["source_kind"] != evidence_admission.ADMISSION_KIND
                         or row_src_receipt != linked_proof.get("source_receipt_ref")
                         or row_src_receipt not in v2_receipt_refs_set
+                        or row_adm.get("receipt_binding_status") != "matched"
+                        or row_adm["source_disposition"].get("native_outcome")
+                        != "passed"
                         or not isinstance(structural, dict)
                         or structural.get("status") != "recorded"
                         or structural.get("receipt_ref") != row_src_receipt
@@ -4215,11 +4282,7 @@ def validate_assessment(assessment):
                     ):
                         raise RequiredAssessmentError(src_code)
                     selected_ids = structural.get("selected_result_ids")
-                    if not isinstance(selected_ids, list) or not set(
-                        witnesses
-                    ).issubset(set(selected_ids)):
-                        raise RequiredAssessmentError(src_code)
-                    if "witness_origins" in row_adm and set(witnesses) != set(
+                    if not isinstance(selected_ids, list) or set(witnesses) != set(
                         selected_ids
                     ):
                         raise RequiredAssessmentError(src_code)
@@ -4228,6 +4291,7 @@ def validate_assessment(assessment):
                         linked_proof["source_kind"]
                         != evidence_admission.HISTORICAL_REUSE_KIND
                         or row_src_receipt is not None
+                        or row_adm.get("receipt_binding_status") is not None
                         or not isinstance(structural, dict)
                         or structural.get("status") != "not_supplied"
                         or structural.get("receipt_ref") is not None

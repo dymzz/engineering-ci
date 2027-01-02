@@ -3155,6 +3155,30 @@ def _derive_strict_expected_from_pre_proof(expected_entry, pre_proof):
     return strict, None
 
 
+def _collect_verified_equivalent_failed_ids(candidate, comparisons, strict_expected):
+    """Return sorted result_ids of verified, input-equivalent, applicable Native FAILs."""
+    failed_ids = []
+    for result, comparison in zip(candidate["results"], comparisons, strict=True):
+        if comparison.get("equivalent") is not True:
+            continue
+        if result.get("status") != "failed":
+            continue
+        if strict_expected is not None:
+            try:
+                single = check_contract.evaluate_expected_satisfaction(
+                    [result], strict_expected
+                )
+            except check_contract.CheckContractError:
+                continue
+            if single.get("reason") == "native_result_mismatched":
+                continue
+        rid = result["result_id"]
+        if rid not in failed_ids:
+            failed_ids.append(rid)
+    failed_ids.sort()
+    return failed_ids
+
+
 def _evaluate_historical_candidate(
     expected_entry,
     pre_proof,
@@ -3234,6 +3258,14 @@ def _evaluate_historical_candidate(
         for result in candidate["results"]
     ]
     basis = _equivalence_basis(pre_proof, comparisons, origin_authenticated=True)
+    strict_expected, strict_reason = _derive_strict_expected_from_pre_proof(
+        expected_entry, pre_proof
+    )
+    verified_failed_ids = (
+        _collect_verified_equivalent_failed_ids(candidate, comparisons, strict_expected)
+        if strict_expected is not None
+        else []
+    )
     if any(item.get("equivalent") is not True for item in comparisons):
         reason = next(
             (
@@ -3251,13 +3283,10 @@ def _evaluate_historical_candidate(
             "reason": reason or "input_not_equivalent",
             "equivalence_basis": basis,
             "comparisons": comparisons,
-            "native_fail": False,
-            "failed_result_ids": [],
+            "native_fail": bool(verified_failed_ids),
+            "failed_result_ids": verified_failed_ids,
         }
 
-    strict_expected, strict_reason = _derive_strict_expected_from_pre_proof(
-        expected_entry, pre_proof
-    )
     if strict_expected is None:
         return {
             "admitted": False,
@@ -3284,16 +3313,11 @@ def _evaluate_historical_candidate(
             "reason": error.code,
             "equivalence_basis": basis,
             "comparisons": comparisons,
-            "native_fail": False,
-            "failed_result_ids": [],
+            "native_fail": bool(verified_failed_ids),
+            "failed_result_ids": verified_failed_ids,
         }
     if satisfaction.get("status") != "satisfied":
-        failed_result_ids = [
-            result["result_id"]
-            for result in candidate["results"]
-            if result.get("status") == "failed"
-        ]
-        native_fail = bool(failed_result_ids)
+        native_fail = bool(verified_failed_ids)
         return {
             "admitted": False,
             "status": "unsatisfied",
@@ -3308,7 +3332,7 @@ def _evaluate_historical_candidate(
             "comparisons": comparisons,
             "satisfaction": satisfaction,
             "native_fail": native_fail,
-            "failed_result_ids": failed_result_ids,
+            "failed_result_ids": verified_failed_ids,
         }
 
     for comparison in comparisons:
@@ -3335,8 +3359,8 @@ def _evaluate_historical_candidate(
         },
         "comparisons": comparisons,
         "satisfaction": satisfaction,
-        "native_fail": False,
-        "failed_result_ids": [],
+        "native_fail": bool(verified_failed_ids),
+        "failed_result_ids": verified_failed_ids,
     }
 
 
@@ -3538,15 +3562,14 @@ def resolve_historical_coverage(
     equivalent_fail_candidates = []
     adjudication_conflict = False
 
+    seen_failure_keys = set()
     for candidate, decision in sorted(
         decisions, key=lambda item: _historical_candidate_sort_key(item[0], item[1])
     ):
-        basis = decision.get("equivalence_basis")
         if (
             decision.get("origin_status") == "verified"
-            and isinstance(basis, dict)
-            and basis.get("verified") is True
             and decision.get("native_fail") is True
+            and decision.get("failed_result_ids")
         ):
             equivalent_fail_candidates.append((candidate, decision))
             for failed_rid in sorted(decision.get("failed_result_ids") or ()):
@@ -3557,6 +3580,10 @@ def resolve_historical_coverage(
                     current_authorization=current_authorization,
                     profile_sha256=profile_sha256,
                 )
+                fail_dedupe_key = (failed_rid, _digest(failure_rec["origin_trace"]))
+                if fail_dedupe_key in seen_failure_keys:
+                    continue
+                seen_failure_keys.add(fail_dedupe_key)
                 if adjudications:
                     if as_of is None:
                         adjudication_resolutions.append(
@@ -3891,8 +3918,35 @@ def _artifact_record_verified(item):
     return status is None or status in {"verified", "passed", "ready", "ok"}
 
 
+_ARTIFACT_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_native_artifact_sha256(value):
+    return isinstance(value, str) and bool(_ARTIFACT_SHA256_HEX_RE.fullmatch(value))
+
+
+def _is_confined_rel_posix_path(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith("/")
+        or value.endswith("/")
+        or "\\" in value
+        or "\0" in value
+        or re.match(r"^[A-Za-z]:", value)
+    ):
+        return False
+    return not any(part in {"", ".", ".."} for part in value.split("/"))
+
+
 def _native_closure_materialization_valid(item, *, req_kind, req_path, actual_sha):
     """Verify actual materialization fields on a native ``evaluate_edge`` closure."""
+    if not _is_valid_native_artifact_sha256(actual_sha):
+        return False
+    if req_kind not in dependency_contract.OUTPUT_REF_KINDS:
+        return False
+    if not _is_confined_rel_posix_path(req_path):
+        return False
     raw_objects = item.get("materialized_objects")
     raw_files = item.get("materialized_files")
     raw_digests = item.get("materialized_file_digests")
@@ -3903,40 +3957,41 @@ def _native_closure_materialization_valid(item, *, req_kind, req_path, actual_sh
         or not isinstance(raw_digests, dict)
     ):
         return False
-    if any(not isinstance(path, str) or not path.strip() for path in raw_files):
+    if any(not _is_confined_rel_posix_path(path) for path in raw_files):
         return False
     if len(raw_files) != len(set(raw_files)):
         return False
     if set(raw_digests.keys()) != set(raw_files):
         return False
-    if any(not isinstance(val, str) or not val.strip() for val in raw_digests.values()):
+    if any(not _is_valid_native_artifact_sha256(val) for val in raw_digests.values()):
         return False
 
-    norm_req_path = req_path.rstrip("/") if isinstance(req_path, str) else None
-    matched_object = any(
-        isinstance(obj, dict)
-        and (req_kind is None or obj.get("kind") == req_kind)
-        and (
-            norm_req_path is None
-            or (
-                isinstance(obj.get("path"), str)
-                and obj["path"].rstrip("/") == norm_req_path
-            )
-        )
-        for obj in raw_objects
-    )
+    matched_object = False
+    for obj in raw_objects:
+        if not isinstance(obj, dict):
+            return False
+        obj_kind = obj.get("kind")
+        obj_path = obj.get("path")
+        if obj_kind not in dependency_contract.OUTPUT_REF_KINDS or (
+            not _is_confined_rel_posix_path(obj_path)
+        ):
+            return False
+        if obj_kind == req_kind and obj_path == req_path:
+            matched_object = True
     if not matched_object:
         return False
 
     if req_kind == "file":
-        if norm_req_path is None or raw_files != [norm_req_path]:
+        if raw_files != [req_path]:
             return False
-        if raw_digests.get(norm_req_path) != actual_sha:
+        if raw_digests.get(req_path) != actual_sha:
             return False
-    elif req_kind == "directory" and norm_req_path is not None:
-        prefix = norm_req_path + "/"
-        if any(not path.startswith(prefix) for path in raw_files):
-            return False
+    elif req_kind == "directory":
+        req_parts = tuple(req_path.split("/"))
+        for path in raw_files:
+            parts = tuple(path.split("/"))
+            if len(parts) <= len(req_parts) or parts[: len(req_parts)] != req_parts:
+                return False
     return True
 
 
@@ -3981,9 +4036,10 @@ def _artifact_matches_data_edge(edge_spec, available_items):
         ):
             continue
         if isinstance(output_ref, dict):
-            # Native output_ref requires explicit verified=True, top-level measured
-            # sha256 (never falling back to declared output_ref.sha256), no failure
-            # reason, and consistent materialization proof.
+            # Native output_ref requires explicit verified=True, valid confined
+            # output_ref, top-level measured 64-hex sha256 (never falling back
+            # to declared output_ref.sha256), no failure reason, and consistent
+            # confined materialization proof.
             if item.get("verified") is not True:
                 continue
             if (
@@ -3994,15 +4050,25 @@ def _artifact_matches_data_edge(edge_spec, available_items):
             raw_item_out = item.get("output_ref")
             if not isinstance(raw_item_out, dict):
                 continue
+            try:
+                dependency_contract.validate_output_ref(
+                    output_ref, error_type=ValueError
+                )
+                dependency_contract.validate_output_ref(
+                    raw_item_out, error_type=ValueError
+                )
+            except ValueError:
+                continue
             req_kind = output_ref.get("kind")
             req_path = output_ref.get("path")
             req_sha = output_ref.get("sha256")
-            if req_kind is not None and raw_item_out.get("kind") != req_kind:
-                continue
-            if req_path is not None and raw_item_out.get("path") != req_path:
+            if (
+                raw_item_out.get("kind") != req_kind
+                or raw_item_out.get("path") != req_path
+            ):
                 continue
             actual_sha = item.get("sha256")
-            if not isinstance(actual_sha, str) or not actual_sha.strip():
+            if not _is_valid_native_artifact_sha256(actual_sha):
                 continue
             if (
                 raw_item_out.get("sha256") is not None
