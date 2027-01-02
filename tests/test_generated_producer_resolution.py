@@ -1181,3 +1181,188 @@ def test_p1_bound_run_attempt_rejects_omission_and_cross_attempt_while_preservin
     assert rec_cross["binding_status"] == "insufficient", rec_cross
     assert rec_cross["reason"] == "producer_handoff_attempt_mismatch"
     assert rec_cross["native_status"] == "passed"
+
+    # 6. End-to-end R2-production-identity & R1-occurrence-order on real generated artifacts:
+    #    Execute Attempt 2 on the same run-99, keep Attempt-1 matched Receipt, and verify
+    #    T1 admits Attempt-1 Resolution while refusing Attempt-2 Resolution.
+    from engineering_ci import admission, check_contract
+
+    bundle_a2 = tmp_path / "bundle_a2"
+    rep_a2 = execution.execute(
+        plan,
+        root=root,
+        produced_artifacts_dir=bundle_a2,
+        run_ref="run-99",
+        attempt_ref="2",
+    )
+    assert rep_a2["status"] == "passed", rep_a2
+    auth_a2 = execution.producer_artifact_authority_from_execution(
+        plan,
+        rep_a2,
+        bundle_root=bundle_a2,
+        allowed_checks={"shellcheck"},
+        expected_run_ref="run-99",
+        expected_attempt_ref="2",
+    )
+    res_a2 = execution.build_source_resolution(
+        plan,
+        "shellcheck",
+        root=root,
+        producer_artifact_handoff=rep_a2["producer_artifact_handoff"],
+        producer_artifacts_dir=bundle_a2,
+        producer_artifact_authority=auth_a2,
+        execution_context_identity={"run_ref": "run-99", "attempt_ref": "2"},
+    )
+    assert res_a2["producer_execution_identity"]["attempt_ref"] == "2"
+
+    expected = plan["expected_checks"]
+    sc_entry = next(item for item in expected["checks"] if item["name"] == "shellcheck")
+    impl = {
+        "implementation_id": "eci.test.shellcheck",
+        "implementation_version": "1",
+        "implementation_sha256": "d" * 64,
+    }
+    issuer = {"name": "controlled-host", "version": "1", "sha256": "c" * 64}
+    sc_report = {
+        "kind": reconciliation.EXECUTION_REPORT_KIND,
+        "schema_version": 1,
+        "checks": [
+            {
+                "name": "shellcheck",
+                "status": "passed",
+                "verification_implementation": impl,
+                "native_results": [native_a1],
+            }
+        ],
+    }
+    sc_report_ref = reconciliation.execution_report_ref(sc_report)
+    jr_a1 = {
+        "kind": reconciliation.JOB_RECEIPT_KIND,
+        "schema_version": reconciliation.JOB_RECEIPT_SCHEMA_VERSION,
+        "job_ref": "job-a1",
+        "run_ref": "run-99",
+        "attempt_ref": "1",
+        "runner_ref": native_a1["runner_ref"],
+        "report_ref": sc_report_ref,
+        "issuer_ref": issuer,
+        "verification_status": "upstream_verified",
+    }
+    jr_a2 = {**jr_a1, "job_ref": "job-a2", "attempt_ref": "2"}
+    obs_a1 = {
+        "job_ref": "job-a1",
+        "run_ref": "run-99",
+        "attempt_ref": "1",
+        "runner_ref": native_a1["runner_ref"],
+        "report": sc_report,
+        "report_ref": sc_report_ref,
+        "job_receipt": jr_a1,
+    }
+    obs_a2 = {
+        "job_ref": "job-a2",
+        "run_ref": "run-99",
+        "attempt_ref": "2",
+        "runner_ref": native_a1["runner_ref"],
+        "report": sc_report,
+        "report_ref": sc_report_ref,
+        "job_receipt": jr_a2,
+    }
+
+    # Both routing orders [a1, a2] and [a2, a1] match a1 and preserve a2 rejection.
+    qual = {"name": "scheduler-attempt", "version": "1", "sha256": "b" * 64}
+    inst_1 = {
+        "job_ref": "job-a1",
+        "run_ref": "run-99",
+        "attempt_ref": "1",
+        "runner_ref": native_a1["runner_ref"],
+        "attempt_eligibility": "eligible",
+        "qualification_ref": qual,
+    }
+    inst_2 = {
+        "job_ref": "job-a2",
+        "run_ref": "run-99",
+        "attempt_ref": "2",
+        "runner_ref": native_a1["runner_ref"],
+        "attempt_eligibility": "eligible",
+        "qualification_ref": qual,
+    }
+    for jobs, insts in (
+        (["job-a1", "job-a2"], [inst_1, inst_2]),
+        (["job-a2", "job-a1"], [inst_2, inst_1]),
+    ):
+        dual_rec = reconciliation.reconcile_expected_results(
+            expected,
+            routing=[
+                {
+                    "expected_check_ref": sc_entry["expected_check_ref"],
+                    "mapping_status": "routed",
+                    "job_refs": jobs,
+                    "job_instances": insts,
+                }
+            ],
+            resolutions=[res_a1],
+            observations=[obs_a1, obs_a2],
+        )
+        reconciliation.validate_receipt(dual_rec)
+        sc_rec = next(
+            item for item in dual_rec["entries"] if item["name"] == "shellcheck"
+        )
+        assert sc_rec["binding_status"] == "matched"
+        assert sc_rec["selected_results"][0]["attempt_ref"] == "1"
+        assert sc_rec["rejected_results"][0]["attempt_ref"] == "2"
+
+    # Fixed Attempt-1 matched Receipt consumed by T1 with Attempt-1 vs Attempt-2 Resolution.
+    receipt_a1 = reconciliation.reconcile_expected_results(
+        expected,
+        routing=[
+            {
+                "expected_check_ref": sc_entry["expected_check_ref"],
+                "mapping_status": "routed",
+                "job_refs": ["job-a1"],
+                "job_instances": [inst_1],
+            }
+        ],
+        resolutions=[res_a1],
+        observations=[obs_a1],
+    )
+    sc_def = check_contract.definition_for("shellcheck")
+    policy = {
+        "trusted_issuers": [issuer],
+        "approved_implementations": [
+            {
+                "check_id": sc_def.check_id,
+                "definition_version": sc_def.definition_version,
+                **impl,
+            }
+        ],
+    }
+    t1_same = admission.admit_evidence(
+        expected,
+        receipt_a1,
+        reports=[sc_report],
+        job_receipts=[jr_a1],
+        policy=policy,
+        authority=lambda ctx: ctx["issuer_ref"] == issuer,
+        resolutions=[res_a1],
+        resolution_authority=lambda ctx: ctx["resolution"] == res_a1,
+    )
+    t1_same_sc = next(
+        item for item in t1_same["entries"] if item["name"] == "shellcheck"
+    )
+    assert t1_same_sc["admitted"] is True
+    assert t1_same_sc["reasons"] == []
+
+    t1_cross = admission.admit_evidence(
+        expected,
+        receipt_a1,
+        reports=[sc_report],
+        job_receipts=[jr_a1],
+        policy=policy,
+        authority=lambda ctx: ctx["issuer_ref"] == issuer,
+        resolutions=[res_a2],
+        resolution_authority=lambda ctx: ctx["resolution"] == res_a2,
+    )
+    t1_cross_sc = next(
+        item for item in t1_cross["entries"] if item["name"] == "shellcheck"
+    )
+    assert t1_cross_sc["admitted"] is False
+    assert "producer_handoff_attempt_mismatch" in t1_cross_sc["reasons"]

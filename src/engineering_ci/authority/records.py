@@ -216,7 +216,7 @@ class ApprovedImplementationIndex:
 
     def match(self, key: ImplementationKey) -> ApprovalLookupResult:
         bucket = self._entries.get(key.lookup_key())
-        if not bucket:
+        if bucket is None or len(bucket) == 0:
             return ApprovalLookupResult(status="absent", key=key)
         if len(bucket) > 1:
             return ApprovalLookupResult(
@@ -713,6 +713,7 @@ def validate_authority_decision(
     catch_exceptions: tuple[type[BaseException], ...] = (
         KeyError,
         RuntimeError,
+        TimeoutError,
         TypeError,
         ValueError,
     ),

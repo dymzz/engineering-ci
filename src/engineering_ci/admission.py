@@ -43,6 +43,7 @@ import re
 
 from . import check_contract, reconciliation, source_inventory
 from .authority import records as authority_records
+from .evidence import report as evidence_report
 from .identity import wire
 
 ADMISSION_KIND = "engineering-ci-evidence-admission"
@@ -58,6 +59,16 @@ ENTRY_STATUSES = frozenset(
     {"admitted", "unsatisfied", "unverified", "rejected", "not_applicable"}
 )
 ADMISSION_STATUSES = frozenset({"admitted", "partial", "rejected", "unknown"})
+_EXPECTED_SPECIFIC_REJECTION_REASONS = frozenset(
+    {
+        "rule_mismatch",
+        "source_mismatch",
+        "baseline_mismatch",
+        "phase_mismatch",
+        "profile_mismatch",
+        "profile_binding_missing",
+    }
+)
 IMPLEMENTATION_KEYS = frozenset(
     {"implementation_id", "implementation_version", "implementation_sha256"}
 )
@@ -222,7 +233,8 @@ def _index_reports(reports):
     return indexed
 
 
-def _index_job_receipts(receipts):
+def index_job_receipts(receipts):
+    """Index raw Job/Attempt receipt objects by canonical digest, rejecting duplicates."""
     if not isinstance(receipts, (list, tuple)):
         raise AdmissionError("admission_job_receipts_invalid")
     indexed = {}
@@ -234,6 +246,9 @@ def _index_job_receipts(receipts):
             raise AdmissionError("admission_job_receipt_duplicate")
         indexed[digest] = receipt
     return indexed
+
+
+_index_job_receipts = index_job_receipts
 
 
 def _approved_implementation_index(policy):
@@ -260,16 +275,93 @@ def _approved_implementation(policy, check, implementation):
     return match.matched_record
 
 
-def _report_result(report, report_ref, result_id):
-    results, rejections = reconciliation._execution_report(report, report_ref)
-    for result in results:
-        if result["result_id"] == result_id:
-            return result, rejections.get(result_id)
-    return None, rejections.get(result_id)
+def _raw_report_result_ids(report):
+    ids = set()
+    if not isinstance(report, dict):
+        return frozenset()
+    raw_checks = report.get("checks")
+    sections: list[object] = list(raw_checks) if isinstance(raw_checks, list) else []
+    tests = report.get("tests")
+    if isinstance(tests, dict):
+        sections.append(tests)
+    for check in sections:
+        if not isinstance(check, dict):
+            continue
+        native = check.get("native_results")
+        if native is None and isinstance(check.get("native_result"), dict):
+            native = [check["native_result"]]
+        if not isinstance(native, list):
+            continue
+        for item in native:
+            if isinstance(item, dict) and isinstance(item.get("result_id"), str):
+                ids.add(item["result_id"])
+    return frozenset(ids)
+
+
+def _index_report_members_cache(reports):
+    """Build per-call B6 ``ReportMemberIndex`` and O(1) membership maps once."""
+    report_indices = {}
+    report_result_ids = {}
+    for report_key, report in reports.items():
+        sha = report_key.split(":", 1)[1]
+        raw_ver = report.get("schema_version")
+        if (
+            report.get("kind") == reconciliation.EXECUTION_REPORT_KIND
+            and type(raw_ver) is int
+            and raw_ver >= 1
+        ):
+            try:
+                idx = evidence_report.index_report_members(
+                    report,
+                    report_ref={
+                        "kind": reconciliation.EXECUTION_REPORT_KIND,
+                        "schema_version": raw_ver,
+                        "sha256": sha,
+                    },
+                    expected_kind=reconciliation.EXECUTION_REPORT_KIND,
+                )
+            except evidence_report.ReportValidationError:
+                report_result_ids[report_key] = _raw_report_result_ids(report)
+            else:
+                report_indices[(sha, raw_ver)] = idx
+                report_result_ids[report_key] = idx.result_ids
+        else:
+            report_result_ids[report_key] = _raw_report_result_ids(report)
+    return report_indices, report_result_ids
+
+
+def _report_has_result(report_key, report, result_id, report_result_ids=None):
+    if isinstance(report_result_ids, dict) and report_key in report_result_ids:
+        return result_id in report_result_ids[report_key]
+    return _contains_result(report, result_id)
+
+
+def _report_member_index(report, report_ref, report_indices=None):
+    cache_key = (report_ref["sha256"], report_ref["schema_version"])
+    if isinstance(report_indices, dict) and cache_key in report_indices:
+        return report_indices[cache_key]
+    try:
+        index = evidence_report.index_report_members(
+            report,
+            report_ref=report_ref,
+            expected_kind=reconciliation.EXECUTION_REPORT_KIND,
+        )
+    except evidence_report.ReportValidationError as error:
+        raise _EvidenceFailure("rejected", error.code) from None
+    if isinstance(report_indices, dict):
+        report_indices[cache_key] = index
+    return index
 
 
 def _parent_check(report, result_id):
-    for check in report.get("checks") or ():
+    if not isinstance(report, dict):
+        return None
+    raw_checks = report.get("checks")
+    sections: list[object] = list(raw_checks) if isinstance(raw_checks, list) else []
+    tests = report.get("tests")
+    if isinstance(tests, dict):
+        sections.append(tests)
+    for check in sections:
         if not isinstance(check, dict):
             continue
         native = check.get("native_results")
@@ -316,6 +408,12 @@ def _authenticate_evidence(
     job_receipts,
     policy,
     authority,
+    report_indices=None,
+    report_result_ids=None,
+    scope=None,
+    routing_instance=None,
+    invocation_ref=None,
+    enforce_routing_identity=False,
 ):
     """Authenticate one raw Result without applying any-Result satisfaction."""
     if not isinstance(evidence, dict):
@@ -331,18 +429,20 @@ def _authenticate_evidence(
         raise _EvidenceFailure("rejected", "report_ref_invalid") from None
     report = reports.get("sha256:" + report_ref["sha256"])
     if report is None:
-        if any(_contains_result(item, result_id) for item in reports.values()):
+        if any(
+            _report_has_result(rkey, item, result_id, report_result_ids)
+            for rkey, item in reports.items()
+        ):
             raise _EvidenceFailure("rejected", "report_digest_mismatch")
         raise _EvidenceFailure("unverified", "report_missing")
-    try:
-        result, report_rejection = _report_result(report, report_ref, result_id)
-    except reconciliation.ReconciliationError as error:
-        raise _EvidenceFailure("rejected", error.code) from None
+    member_index = _report_member_index(report, report_ref, report_indices)
+    result = member_index.get_result(result_id)
+    report_rejection = member_index.rejections.get(result_id)
     if result is None:
         raise _EvidenceFailure("unverified", "native_result_missing")
     if report_rejection is not None:
         raise _EvidenceFailure("rejected", f"report_{report_rejection}")
-    check = _parent_check(report, result_id)
+    check = member_index.get_parent_check(result_id)
     implementation = _implementation(check)
 
     receipt_ref = evidence.get("job_receipt_ref")
@@ -372,6 +472,32 @@ def _authenticate_evidence(
         raise _EvidenceFailure("rejected", "job_receipt_digest_mismatch")
     if job_receipt.get("verification_status") != "upstream_verified":
         raise _EvidenceFailure("rejected", "job_receipt_not_verified")
+    if not reconciliation.matches_job_runner(
+        result, job_receipt.get("runner_ref"), report
+    ):
+        raise _EvidenceFailure("rejected", "observation_runner_mismatch")
+    if scope is not None or routing_instance is not None or invocation_ref is not None:
+        if enforce_routing_identity:
+            attr_problem = reconciliation.routing_instance_observation_problem(
+                routing_instance,
+                runner_ref=job_receipt.get("runner_ref"),
+                report_ref=report_ref,
+                job_receipt=job_receipt,
+                report_invocation_ref=member_index.invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
+        else:
+            attr_problem = reconciliation.job_attribution_problem(
+                routing_instance,
+                job_receipt=job_receipt,
+                report_invocation_ref=member_index.invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
+        if attr_problem is not None:
+            origin = "unverified" if attr_problem.endswith("_unproven") else "rejected"
+            raise _EvidenceFailure(origin, attr_problem)
     if (
         policy["allowed_runner_refs"] is not None
         and evidence.get("runner_ref") not in policy["allowed_runner_refs"]
@@ -383,27 +509,39 @@ def _authenticate_evidence(
     ):
         raise _EvidenceFailure("rejected", "origin_not_authorized")
 
-    issuer_ref = job_receipt.get("issuer_ref")
+    issuer_ref = copy.deepcopy(job_receipt.get("issuer_ref"))
+    report_ref_snapshot = copy.deepcopy(report_ref)
     if authority is None:
         issuer_status = "unverified"
         issuer_reason = "authority_verifier_missing"
     else:
-        context = {
-            "issuer_ref": issuer_ref,
-            "report_ref": report_ref,
-            "job_receipt_ref": receipt_ref,
-            "job_ref": job_receipt["job_ref"],
-            "run_ref": job_receipt["run_ref"],
-            "attempt_ref": job_receipt["attempt_ref"],
-            "runner_ref": job_receipt["runner_ref"],
-            "result_id": result_id,
-            "implementation": copy.deepcopy(implementation),
-        }
-        try:
-            verified = authority(context)
-        except (KeyError, RuntimeError, TypeError, ValueError):
-            raise _EvidenceFailure("rejected", "authority_verifier_error") from None
-        if verified is not True:
+        auth_request = authority_records.bind_authority_request(
+            "admission_evidence_origin",
+            subject_ref=result_id,
+            scope_ref=receipt_ref,
+            context={
+                "issuer_ref": issuer_ref,
+                "report_ref": report_ref_snapshot,
+                "job_receipt_ref": receipt_ref,
+                "job_ref": job_receipt["job_ref"],
+                "run_ref": job_receipt["run_ref"],
+                "attempt_ref": job_receipt["attempt_ref"],
+                "runner_ref": job_receipt["runner_ref"],
+                "result_id": result_id,
+                "implementation": implementation,
+            },
+        )
+        auth_decision = authority_records.validate_authority_decision(
+            authority,
+            auth_request,
+            allow_bool=True,
+            invalid_authority_code="admission_authority_verifier_required",
+            rejected_reason="authority_rejected",
+            error_reason="authority_verifier_error",
+        )
+        if auth_decision.status == "error":
+            raise _EvidenceFailure("rejected", "authority_verifier_error")
+        if auth_decision.status != "accepted":
             raise _EvidenceFailure("rejected", "authority_rejected")
         if issuer_ref not in policy["trusted_issuers"]:
             raise _EvidenceFailure("rejected", "issuer_untrusted")
@@ -425,7 +563,7 @@ def _authenticate_evidence(
         "run_ref": job_receipt["run_ref"],
         "attempt_ref": job_receipt["attempt_ref"],
         "runner_ref": job_receipt["runner_ref"],
-        "report_ref": report_ref,
+        "report_ref": report_ref_snapshot,
         "job_receipt_ref": receipt_ref,
         "implementation": implementation,
         "implementation_approved": approved is not None,
@@ -454,6 +592,225 @@ def _same_observed_scope(left, right):
     return bool(left_receipt and left_receipt == right.get("job_receipt_ref"))
 
 
+def _prerequisite_occurrence_rejected(
+    prereq_id,
+    fact,
+    prereq_raw,
+    rejected_occurrences,
+    *,
+    rejected_observation_records=(),
+    disqualified_attempt_records=(),
+    current_expected_ref=None,
+    matched_selected_occurrences=frozenset(),
+):
+    """Return True when ``fact``'s specific occurrence is rejected or disqualified.
+
+    Implements X10/E25 occurrence-scoped rejection and R1 attempt eligibility
+    enforcement: a report/handoff/observation rejection or inactive/unqualified
+    attempt (``superseded``, ``terminal``, ``unknown``, or disqualified group)
+    on one ``(job_ref, run_ref, attempt_ref)`` never poisons an independent
+    authenticated eligible occurrence of ``prereq_id``.
+    """
+    fact_run = fact.get("run_ref")
+    fact_attempt = fact.get("attempt_ref")
+    observed_jobs = fact.get("observed_job_refs")
+    fact_occ = (fact.get("job_ref"), fact_run, fact_attempt)
+    # A sibling's selection only resolves a rejection for those exact materials.
+    selected = _evidence_key(fact) in matched_selected_occurrences
+    prereq_check = (prereq_raw or {}).get("check") or {}
+    prereq_check_key = (
+        prereq_check.get("check_id"),
+        prereq_check.get("definition_version"),
+    )
+
+    if disqualified_attempt_records:
+        for rec in disqualified_attempt_records:
+            disq_triple = reconciliation._valid_occurrence_triple(rec)
+            if disq_triple is None:
+                continue
+            if isinstance(observed_jobs, list) and observed_jobs:
+                occ_matches = all(
+                    (job_ref, fact_run, fact_attempt) == disq_triple
+                    for job_ref in observed_jobs
+                )
+            else:
+                occ_matches = fact_occ == disq_triple
+            if not occ_matches:
+                continue
+            if selected:
+                continue
+            rec_rids = rec.get("result_ids")
+            if rec_rids is not None and prereq_id in rec_rids:
+                return True
+            if (
+                current_expected_ref is not None
+                and rec.get("expected_check_ref") == current_expected_ref
+            ):
+                return True
+            rec_check_id = rec.get("check_id")
+            if (
+                rec_check_id is not None
+                and (rec_check_id, rec.get("definition_version")) == prereq_check_key
+            ):
+                return True
+
+    if rejected_observation_records:
+        for rec in rejected_observation_records:
+            rej_triple = reconciliation._valid_occurrence_triple(rec)
+            if rej_triple is None:
+                continue
+            if isinstance(observed_jobs, list) and observed_jobs:
+                occ_matches = all(
+                    (job_ref, fact_run, fact_attempt) == rej_triple
+                    for job_ref in observed_jobs
+                )
+            else:
+                occ_matches = fact_occ == rej_triple
+            if not occ_matches:
+                continue
+            if selected:
+                continue
+            reason = rec.get("reason")
+            if type(reason) is str and reason in {
+                "job_runner_mismatch",
+                "job_report_mismatch",
+            }:
+                if (
+                    current_expected_ref is not None
+                    and rec.get("expected_check_ref") == current_expected_ref
+                ):
+                    return True
+                rec_check_id = rec.get("check_id")
+                if (
+                    rec_check_id is not None
+                    and (rec_check_id, rec.get("definition_version"))
+                    == prereq_check_key
+                ):
+                    return True
+                continue
+            return True
+
+    if not rejected_occurrences:
+        return False
+    records = rejected_occurrences.get(prereq_id)
+    if not records:
+        return False
+    for rec in records:
+        rej_triple = reconciliation._valid_occurrence_triple(rec)
+        valid_attempts = rec.get("valid_observed_attempts")
+        if rej_triple is None or (
+            valid_attempts is not None and rej_triple not in valid_attempts
+        ):
+            occ_matches = True
+        elif isinstance(observed_jobs, list) and observed_jobs:
+            occ_matches = all(
+                (job_ref, fact_run, fact_attempt) == rej_triple
+                for job_ref in observed_jobs
+            )
+        else:
+            occ_matches = fact_occ == rej_triple
+        if not occ_matches:
+            continue
+        reason = rec.get("reason")
+        if (
+            type(reason) is not str
+            or reason not in _EXPECTED_SPECIFIC_REJECTION_REASONS
+        ):
+            return True
+        if (
+            current_expected_ref is not None
+            and rec.get("expected_check_ref") == current_expected_ref
+        ):
+            return True
+        if selected:
+            continue
+        rec_check_id = rec.get("check_id")
+        if (
+            rec_check_id is not None
+            and (
+                rec_check_id,
+                rec.get("definition_version"),
+            )
+            != prereq_check_key
+        ):
+            continue
+        return True
+    return False
+
+
+def _prerequisite_routing_problem(
+    fact,
+    prereq_raw,
+    declared_routing_by_attempt,
+    *,
+    job_receipt=None,
+    report_invocation_ref=None,
+    scope=None,
+    invocation_ref=None,
+    current_expected_ref=None,
+):
+    """Verify a prerequisite candidate against any applicable declared routing instance.
+
+    When an Expected entry declared ``(job_ref, run_ref, attempt_ref)`` in its
+    ``job_instances`` (even if ``observed=False`` at R1 time or if R1 returned
+    early due to ``multiple_eligible_attempts``), a candidate supplied at T1
+    must satisfy that routing instance's explicit ``runner_ref``,
+    ``report_ref``, and invocation/event/scope attribution constraints. True
+    external prerequisites not listed in any applicable entry's routing are
+    unaffected.
+    """
+    if not declared_routing_by_attempt:
+        return None
+    fact_occ = (fact.get("job_ref"), fact.get("run_ref"), fact.get("attempt_ref"))
+    records = declared_routing_by_attempt.get(fact_occ)
+    if not records:
+        return None
+    prereq_check = (prereq_raw or {}).get("check") or {}
+    prereq_check_key = (
+        prereq_check.get("check_id"),
+        prereq_check.get("definition_version"),
+    )
+    for rec in records:
+        same_check = (
+            current_expected_ref is not None
+            and rec.get("expected_check_ref") == current_expected_ref
+        ) or (
+            rec.get("check_id") is not None
+            and (rec.get("check_id"), rec.get("definition_version")) == prereq_check_key
+        )
+        if same_check:
+            problem = reconciliation.routing_instance_observation_problem(
+                rec.get("instance"),
+                runner_ref=fact.get("runner_ref"),
+                report_ref=fact.get("report_ref"),
+                job_receipt=job_receipt,
+                report_invocation_ref=report_invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
+        else:
+            # Match _prerequisite_occurrence_rejected: job-level attribution
+            # (invocation/event/scope) applies across checks on the same Job.
+            problem = reconciliation.job_attribution_problem(
+                rec.get("instance"),
+                job_receipt=job_receipt,
+                report_invocation_ref=report_invocation_ref,
+                scope=scope,
+                invocation_ref=invocation_ref,
+            )
+        if problem is not None:
+            return problem
+        # Preserve the observed binding even if the route omitted report_ref.
+        # Other results on the same Job can have independent diagnostics.
+        bound = rec["observed_evidence"].get(fact["result_id"])
+        if bound is not None:
+            if fact.get("report_ref") != bound["report_ref"]:
+                return "job_report_mismatch"
+            if fact.get("job_receipt_ref") != bound["job_receipt_ref"]:
+                return "job_receipt_identity_mismatch"
+    return None
+
+
 def _authenticate_prerequisite(
     prereq_id,
     *,
@@ -463,9 +820,19 @@ def _authenticate_prerequisite(
     authority,
     dependent_fact=None,
     dependent_raw=None,
+    scope=None,
     scope_id=None,
     expected_set_ref=None,
     expected_entry=None,
+    invocation_ref=None,
+    report_indices=None,
+    report_result_ids=None,
+    rejected_occurrences=None,
+    rejected_observation_records=(),
+    disqualified_attempt_records=(),
+    declared_routing_by_attempt=None,
+    current_expected_ref=None,
+    matched_selected_occurrences=frozenset(),
 ):
     """Authenticate one consumed prerequisite Result that was not observed.
 
@@ -488,7 +855,7 @@ def _authenticate_prerequisite(
     matching_reports = [
         (report_key, report)
         for report_key, report in reports.items()
-        if _contains_result(report, prereq_id)
+        if _report_has_result(report_key, report, prereq_id, report_result_ids)
     ]
     if not matching_reports:
         return None, "prerequisite_result_missing"
@@ -528,6 +895,10 @@ def _authenticate_prerequisite(
                 job_receipts=job_receipts,
                 policy=policy,
                 authority=authority,
+                report_indices=report_indices,
+                report_result_ids=report_result_ids,
+                scope=scope,
+                invocation_ref=invocation_ref,
             )
         except _EvidenceFailure as failure:
             scope_rank = (
@@ -547,18 +918,48 @@ def _authenticate_prerequisite(
             continue
         raw = fact.pop("_raw_result", None)
         fact["selected"] = False
+        prereq_index = _cached_report_index_for_fact(fact, report_indices)
+        routing_problem = _prerequisite_routing_problem(
+            fact,
+            raw,
+            declared_routing_by_attempt,
+            job_receipt=receipt,
+            report_invocation_ref=(
+                prereq_index.invocation_ref if prereq_index is not None else None
+            ),
+            scope=scope,
+            invocation_ref=invocation_ref,
+            current_expected_ref=current_expected_ref,
+        )
+        if routing_problem is not None:
+            failures.append((0, 0, report_key, receipt_key, routing_problem))
+            continue
         if _prerequisite_scope_mismatch(
             fact,
             raw,
             dependent_fact,
             dependent_raw,
+            scope=scope,
             scope_id=scope_id,
             expected_set_ref=expected_set_ref,
             expected_entry=expected_entry,
+            invocation_ref=invocation_ref,
             job_receipts=job_receipts,
             reports=reports,
+            report_indices=report_indices,
         ):
             out_of_scope.append((fact, raw))
+        elif _prerequisite_occurrence_rejected(
+            prereq_id,
+            fact,
+            raw,
+            rejected_occurrences,
+            rejected_observation_records=rejected_observation_records,
+            disqualified_attempt_records=disqualified_attempt_records,
+            current_expected_ref=current_expected_ref,
+            matched_selected_occurrences=matched_selected_occurrences,
+        ):
+            failures.append((0, 0, report_key, receipt_key, "result_rejected"))
         else:
             in_scope.append((fact, raw, report_key, receipt_key, receipt))
     if len(in_scope) == 1:
@@ -644,6 +1045,7 @@ def _generated_overlays(raw_result):
         if (
             norm is None
             or sha_hex is None
+            or type(kind) is not str
             or kind not in {"file", "directory"}
             or (producer_ref is not None and not isinstance(producer_ref, dict))
         ):
@@ -663,7 +1065,8 @@ def _dependent_consumer_refs(dependent_raw, dep_report):
     owners = []
     dep_id = dependent_raw.get("result_id") if isinstance(dependent_raw, dict) else None
     if isinstance(dep_report, dict) and dep_id:
-        for item in dep_report.get("checks") or ():
+        raw_checks = dep_report.get("checks")
+        for item in raw_checks if isinstance(raw_checks, list) else ():
             if not isinstance(item, dict):
                 continue
             candidates = []
@@ -803,7 +1206,7 @@ def _covered_overlay_digests(rel_path, overlays, dir_member_digests):
     return digests, covered
 
 
-def _verified_path_digests(raw_result, report=None):
+def _verified_path_digests(raw_result, report=None, *, report_index=None):
     """Extract and digest-verify per-path SHA256 map when supplied.
 
     Returns ``("none", None)`` when no per-path binding exists,
@@ -816,8 +1219,13 @@ def _verified_path_digests(raw_result, report=None):
     binding = (
         evidence.get("source_content_binding") if isinstance(evidence, dict) else None
     )
-    if binding is None and isinstance(report, dict) and raw_result.get("result_id"):
-        parent = _parent_check(report, raw_result["result_id"])
+    rid = raw_result.get("result_id")
+    if binding is None and isinstance(rid, str) and rid:
+        parent = None
+        if isinstance(report_index, evidence_report.ReportMemberIndex):
+            parent = report_index.get_parent_check(rid)
+        elif isinstance(report, dict):
+            parent = _parent_check(report, rid)
         if isinstance(parent, dict):
             binding = parent.get("source_content_binding")
     if binding is None:
@@ -842,6 +1250,8 @@ def _prerequisite_source_mismatch(
     *,
     prereq_report=None,
     dep_report=None,
+    prereq_index=None,
+    dep_index=None,
 ):
     """Compare prerequisite vs dependent source identity and overlapping byte proofs.
 
@@ -898,8 +1308,12 @@ def _prerequisite_source_mismatch(
     overlays = _generated_overlays(dependent_raw)
     if overlays is None:
         return True
-    prereq_state, prereq_paths = _verified_path_digests(prereq_raw, prereq_report)
-    dep_state, dep_paths = _verified_path_digests(dependent_raw, dep_report)
+    prereq_state, prereq_paths = _verified_path_digests(
+        prereq_raw, prereq_report, report_index=prereq_index
+    )
+    dep_state, dep_paths = _verified_path_digests(
+        dependent_raw, dep_report, report_index=dep_index
+    )
     if prereq_state == "invalid" or dep_state == "invalid":
         return True
     dir_ok, dir_member_digests = _directory_overlay_members(
@@ -950,26 +1364,42 @@ def _prerequisite_source_mismatch(
         else:
             return True
 
-    if prereq_scope == dep_scope and not overlaid_overlap:
-        if prereq_src.get("content_digest") != dep_src.get("content_digest"):
-            return True
-        return bool(
-            prereq_src.get("scope_kind") == "full_input_closure"
-            and dep_src.get("scope_kind") == "full_input_closure"
-            and prereq_src.get("actual_execution_source")
-            == dep_src.get("actual_execution_source")
-            and prereq_src.get("materialization_ref")
-            != dep_src.get("materialization_ref")
+    def _shared_byte_tree_proof():
+        if overlays:
+            return False
+        prereq_mat = prereq_src.get("materialization_ref")
+        dep_mat = dep_src.get("materialization_ref")
+        if (
+            not isinstance(prereq_mat, str)
+            or not _SHA256_REF_RE.fullmatch(prereq_mat)
+            or prereq_mat != dep_mat
+        ):
+            return False
+        if prereq_src.get("actual_execution_source") != dep_src.get(
+            "actual_execution_source"
+        ):
+            return False
+        prereq_binding = prereq_src.get("binding_status")
+        dep_binding = dep_src.get("binding_status")
+        if (
+            type(prereq_binding) is not str
+            or prereq_binding not in {"byte_tree", "content_digest"}
+            or type(dep_binding) is not str
+            or dep_binding not in {"byte_tree", "content_digest"}
+        ):
+            return False
+        prereq_byte_tree = (
+            prereq_src.get("binding_status") == "byte_tree"
+            and prereq_src.get("scope_kind") == "full_input_closure"
         )
+        dep_byte_tree = (
+            dep_src.get("binding_status") == "byte_tree"
+            and dep_src.get("scope_kind") == "full_input_closure"
+        )
+        return prereq_byte_tree or dep_byte_tree
 
-    if (
-        prereq_src.get("scope_kind") == "full_input_closure"
-        and dep_src.get("scope_kind") == "full_input_closure"
-        and not overlays
-    ):
-        return prereq_src.get("content_digest") != dep_src.get(
-            "content_digest"
-        ) or prereq_src.get("materialization_ref") != dep_src.get("materialization_ref")
+    prereq_digest = _normalize_sha256_hex(prereq_src.get("content_digest"))
+    dep_digest = _normalize_sha256_hex(dep_src.get("content_digest"))
 
     if uncovered_overlap:
         if prereq_paths is not None and dep_paths is not None:
@@ -977,21 +1407,59 @@ def _prerequisite_source_mismatch(
                 if prereq_paths.get(path) != dep_paths.get(path):
                     return True
             return False
-        shared_tree = bool(
-            not overlays
-            and prereq_src.get("materialization_ref") is not None
-            and prereq_src.get("materialization_ref")
-            == dep_src.get("materialization_ref")
-            and (
+        if prereq_scope == dep_scope and not overlaid_overlap:
+            if prereq_digest is not None and dep_digest is not None:
+                if prereq_digest != dep_digest:
+                    return True
+                for side in (prereq_src, dep_src):
+                    if side.get("binding_status") == "byte_tree":
+                        mat = side.get("materialization_ref")
+                        if not isinstance(mat, str) or not _SHA256_REF_RE.fullmatch(
+                            mat
+                        ):
+                            return True
+                return bool(
+                    prereq_src.get("scope_kind") == "full_input_closure"
+                    and dep_src.get("scope_kind") == "full_input_closure"
+                    and prereq_src.get("actual_execution_source")
+                    == dep_src.get("actual_execution_source")
+                    and prereq_src.get("materialization_ref")
+                    != dep_src.get("materialization_ref")
+                )
+            return not _shared_byte_tree_proof()
+        if (
+            prereq_src.get("scope_kind") == "full_input_closure"
+            and dep_src.get("scope_kind") == "full_input_closure"
+            and not overlays
+        ):
+            if (prereq_digest is not None or dep_digest is not None) and (
+                prereq_digest is None or prereq_digest != dep_digest
+            ):
+                return True
+            if (
                 prereq_src.get("binding_status") == "byte_tree"
                 or dep_src.get("binding_status") == "byte_tree"
-                or prereq_src.get("scope_kind") == "full_input_closure"
-                or dep_src.get("scope_kind") == "full_input_closure"
-            )
-        )
-        return not shared_tree
+            ):
+                return not _shared_byte_tree_proof()
+            return prereq_digest is None or prereq_src.get(
+                "materialization_ref"
+            ) != dep_src.get("materialization_ref")
+        return not _shared_byte_tree_proof()
 
     return False
+
+
+def _cached_report_index_for_fact(fact, report_indices):
+    if not isinstance(report_indices, dict) or not isinstance(fact, dict):
+        return None
+    report_ref = fact.get("report_ref")
+    if not isinstance(report_ref, dict):
+        return None
+    sha = report_ref.get("sha256")
+    ver = report_ref.get("schema_version")
+    if type(sha) is not str or type(ver) is not int:
+        return None
+    return report_indices.get((sha, ver))
 
 
 def _prerequisite_scope_mismatch(
@@ -1000,11 +1468,14 @@ def _prerequisite_scope_mismatch(
     dependent_fact,
     dependent_raw,
     *,
+    scope=None,
     scope_id,
     expected_set_ref,
     expected_entry,
+    invocation_ref=None,
     job_receipts,
     reports=None,
+    report_indices=None,
 ):
     if dependent_fact is None or prereq_raw is None:
         return True
@@ -1020,11 +1491,15 @@ def _prerequisite_scope_mismatch(
         d_sha = (dependent_fact.get("report_ref") or {}).get("sha256")
         prereq_report = reports.get("sha256:" + p_sha) if p_sha else None
         dep_report = reports.get("sha256:" + d_sha) if d_sha else None
+    prereq_index = _cached_report_index_for_fact(fact, report_indices)
+    dep_index = _cached_report_index_for_fact(dependent_fact, report_indices)
     if _prerequisite_source_mismatch(
         prereq_raw,
         dependent_raw,
         prereq_report=prereq_report,
         dep_report=dep_report,
+        prereq_index=prereq_index,
+        dep_index=dep_index,
     ):
         return True
     prereq_receipt = job_receipts.get(fact.get("job_receipt_ref")) or {}
@@ -1038,6 +1513,19 @@ def _prerequisite_scope_mismatch(
         expected_set_ref is not None
         and prereq_receipt.get("expected_set_ref") is not None
         and prereq_receipt["expected_set_ref"] != expected_set_ref
+    ):
+        return True
+    if (
+        isinstance(scope, dict)
+        and scope.get("event_ref") is not None
+        and prereq_receipt.get("event_ref") is not None
+        and prereq_receipt["event_ref"] != scope["event_ref"]
+    ):
+        return True
+    if (
+        invocation_ref is not None
+        and prereq_receipt.get("invocation_ref") is not None
+        and prereq_receipt["invocation_ref"] != invocation_ref
     ):
         return True
     dep_receipt = job_receipts.get(dependent_fact.get("job_receipt_ref")) or {}
@@ -1063,14 +1551,24 @@ def _prerequisite_closure(
     facts_by_id,
     raw_by_id,
     *,
+    scope=None,
     scope_id,
     expected_set_ref,
     expected_entry,
+    invocation_ref=None,
     reports,
     job_receipts,
     policy,
     authority,
+    report_indices=None,
+    report_result_ids=None,
     rejected_result_ids=(),
+    rejected_occurrences=None,
+    rejected_observation_records=(),
+    disqualified_attempt_records=(),
+    declared_routing_by_attempt=None,
+    current_expected_ref=None,
+    matched_selected_occurrences=frozenset(),
     inapplicable_result_ids=(),
     inapplicable_check_identities=(),
     unresolved_sibling_selected_ids=(),
@@ -1108,7 +1606,7 @@ def _prerequisite_closure(
                 continue
             if prereq_id in selected_ids:
                 continue
-            if prereq_id in rejected_result_ids:
+            if rejected_occurrences is None and prereq_id in rejected_result_ids:
                 unverified.append("prerequisite_result_rejected")
                 continue
             if prereq_id in inapplicable_result_ids:
@@ -1131,9 +1629,19 @@ def _prerequisite_closure(
                     authority=authority,
                     dependent_fact=cur_fact,
                     dependent_raw=cur_raw,
+                    scope=scope,
                     scope_id=scope_id,
                     expected_set_ref=expected_set_ref,
                     expected_entry=expected_entry,
+                    invocation_ref=invocation_ref,
+                    report_indices=report_indices,
+                    report_result_ids=report_result_ids,
+                    rejected_occurrences=rejected_occurrences,
+                    rejected_observation_records=rejected_observation_records,
+                    disqualified_attempt_records=disqualified_attempt_records,
+                    declared_routing_by_attempt=declared_routing_by_attempt,
+                    current_expected_ref=current_expected_ref,
+                    matched_selected_occurrences=matched_selected_occurrences,
                 )
                 if resolved is None:
                     unverified.append(reason)
@@ -1148,6 +1656,37 @@ def _prerequisite_closure(
                 if derived_id not in derived_seen:
                     derived_seen.add(derived_id)
                     derived.append(fact)
+            elif _prerequisite_occurrence_rejected(
+                prereq_id,
+                fact,
+                prereq_raw,
+                rejected_occurrences,
+                rejected_observation_records=rejected_observation_records,
+                disqualified_attempt_records=disqualified_attempt_records,
+                current_expected_ref=current_expected_ref,
+                matched_selected_occurrences=matched_selected_occurrences,
+            ):
+                unverified.append("prerequisite_result_rejected")
+                continue
+            else:
+                existing_index = _cached_report_index_for_fact(fact, report_indices)
+                existing_routing_problem = _prerequisite_routing_problem(
+                    fact,
+                    prereq_raw,
+                    declared_routing_by_attempt,
+                    job_receipt=job_receipts.get(fact.get("job_receipt_ref")),
+                    report_invocation_ref=(
+                        existing_index.invocation_ref
+                        if existing_index is not None
+                        else None
+                    ),
+                    scope=scope,
+                    invocation_ref=invocation_ref,
+                    current_expected_ref=current_expected_ref,
+                )
+                if existing_routing_problem is not None:
+                    unverified.append(f"prerequisite_{existing_routing_problem}")
+                    continue
             if prereq_raw is not None:
                 prereq_check = prereq_raw.get("check") or {}
                 prereq_key = (
@@ -1163,15 +1702,19 @@ def _prerequisite_closure(
                 prereq_raw,
                 cur_fact,
                 cur_raw,
+                scope=scope,
                 scope_id=scope_id,
                 expected_set_ref=expected_set_ref,
                 expected_entry=expected_entry,
+                invocation_ref=invocation_ref,
                 job_receipts=job_receipts,
                 reports=reports,
+                report_indices=report_indices,
             ):
                 unverified.append("prerequisite_result_scope_mismatch")
                 continue
-            if fact.get("status") in {"failed", "not_executed"}:
+            fact_status = fact.get("status")
+            if type(fact_status) is str and fact_status in {"failed", "not_executed"}:
                 if fact.get("integrity_status") == "verified" and (
                     fact.get("issuer_status") == "verified"
                 ):
@@ -1190,7 +1733,7 @@ def _prerequisite_closure(
             ):
                 unverified.append("prerequisite_result_unverified")
                 continue
-            if prereq_id not in visited:
+            if prereq_id not in visited and isinstance(prereq_raw, dict):
                 visited.add(prereq_id)
                 queue.append((prereq_raw, fact))
     return derived, failed, list(dict.fromkeys(unverified))
@@ -1210,19 +1753,31 @@ def _resolve_entry_status(
         return "unverified", "resolution_missing"
     if resolution_authority is None:
         return "unverified", "resolution_authority_verifier_missing"
-    context = {
-        "scope_id": scope_id,
-        "expected_check_ref": entry["expected_check_ref"],
-        "resolution": copy.deepcopy(resolution),
-    }
-    try:
-        authorized = resolution_authority(context)
-    except (KeyError, RuntimeError, TypeError, ValueError):
+    resolution_snapshot = copy.deepcopy(resolution)
+    res_request = authority_records.bind_authority_request(
+        "admission_expected_resolution",
+        subject_ref=entry["expected_check_ref"],
+        scope_ref=scope_id,
+        context={
+            "scope_id": scope_id,
+            "expected_check_ref": entry["expected_check_ref"],
+            "resolution": resolution_snapshot,
+        },
+    )
+    res_decision = authority_records.validate_authority_decision(
+        resolution_authority,
+        res_request,
+        allow_bool=True,
+        invalid_authority_code="admission_resolution_authority_verifier_required",
+        rejected_reason="resolution_authority_unverified",
+        error_reason="resolution_authority_verifier_error",
+    )
+    if res_decision.status == "error":
         return "rejected", "resolution_authority_verifier_error"
-    if authorized is not True:
+    if res_decision.status != "accepted":
         return "unverified", "resolution_authority_unverified"
     recomputed, status, reason, _evidence = reconciliation._resolve_expected(
-        expected_entry, resolution
+        expected_entry, resolution_snapshot
     )
     if recomputed is None or status != "matched":
         return "unverified", reason or "resolution_unresolved"
@@ -1231,12 +1786,224 @@ def _resolve_entry_status(
     return "verified", None
 
 
+def _evidence_key(item):
+    """Identify a result occurrence including its report and Job receipt."""
+
+    def _str_field(value):
+        return value if type(value) is str else ""
+
+    report_ref = item.get("report_ref")
+    report_sha = (
+        _str_field(report_ref.get("sha256")) if isinstance(report_ref, dict) else ""
+    )
+    return (
+        _str_field(item.get("result_id")),
+        _str_field(item.get("job_ref")),
+        _str_field(item.get("run_ref")),
+        _str_field(item.get("attempt_ref")),
+        report_sha,
+        _str_field(item.get("job_receipt_ref")),
+    )
+
+
+def _failure_fact_for(result_id, evidence, failure, *, selected):
+    return {
+        "result_id": result_id,
+        "report_ref": copy.deepcopy(evidence.get("report_ref"))
+        if isinstance(evidence.get("report_ref"), dict)
+        else None,
+        "job_ref": evidence.get("job_ref"),
+        "run_ref": evidence.get("run_ref"),
+        "attempt_ref": evidence.get("attempt_ref"),
+        "runner_ref": evidence.get("runner_ref"),
+        "job_receipt_ref": evidence.get("job_receipt_ref"),
+        "integrity_status": failure.origin_status,
+        "issuer_status": "unverified",
+        "implementation_status": "unverified",
+        "origin_status": failure.origin_status,
+        "obligation_status": "unknown",
+        "admitted": False,
+        "selected": selected,
+        "reasons": [failure.reason],
+    }
+
+
+def _collect_evidence_candidates_for_entry(entry):
+    """Collect only R1-bound evidence rows (primary + qualified alternates).
+
+    Global ``receipt["duplicate"]`` is never used to resurrect R1-excluded
+    observations or pull unreferenced raw ``job_receipts`` / ``reports`` into
+    the candidate set (R2-duplicate-qualification).
+    """
+    candidates_by_id = {}
+    seen_keys = set()
+
+    def _add(item):
+        if not isinstance(item, dict) or type(item.get("result_id")) is not str:
+            return
+        rid = item["result_id"]
+        key = _evidence_key(item)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        candidates_by_id.setdefault(rid, []).append(item)
+
+    for item in list(entry.get("observed_results") or ()) + list(
+        entry.get("selected_results") or ()
+    ):
+        _add(item)
+    for item in entry.get("alternate_observations") or ():
+        _add(item)
+
+    for items in candidates_by_id.values():
+        items.sort(key=_evidence_key)
+    return candidates_by_id
+
+
+def _resolve_parallel_result_candidates(
+    result_id,
+    candidates,
+    *,
+    selected,
+    reports,
+    job_receipts,
+    policy,
+    authority,
+    report_indices=None,
+    report_result_ids=None,
+    scope=None,
+    instances_by_triple=None,
+    invocation_ref=None,
+):
+    """Authenticate every R1-eligible occurrence of ``result_id`` order-independently."""
+    verified = []
+    other_facts = []
+    for evidence in candidates:
+        occ_triple = reconciliation._valid_occurrence_triple(evidence)
+        routing_instance = (
+            instances_by_triple.get(occ_triple)
+            if isinstance(instances_by_triple, dict) and occ_triple is not None
+            else None
+        )
+        try:
+            fact = _authenticate_evidence(
+                evidence,
+                reports=reports,
+                job_receipts=job_receipts,
+                policy=policy,
+                authority=authority,
+                report_indices=report_indices,
+                report_result_ids=report_result_ids,
+                scope=scope,
+                routing_instance=routing_instance,
+                invocation_ref=invocation_ref,
+                enforce_routing_identity=selected,
+            )
+            raw = fact.pop("_raw_result", None)
+        except _EvidenceFailure as failure:
+            other_facts.append(
+                _failure_fact_for(result_id, evidence, failure, selected=False)
+            )
+            continue
+        fact["selected"] = False
+        if fact.get("origin_status") == "verified":
+            verified.append((fact, raw, evidence))
+        else:
+            other_facts.append(fact)
+
+    if len(verified) == 1:
+        primary_fact, primary_raw, _ = verified[0]
+        primary_fact["selected"] = selected
+        return primary_fact, primary_raw, other_facts
+
+    if len(verified) > 1:
+        report_keys = {
+            (item[0].get("report_ref") or {}).get("sha256") for item in verified
+        }
+        receipt_attributions = {
+            json.dumps(
+                {
+                    "issuer_ref": (
+                        job_receipts.get(item[0].get("job_receipt_ref")) or {}
+                    ).get("issuer_ref"),
+                    "run_ref": item[0].get("run_ref"),
+                    "attempt_ref": item[0].get("attempt_ref"),
+                    "runner_ref": item[0].get("runner_ref"),
+                    "verification_status": (
+                        job_receipts.get(item[0].get("job_receipt_ref")) or {}
+                    ).get("verification_status"),
+                    "invocation_ref": (
+                        job_receipts.get(item[0].get("job_receipt_ref")) or {}
+                    ).get("invocation_ref"),
+                    "event_ref": (
+                        job_receipts.get(item[0].get("job_receipt_ref")) or {}
+                    ).get("event_ref"),
+                    "scope_id": (
+                        job_receipts.get(item[0].get("job_receipt_ref")) or {}
+                    ).get("scope_id"),
+                    "expected_set_ref": (
+                        job_receipts.get(item[0].get("job_receipt_ref")) or {}
+                    ).get("expected_set_ref"),
+                },
+                sort_keys=True,
+            )
+            for item in verified
+        }
+        job_attempt_keys = {
+            (
+                item[0].get("job_ref"),
+                item[0].get("run_ref"),
+                item[0].get("attempt_ref"),
+            )
+            for item in verified
+        }
+        if (
+            len(report_keys) == 1
+            and len(receipt_attributions) == 1
+            and len(job_attempt_keys) == len(verified)
+        ):
+            primary_fact = copy.deepcopy(verified[0][0])
+            primary_fact["selected"] = selected
+            primary_fact["duplicate_observation"] = True
+            primary_fact["observed_job_receipt_refs"] = sorted(
+                item[0]["job_receipt_ref"]
+                for item in verified
+                if isinstance(item[0].get("job_receipt_ref"), str)
+            )
+            primary_fact["observed_job_refs"] = sorted(
+                item[0]["job_ref"]
+                for item in verified
+                if isinstance(item[0].get("job_ref"), str)
+            )
+            return primary_fact, verified[0][1], other_facts
+        conflict_fact = copy.deepcopy(verified[0][0])
+        conflict_fact["selected"] = selected
+        conflict_fact["origin_status"] = "rejected"
+        conflict_fact["obligation_status"] = "unknown"
+        conflict_fact["admitted"] = False
+        conflict_fact["reasons"] = ["selected_witness_conflict"]
+        diagnostics = [item[0] for item in verified] + other_facts
+        return conflict_fact, None, diagnostics
+
+    other_facts.sort(
+        key=lambda item: (
+            0 if item.get("origin_status") == "rejected" else 1,
+            _evidence_key(item),
+        )
+    )
+    primary = copy.deepcopy(other_facts[0])
+    primary["selected"] = selected
+    return primary, None, other_facts[1:]
+
+
 def _entry_admission_v2(
     entry,
     *,
+    scope=None,
     scope_id,
     expected_set_ref=None,
     expected_entry,
+    invocation_ref=None,
     reports,
     job_receipts,
     policy,
@@ -1244,7 +2011,14 @@ def _entry_admission_v2(
     resolution,
     resolution_authority,
     resolution_override=None,
+    report_indices=None,
+    report_result_ids=None,
     rejected_result_ids=(),
+    rejected_occurrences=None,
+    rejected_observation_records=(),
+    disqualified_attempt_records=(),
+    declared_routing_by_attempt=None,
+    matched_selected_occurrences=frozenset(),
     inapplicable_result_ids=(),
     inapplicable_check_identities=(),
     unresolved_sibling_selected_ids=(),
@@ -1277,22 +2051,24 @@ def _entry_admission_v2(
         )
     selected_ids = list(entry.get("selected_result_ids") or ())
     observed_ids = list(entry.get("observed_result_ids") or ())
-    evidence_by_id = {}
-    for item in list(entry.get("observed_results") or ()) + list(
-        entry.get("selected_results") or ()
-    ):
-        if isinstance(item, dict) and isinstance(item.get("result_id"), str):
-            evidence_by_id.setdefault(item["result_id"], item)
+    instances_by_triple = {}
+    for inst in entry.get("job_instances") or ():
+        if isinstance(inst, dict):
+            triple = reconciliation._valid_occurrence_triple(inst)
+            if triple is not None:
+                instances_by_triple[triple] = inst
+    candidates_by_id = _collect_evidence_candidates_for_entry(entry)
     ordered_ids = []
     for result_id in observed_ids + selected_ids:
         if result_id not in ordered_ids:
             ordered_ids.append(result_id)
     facts = []
+    parallel_diagnostics = []
     raw_by_id = {}
     resolved_expected = entry.get("resolved_expected")
     for result_id in ordered_ids:
-        evidence = evidence_by_id.get(result_id)
-        if evidence is None:
+        candidates = candidates_by_id.get(result_id)
+        if not candidates:
             facts.append(
                 {
                     "result_id": result_id,
@@ -1307,36 +2083,53 @@ def _entry_admission_v2(
                 }
             )
             continue
-        try:
-            fact = _authenticate_evidence(
-                evidence,
-                reports=reports,
-                job_receipts=job_receipts,
-                policy=policy,
-                authority=authority,
+        is_selected = result_id in selected_ids
+        if len(candidates) == 1:
+            evidence = candidates[0]
+            occ_triple = reconciliation._valid_occurrence_triple(evidence)
+            routing_instance = (
+                instances_by_triple.get(occ_triple) if occ_triple is not None else None
             )
-            raw_by_id[result_id] = fact.pop("_raw_result", None)
-        except _EvidenceFailure as failure:
-            fact = {
-                "result_id": result_id,
-                "report_ref": copy.deepcopy(evidence.get("report_ref"))
-                if isinstance(evidence.get("report_ref"), dict)
-                else None,
-                "job_ref": evidence.get("job_ref"),
-                "run_ref": evidence.get("run_ref"),
-                "attempt_ref": evidence.get("attempt_ref"),
-                "runner_ref": evidence.get("runner_ref"),
-                "integrity_status": failure.origin_status,
-                "issuer_status": "unverified",
-                "implementation_status": "unverified",
-                "origin_status": failure.origin_status,
-                "obligation_status": "unknown",
-                "admitted": False,
-                "selected": result_id in selected_ids,
-                "reasons": [failure.reason],
-            }
-        fact["selected"] = result_id in selected_ids
+            try:
+                fact = _authenticate_evidence(
+                    evidence,
+                    reports=reports,
+                    job_receipts=job_receipts,
+                    policy=policy,
+                    authority=authority,
+                    report_indices=report_indices,
+                    report_result_ids=report_result_ids,
+                    scope=scope,
+                    routing_instance=routing_instance,
+                    invocation_ref=invocation_ref,
+                    enforce_routing_identity=is_selected,
+                )
+                raw_by_id[result_id] = fact.pop("_raw_result", None)
+            except _EvidenceFailure as failure:
+                fact = _failure_fact_for(
+                    result_id, evidence, failure, selected=is_selected
+                )
+            fact["selected"] = is_selected
+            facts.append(fact)
+            continue
+        fact, raw, extra_diag = _resolve_parallel_result_candidates(
+            result_id,
+            candidates,
+            selected=is_selected,
+            reports=reports,
+            job_receipts=job_receipts,
+            policy=policy,
+            authority=authority,
+            report_indices=report_indices,
+            report_result_ids=report_result_ids,
+            scope=scope,
+            instances_by_triple=instances_by_triple,
+            invocation_ref=invocation_ref,
+        )
+        if raw is not None:
+            raw_by_id[result_id] = raw
         facts.append(fact)
+        parallel_diagnostics.extend(extra_diag)
 
     selected_facts = [fact for fact in facts if fact["selected"]]
     selected_raw = [raw_by_id[item] for item in selected_ids if raw_by_id.get(item)]
@@ -1352,14 +2145,24 @@ def _entry_admission_v2(
             selected_raw,
             facts_by_id,
             raw_by_id,
+            scope=scope,
             scope_id=scope_id,
             expected_set_ref=expected_set_ref,
             expected_entry=expected_entry,
+            invocation_ref=invocation_ref,
             reports=reports,
             job_receipts=job_receipts,
             policy=policy,
             authority=authority,
+            report_indices=report_indices,
+            report_result_ids=report_result_ids,
             rejected_result_ids=set(rejected_result_ids),
+            rejected_occurrences=rejected_occurrences,
+            rejected_observation_records=rejected_observation_records,
+            disqualified_attempt_records=disqualified_attempt_records,
+            declared_routing_by_attempt=declared_routing_by_attempt,
+            current_expected_ref=entry["expected_check_ref"],
+            matched_selected_occurrences=matched_selected_occurrences,
             inapplicable_result_ids=set(inapplicable_result_ids),
             inapplicable_check_identities=set(inapplicable_check_identities),
             unresolved_sibling_selected_ids=sibling_unresolved,
@@ -1368,6 +2171,22 @@ def _entry_admission_v2(
         else ([], False, [])
     )
     facts.extend(prerequisite_facts)
+    producer_identity_reasons = []
+    if resolution is not None and selected_facts:
+        for fact in selected_facts:
+            prod_problem = reconciliation.producer_execution_identity_problem(
+                resolution,
+                run_ref=fact.get("run_ref"),
+                attempt_ref=fact.get("attempt_ref"),
+            )
+            if (
+                prod_problem is not None
+                and prod_problem not in producer_identity_reasons
+            ):
+                producer_identity_reasons.append(prod_problem)
+    producer_identity_mismatch = (
+        "producer_handoff_attempt_mismatch" in producer_identity_reasons
+    )
     bad_facts = [fact for fact in facts if fact["origin_status"] != "verified"]
     contaminated = any(
         _same_observed_scope(selected, bad)
@@ -1406,6 +2225,7 @@ def _entry_admission_v2(
     selected_clean = (
         bool(selected_facts)
         and resolution_status == "verified"
+        and not producer_identity_reasons
         and all(
             fact.get("integrity_status") == "verified"
             and fact.get("issuer_status") == "verified"
@@ -1455,6 +2275,7 @@ def _entry_admission_v2(
         )
         or shared_scope_failed
         or prerequisite_failed
+        or producer_identity_mismatch
         or any(
             fact.get("implementation_status") == "unapproved" for fact in selected_facts
         )
@@ -1482,6 +2303,7 @@ def _entry_admission_v2(
     if prerequisite_failed:
         reasons.append("prerequisite_result_failed")
     reasons.extend(prerequisite_unverified)
+    reasons.extend(producer_identity_reasons)
     if any(
         fact.get("integrity_status") == "verified" and fact.get("status") == "failed"
         for fact in facts
@@ -1538,7 +2360,8 @@ def _entry_admission_v2(
         "native_outcome": native_outcome,
         "result_ids": selected_ids,
         "facts": facts,
-        "observed_diagnostics": [fact for fact in facts if not fact.get("selected")],
+        "observed_diagnostics": [fact for fact in facts if not fact.get("selected")]
+        + parallel_diagnostics,
         "reasons": reasons,
     }
 
@@ -1596,14 +2419,17 @@ def admit_evidence(
         raise AdmissionError(
             "admission_expected_invalid", native_code=error.code
         ) from None
-    if receipt.get("scope_id") != scope.get("scope_id") or receipt.get(
-        "expected_set_ref"
-    ) != scope.get("expected_set_ref"):
+    if (
+        receipt.get("scope_id") != scope.get("scope_id")
+        or receipt.get("expected_set_ref") != scope.get("expected_set_ref")
+        or receipt.get("expected_event_ref") != scope.get("event_ref")
+    ):
         raise AdmissionError("admission_receipt_scope_mismatch")
     policy = _policy(policy)
     authority = _authority(authority)
     reports = _index_reports(reports)
-    job_receipts = _index_job_receipts(job_receipts)
+    report_indices, report_result_ids = _index_report_members_cache(reports)
+    job_receipts = index_job_receipts(job_receipts)
     expected_by_ref = {item["expected_check_ref"]: item for item in scope["checks"]}
     try:
         resolutions_by_ref = reconciliation._normalize_resolutions(
@@ -1619,18 +2445,154 @@ def admit_evidence(
         raise AdmissionError("admission_receipt_invalid")
     if {item.get("expected_check_ref") for item in raw_entries} != set(expected_by_ref):
         raise AdmissionError("admission_receipt_entries_mismatch")
-    rejected_result_ids = set()
+    rejected_occurrences = {}
+    rejected_observation_records = []
+    disqualified_attempt_records = []
+    declared_routing_by_attempt = {}
+    matched_selected_occurrences = set()
     inapplicable_result_ids = set()
     inapplicable_check_identities = set()
     resolved_by_ref = {}
     unresolved_selected_ids = set()
     for raw_entry in raw_entries:
-        expected_entry = expected_by_ref.get(raw_entry.get("expected_check_ref"))
+        exp_ref = raw_entry.get("expected_check_ref")
+        expected_entry = expected_by_ref.get(exp_ref)
         if expected_entry is None:
             raise AdmissionError("admission_expected_entry_missing")
+        entry_observed_eligible_attempts = frozenset(
+            triple
+            for inst in (raw_entry.get("job_instances") or ())
+            if isinstance(inst, dict)
+            and inst.get("attempt_eligibility") == "eligible"
+            and inst.get("observed") is True
+            and (triple := reconciliation._valid_occurrence_triple(inst)) is not None
+        )
         for rej in raw_entry.get("rejected_results") or ():
             if isinstance(rej, dict) and isinstance(rej.get("result_id"), str):
-                rejected_result_ids.add(rej["result_id"])
+                rejected_occurrences.setdefault(rej["result_id"], []).append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "reason": rej.get("reason"),
+                        "job_ref": rej.get("job_ref"),
+                        "run_ref": rej.get("run_ref"),
+                        "attempt_ref": rej.get("attempt_ref"),
+                        "valid_observed_attempts": entry_observed_eligible_attempts,
+                    }
+                )
+        for rej_obs in raw_entry.get("rejected_observations") or ():
+            if isinstance(rej_obs, dict):
+                rejected_observation_records.append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "reason": rej_obs.get("reason"),
+                        "job_ref": rej_obs.get("job_ref"),
+                        "run_ref": rej_obs.get("run_ref"),
+                        "attempt_ref": rej_obs.get("attempt_ref"),
+                        "valid_observed_attempts": entry_observed_eligible_attempts,
+                    }
+                )
+        raw_entry_instances = [
+            inst
+            for inst in (raw_entry.get("job_instances") or ())
+            if isinstance(inst, dict)
+        ]
+        qual_problem, _eligible_insts, _inactive_insts = (
+            reconciliation._evaluate_attempt_qualification(raw_entry_instances)
+        )
+        observed_by_attempt = {}
+        for evidence in (
+            *raw_entry["observed_results"],
+            *raw_entry.get("alternate_observations", ()),
+        ):
+            triple = reconciliation._valid_occurrence_triple(evidence)
+            if (
+                triple
+                and evidence.get("job_receipt_ref")
+                and evidence.get("report_ref")
+            ):
+                observed_by_attempt.setdefault(triple, {})[evidence["result_id"]] = (
+                    evidence
+                )
+        eligible_counts_by_job = {}
+        for inst in raw_entry_instances:
+            if inst.get("attempt_eligibility") == "eligible":
+                jref = inst.get("job_ref")
+                if isinstance(jref, str):
+                    eligible_counts_by_job[jref] = (
+                        eligible_counts_by_job.get(jref, 0) + 1
+                    )
+        for inst in raw_entry_instances:
+            inst_triple = reconciliation._valid_occurrence_triple(inst)
+            if inst_triple is not None:
+                declared_routing_by_attempt.setdefault(inst_triple, []).append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "instance": inst,
+                        "observed_evidence": observed_by_attempt.get(inst_triple, {}),
+                    }
+                )
+            elig = inst.get("attempt_eligibility")
+            inst_reason = None
+            if elig != "eligible":
+                inst_reason = f"attempt_{elig}"
+            elif (
+                qual_problem == "multiple_eligible_attempts"
+                and eligible_counts_by_job.get(inst.get("job_ref"), 0) > 1
+            ):
+                inst_reason = "multiple_eligible_attempts"
+            elif qual_problem == "effective_attempt_unqualified":
+                inst_reason = "effective_attempt_unqualified"
+            if inst_reason is not None:
+                disqualified_attempt_records.append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "reason": inst_reason,
+                        "job_ref": inst.get("job_ref"),
+                        "run_ref": inst.get("run_ref"),
+                        "attempt_ref": inst.get("attempt_ref"),
+                        "result_ids": None,
+                    }
+                )
+        for inactive in raw_entry.get("inactive_attempts") or ():
+            if isinstance(inactive, dict):
+                inactive_rids = inactive.get("result_ids")
+                rids_tuple = (
+                    tuple(rid for rid in inactive_rids if isinstance(rid, str) and rid)
+                    if isinstance(inactive_rids, list)
+                    else ()
+                )
+                disqualified_attempt_records.append(
+                    {
+                        "expected_check_ref": exp_ref,
+                        "check_id": expected_entry.get("check_id"),
+                        "definition_version": expected_entry.get("definition_version"),
+                        "reason": (
+                            f"attempt_{inactive.get('attempt_eligibility') or 'inactive'}"
+                        ),
+                        "job_ref": inactive.get("job_ref"),
+                        "run_ref": inactive.get("run_ref"),
+                        "attempt_ref": inactive.get("attempt_ref"),
+                        "result_ids": rids_tuple or None,
+                    }
+                )
+        if raw_entry.get("binding_status") == "matched":
+            selected_ids_for_entry = set(raw_entry.get("selected_result_ids") or ())
+            matched_selected_occurrences.update(
+                _evidence_key(item) for item in raw_entry["selected_results"]
+            )
+            matched_selected_occurrences.update(
+                _evidence_key(item)
+                for item in (raw_entry.get("alternate_observations") or ())
+                if item.get("result_id") in selected_ids_for_entry
+            )
         if raw_entry.get("binding_status") == "not_applicable":
             for rid in list(raw_entry.get("observed_result_ids") or ()) + list(
                 raw_entry.get("selected_result_ids") or ()
@@ -1644,15 +2606,28 @@ def admit_evidence(
                     json.dumps(expected_entry.get("rule_ref"), sort_keys=True),
                 )
             )
+        entry_resolution = resolutions_by_ref.get(exp_ref)
         res_pair = _resolve_entry_status(
             raw_entry,
             scope_id=scope.get("scope_id"),
             expected_entry=expected_entry,
-            resolution=resolutions_by_ref.get(raw_entry.get("expected_check_ref")),
+            resolution=entry_resolution,
             resolution_authority=resolution_authority,
         )
         resolved_by_ref[raw_entry["expected_check_ref"]] = res_pair
-        if res_pair[0] != "verified" and res_pair[0] != "not_applicable":
+        prod_mismatch = entry_resolution is not None and any(
+            reconciliation.producer_execution_identity_problem(
+                entry_resolution,
+                run_ref=sel_item.get("run_ref"),
+                attempt_ref=sel_item.get("attempt_ref"),
+            )
+            is not None
+            for sel_item in (raw_entry.get("selected_results") or ())
+            if isinstance(sel_item, dict)
+        )
+        if (
+            res_pair[0] != "verified" and res_pair[0] != "not_applicable"
+        ) or prod_mismatch:
             unresolved_selected_ids.update(
                 rid
                 for rid in (raw_entry.get("selected_result_ids") or ())
@@ -1660,14 +2635,17 @@ def admit_evidence(
             )
 
     entries = []
+    receipt_invocation_ref = receipt.get("expected_invocation_ref")
     for raw_entry in raw_entries:
         ref = raw_entry["expected_check_ref"]
         expected_entry = expected_by_ref[ref]
         entry = _entry_admission_v2(
             raw_entry,
+            scope=scope,
             scope_id=scope.get("scope_id"),
             expected_set_ref=scope.get("expected_set_ref"),
             expected_entry=expected_entry,
+            invocation_ref=receipt_invocation_ref,
             reports=reports,
             job_receipts=job_receipts,
             policy=policy,
@@ -1675,7 +2653,13 @@ def admit_evidence(
             resolution=resolutions_by_ref.get(ref),
             resolution_authority=resolution_authority,
             resolution_override=resolved_by_ref[ref],
-            rejected_result_ids=rejected_result_ids,
+            report_indices=report_indices,
+            report_result_ids=report_result_ids,
+            rejected_occurrences=rejected_occurrences,
+            rejected_observation_records=tuple(rejected_observation_records),
+            disqualified_attempt_records=tuple(disqualified_attempt_records),
+            declared_routing_by_attempt=declared_routing_by_attempt,
+            matched_selected_occurrences=frozenset(matched_selected_occurrences),
             inapplicable_result_ids=inapplicable_result_ids,
             inapplicable_check_identities=inapplicable_check_identities,
             unresolved_sibling_selected_ids=unresolved_selected_ids,
@@ -1910,6 +2894,7 @@ def _result_origin(value):
         or not _SHA256_REF_RE.fullmatch(job_receipt_ref)
     ):
         raise AdmissionError("historical_result_origin_invalid")
+    assert origin is not None
     return {
         "result_id": value["result_id"],
         **origin,
@@ -2051,14 +3036,17 @@ def _authenticate_pre_execution_proof(
         check_contract.validate_source_ref(source)
     except check_contract.CheckContractError:
         return False, "pre_execution_source_unverified", None
+    scope_kind = source.get("scope_kind")
     if (
-        source.get("scope_kind") not in CLOSED_SOURCE_SCOPES
+        type(scope_kind) is not str
+        or scope_kind not in CLOSED_SOURCE_SCOPES
         or source.get("binding_status") != "content_digest"
     ):
         return False, "pre_execution_source_unverified", None
     if proof.get("expected_check_ref") != expected_entry.get("expected_check_ref"):
         return False, "pre_execution_proof_ref_mismatch", None
-    if proof.get("scope_id") not in {None, scope_id}:
+    proof_scope_id = proof.get("scope_id")
+    if proof_scope_id is not None and proof_scope_id != scope_id:
         return False, "pre_execution_proof_scope_mismatch", None
     if proof.get("check_id") != expected_entry.get("check_id") or proof.get(
         "definition_version"
@@ -2098,7 +3086,7 @@ def _equivalence_basis(pre_proof, comparisons, *, origin_authenticated):
             item.get("reason") != "source_content_mismatch" for item in comparisons
         ),
         "raw_native_rule_and_profile_equal": all(
-            item.get("reason") not in {"rule_mismatch", "profile_mismatch"}
+            item.get("reason") not in ("rule_mismatch", "profile_mismatch")
             for item in comparisons
         ),
         "origin_authenticated": origin_authenticated,
@@ -2702,6 +3690,7 @@ def _gate_origin(value, code):
         parsed_origin = authority_records.parse_origin_ref(value, code=code)
     except authority_records.AuthorityError as error:
         raise AdmissionError(error.code) from None
+    assert parsed_origin is not None
     origin = {
         **parsed_origin,
         "report_ref": copy.deepcopy(value.get("report_ref")),
@@ -2970,8 +3959,13 @@ def project_t1_t2_gate_admission(
             record.get("admission_status") != entry.get("status")
         ):
             raise AdmissionError("admission_projection_coverage_mismatch")
-        if entry.get("status") not in ENTRY_STATUSES or (
-            entry.get("obligation_status") not in OBLIGATION_STATUSES
+        entry_status = entry.get("status")
+        entry_obligation = entry.get("obligation_status")
+        if (
+            type(entry_status) is not str
+            or entry_status not in ENTRY_STATUSES
+            or type(entry_obligation) is not str
+            or entry_obligation not in OBLIGATION_STATUSES
         ):
             raise AdmissionError("admission_projection_coverage_mismatch")
         admitted = entry.get("admitted") is True

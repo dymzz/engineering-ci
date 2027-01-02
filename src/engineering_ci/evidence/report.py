@@ -16,11 +16,13 @@ This module implements the IP07.B1/B3 evidence report boundary:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, Literal
 
 from .. import check_contract, tool_assets, weaver_tool
@@ -42,15 +44,24 @@ ProjectionMode = Literal["host", "dagger"]
 class ReportValidationError(ValueError):
     """Raised when an execution report or exit-code file violates wire rules."""
 
-    def __init__(self, code: str, message: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str | None = None,
+        *,
+        native_code: str | None = None,
+    ) -> None:
         self.code = code
+        self.native_code = native_code
         super().__init__(message or code)
 
 
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def _canonical_digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
 
 
 def _attach(
@@ -115,11 +126,12 @@ def test_check(
         item["plan_authorized"] = plan_authorized
     binding_map = binding or {}
     results: list[dict[str, Any]] = []
-    if type(item.get("exit_code")) is int and item.get("status") in {
-        "passed",
-        "failed",
-        "advisory",
-    }:
+    item_status = item.get("status")
+    if (
+        type(item.get("exit_code")) is int
+        and isinstance(item_status, str)
+        and item_status in {"passed", "failed", "advisory"}
+    ):
         access = "python/" + framework
         rule = binding_map.get("rule_ref") or check_contract.rule_ref(
             "selected-" + framework,
@@ -325,9 +337,14 @@ def unsatisfied_native(check: Mapping[str, Any]) -> bool:
     if check.get("status") == "passed":
         return True
     if check.get("status") == "not_applicable":
+        native_results = check.get("native_results")
+        if not isinstance(native_results, Sequence) or isinstance(
+            native_results, (str, bytes)
+        ):
+            return False
         return any(
             isinstance(result, Mapping) and result.get("status") == "failed"
-            for result in (check.get("native_results") or ())
+            for result in native_results
         )
     return False
 
@@ -343,7 +360,9 @@ def _nonzero_exit(item: Mapping[str, Any], keys: Sequence[str]) -> int | None:
 def _item_failed(item: Mapping[str, Any]) -> tuple[bool, int | None]:
     status = item.get("status")
     code = _nonzero_exit(item, ("gate_exit_code", "exit_code"))
-    failed = status in _FAILED_STATUSES or (status == "passed" and code is not None)
+    failed = (isinstance(status, str) and status in _FAILED_STATUSES) or (
+        status == "passed" and code is not None
+    )
     return failed, code
 
 
@@ -424,19 +443,29 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
     """Reduce one execution report into immutable facts without mutating child records."""
     raw_tests = report.get("tests")
     tests: Mapping[str, Any] = raw_tests if isinstance(raw_tests, Mapping) else {}
-    raw_checks = report.get("checks") or ()
-    checks = [item for item in raw_checks if isinstance(item, Mapping)]
-    raw_prereqs = report.get("prerequisites") or ()
-    prerequisites = [item for item in raw_prereqs if isinstance(item, Mapping)]
+    raw_checks = report.get("checks")
+    checks = (
+        [item for item in raw_checks if isinstance(item, Mapping)]
+        if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes))
+        else []
+    )
+    raw_prereqs = report.get("prerequisites")
+    prerequisites = (
+        [item for item in raw_prereqs if isinstance(item, Mapping)]
+        if isinstance(raw_prereqs, Sequence)
+        and not isinstance(raw_prereqs, (str, bytes))
+        else []
+    )
     has_targets = bool(report.get("targets"))
 
     tests_failed, tests_failure_exit = _item_failed(tests)
+    tests_status_val = tests.get("status")
     tests_host_failed = bool(
         has_targets
         and (
-            tests.get("status") in _FAILED_STATUSES
+            (isinstance(tests_status_val, str) and tests_status_val in _FAILED_STATUSES)
             or (
-                tests.get("status") == "passed"
+                tests_status_val == "passed"
                 and _nonzero_exit(tests, ("gate_exit_code", "exit_code")) is not None
             )
         )
@@ -491,7 +520,10 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
         contract = item.get("check_contract")
         if (
             isinstance(contract, Mapping)
-            and contract.get("status") not in _VALID_CONTRACT_STATUSES
+            and (
+                not isinstance(contract.get("status"), str)
+                or contract.get("status") not in _VALID_CONTRACT_STATUSES
+            )
         ) or (contract is not None and not isinstance(contract, Mapping)):
             invalid_contracts.append(dict(item))
 
@@ -562,16 +594,30 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
                 }
             )
 
-    artifact_blocked = tuple(
-        dict(entry)
-        for entry in (report.get("artifact_closure") or ())
-        if isinstance(entry, Mapping) and not entry.get("verified")
-    )
+    raw_closure = report.get("artifact_closure")
+    artifact_blocked_items: list[dict[str, Any]] = []
+    if isinstance(raw_closure, Sequence) and not isinstance(raw_closure, (str, bytes)):
+        for entry in raw_closure:
+            if not isinstance(entry, Mapping):
+                artifact_blocked_items.append(
+                    {"verified": False, "reason": "artifact_closure_member_invalid"}
+                )
+            elif entry.get("verified") is not True:
+                artifact_blocked_items.append(dict(entry))
+    elif raw_closure is not None:
+        artifact_blocked_items.append(
+            {"verified": False, "reason": "artifact_closure_invalid"}
+        )
+    artifact_blocked = tuple(artifact_blocked_items)
 
     host_unfinished = [
         dict(item) for item in checks if item.get("status") == "not_executed"
     ] + [dict(item) for item in prerequisites if item.get("status") == "not_executed"]
-    if has_targets and tests.get("status") in {"not_executed", "unknown"}:
+    if (
+        has_targets
+        and isinstance(tests.get("status"), str)
+        and tests.get("status") in {"not_executed", "unknown"}
+    ):
         host_unfinished.append(dict(tests))
     host_unresolved = tuple(
         dict(item) for item in checks if item.get("status") == "unknown"
@@ -585,7 +631,8 @@ def reduce_report_facts(report: Mapping[str, Any]) -> ReportFacts:
     dagger_pending = tuple(
         dict(item)
         for item in dagger_pending_candidates
-        if item.get("status") not in _NON_BLOCKING_STATUSES
+        if not isinstance(item.get("status"), str)
+        or item.get("status") not in _NON_BLOCKING_STATUSES
     )
 
     metadata_unavailable = tuple(
@@ -897,9 +944,44 @@ def validate_report_exit_projection(
     report_exit: int | None = raw_report_exit if report_exit_valid else None
 
     status_raw = parsed.get("status")
+    if status_raw is not None and type(status_raw) is not str:
+        raise ReportValidationError("plan_result_invalid")
     status = status_raw if isinstance(status_raw, str) else "unknown"
     reason_raw = parsed.get("reason")
     reason = reason_raw if isinstance(reason_raw, str) else None
+
+    raw_tests = parsed.get("tests")
+    if raw_tests is not None:
+        if not isinstance(raw_tests, Mapping):
+            raise ReportValidationError("plan_result_invalid")
+        raw_tests_status = raw_tests.get("status")
+        if raw_tests_status is not None and type(raw_tests_status) is not str:
+            raise ReportValidationError("plan_result_invalid")
+    for section_key in ("checks", "prerequisites"):
+        raw_section = parsed.get(section_key)
+        if raw_section is None:
+            continue
+        if not isinstance(raw_section, list):
+            raise ReportValidationError("plan_result_invalid")
+        for item in raw_section:
+            if not isinstance(item, Mapping):
+                raise ReportValidationError("plan_result_invalid")
+            item_status = item.get("status")
+            if item_status is not None and type(item_status) is not str:
+                raise ReportValidationError("plan_result_invalid")
+            item_native = item.get("native_results")
+            if item_native is not None and not isinstance(item_native, list):
+                raise ReportValidationError("plan_result_invalid")
+    raw_closure = parsed.get("artifact_closure")
+    if raw_closure is not None:
+        if not isinstance(raw_closure, list):
+            raise ReportValidationError("plan_result_invalid")
+        for closure_entry in raw_closure:
+            if (
+                not isinstance(closure_entry, Mapping)
+                or type(closure_entry.get("verified")) is not bool
+            ):
+                raise ReportValidationError("plan_result_invalid")
 
     if observed_exit is not None:
         exit_consistent = report_exit_valid and report_exit == observed_exit
@@ -939,3 +1021,362 @@ def read_execution_report(
 ) -> ExecutionReportView:
     """Read-only independent report reader returning typed native, delivery and gate facts."""
     return validate_report_exit_projection(raw_report, raw_exit_code)
+
+
+@dataclass(frozen=True, slots=True)
+class ReportMemberIndex:
+    """Immutable structural index of Native Result members inside one Report.
+
+    Owns report-level member extraction, legal same-execution ``tests``/``checks``
+    alias deduplication (X06), duplicate/conflict rejection, and Check-level
+    report rejection classification. Does not decide observation eligibility,
+    Admission, or Required authority.
+
+    Both input payloads and read-out dicts are isolated via snapshot copies so
+    post-index caller mutations or consumer mutations cannot alter stored facts.
+    """
+
+    report_digest: str
+    schema_version: int
+    invocation_ref: str | None
+    _results: tuple[dict[str, Any], ...]
+    _by_result_id: Mapping[str, dict[str, Any]]
+    _parent_check_by_result_id: Mapping[str, dict[str, Any]]
+    _rejections: Mapping[str, str]
+    alias_result_ids: frozenset[str]
+    source_section_by_id: Mapping[str, Literal["checks", "tests"]]
+
+    @property
+    def result_ids(self) -> frozenset[str]:
+        return frozenset(self._by_result_id)
+
+    @property
+    def results(self) -> tuple[dict[str, Any], ...]:
+        return copy.deepcopy(self._results)
+
+    @property
+    def by_result_id(self) -> Mapping[str, dict[str, Any]]:
+        return MappingProxyType(copy.deepcopy(dict(self._by_result_id)))
+
+    @property
+    def parent_check_by_result_id(self) -> Mapping[str, dict[str, Any]]:
+        return MappingProxyType(copy.deepcopy(dict(self._parent_check_by_result_id)))
+
+    @property
+    def rejections(self) -> Mapping[str, str]:
+        return MappingProxyType(dict(self._rejections))
+
+    def get_result(self, result_id: str) -> dict[str, Any] | None:
+        item = self._by_result_id.get(result_id)
+        return copy.deepcopy(item) if item is not None else None
+
+    def get_parent_check(self, result_id: str) -> dict[str, Any] | None:
+        item = self._parent_check_by_result_id.get(result_id)
+        return copy.deepcopy(item) if item is not None else None
+
+
+def _dep_name(dep: object) -> str | None:
+    if isinstance(dep, str):
+        return dep
+    if isinstance(dep, dict):
+        ref = dep.get("producer_ref")
+        if isinstance(ref, dict) and isinstance(ref.get("name"), str):
+            return ref["name"]
+        if isinstance(dep.get("name"), str):
+            return dep["name"]
+    return None
+
+
+def _check_report_rejection(
+    check: Mapping[str, Any],
+    native_list: list[Any] | None,
+    primary: dict[str, Any] | None,
+    check_results: Sequence[dict[str, Any]],
+    *,
+    is_eci_report: bool = False,
+    report_reason: str | None = None,
+    failed_checks: frozenset[str] = frozenset(),
+) -> str | None:
+    """Return a Check-level report admissibility rejection reason, or None if valid."""
+    if report_reason is not None:
+        return report_reason
+    if check.get("plan_authorized") is False:
+        return "report_check_unauthorized"
+    if is_eci_report and check.get("plan_authorized") is not True:
+        return "report_check_unauthorized"
+    if "check_contract" in check or is_eci_report:
+        contract = check.get("check_contract")
+        if not isinstance(contract, dict) or contract.get("status") != "valid":
+            return "report_check_contract_invalid"
+    blocked_by = check.get("blocked_by")
+    deps = (
+        [blocked_by]
+        if isinstance(blocked_by, str)
+        else list(blocked_by)
+        if isinstance(blocked_by, list)
+        else []
+    )
+    if check.get("reason") == "pre_execution_prerequisite_failed" or any(
+        _dep_name(dep) in failed_checks
+        or (
+            isinstance(dep, dict)
+            and dep.get("reason") == "pre_execution_prerequisite_failed"
+        )
+        for dep in deps
+    ):
+        return "report_prerequisite_failed"
+    if primary is not None and native_list is not None:
+        try:
+            check_contract.validate_result(primary)
+        except check_contract.CheckContractError:
+            return "report_primary_result_mismatch"
+        canonical_items = [_canonical_json(item) for item in native_list]
+        primary_canon = _canonical_json(primary)
+        if primary_canon not in canonical_items or (
+            len(native_list) == 1 and primary_canon != canonical_items[0]
+        ):
+            return "report_primary_result_mismatch"
+    declared_check_id = check.get("check_id")
+    if declared_check_id is not None and any(
+        result["check"]["check_id"] != declared_check_id for result in check_results
+    ):
+        return "report_check_id_mismatch"
+    declared_status = check.get("status")
+    if (
+        declared_status is not None
+        and primary is not None
+        and declared_status != primary["status"]
+    ):
+        return "report_check_status_mismatch"
+    return None
+
+
+def _extract_section_results(
+    entry: dict[str, Any],
+    *,
+    is_eci_report: bool,
+    report_reason: str | None,
+    failed_checks: frozenset[str],
+) -> tuple[list[dict[str, Any]], str | None] | None:
+    native_list = entry.get("native_results")
+    primary = entry.get("native_result")
+    if native_list is not None and not isinstance(native_list, list):
+        raise ReportValidationError("observation_report_invalid")
+    if primary is not None and not isinstance(primary, dict):
+        raise ReportValidationError("observation_report_invalid")
+    if native_list is None and primary is None:
+        return None
+    if primary is not None and native_list == []:
+        # Contradiction: non-empty primary native_result alongside empty native_results.
+        try:
+            check_contract.validate_result(primary)
+        except check_contract.CheckContractError as error:
+            raise ReportValidationError(
+                "native_result_invalid", native_code=error.code
+            ) from None
+        return [primary], (report_reason or "report_primary_result_mismatch")
+    check_results = list(native_list) if native_list is not None else [primary]
+    validated: list[dict[str, Any]] = []
+    for result in check_results:
+        try:
+            check_contract.validate_result(result)
+        except check_contract.CheckContractError as error:
+            raise ReportValidationError(
+                "native_result_invalid", native_code=error.code
+            ) from None
+        assert isinstance(result, dict)
+        validated.append(result)
+    rejection = _check_report_rejection(
+        entry,
+        native_list,
+        primary,
+        validated,
+        is_eci_report=is_eci_report,
+        report_reason=report_reason,
+        failed_checks=failed_checks,
+    )
+    return validated, rejection
+
+
+def index_report_members(
+    report: Mapping[str, Any],
+    *,
+    report_ref: Mapping[str, Any] | None = None,
+    expected_kind: str = REPORT_KIND,
+) -> ReportMemberIndex:
+    """Verify one Execution Report and build its immutable Native Result index.
+
+    Implements the IP07.B6 / X06 structural index shared by Receipt
+    reconciliation and Evidence Admission:
+    - Verifies report kind, strict ``int`` ``schema_version``, and optional
+      ``report_ref`` digest match.
+    - Extracts and validates every Native Result in ``checks`` (rejecting any
+      duplicate ``result_id`` inside ``checks``).
+    - Merges a legal same-execution ``tests``/``checks`` alias only when the
+      canonical Native Result payloads match verbatim; conflicting duplicates
+      are rejected as ``observation_report_result_duplicate``.
+    - Computes Check-level report rejections without deciding observation
+      eligibility, Admission, or Required authority.
+    """
+    if not isinstance(report, dict):
+        raise ReportValidationError("observation_report_invalid")
+    if report.get("kind") != expected_kind:
+        raise ReportValidationError("observation_report_invalid")
+    raw_version = report.get("schema_version")
+    if type(raw_version) is not int or raw_version < 1:
+        raise ReportValidationError("observation_report_invalid")
+    report_digest = "sha256:" + _canonical_digest(report)
+    if report_ref is not None:
+        if not isinstance(report_ref, Mapping):
+            raise ReportValidationError("observation_report_invalid")
+        ref_version = report_ref.get("schema_version")
+        if type(ref_version) is not int or raw_version != ref_version:
+            raise ReportValidationError("observation_report_invalid")
+        ref_sha = report_ref.get("sha256")
+        if not isinstance(ref_sha, str) or report_digest != "sha256:" + ref_sha:
+            raise ReportValidationError("observation_report_digest_mismatch")
+
+    checks = report.get("checks")
+    if not isinstance(checks, list):
+        raise ReportValidationError("observation_report_invalid")
+    raw_report_status = report.get("status")
+    if raw_report_status is not None and type(raw_report_status) is not str:
+        raise ReportValidationError("observation_report_invalid")
+    raw_inv = report.get("invocation_ref")
+    if raw_inv is not None and type(raw_inv) is not str:
+        raise ReportValidationError("observation_report_invalid")
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ReportValidationError("observation_report_invalid")
+        raw_check_status = check.get("status")
+        if raw_check_status is not None and type(raw_check_status) is not str:
+            raise ReportValidationError("observation_report_invalid")
+    raw_tests = report.get("tests")
+    if raw_tests is not None and not isinstance(raw_tests, dict):
+        raise ReportValidationError("observation_report_invalid")
+    if isinstance(raw_tests, dict):
+        raw_tests_status = raw_tests.get("status")
+        if raw_tests_status is not None and type(raw_tests_status) is not str:
+            raise ReportValidationError("observation_report_invalid")
+
+    is_eci_report = (
+        any(
+            key in report
+            for key in (
+                "check_contract",
+                "execution_context",
+                "plan",
+                "plan_declaration_consistent",
+            )
+        )
+        or any(
+            isinstance(item, dict)
+            and any(
+                field in item
+                for field in ("plan_authorized", "check_contract", "blocked_by")
+            )
+            for item in checks
+        )
+        or raw_version >= 2
+    )
+    report_reason: str | None = None
+    if report.get("plan_declaration_consistent") is False:
+        report_reason = "report_plan_declaration_inconsistent"
+    elif isinstance(report.get("check_contract"), dict) and (
+        report["check_contract"].get("kind") != check_contract.CHECK_CONTRACT_KIND
+    ):
+        report_reason = "report_contract_invalid"
+    elif report.get("status") == "not_executed":
+        report_reason = "report_not_executed"
+
+    failed_checks = frozenset(
+        item["name"]
+        for item in checks
+        if isinstance(item, dict)
+        and isinstance(item.get("status"), str)
+        and item["status"] in {"failed", "not_executed"}
+        and isinstance(item.get("name"), str)
+        and item["name"]
+    )
+
+    results: list[dict[str, Any]] = []
+    by_result_id: dict[str, dict[str, Any]] = {}
+    canonical_by_id: dict[str, str] = {}
+    parent_check_by_result_id: dict[str, dict[str, Any]] = {}
+    rejections: dict[str, str] = {}
+    alias_result_ids: set[str] = set()
+    source_section_by_id: dict[str, Literal["checks", "tests"]] = {}
+
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ReportValidationError("observation_report_invalid")
+        extracted = _extract_section_results(
+            check,
+            is_eci_report=is_eci_report,
+            report_reason=report_reason,
+            failed_checks=failed_checks,
+        )
+        if extracted is None:
+            continue
+        check_results, rejection = extracted
+        check_snapshot = copy.deepcopy(check)
+        for result in check_results:
+            rid = result["result_id"]
+            if rid in by_result_id:
+                raise ReportValidationError("observation_report_result_duplicate")
+            result_snapshot = copy.deepcopy(result)
+            results.append(result_snapshot)
+            by_result_id[rid] = result_snapshot
+            canonical_by_id[rid] = _canonical_json(result_snapshot)
+            parent_check_by_result_id[rid] = check_snapshot
+            source_section_by_id[rid] = "checks"
+            if rejection is not None:
+                rejections[rid] = rejection
+
+    if isinstance(raw_tests, dict):
+        extracted_tests = _extract_section_results(
+            raw_tests,
+            is_eci_report=is_eci_report,
+            report_reason=report_reason,
+            failed_checks=failed_checks,
+        )
+        if extracted_tests is not None:
+            test_results, test_rejection = extracted_tests
+            tests_snapshot = copy.deepcopy(raw_tests)
+            seen_in_tests: set[str] = set()
+            for result in test_results:
+                rid = result["result_id"]
+                if rid in seen_in_tests:
+                    raise ReportValidationError("observation_report_result_duplicate")
+                seen_in_tests.add(rid)
+                result_snapshot = copy.deepcopy(result)
+                canon = _canonical_json(result_snapshot)
+                if rid in by_result_id:
+                    if canonical_by_id[rid] != canon:
+                        raise ReportValidationError(
+                            "observation_report_result_duplicate"
+                        )
+                    alias_result_ids.add(rid)
+                    if test_rejection is not None and rid not in rejections:
+                        rejections[rid] = test_rejection
+                    continue
+                results.append(result_snapshot)
+                by_result_id[rid] = result_snapshot
+                canonical_by_id[rid] = canon
+                parent_check_by_result_id[rid] = tests_snapshot
+                source_section_by_id[rid] = "tests"
+                if test_rejection is not None:
+                    rejections[rid] = test_rejection
+
+    invocation_ref = raw_inv if isinstance(raw_inv, str) else None
+    return ReportMemberIndex(
+        report_digest=report_digest,
+        schema_version=raw_version,
+        invocation_ref=invocation_ref,
+        _results=tuple(results),
+        _by_result_id=MappingProxyType(by_result_id),
+        _parent_check_by_result_id=MappingProxyType(parent_check_by_result_id),
+        _rejections=MappingProxyType(rejections),
+        alias_result_ids=frozenset(alias_result_ids),
+        source_section_by_id=MappingProxyType(source_section_by_id),
+    )

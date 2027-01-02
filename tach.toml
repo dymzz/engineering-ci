@@ -16,7 +16,7 @@ depends_on = ["engineering_ci._io"]
 
 [[modules]]
 path = "engineering_ci.admission"
-depends_on = ["engineering_ci.check_contract", "engineering_ci.reconciliation", "engineering_ci.execution", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
+depends_on = ["engineering_ci.check_contract", "engineering_ci.evidence.report", "engineering_ci.reconciliation", "engineering_ci.execution", "engineering_ci.identity.wire", "engineering_ci.source_inventory", "engineering_ci.authority.records"]
 
 [[modules]]
 path = "engineering_ci.authority"
@@ -228,7 +228,7 @@ depends_on = ["engineering_ci.tool_environment"]
 
 [[modules]]
 path = "engineering_ci.reconciliation"
-depends_on = ["engineering_ci.expected_checks", "engineering_ci.terminal_expected", "engineering_ci.check_contract", "engineering_ci.identity.wire", "engineering_ci.planning.view", "engineering_ci.source_inventory"]
+depends_on = ["engineering_ci.expected_checks", "engineering_ci.terminal_expected", "engineering_ci.check_contract", "engineering_ci.evidence.report", "engineering_ci.identity.wire", "engineering_ci.planning.view", "engineering_ci.source_inventory"]
 
 [[modules]]
 path = "engineering_ci.release"

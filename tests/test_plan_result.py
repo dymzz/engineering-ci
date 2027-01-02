@@ -1213,6 +1213,132 @@ def test_v2_data_dependency_delivers_isolated_derived_outputs_to_consumer(
     asyncio.run(saved.enforce())
 
 
+@pytest.mark.parametrize(
+    ("closure_mutation", "expect_outcome"),
+    [
+        pytest.param("true", "pass", id="bool-true"),
+        pytest.param("false", "contradict", id="bool-false"),
+        pytest.param("empty", "pass", id="empty-closure"),
+        pytest.param("omitted", "pass", id="omitted-closure"),
+        pytest.param("text_false", "invalid", id="str-false"),
+        pytest.param("int_one", "invalid", id="int-one"),
+        pytest.param("int_zero", "invalid", id="int-zero"),
+        pytest.param("missing_verified", "invalid", id="missing-verified"),
+        pytest.param("null_member", "invalid", id="null-member"),
+        pytest.param("nonmapping_member", "invalid", id="str-member"),
+    ],
+)
+def test_b6_closure_verification_enforces_strict_bool_across_reader_and_enforce(
+    modules, closure_mutation, expect_outcome
+):
+    from engineering_ci.evidence import report as evidence_report
+
+    plan_result_mod, collector = modules
+    manifest = '{"derived": true}\n'
+    writer = (
+        "import os; from pathlib import Path; "
+        "d = Path(os.environ['ENGINEERING_CI_ARTIFACT_DIR']) / 'generated'; "
+        "d.mkdir(parents=True, exist_ok=True); "
+        f"(d / 'manifest.json').write_bytes({manifest!r}.encode('utf-8'))"
+    )
+    output_ref = {
+        "kind": "file",
+        "path": "generated/manifest.json",
+        "sha256": hashlib.sha256(manifest.encode("utf-8")).hexdigest(),
+    }
+    actions = {"gen": {"type": "command", "argv": [sys.executable, "-c", writer]}}
+    edges = [
+        {
+            "producer_ref": {"kind": "prerequisite_action", "name": "gen"},
+            "consumer_ref": {"kind": "tests"},
+            "dependency_kind": "data",
+            "requires_pass": True,
+            "output_ref": output_ref,
+            "source_binding_ref": "git",
+            "declaration_ref": _v2_decl("gen"),
+            "execution_phase": "pre_execution",
+            "resolution": "resolved",
+            "unresolved_reason": None,
+        }
+    ]
+    plan = _v2_dagger_plan(edges=edges, prerequisites=["gen"], actions=actions)
+
+    class Native(NativeDouble):
+        def _uv_container(self, source, version):
+            return self
+
+        async def exit_code(self):
+            return 0
+
+        async def weaver_artifacts(self, source, kind, config):
+            return MemoryDirectory(
+                {
+                    "report.json": json.dumps(
+                        {"name": "weaver_registry", "status": "passed", "exit_code": 0}
+                    )
+                }
+            )
+
+    saved = asyncio.run(
+        collector.execute(
+            Native(),
+            MemoryFile(json.dumps(plan)),
+            MemoryDirectory({"ci-selection.toml": "# clean\n"}),
+            "3.14",
+            "ci-weaver.toml",
+        )
+    )
+    mutated = json.loads(asyncio.run(saved.report()))
+    assert mutated["status"] == "passed"
+    assert mutated["exit_code"] == 0
+    assert mutated["artifact_closure"][0]["verified"] is True
+
+    if closure_mutation == "true":
+        pass
+    elif closure_mutation == "false":
+        mutated["artifact_closure"][0]["verified"] = False
+    elif closure_mutation == "empty":
+        mutated["artifact_closure"] = []
+    elif closure_mutation == "omitted":
+        mutated.pop("artifact_closure", None)
+    elif closure_mutation == "text_false":
+        mutated["artifact_closure"][0]["verified"] = "false"
+    elif closure_mutation == "int_one":
+        mutated["artifact_closure"][0]["verified"] = 1
+    elif closure_mutation == "int_zero":
+        mutated["artifact_closure"][0]["verified"] = 0
+    elif closure_mutation == "missing_verified":
+        mutated["artifact_closure"][0].pop("verified", None)
+    elif closure_mutation == "null_member":
+        mutated["artifact_closure"] = [None]
+    elif closure_mutation == "nonmapping_member":
+        mutated["artifact_closure"] = ["bad-entry"]
+
+    serialized = json.dumps(mutated)
+    execution_view = plan_result_mod.PlanExecution(
+        artifacts=MemoryDirectory({"report.json": serialized, "exit-code.txt": "0\n"})
+    )
+
+    if expect_outcome == "pass":
+        view = evidence_report.read_execution_report(serialized, raw_exit_code="0\n")
+        assert view.passed is True
+        assert view.facts_contradict_passed is False
+        asyncio.run(execution_view.enforce())
+    elif expect_outcome == "contradict":
+        view = evidence_report.read_execution_report(serialized, raw_exit_code="0\n")
+        assert view.passed is False
+        assert view.facts_contradict_passed is True
+        with pytest.raises(RuntimeError, match="report_facts_contradict_passed"):
+            asyncio.run(execution_view.enforce())
+    else:
+        with pytest.raises(
+            evidence_report.ReportValidationError, match="plan_result_invalid"
+        ):
+            evidence_report.read_execution_report(serialized, raw_exit_code="0\n")
+        with pytest.raises(RuntimeError, match="plan_result_invalid"):
+            asyncio.run(execution_view.enforce())
+
+
 @pytest.mark.parametrize("native_exit", [0, 23])
 def test_native_prerequisite_uses_existing_v2_closure_and_preserves_failure(
     modules, monkeypatch, native_exit

@@ -280,7 +280,10 @@ def validate_local_handoff_package(package):
         raise LocalActionsHandoffError("handoff_package_invalid")
     if package.get("kind") != HANDOFF_KIND:
         raise LocalActionsHandoffError("handoff_kind_invalid")
-    if package.get("schema_version") != HANDOFF_VERSION:
+    if (
+        type(package.get("schema_version")) is not int
+        or package.get("schema_version") != HANDOFF_VERSION
+    ):
         raise LocalActionsHandoffError("handoff_schema_unsupported")
     stored = _internal_ref(package.get("handoff_ref"), "handoff_ref_invalid")
     payload = {key: value for key, value in package.items() if key != "handoff_ref"}
@@ -296,27 +299,8 @@ def validate_local_handoff_package(package):
         package.get("producer_authorization")
     )
     # Datetimes were stored as ISO strings; compare via normalized form rebuilt
-    # from the stored authorization fields after round-trip through build.
-    rebuilt_auth = {
-        "authority_ref": authorization["authority_ref"],
-        "producer_ref": authorization["producer_ref"],
-        "scope": authorization["scope"],
-        "valid_from": (
-            authorization["valid_from"].isoformat()
-            if authorization["valid_from"] is not None
-            else None
-        ),
-        "valid_until": (
-            authorization["valid_until"].isoformat()
-            if authorization["valid_until"] is not None
-            else None
-        ),
-        "revoked_at": (
-            authorization["revoked_at"].isoformat()
-            if authorization["revoked_at"] is not None
-            else None
-        ),
-    }
+    # from the stored authorization fields through the single grant serializer.
+    rebuilt_auth = _authorization_record(authorization)
     stored_auth = package.get("producer_authorization")
     if not isinstance(stored_auth, dict):
         raise LocalActionsHandoffError("handoff_producer_authorization_invalid")
@@ -471,6 +455,11 @@ def _resolve_authenticated_execution_time(authority_result, package):
         raise LocalActionsHandoffError("handoff_execution_authority_result_invalid")
     if authority_result.get("accepted") is not True:
         return None, "execution_authority_rejected"
+    if (
+        "handoff_ref" in authority_result
+        and authority_result.get("handoff_ref") != package["handoff_ref"]
+    ):
+        return None, "execution_authority_rejected"
     executed_at = authority_result.get("executed_at")
     if executed_at is None:
         return None, "execution_time_unverified"
@@ -481,7 +470,7 @@ def _resolve_authenticated_execution_time(authority_result, package):
     return executed, None
 
 
-def _match_consumer_authorization(authorization, consumer_scope, payload=None):
+def match_consumer_authorization(authorization, consumer_scope, payload=None):
     """Compare producer grant and payload to the independent consumer scope.
 
     Returns ``(authorized_check_ids, remaining_work, blocking_reasons)``.
@@ -535,6 +524,67 @@ def _match_consumer_authorization(authorization, consumer_scope, payload=None):
     if not authorized and not blocking:
         blocking.append("producer_authorization_checks_none_granted")
     return authorized, remaining_work, blocking
+
+
+_match_consumer_authorization = match_consumer_authorization
+
+
+def partition_authorized_materials(
+    payload,
+    authorized_check_ids,
+    consumer_scope,
+    *,
+    complete=False,
+):
+    """Partition T1-a raw handoff materials without rewriting original Receipts.
+
+    In v1, raw T1-a materials are released only when provenance is authenticated
+    and consumer Check coverage is complete (``complete=True`` with zero
+    unauthorized consumer checks). Partial or unverified coverage returns
+    ``materials=None`` and ``admitted_for_t1a=False`` rather than promoting a
+    Check-ID allowlist or editing original Receipts.
+    """
+    if not isinstance(payload, dict):
+        raise LocalActionsHandoffError("handoff_payload_invalid")
+    if not isinstance(consumer_scope, dict):
+        raise LocalActionsHandoffError("handoff_consumer_scope_invalid")
+    consumer_checks = consumer_scope.get("check_ids")
+    if not isinstance(consumer_checks, (list, tuple)) or not consumer_checks:
+        raise LocalActionsHandoffError("handoff_consumer_check_set_missing")
+    if not isinstance(authorized_check_ids, (list, tuple, set, frozenset)):
+        raise LocalActionsHandoffError("handoff_authorized_checks_invalid")
+    auth_set = set(authorized_check_ids)
+    authorized = [cid for cid in consumer_checks if cid in auth_set]
+    unauthorized = [cid for cid in consumer_checks if cid not in auth_set]
+    if complete is True and authorized and not unauthorized:
+        return {
+            "admitted_for_t1a": True,
+            "consumer_coverage": "complete",
+            "authorized_check_ids": list(authorized),
+            "unauthorized_check_ids": [],
+            "materials": {
+                "authorized_check_ids": list(authorized),
+                "reports": copy.deepcopy(payload["reports"]),
+                "job_receipts": copy.deepcopy(payload["job_receipts"]),
+                "result_ids": list(payload["result_ids"]),
+                "source_digests": list(payload["source_digests"]),
+            },
+            "reason": None,
+        }
+    coverage = "partial" if authorized and unauthorized else "none"
+    reason = (
+        "partial_authorization_not_ready_for_t1a_without_bound_raw_materials"
+        if coverage == "partial"
+        else "handoff_materials_not_admitted"
+    )
+    return {
+        "admitted_for_t1a": False,
+        "consumer_coverage": coverage,
+        "authorized_check_ids": list(authorized),
+        "unauthorized_check_ids": list(unauthorized),
+        "materials": None,
+        "reason": reason,
+    }
 
 
 def _accept_authorization_authority_decision(
@@ -698,17 +748,17 @@ def verify_local_handoff(
     # blocking reasons decide verified/rejected/unverified.
     informational = []
     blocking = []
-    if package.get("declared_trusted"):
+    if package_snapshot.get("declared_trusted"):
         informational.append("local_declared_trusted_ignored")
 
-    issuer = package["issuer_ref"]
+    issuer = package_snapshot["issuer_ref"]
     if not any(
         json.dumps(item, sort_keys=True) == json.dumps(issuer, sort_keys=True)
         for item in allowed_issuers
     ):
         blocking.append("handoff_issuer_not_allowed")
 
-    boundary = package["execution_boundary"]
+    boundary = package_snapshot["execution_boundary"]
     if boundary["kind"] not in allowed_boundaries:
         blocking.append("handoff_execution_boundary_not_allowed")
     if boundary["kind"] == "uncontrolled_developer_workstation":
@@ -718,9 +768,11 @@ def verify_local_handoff(
     if not boundary["controlled"]:
         blocking.append("execution_boundary_uncontrolled")
 
-    authorization = _normalize_producer_authorization(package["producer_authorization"])
-    authorized_checks, remaining_work, scope_blocking = _match_consumer_authorization(
-        authorization, consumer, payload=package["payload"]
+    authorization = _normalize_producer_authorization(
+        package_snapshot["producer_authorization"]
+    )
+    authorized_checks, remaining_work, scope_blocking = match_consumer_authorization(
+        authorization, consumer, payload=package_snapshot["payload"]
     )
     blocking.extend(scope_blocking)
 
@@ -746,11 +798,23 @@ def verify_local_handoff(
     if execution_authority is None:
         blocking.append("execution_authority_missing")
     else:
-        executed_at, exec_reason = _resolve_authenticated_execution_time(
-            execution_authority(copy.deepcopy(package_snapshot)), package_snapshot
+        exec_request = authority_records.bind_authority_request(
+            "handoff_execution",
+            subject_ref=package_snapshot["handoff_ref"],
+            context=package_snapshot,
         )
-        if exec_reason is not None:
-            blocking.append(exec_reason)
+        try:
+            raw_exec_decision = execution_authority(
+                copy.deepcopy(exec_request.context_snapshot)
+            )
+        except (KeyError, RuntimeError, TimeoutError, TypeError, ValueError):
+            blocking.append("execution_authority_rejected")
+        else:
+            executed_at, exec_reason = _resolve_authenticated_execution_time(
+                raw_exec_decision, package_snapshot
+            )
+            if exec_reason is not None:
+                blocking.append(exec_reason)
 
     consumer_scope_ref = _digest(consumer)
     authority_bound = frozenset()
@@ -774,26 +838,30 @@ def verify_local_handoff(
                 ),
             },
         )
-        auth_decision = authorization_authority(
-            copy.deepcopy(auth_request.context_snapshot)
-        )
-        if not _accept_authorization_authority_decision(
-            auth_decision,
-            handoff_ref=package_snapshot["handoff_ref"],
-            consumer_scope_ref=consumer_scope_ref,
-            consumer_scope=consumer,
-        ):
+        try:
+            auth_decision = authorization_authority(
+                copy.deepcopy(auth_request.context_snapshot)
+            )
+        except (KeyError, RuntimeError, TimeoutError, TypeError, ValueError):
             blocking.append("authorization_authority_rejected")
         else:
-            authority_bound = _authority_bound_subjects(
+            if not _accept_authorization_authority_decision(
                 auth_decision,
                 handoff_ref=package_snapshot["handoff_ref"],
                 consumer_scope_ref=consumer_scope_ref,
                 consumer_scope=consumer,
-            )
+            ):
+                blocking.append("authorization_authority_rejected")
+            else:
+                authority_bound = _authority_bound_subjects(
+                    auth_decision,
+                    handoff_ref=package_snapshot["handoff_ref"],
+                    consumer_scope_ref=consumer_scope_ref,
+                    consumer_scope=consumer,
+                )
     unbound_reasons = set(
         _unbound_subject_reasons(
-            authorization, consumer, package["payload"], authority_bound
+            authorization, consumer, package_snapshot["payload"], authority_bound
         )
     )
     blocking.extend(sorted(unbound_reasons))
@@ -866,18 +934,14 @@ def verify_local_handoff(
         status = "rejected"
         provenance_status = "rejected"
 
-    materials = None
-    admitted_for_t1a = False
-    if verified:
-        # Only complete coverage with raw Reports/Receipts is T1-a-consumable.
-        admitted_for_t1a = True
-        materials = {
-            "authorized_check_ids": list(authorized_checks),
-            "reports": copy.deepcopy(package_snapshot["payload"]["reports"]),
-            "job_receipts": copy.deepcopy(package_snapshot["payload"]["job_receipts"]),
-            "result_ids": list(package_snapshot["payload"]["result_ids"]),
-            "source_digests": list(package_snapshot["payload"]["source_digests"]),
-        }
+    material_partition = partition_authorized_materials(
+        package_snapshot["payload"],
+        authorized_checks if provenance_authenticated else (),
+        consumer,
+        complete=verified,
+    )
+    materials = material_partition["materials"]
+    admitted_for_t1a = material_partition["admitted_for_t1a"]
 
     if provenance_authenticated:
         effective_remaining = list(remaining_work)
@@ -902,10 +966,10 @@ def verify_local_handoff(
         "status": status,
         "provenance_status": provenance_status,
         "consumer_coverage": consumer_coverage,
-        "handoff_ref": package["handoff_ref"],
-        "payload_digest": package["payload"]["payload_digest"],
-        "issuer_ref": copy.deepcopy(package["issuer_ref"]),
-        "execution_boundary": copy.deepcopy(package["execution_boundary"]),
+        "handoff_ref": package_snapshot["handoff_ref"],
+        "payload_digest": package_snapshot["payload"]["payload_digest"],
+        "issuer_ref": copy.deepcopy(package_snapshot["issuer_ref"]),
+        "execution_boundary": copy.deepcopy(package_snapshot["execution_boundary"]),
         "producer_authorization": _authorization_record(authorization),
         "consumer_scope": copy.deepcopy(consumer),
         "formal_event_context_bound": formal_event_context_bound,
