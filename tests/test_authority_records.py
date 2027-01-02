@@ -716,3 +716,107 @@ def test_resolve_adjudication_strict_requirements_and_revocation_override():
         )
         assert rev.status == "unresolved"
         assert rev.reason == "adjudication_revoked"
+
+
+def test_f01_f10_revocation_requires_authority_and_equivalent_decisions_order_independent():
+    """F01/F10: unauthorized revocations cannot clear conflicts; equivalent decisions stay order-independent."""
+    rid = "sha256:" + "5" * 64
+    scope_id = "sha256:" + "1" * 64
+    check_ref = "sha256:" + "2" * 64
+    origin = {"run_ref": "run/099", "attempt_ref": "attempt/1"}
+
+    def make_adj(
+        *,
+        disposition="failure_superseded",
+        authority_name="qa-auth",
+        policy_name="reuse-pol",
+        decided_at="2026-11-16T00:11:00Z",
+        valid_until="2026-11-17T00:30:00Z",
+        revoked_at=None,
+    ):
+        return {
+            "scope_id": scope_id,
+            "expected_check_ref": check_ref,
+            "disposition": disposition,
+            "authority_ref": {
+                "name": authority_name,
+                "version": "1",
+                "sha256": "a" * 64,
+            },
+            "policy_ref": {"name": policy_name, "version": "1", "sha256": "b" * 64},
+            "decided_at": decided_at,
+            "valid_until": valid_until,
+            "revoked_at": revoked_at,
+            "applies_to_result_ids": [rid],
+            "applies_to_origin": dict(origin),
+        }
+
+    strict_kwargs = {
+        "result_id": rid,
+        "as_of": "2026-11-16T00:12:00Z",
+        "scope_id": scope_id,
+        "expected_check_ref": check_ref,
+        "failure_origin": origin,
+        "require_authority_verifier": True,
+        "require_scope_binding": True,
+        "require_evidence_refs": True,
+        "require_origin_binding": True,
+    }
+
+    superseded = make_adj(disposition="failure_superseded")
+    unresolved = make_adj(disposition="unresolved", authority_name="sec-review")
+    revoked_unresolved = {**unresolved, "revoked_at": "2026-11-16T00:11:30Z"}
+
+    # F01: unauthorized revocation MUST be passed to verifier and MUST NOT clear conflict.
+    for triple in (
+        [superseded, unresolved, revoked_unresolved],
+        [revoked_unresolved, unresolved, superseded],
+    ):
+        seen = []
+
+        def allow_only_active(ctx, *, bucket=seen):
+            adj = ctx["adjudication"]
+            bucket.append(adj)
+            return adj.get("revoked_at") is None
+
+        res = authority_records.resolve_adjudication(
+            triple, authority_verifier=allow_only_active, **strict_kwargs
+        )
+        assert len(seen) == 3
+        assert res.status == "conflict"
+
+    # F01 positive control: authorized revocation with revoked_at <= as_of clears conflict in both orders.
+    for triple in (
+        [superseded, unresolved, revoked_unresolved],
+        [revoked_unresolved, unresolved, superseded],
+    ):
+        res_ok = authority_records.resolve_adjudication(
+            triple, authority_verifier=lambda _req: True, **strict_kwargs
+        )
+        assert res_ok.status == "resolved"
+        assert res_ok.adjudication is not None
+        assert res_ok.adjudication["disposition"] == "failure_superseded"
+
+    # Future-dated revocation cannot clear conflict before revoked_at.
+    future_revoked = {**unresolved, "revoked_at": "2026-11-16T00:20:00Z"}
+    res_future = authority_records.resolve_adjudication(
+        [superseded, unresolved, future_revoked],
+        authority_verifier=lambda _req: True,
+        **strict_kwargs,
+    )
+    assert res_future.status == "conflict"
+
+    # F10: equivalent same-authority/same-policy decisions with different valid_until return BOTH
+    # and pick the longer-lived decision regardless of input order.
+    short_adj = make_adj(valid_until="2026-11-16T00:30:00Z")
+    long_adj = make_adj(valid_until="2026-11-17T00:30:00Z")
+    r_sl = authority_records.resolve_adjudication(
+        [short_adj, long_adj], authority_verifier=lambda _req: True, **strict_kwargs
+    )
+    r_ls = authority_records.resolve_adjudication(
+        [long_adj, short_adj], authority_verifier=lambda _req: True, **strict_kwargs
+    )
+    assert r_sl.status == "resolved" and r_ls.status == "resolved"
+    assert r_sl.adjudication == r_ls.adjudication == long_adj
+    assert len(r_sl.adjudications) == 2
+    assert r_sl.adjudications == r_ls.adjudications

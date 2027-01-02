@@ -679,3 +679,68 @@ def test_f04_truncated_status_check_rules_fail_closed_and_preserve_positive_hits
     assert legal_empty["enforcement_status"] == "absent"
     assert legal_empty["invalid_items"] == []
     assert legal_empty["unparsed_paths"] == []
+
+
+def test_f04_round2_branch_rules_none_and_missing_or_non_string_rule_type():
+    """F04 Round 2: readable branch_rules=None and missing/null/non-string rule types fail closed."""
+    valid_params = {
+        "required_status_checks": [{"context": "tach", "integration_id": 15368}]
+    }
+    malformed_cases = [
+        (None, "branch_rules"),
+        ([{}], "branch_rules[0].type"),
+        ([{"parameters": valid_params}], "branch_rules[0].type"),
+        ([{"type": None, "parameters": valid_params}], "branch_rules[0].type"),
+        ([{"type": 123, "parameters": valid_params}], "branch_rules[0].type"),
+        ([{"type": "  ", "parameters": valid_params}], "branch_rules[0].type"),
+    ]
+    for raw_rules, expected_path in malformed_cases:
+        parsed = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=raw_rules,
+            branch_rules_visibility="readable",
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert parsed["completeness"]["authoritative_complete"] is False
+        assert parsed["completeness"]["branch_rules_complete"] is False
+        assert parsed["enforcement_status"] == "not_verified"
+        assert expected_path in parsed["unparsed_paths"]
+        assert parsed["invalid_items"]
+
+    # Mixed valid required_status_checks + missing-type sibling keeps positive hit and marks incomplete.
+    mixed = rap.parse_ruleset_observation(
+        branch="main",
+        branch_rules=[
+            {"type": "required_status_checks", "parameters": valid_params},
+            {"parameters": valid_params},
+        ],
+        branch_rules_visibility="readable",
+        branch_protection=None,
+        branch_protection_visibility="absent",
+    )
+    assert mixed["native_required_contexts"] == ["tach"]
+    assert mixed["completeness"]["authoritative_complete"] is False
+    assert "branch_rules[1].type" in mixed["unparsed_paths"]
+
+    # Legitimate other GitHub rule types and explicit empty lists remain complete.
+    for valid_rules in (
+        [],
+        [
+            {
+                "type": "pull_request",
+                "parameters": {"required_approving_review_count": 1},
+            }
+        ],
+    ):
+        ok = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=valid_rules,
+            branch_rules_visibility="readable",
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert ok["completeness"]["authoritative_complete"] is True
+        assert ok["enforcement_status"] == "absent"
+        assert ok["invalid_items"] == []
+        assert ok["unparsed_paths"] == []

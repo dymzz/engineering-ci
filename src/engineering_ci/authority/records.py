@@ -1094,6 +1094,7 @@ class AdjudicationResolution:
 
     status: Literal["resolved", "unresolved", "conflict"]
     adjudication: dict[str, Any] | None = None
+    adjudications: tuple[dict[str, Any], ...] = ()
     conflicting: tuple[dict[str, Any], ...] = ()
     ignored: tuple[dict[str, Any], ...] = ()
     reason: str | None = None
@@ -1176,6 +1177,32 @@ def _adjudication_revocation_signature(
     )
 
 
+def _revocation_matches_active(
+    revoked_entries: Sequence[tuple[tuple[Any, ...], datetime | None]],
+    sig: tuple[Any, ...],
+    valid_until: datetime | None,
+) -> bool:
+    for rev_sig, rev_valid_until in revoked_entries:
+        if rev_sig != sig:
+            continue
+        if rev_valid_until is None or rev_valid_until == valid_until:
+            return True
+    return False
+
+
+def _adjudication_validity_sort_key(
+    item: dict[str, Any], valid_until: datetime | None
+) -> tuple[int, float, str]:
+    # Prefer unbounded validity first, then longest remaining valid_until, then canonical digest.
+    if valid_until is None:
+        return (0, 0.0, _canonical_digest(_adjudication_snapshot(item)))
+    return (
+        1,
+        -valid_until.timestamp(),
+        _canonical_digest(_adjudication_snapshot(item)),
+    )
+
+
 def resolve_adjudication(
     adjudications: Sequence[Mapping[str, Any]],
     *,
@@ -1211,9 +1238,9 @@ def resolve_adjudication(
             reason="adjudication_authority_missing",
         )
 
-    effective: list[tuple[dict[str, Any], tuple[Any, ...]]] = []
+    effective: list[tuple[dict[str, Any], tuple[Any, ...], datetime | None]] = []
     ignored: list[dict[str, Any]] = []
-    revoked_signatures: set[tuple[Any, ...]] = set()
+    revoked_entries: list[tuple[tuple[Any, ...], datetime | None]] = []
 
     for raw in adjudications:
         if not isinstance(raw, Mapping):
@@ -1319,16 +1346,29 @@ def resolve_adjudication(
                 {"adjudication": snap, "reason": "adjudication_window_invalid"}
             )
             continue
-        if revoked_at is not None:
-            revoked_signatures.add(sig)
-            ignored.append({"adjudication": snap, "reason": "adjudication_revoked"})
-            continue
         if decided_at > evaluated_at:
             ignored.append(
                 {"adjudication": snap, "reason": "adjudication_not_yet_effective"}
             )
             continue
-        if valid_until is not None and valid_until < evaluated_at:
+        if revoked_at is not None:
+            if revoked_at < decided_at:
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": "adjudication_revocation_window_invalid",
+                    }
+                )
+                continue
+            if revoked_at > evaluated_at:
+                ignored.append(
+                    {
+                        "adjudication": snap,
+                        "reason": "adjudication_revocation_not_yet_effective",
+                    }
+                )
+                continue
+        elif valid_until is not None and valid_until < evaluated_at:
             ignored.append({"adjudication": snap, "reason": "adjudication_expired"})
             continue
 
@@ -1368,11 +1408,16 @@ def resolve_adjudication(
                 )
                 continue
 
-        effective.append((dict(raw), sig))
+        if revoked_at is not None:
+            revoked_entries.append((sig, valid_until))
+            ignored.append({"adjudication": snap, "reason": "adjudication_revoked"})
+            continue
 
-    active_effective: list[dict[str, Any]] = []
-    for item, sig in effective:
-        if sig in revoked_signatures:
+        effective.append((dict(raw), sig, valid_until))
+
+    active_effective: list[tuple[dict[str, Any], datetime | None]] = []
+    for item, sig, valid_until in effective:
+        if _revocation_matches_active(revoked_entries, sig, valid_until):
             ignored.append(
                 {
                     "adjudication": _adjudication_snapshot(item),
@@ -1380,24 +1425,28 @@ def resolve_adjudication(
                 }
             )
             continue
-        active_effective.append(item)
+        active_effective.append((item, valid_until))
 
     if not active_effective:
         return AdjudicationResolution(
             status="unresolved",
             adjudication=None,
+            adjudications=(),
             conflicting=(),
             ignored=tuple(ignored),
             reason=(ignored[0]["reason"] if ignored else "no_applicable_adjudication"),
         )
 
     resolving = [
-        item for item in active_effective if item["disposition"] != "unresolved"
+        (item, valid_until)
+        for item, valid_until in active_effective
+        if item["disposition"] != "unresolved"
     ]
     if not resolving:
         return AdjudicationResolution(
             status="unresolved",
             adjudication=None,
+            adjudications=(),
             conflicting=(),
             ignored=(
                 *ignored,
@@ -1406,7 +1455,7 @@ def resolve_adjudication(
                         "adjudication": _adjudication_snapshot(item),
                         "reason": "adjudication_unresolved",
                     }
-                    for item in active_effective
+                    for item, _ in active_effective
                 ),
             ),
             reason="adjudication_unresolved",
@@ -1418,22 +1467,30 @@ def resolve_adjudication(
             _canonical_digest(item.get("authority_ref")),
             _canonical_digest(item.get("policy_ref")),
         )
-        for item in active_effective
+        for item, _ in active_effective
     }
     if len(distinct_decisions) > 1:
+        ordered_conflicts = sorted(
+            (_adjudication_snapshot(item) for item, _ in active_effective),
+            key=_canonical_digest,
+        )
         return AdjudicationResolution(
             status="conflict",
             adjudication=None,
-            conflicting=tuple(
-                _adjudication_snapshot(item) for item in active_effective
-            ),
+            adjudications=(),
+            conflicting=tuple(ordered_conflicts),
             ignored=tuple(ignored),
             reason="adjudication_conflict",
         )
 
+    ordered_resolving = sorted(
+        resolving,
+        key=lambda pair: _adjudication_validity_sort_key(pair[0], pair[1]),
+    )
     return AdjudicationResolution(
         status="resolved",
-        adjudication=dict(resolving[0]),
+        adjudication=dict(ordered_resolving[0][0]),
+        adjudications=tuple(dict(item) for item, _ in ordered_resolving),
         conflicting=(),
         ignored=tuple(ignored),
         reason=None,

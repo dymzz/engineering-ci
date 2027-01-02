@@ -3610,11 +3610,13 @@ def resolve_historical_coverage(
                     )
                     if resolution.status == "resolved" and applied_adj is not None:
                         superseded_failures.append(failure_rec)
-                        adj_copy = copy.deepcopy(applied_adj)
-                        adj_digest = _digest(adj_copy)
-                        if adj_digest not in seen_applied_adj_digests:
-                            seen_applied_adj_digests.add(adj_digest)
-                            applied_adjudications.append(adj_copy)
+                        resolved_items = resolution.adjudications or (applied_adj,)
+                        for resolved_item in resolved_items:
+                            adj_copy = copy.deepcopy(resolved_item)
+                            adj_digest = _digest(adj_copy)
+                            if adj_digest not in seen_applied_adj_digests:
+                                seen_applied_adj_digests.add(adj_digest)
+                                applied_adjudications.append(adj_copy)
                     elif resolution.status == "conflict":
                         adjudication_conflict = True
                         conflict_rec = dict(failure_rec)
@@ -3832,52 +3834,110 @@ def _validate_ruleset_observation_for_reuse(observation, *, target_ref):
     }
 
 
-def _extract_edge_node_id(endpoint, ref_by_name, valid_refs):
-    """Map a native or synthetic dependency endpoint to a canonical node ID.
+def _extract_edge_node_ids(endpoint, refs_by_name, valid_refs):
+    """Map a native or synthetic dependency endpoint to canonical node IDs.
 
-    Returns ``(node_id, is_check_ref)`` where ``node_id`` is an
-    ``expected_check_ref`` for checks in the current Expected scope, or a
-    canonical typed node string (e.g. ``prerequisite_action:<name>``) for
-    native non-check producers/consumers.
+    Returns a deduplicated list of node IDs. When an endpoint identifies a check
+    only by ``name`` and multiple distinct check instances share that name, ALL
+    matching check instance refs are returned (never silently overwritten by
+    Expected ordering).
     """
     if isinstance(endpoint, str):
         if endpoint in valid_refs:
-            return endpoint, True
-        if endpoint in ref_by_name:
-            return ref_by_name[endpoint], True
+            return [endpoint]
+        if endpoint in refs_by_name:
+            return list(refs_by_name[endpoint])
         if endpoint.startswith("prerequisite_action:") and len(endpoint) > len(
             "prerequisite_action:"
         ):
-            return endpoint, False
-        return None, False
+            return [endpoint]
+        return []
     if isinstance(endpoint, dict):
-        if endpoint.get("expected_check_ref") in valid_refs:
-            return endpoint["expected_check_ref"], True
+        if (
+            "expected_check_ref" in endpoint
+            and endpoint["expected_check_ref"] is not None
+        ):
+            if endpoint["expected_check_ref"] in valid_refs:
+                return [endpoint["expected_check_ref"]]
+            return []
         kind = endpoint.get("kind")
         name = endpoint.get("name")
         if kind == "prerequisite_action":
             if isinstance(name, str) and name.strip():
-                return f"prerequisite_action:{name}", False
-            return None, False
+                return [f"prerequisite_action:{name}"]
+            return []
         if kind == "tests":
-            return "tests", False
+            return ["tests"]
         if kind == "execution_report":
-            return None, False
-        if isinstance(name, str) and name in ref_by_name:
-            return ref_by_name[name], True
+            return []
+        if isinstance(name, str) and name in refs_by_name:
+            return list(refs_by_name[name])
         if isinstance(kind, str) and kind and isinstance(name, str) and name:
-            return f"{kind}:{name}", False
-    return None, False
+            return [f"{kind}:{name}"]
+    return []
 
 
 def _artifact_record_verified(item):
-    """Fail closed if an artifact proof explicitly marks unverified or failed."""
+    """Fail closed if an artifact proof explicitly marks unverified, failed, or errored."""
     if not isinstance(item, dict):
         return True
     if "verified" in item and item["verified"] is not True:
         return False
+    if "ok" in item and item["ok"] is not True:
+        return False
+    if "reason" in item and item["reason"] is not None:
+        return False
     status = item.get("status")
     return status is None or status in {"verified", "passed", "ready", "ok"}
+
+
+def _native_closure_materialization_valid(item, *, req_kind, req_path, actual_sha):
+    """Verify actual materialization fields on a native ``evaluate_edge`` closure."""
+    raw_objects = item.get("materialized_objects")
+    raw_files = item.get("materialized_files")
+    raw_digests = item.get("materialized_file_digests")
+    if (
+        not isinstance(raw_objects, list)
+        or not raw_objects
+        or not isinstance(raw_files, list)
+        or not isinstance(raw_digests, dict)
+    ):
+        return False
+    if any(not isinstance(path, str) or not path.strip() for path in raw_files):
+        return False
+    if len(raw_files) != len(set(raw_files)):
+        return False
+    if set(raw_digests.keys()) != set(raw_files):
+        return False
+    if any(not isinstance(val, str) or not val.strip() for val in raw_digests.values()):
+        return False
+
+    norm_req_path = req_path.rstrip("/") if isinstance(req_path, str) else None
+    matched_object = any(
+        isinstance(obj, dict)
+        and (req_kind is None or obj.get("kind") == req_kind)
+        and (
+            norm_req_path is None
+            or (
+                isinstance(obj.get("path"), str)
+                and obj["path"].rstrip("/") == norm_req_path
+            )
+        )
+        for obj in raw_objects
+    )
+    if not matched_object:
+        return False
+
+    if req_kind == "file":
+        if norm_req_path is None or raw_files != [norm_req_path]:
+            return False
+        if raw_digests.get(norm_req_path) != actual_sha:
+            return False
+    elif req_kind == "directory" and norm_req_path is not None:
+        prefix = norm_req_path + "/"
+        if any(not path.startswith(prefix) for path in raw_files):
+            return False
+    return True
 
 
 def _artifact_matches_data_edge(edge_spec, available_items):
@@ -3921,34 +3981,39 @@ def _artifact_matches_data_edge(edge_spec, available_items):
         ):
             continue
         if isinstance(output_ref, dict):
-            # Native output_ref requires explicit verified=True materialization proof.
+            # Native output_ref requires explicit verified=True, top-level measured
+            # sha256 (never falling back to declared output_ref.sha256), no failure
+            # reason, and consistent materialization proof.
             if item.get("verified") is not True:
                 continue
+            if (
+                isinstance(expected_producer_ref, dict)
+                and item.get("producer_ref") != expected_producer_ref
+            ):
+                continue
             raw_item_out = item.get("output_ref")
-            item_out = raw_item_out if isinstance(raw_item_out, dict) else item
+            if not isinstance(raw_item_out, dict):
+                continue
             req_kind = output_ref.get("kind")
             req_path = output_ref.get("path")
             req_sha = output_ref.get("sha256")
-            if req_kind is not None and item_out.get("kind") != req_kind:
+            if req_kind is not None and raw_item_out.get("kind") != req_kind:
                 continue
-            if req_path is not None and item_out.get("path") != req_path:
+            if req_path is not None and raw_item_out.get("path") != req_path:
                 continue
-            # Prefer actual materialized top-level sha256 (from evaluate_edge);
-            # never let a copied output_ref.sha256 mask a drifted or missing actual sha256.
-            if "sha256" in item:
-                actual_sha = item["sha256"]
-                if (
-                    item_out is not item
-                    and item_out.get("sha256") is not None
-                    and actual_sha != item_out.get("sha256")
-                ):
-                    continue
-            else:
-                actual_sha = item_out.get("sha256")
-            if req_sha is not None:
-                if actual_sha != req_sha:
-                    continue
-            elif not isinstance(actual_sha, str) or not actual_sha:
+            actual_sha = item.get("sha256")
+            if not isinstance(actual_sha, str) or not actual_sha.strip():
+                continue
+            if (
+                raw_item_out.get("sha256") is not None
+                and actual_sha != raw_item_out["sha256"]
+            ):
+                continue
+            if req_sha is not None and actual_sha != req_sha:
+                continue
+            if not _native_closure_materialization_valid(
+                item, req_kind=req_kind, req_path=req_path, actual_sha=actual_sha
+            ):
                 continue
             return True
 
@@ -3992,11 +4057,13 @@ def _compute_pre_dispatch_summary(
         if entry["obligation_status"] != "not_applicable"
     ]
     valid_refs = set(applicable_refs)
-    ref_by_name = {
-        expected_by_ref[ref].get("name"): ref
-        for ref in applicable_refs
-        if isinstance(expected_by_ref[ref].get("name"), str)
-    }
+    refs_by_name = {}
+    for ref in applicable_refs:
+        name = expected_by_ref[ref].get("name")
+        if isinstance(name, str) and name:
+            refs_by_name.setdefault(name, []).append(ref)
+    for refs in refs_by_name.values():
+        refs.sort()
     entry_by_ref = {entry["expected_check_ref"]: entry for entry in entries}
 
     must_execute = set()
@@ -4111,13 +4178,13 @@ def _compute_pre_dispatch_summary(
             continue
         raw_producer = edge.get("producer_ref", edge.get("producer"))
         raw_consumer = edge.get("consumer_ref", edge.get("consumer"))
-        consumer_id, _ = _extract_edge_node_id(raw_consumer, ref_by_name, valid_refs)
-        if consumer_id is None:
+        consumer_ids = _extract_edge_node_ids(raw_consumer, refs_by_name, valid_refs)
+        if not consumer_ids:
             continue
-        producer_id, _ = _extract_edge_node_id(raw_producer, ref_by_name, valid_refs)
-        if producer_id is None:
+        producer_ids = _extract_edge_node_ids(raw_producer, refs_by_name, valid_refs)
+        if not producer_ids:
             # Fail closed: unresolvable DATA producer for a known consumer cannot be skipped.
-            producer_id = f"unresolved_producer:{_digest(raw_producer)}"
+            producer_ids = [f"unresolved_producer:{_digest(raw_producer)}"]
             resolution = "unresolved"
         else:
             resolution = edge.get("resolution")
@@ -4134,28 +4201,30 @@ def _compute_pre_dispatch_summary(
                 dependency_contract.node_key(raw_consumer)
             except ValueError as error:
                 raise AdmissionError("dependency_edges_invalid") from error
-        data_edges.append(
-            {
-                "producer_id": producer_id,
-                "consumer_id": consumer_id,
-                "producer_ref": (
-                    copy.deepcopy(raw_producer)
-                    if isinstance(raw_producer, dict)
-                    else None
-                ),
-                "consumer_ref": (
-                    copy.deepcopy(raw_consumer)
-                    if isinstance(raw_consumer, dict)
-                    else None
-                ),
-                "output_ref": copy.deepcopy(raw_output),
-                "artifact_id": edge.get("artifact_id"),
-                "artifact_ref": edge.get("artifact_ref"),
-                "sha256": edge.get("sha256"),
-                "path": edge.get("path"),
-                "resolution": resolution,
-            }
-        )
+        for consumer_id in consumer_ids:
+            for producer_id in producer_ids:
+                data_edges.append(
+                    {
+                        "producer_id": producer_id,
+                        "consumer_id": consumer_id,
+                        "producer_ref": (
+                            copy.deepcopy(raw_producer)
+                            if isinstance(raw_producer, dict)
+                            else None
+                        ),
+                        "consumer_ref": (
+                            copy.deepcopy(raw_consumer)
+                            if isinstance(raw_consumer, dict)
+                            else None
+                        ),
+                        "output_ref": copy.deepcopy(raw_output),
+                        "artifact_id": edge.get("artifact_id"),
+                        "artifact_ref": edge.get("artifact_ref"),
+                        "sha256": edge.get("sha256"),
+                        "path": edge.get("path"),
+                        "resolution": resolution,
+                    }
+                )
 
     for consumer_ref, proof in proofs_by_ref.items():
         if consumer_ref not in valid_refs or not isinstance(proof, dict):
@@ -4176,61 +4245,62 @@ def _compute_pre_dispatch_summary(
                 or prereq.get("producer_check_name")
                 or prereq.get("check_name")
             )
-            producer_id, _ = _extract_edge_node_id(raw_prod, ref_by_name, valid_refs)
-            if producer_id is None:
+            producer_ids = _extract_edge_node_ids(raw_prod, refs_by_name, valid_refs)
+            if not producer_ids:
                 continue
-            if gen_refs:
-                for gen_ref in gen_refs:
-                    if isinstance(gen_ref, dict):
-                        data_edges.append(
-                            {
-                                "producer_id": producer_id,
-                                "consumer_id": consumer_ref,
-                                "producer_ref": (
-                                    copy.deepcopy(raw_prod)
-                                    if isinstance(raw_prod, dict)
-                                    else None
-                                ),
-                                "output_ref": None,
-                                "artifact_id": gen_ref.get("artifact_id"),
-                                "artifact_ref": gen_ref.get("artifact_ref"),
-                                "sha256": gen_ref.get("sha256"),
-                                "path": gen_ref.get("path"),
-                                "resolution": "resolved",
-                            }
-                        )
-                    elif isinstance(gen_ref, str) and gen_ref:
-                        data_edges.append(
-                            {
-                                "producer_id": producer_id,
-                                "consumer_id": consumer_ref,
-                                "producer_ref": None,
-                                "output_ref": None,
-                                "artifact_id": gen_ref,
-                                "artifact_ref": None,
-                                "sha256": None,
-                                "path": None,
-                                "resolution": "resolved",
-                            }
-                        )
-            else:
-                data_edges.append(
-                    {
-                        "producer_id": producer_id,
-                        "consumer_id": consumer_ref,
-                        "producer_ref": (
-                            copy.deepcopy(raw_prod)
-                            if isinstance(raw_prod, dict)
-                            else None
-                        ),
-                        "output_ref": None,
-                        "artifact_id": producer_id,
-                        "artifact_ref": None,
-                        "sha256": None,
-                        "path": None,
-                        "resolution": "resolved",
-                    }
-                )
+            for producer_id in producer_ids:
+                if gen_refs:
+                    for gen_ref in gen_refs:
+                        if isinstance(gen_ref, dict):
+                            data_edges.append(
+                                {
+                                    "producer_id": producer_id,
+                                    "consumer_id": consumer_ref,
+                                    "producer_ref": (
+                                        copy.deepcopy(raw_prod)
+                                        if isinstance(raw_prod, dict)
+                                        else None
+                                    ),
+                                    "output_ref": None,
+                                    "artifact_id": gen_ref.get("artifact_id"),
+                                    "artifact_ref": gen_ref.get("artifact_ref"),
+                                    "sha256": gen_ref.get("sha256"),
+                                    "path": gen_ref.get("path"),
+                                    "resolution": "resolved",
+                                }
+                            )
+                        elif isinstance(gen_ref, str) and gen_ref:
+                            data_edges.append(
+                                {
+                                    "producer_id": producer_id,
+                                    "consumer_id": consumer_ref,
+                                    "producer_ref": None,
+                                    "output_ref": None,
+                                    "artifact_id": gen_ref,
+                                    "artifact_ref": None,
+                                    "sha256": None,
+                                    "path": None,
+                                    "resolution": "resolved",
+                                }
+                            )
+                else:
+                    data_edges.append(
+                        {
+                            "producer_id": producer_id,
+                            "consumer_id": consumer_ref,
+                            "producer_ref": (
+                                copy.deepcopy(raw_prod)
+                                if isinstance(raw_prod, dict)
+                                else None
+                            ),
+                            "output_ref": None,
+                            "artifact_id": producer_id,
+                            "artifact_ref": None,
+                            "sha256": None,
+                            "path": None,
+                            "resolution": "resolved",
+                        }
+                    )
 
     # Fixed-point transitive DATA producer closure across checks and prerequisite actions.
     changed = True

@@ -1372,7 +1372,36 @@ def test_f03_r3_native_data_edges_transitive_closure_and_strict_artifact_binding
     assert "prerequisite_action:policy-gate" not in reruns
     assert transitive_missing["pre_dispatch_summary"]["skippable_check_refs"] == []
 
-    # Providing verified proof for vulture->tach alone stops transitive pull of both vulture and gen-docs!
+    # Bare declaration without measured sha256/materialization MUST NOT satisfy the native edge.
+    bare_decl = {
+        "producer_ref": {"kind": "check", "name": "vulture"},
+        "consumer_ref": {"kind": "check", "name": "tach"},
+        "output_ref": {
+            "kind": "file",
+            "path": "artifacts/vulture.json",
+            "sha256": vult_sha,
+        },
+        "verified": True,
+    }
+    bare_res = admission.admit_historical_reuse(
+        projection,
+        pre_execution_proofs=[proof_v, proof_t],
+        historical_candidates=[cand_v, cand_t_changed],
+        reuse_policy=policy,
+        current_authorization=AUTH,
+        historical_origin_authority=accept_all,
+        pre_execution_authority=accept_all,
+        authorization_authority=accept_all,
+        dependency_edges=native_contract,
+        available_prerequisite_artifacts=[bare_decl],
+    )
+    assert (
+        entry_v["expected_check_ref"]
+        in bare_res["pre_dispatch_summary"]["producer_rerun_refs"]
+    )
+
+    # Providing verified proof with measured sha256 & materialization for vulture->tach alone
+    # stops transitive pull of both vulture and gen-docs!
     vult_proof_ready = {
         "producer_ref": {"kind": "check", "name": "vulture"},
         "consumer_ref": {"kind": "check", "name": "tach"},
@@ -1382,7 +1411,11 @@ def test_f03_r3_native_data_edges_transitive_closure_and_strict_artifact_binding
             "sha256": vult_sha,
         },
         "verified": True,
+        "reason": None,
         "sha256": vult_sha,
+        "materialized_files": ["artifacts/vulture.json"],
+        "materialized_file_digests": {"artifacts/vulture.json": vult_sha},
+        "materialized_objects": [{"kind": "file", "path": "artifacts/vulture.json"}],
     }
     transitive_satisfied = admission.admit_historical_reuse(
         projection,
@@ -1535,3 +1568,235 @@ def test_f04_f05_r3_truncated_ruleset_and_branch_target_mismatch_fail_closed():
     assert ok_res["pre_dispatch_summary"]["ruleset_observation_status"] == "complete"
     assert ok_res["pre_dispatch_summary"]["ruleset_target_branch_matched"] is True
     assert len(ok_res["pre_dispatch_summary"]["skippable_check_refs"]) == 2
+
+
+def test_f04_round2_outer_missing_or_invalid_rule_type_fails_closed_in_r3():
+    """F04 Round 2: branch_rules=None, missing/null/non-string rule type fail closed in R3."""
+    from engineering_ci import required_assessment_protection as rap
+
+    vulture_def = check_contract.definition_for("vulture")
+    tach_def = check_contract.definition_for("tach")
+    rule_vulture = check_contract.rule_ref("vulture", 1, digest="1" * 64)
+    entry_v = make_entry(
+        name="vulture",
+        check_id=vulture_def.check_id,
+        definition_version=vulture_def.definition_version,
+        rule_ref=copy.deepcopy(rule_vulture),
+    )
+    entry_t = make_entry()
+    projection = make_projection([entry_v, entry_t])
+    res_v = check_contract.native_result(
+        vulture_def,
+        source=copy.deepcopy(STRONG_SOURCE),
+        status="passed",
+        result_origin="host",
+        result_instance="hist-v-f04r2",
+        native_exit_code=0,
+        evidence={"stdout": ""},
+        rule_ref=copy.deepcopy(rule_vulture),
+        runner_ref="execution:host",
+        profile_ref=copy.deepcopy(PROFILE_REF),
+        tool=check_contract.tool_ref("vulture/dead-code"),
+    )
+    res_t = native(status="passed", source=STRONG_SOURCE)
+    proof_v = pre_proof_for(entry_v, source=STRONG_SOURCE)
+    proof_v["scope_id"] = projection["scope_id"]
+    proof_t = pre_proof_for(entry_t, source=STRONG_SOURCE)
+    proof_t["scope_id"] = projection["scope_id"]
+    cand_v = historical_candidate(entry_v, res_v, historical_scope_id="sha256:hist-v")
+    cand_t = historical_candidate(entry_t, res_t, historical_scope_id="sha256:hist-t")
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": vulture_def.check_id,
+                "definition_version": vulture_def.definition_version,
+                **IMPLEMENTATION,
+            },
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            },
+        ]
+    }
+    valid_tach_params = {
+        "required_status_checks": [{"context": "tach", "integration_id": 15368}]
+    }
+
+    malformed_inputs = [
+        None,
+        [{}],
+        [{"parameters": valid_tach_params}],
+        [{"type": None, "parameters": valid_tach_params}],
+        [{"type": 123, "parameters": valid_tach_params}],
+        [
+            {"type": "required_status_checks", "parameters": valid_tach_params},
+            {"type": 123},
+        ],
+    ]
+    for bad_rules in malformed_inputs:
+        obs = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=bad_rules,
+            branch_rules_visibility="readable",
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert obs["completeness"]["authoritative_complete"] is False
+        res = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_v, proof_t],
+            historical_candidates=[cand_v, cand_t],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            ruleset_observation=obs,
+        )
+        assert res["pre_dispatch_summary"]["ruleset_observation_status"] == "incomplete"
+        assert res["pre_dispatch_summary"]["skippable_check_refs"] == []
+
+    # Positive controls: explicit empty list and legitimate other rule type allow skipping both.
+    for valid_rules in (
+        [],
+        [
+            {
+                "type": "pull_request",
+                "parameters": {"required_approving_review_count": 1},
+            }
+        ],
+    ):
+        obs = rap.parse_ruleset_observation(
+            branch="main",
+            branch_rules=valid_rules,
+            branch_rules_visibility="readable",
+            branch_protection=None,
+            branch_protection_visibility="absent",
+        )
+        assert obs["completeness"]["authoritative_complete"] is True
+        res = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_v, proof_t],
+            historical_candidates=[cand_v, cand_t],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            ruleset_observation=obs,
+        )
+        assert res["pre_dispatch_summary"]["ruleset_observation_status"] == "complete"
+        assert len(res["pre_dispatch_summary"]["skippable_check_refs"]) == 2
+
+
+def test_f09_r3_same_name_distinct_rule_instances_preserve_producer_in_both_orders():
+    """F09: two checks with same name and different rules never drop DATA producer due to Expected order."""
+    tach_def = check_contract.definition_for("tach")
+    rule_a = check_contract.rule_ref("tach", 1, digest="a" * 64)
+    rule_b = check_contract.rule_ref("tach", 1, digest="b" * 64)
+
+    entry_a = make_entry(name="tach", rule_ref=copy.deepcopy(rule_a))
+    entry_b = make_entry(name="tach", rule_ref=copy.deepcopy(rule_b))
+    assert entry_a["expected_check_ref"] != entry_b["expected_check_ref"]
+
+    # Only instance A has equivalent historical coverage; instance B must execute.
+    res_a = native(status="passed", source=STRONG_SOURCE, rule=copy.deepcopy(rule_a))
+    cand_a = historical_candidate(entry_a, res_a, historical_scope_id="sha256:hist-a")
+    policy = {
+        "approved_implementations": [
+            {
+                "check_id": tach_def.check_id,
+                "definition_version": tach_def.definition_version,
+                **IMPLEMENTATION,
+            }
+        ]
+    }
+    name_edge = {
+        "schema_version": 2,
+        "edges": [
+            {
+                "producer_ref": {"kind": "prerequisite_action", "name": "gen-docs"},
+                "consumer_ref": {"kind": "check", "name": "tach"},
+                "dependency_kind": "data",
+                "requires_pass": True,
+                "execution_phase": "pre_execution",
+                "resolution": "resolved",
+                "output_ref": {
+                    "kind": "directory",
+                    "path": "docs",
+                    "sha256": "c" * 64,
+                },
+            }
+        ],
+    }
+
+    for ordered_entries in ([entry_a, entry_b], [entry_b, entry_a]):
+        projection = make_projection(ordered_entries)
+        proof_a = pre_proof_for(entry_a, source=STRONG_SOURCE)
+        proof_a["scope_id"] = projection["scope_id"]
+        proof_b = pre_proof_for(entry_b, source=STRONG_SOURCE)
+        proof_b["scope_id"] = projection["scope_id"]
+
+        # 1. Name-bound DATA edge preserves gen-docs in BOTH [A, B] and [B, A] orders.
+        by_name = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_a, proof_b],
+            historical_candidates=[cand_a],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            dependency_edges=name_edge,
+            available_prerequisite_artifacts=[],
+        )
+        pre_name = by_name["pre_dispatch_summary"]
+        assert pre_name["skippable_check_refs"] == [entry_a["expected_check_ref"]]
+        assert pre_name["execution_required_refs"] == [entry_b["expected_check_ref"]]
+        assert "prerequisite_action:gen-docs" in pre_name["producer_rerun_refs"]
+
+        # 2. Explicit instance-bound edge targeting B requires gen-docs in BOTH orders.
+        edge_b = copy.deepcopy(name_edge)
+        edge_b["edges"][0]["consumer_ref"] = {
+            "kind": "check",
+            "name": "tach",
+            "expected_check_ref": entry_b["expected_check_ref"],
+        }
+        by_b = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_a, proof_b],
+            historical_candidates=[cand_a],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            dependency_edges=edge_b,
+            available_prerequisite_artifacts=[],
+        )
+        assert (
+            "prerequisite_action:gen-docs"
+            in (by_b["pre_dispatch_summary"]["producer_rerun_refs"])
+        )
+
+        # 3. Explicit instance-bound edge targeting A (skippable) does NOT pull gen-docs.
+        edge_a = copy.deepcopy(name_edge)
+        edge_a["edges"][0]["consumer_ref"] = {
+            "kind": "check",
+            "name": "tach",
+            "expected_check_ref": entry_a["expected_check_ref"],
+        }
+        by_a = admission.admit_historical_reuse(
+            projection,
+            pre_execution_proofs=[proof_a, proof_b],
+            historical_candidates=[cand_a],
+            reuse_policy=policy,
+            current_authorization=AUTH,
+            historical_origin_authority=accept_all,
+            pre_execution_authority=accept_all,
+            authorization_authority=accept_all,
+            dependency_edges=edge_a,
+            available_prerequisite_artifacts=[],
+        )
+        assert by_a["pre_dispatch_summary"]["producer_rerun_refs"] == []

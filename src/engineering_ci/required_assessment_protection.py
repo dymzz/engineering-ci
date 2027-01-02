@@ -179,7 +179,17 @@ def _checks_from_status_check_rule(
     if not isinstance(rule, dict):
         _record_invalid(inv, unp, path, "expected_object", rule)
         return []
-    if rule.get("type") != "required_status_checks":
+    rule_type = rule.get("type")
+    if not isinstance(rule_type, str) or not rule_type.strip():
+        _record_invalid(
+            inv,
+            unp,
+            f"{path}.type",
+            "missing_rule_type" if rule_type is None else "expected_string",
+            rule_type,
+        )
+        return []
+    if rule_type != "required_status_checks":
         return []
     if "parameters" not in rule or rule.get("parameters") is None:
         _record_invalid(
@@ -236,6 +246,9 @@ def _checks_from_branch_rules(
 ):
     inv = invalid_items if invalid_items is not None else []
     unp = unparsed_paths if unparsed_paths is not None else []
+    if rules is None:
+        _record_invalid(inv, unp, path, "missing_rules_list", rules)
+        return []
     items = _inspect_list(rules, path, inv, unp)
     checks = []
     for idx, rule in enumerate(items):
